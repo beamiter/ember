@@ -183,8 +183,7 @@ pub struct TaskSidebarState {
     /// Lists hidden (archived) tasks for restoration instead of the dashboard.
     show_hidden: bool,
     query_error: DashboardQueryErrorCache,
-    /// Frame-rate polling after the user's own native action, see
-    /// [`NATIVE_ACTION_FAST_POLL`].
+    /// Brief non-paint fast polling after a native action or focus regain.
     native_fast_poll_until: Option<Instant>,
     /// Sidebar state that `task:toggle` replaced when it opened the dashboard.
     toggle_return: Option<(bool, crate::sidebar::SidebarView)>,
@@ -3623,9 +3622,34 @@ impl TerminalApp {
         }
     }
 
+    pub(crate) fn catch_up_native_agent_after_focus(&mut self, ctx: &egui::Context) {
+        if self.agent_runtime.has_any_activity()
+            && ctx.input(|input| {
+                input.focused
+                    && input
+                        .events
+                        .iter()
+                        .any(|event| matches!(event, egui::Event::WindowFocused(true)))
+            })
+        {
+            // Catalog and snapshot replies arrive separately. Drain them promptly
+            // after focus returns without asking for a paint on every poll.
+            let deadline = Instant::now() + Duration::from_secs(1);
+            self.task_sidebar.native_fast_poll_until = Some(
+                self.task_sidebar
+                    .native_fast_poll_until
+                    .map_or(deadline, |existing| existing.max(deadline)),
+            );
+        }
+    }
+
     /// Drain only already-buffered native events. The runtime applies its own
     /// global/per-task frame budgets and never waits for provider I/O here.
-    pub(crate) fn poll_native_agent_runtime(&mut self, ctx: &egui::Context) {
+    pub(crate) fn poll_native_agent_runtime(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &mut eframe::Frame,
+    ) -> bool {
         let current_policy = NativePromptPolicy {
             share_command_context: self.config.ai_enabled && self.config.ai_share_command_context,
             redact_secrets: self.config.ai_redact_secrets,
@@ -3643,10 +3667,12 @@ impl TerminalApp {
         let report = self
             .agent_runtime
             .poll(&mut self.task_manager, current_policy);
+        let mut changed = report.made_progress() || !report.completions.is_empty();
         for outcome in self.agent_runtime.take_prompt_outcomes() {
             if let Some((task_id, version, text)) =
                 self.task_sidebar.hosted_followups.remove(&outcome.receipt)
             {
+                changed = true;
                 if outcome.result.is_ok() {
                     clear_follow_up_version(
                         &mut self.task_sidebar.follow_up_drafts,
@@ -3661,11 +3687,13 @@ impl TerminalApp {
         for (task_id, terminal) in self.agent_runtime.take_owned_terminal_launches() {
             if selected == Some(task_id) {
                 self.open_owned_validation_terminal(terminal);
+                changed = true;
             }
         }
         for (task_id, session) in self.agent_runtime.take_terminal_handoffs() {
             if selected == Some(task_id) {
                 self.open_hosted_native_terminal(session, ctx);
+                changed = true;
             }
         }
         if let Some(issue) = report.issues.last() {
@@ -3694,24 +3722,29 @@ impl TerminalApp {
                 )
             });
         }
-        // Approval waits and idle review points poll slowly by design; the
-        // user's own action keeps frame-rate polling briefly instead.
-        let user_action_window = self
+        // Approval waits and idle review points poll slowly between brief
+        // periods servicing an action or refreshing a newly focused window.
+        let fast_poll_window = self
             .task_sidebar
             .native_fast_poll_until
             .is_some_and(|until| Instant::now() < until);
-        if !user_action_window {
+        if !fast_poll_window {
             self.task_sidebar.native_fast_poll_until = None;
         }
-        if self.agent_runtime.needs_fast_poll() || report.budget_exhausted || user_action_window {
-            ctx.request_repaint_after(Duration::from_millis(16));
+        if self.agent_runtime.needs_fast_poll() || report.budget_exhausted || fast_poll_window {
+            // Keep polling responsive during a turn. The scheduled callback
+            // requests a paint when it receives a visible update.
+            frame.request_logic_after(Duration::from_millis(16));
         } else if self.agent_runtime.has_any_activity() {
-            ctx.request_repaint_after(Duration::from_millis(250));
+            frame.request_logic_after(Duration::from_millis(250));
         } else if self.agent_runtime.needs_host_poll() {
-            ctx.request_repaint_after(Duration::from_millis(500));
+            // Catalog discovery also runs with the task UI closed. An unchanged
+            // catalog has nothing to paint.
+            frame.request_logic_after(Duration::from_millis(500));
         } else if report.made_progress() {
             ctx.request_repaint();
         }
+        changed
     }
 
     fn start_task_agent_terminal(&mut self, task_id: TaskId) {

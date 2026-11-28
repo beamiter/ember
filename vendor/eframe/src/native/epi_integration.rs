@@ -199,6 +199,7 @@ impl EpiIntegration {
             #[cfg(feature = "wgpu_no_default_features")]
             wgpu_render_state,
             window: Some(Arc::clone(window)),
+            next_logic: None,
             raw_display_handle: window.display_handle().map(|h| h.as_raw()),
             raw_window_handle: window.window_handle().map(|h| h.as_raw()),
         };
@@ -234,6 +235,19 @@ impl EpiIntegration {
             is_first_frame: true,
             egui_ctx,
         }
+    }
+
+    pub fn run_scheduled_logic(
+        &mut self,
+        app: &mut dyn epi::App,
+        now: Instant,
+    ) -> (bool, Option<Instant>) {
+        let due = self.frame.next_logic.is_some_and(|deadline| deadline <= now);
+        if due {
+            self.frame.next_logic = None;
+            app.background_logic(&self.egui_ctx, &mut self.frame);
+        }
+        (due, self.frame.next_logic)
     }
 
     /// If `true`, it is time to close the native window.

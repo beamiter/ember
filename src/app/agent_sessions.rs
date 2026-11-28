@@ -2227,13 +2227,11 @@ impl TerminalApp {
         }
         self.agent_sessions.sync_preflight();
         self.finish_pending_agent_resume(&ctx);
-        ctx.request_repaint_after(Duration::from_millis(
-            if self.agent_sessions.pending_resume.is_some() {
-                50
-            } else {
-                1000
-            },
-        ));
+        if self.agent_sessions.pending_resume.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else {
+            self.request_idle_repaint(&ctx);
+        }
 
         if !self.config.agent_workspace_enabled {
             self.render_sidebar_sessions(ui);

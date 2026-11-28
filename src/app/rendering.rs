@@ -5095,19 +5095,18 @@ impl TerminalApp {
     /// 状态消息 toast。固定锚在屏幕右下角,过期后下一帧自动消失。
     /// 之前 status_message 被多处写入却没有渲染端,所有反馈都被悄悄丢弃。
     fn render_status_toast(&mut self, ctx: &egui::Context) {
+        use std::time::{Duration, Instant};
+
+        const FADE: Duration = Duration::from_millis(350);
         let Some(message) = self.current_status_for_display().map(|s| s.to_string()) else {
             return;
         };
-        // 临近过期时淡出,避免突兀消失。
-        let fade_alpha: f32 = if let Some(deadline) = self.status_expires_at {
-            let remaining = deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .as_secs_f32();
-            // 最后 350ms 做线性淡出
-            (remaining / 0.35).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
+        let remaining = self
+            .status_expires_at
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let fade_alpha = remaining.map_or(1.0, |remaining| {
+            (remaining.as_secs_f32() / FADE.as_secs_f32()).clamp(0.0, 1.0)
+        });
         if fade_alpha <= 0.0 {
             return;
         }
@@ -5156,12 +5155,20 @@ impl TerminalApp {
         if retry_clicked {
             self.ssh_files_follow.request_retry();
             self.status_message = "Retrying remote Files…".to_string();
-            self.status_expires_at =
-                Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+            self.status_expires_at = Some(Instant::now() + Duration::from_secs(5));
+            ctx.request_repaint();
+        } else if let Some(remaining) = remaining {
+            if remaining <= FADE {
+                ctx.request_repaint();
+            } else {
+                // Keep the fully opaque toast static until its fade begins.
+                // egui subtracts the predicted frame time from repaint delays.
+                let prediction = ctx.input(|input| {
+                    Duration::try_from_secs_f32(input.predicted_dt).unwrap_or_default()
+                });
+                ctx.request_repaint_after((remaining - FADE).saturating_add(prediction));
+            }
         }
-
-        // 还在显示期间持续重绘,保证淡出/到期清理及时生效。
-        ctx.request_repaint();
     }
 
     fn show_paste_confirm_dialog(&mut self, ctx: &egui::Context) {

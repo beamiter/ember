@@ -189,6 +189,7 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         let now = Instant::now();
 
         let mut invisible_window_ids = Vec::new();
+        let mut requested_redraw = false;
 
         self.windows_next_repaint_times
             .retain(|window_id, repaint_time| {
@@ -206,6 +207,7 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                         invisible_window_ids.push(*window_id);
                     } else {
                         log::trace!("request_redraw for {window_id:?}");
+                        requested_redraw = true;
                         event_loop.set_control_flow(ControlFlow::Poll);
                         window.request_redraw();
                     }
@@ -236,9 +238,13 @@ impl<T: WinitApp> WinitAppWrapper<T> {
             }
         }
 
-        let next_repaint_time = self.windows_next_repaint_times.values().min().copied();
-        if let Some(next_repaint_time) = next_repaint_time {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(next_repaint_time));
+        let (ran_logic, next_logic) = self.winit_app.run_scheduled_logic(Instant::now());
+        let next_wakeup = self.windows_next_repaint_times.values().copied().chain(next_logic).min();
+        if let Some(next_wakeup) = next_wakeup {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(next_wakeup));
+        } else if ran_logic && !requested_redraw {
+            // A one-shot timer may have consumed the last pending deadline.
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 }
@@ -345,7 +351,9 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
             log::trace!("Woke up to check next_repaint_time");
         }
 
-        self.check_redraw_requests(event_loop);
+        event_loop_context::with_event_loop_context(event_loop, || {
+            self.check_redraw_requests(event_loop);
+        });
     }
 
     fn window_event(

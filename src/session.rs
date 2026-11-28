@@ -226,9 +226,28 @@ impl TerminalPresentation {
         if !self.holding_frame(terminal, now) {
             return false;
         }
-        ctx.request_repaint_after(Duration::from_millis(25));
+        let delay = terminal.sync_output_timeout_delay().or_else(|| {
+            self.repaint
+                .as_ref()
+                .map(|repaint| repaint.publish_at.saturating_duration_since(now))
+        });
+        if let Some(delay) = delay {
+            request_publication_repaint(ctx, delay);
+        }
         true
     }
+}
+
+pub(crate) fn request_publication_repaint(ctx: &eframe::egui::Context, delay: Duration) {
+    // egui subtracts its frame prediction. Wake just past the deadline,
+    // including the watchdog's strict one-second boundary.
+    let prediction =
+        ctx.input(|input| Duration::try_from_secs_f32(input.predicted_dt).unwrap_or_default());
+    ctx.request_repaint_after(
+        delay
+            .saturating_add(prediction)
+            .saturating_add(Duration::from_millis(1)),
+    );
 }
 
 /// Session - 完整的会话，包含终端状态和 Shell 会话

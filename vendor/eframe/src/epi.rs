@@ -178,6 +178,14 @@ pub trait App {
         self.logic(ctx, frame);
     }
 
+    /// Runs on the native event loop after [`Frame::request_logic_after`]
+    /// without consuming input or starting an egui pass. Request a repaint
+    /// explicitly when an update changes what the user should see.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn background_logic(&mut self, ctx: &egui::Context, frame: &mut Frame) {
+        let _ = (ctx, frame);
+    }
+
     /// Called each time the UI needs repainting, which may be many times per second.
     ///
     /// The given [`egui::Ui`] has no margin or background color.
@@ -743,6 +751,9 @@ pub struct Frame {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) window: Option<std::sync::Arc<winit::window::Window>>,
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) next_logic: Option<std::time::Instant>,
+
     /// Raw platform window handle
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) raw_window_handle: Result<RawWindowHandle, HandleError>,
@@ -790,9 +801,21 @@ impl Frame {
             raw_window_handle: Err(HandleError::NotSupported),
             #[cfg(not(target_arch = "wasm32"))]
             window: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            next_logic: None,
             storage: None,
             #[cfg(feature = "wgpu_no_default_features")]
             wgpu_render_state: None,
+        }
+    }
+
+    /// Schedule one native [`App::background_logic`] call. Multiple requests
+    /// coalesce at the earliest deadline, independently of repaint requests.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn request_logic_after(&mut self, delay: std::time::Duration) {
+        let delay = delay.max(std::time::Duration::from_millis(1));
+        if let Some(deadline) = std::time::Instant::now().checked_add(delay) {
+            self.next_logic = Some(self.next_logic.map_or(deadline, |old| old.min(deadline)));
         }
     }
 

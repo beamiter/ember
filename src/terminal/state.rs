@@ -1269,6 +1269,16 @@ impl super::TerminalState {
             self.apply_sync_end(command);
         }
     }
+
+    pub(crate) fn sync_output_timeout_delay(&self) -> Option<std::time::Duration> {
+        let sync = &self.vt.sync_output;
+        sync.started.filter(|_| sync.active).map(|started| {
+            // The Ember profile releases synchronized output after one second.
+            std::time::Duration::from_secs(1)
+                .saturating_sub(self.sync_output_clock.now().saturating_duration_since(started))
+        })
+    }
+
     pub(super) fn apply_sync_end(
         &mut self,
         mut command: jterm_engine::synchronized_output::NativeSyncEnd,

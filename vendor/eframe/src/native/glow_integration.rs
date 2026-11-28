@@ -454,6 +454,12 @@ impl WinitApp for GlowWinitApp<'_> {
         }
     }
 
+    fn run_scheduled_logic(&mut self, now: Instant) -> (bool, Option<Instant>) {
+        self.running.as_mut().map_or((false, None), |running| {
+            running.integration.run_scheduled_logic(running.app.as_mut(), now)
+        })
+    }
+
     fn run_ui_and_paint(
         &mut self,
         event_loop: &ActiveEventLoop,

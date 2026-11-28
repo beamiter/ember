@@ -1,3 +1,4 @@
+use crate::block_mode::CompletionProvenance;
 use crate::session::{Session, SessionPurpose};
 use crate::session_persistence;
 use crate::shell::{OutputNotice, ShellSession, ShellWriteError};
@@ -429,14 +430,34 @@ pub struct BackgroundPumpResult {
     /// if the PTY emitted many bells in the batch.
     #[allow(dead_code)] // binary app drains this beside OSC 9/777
     pub bells: Vec<usize>,
-    /// Source-compatible shell-reported OSC 133 output snapshots. New app code
-    /// consumes the provenance-aware field below; this one remains available
-    /// to integrations compiled against the original public payload.
+    /// Shell-reported OSC 133 output snapshots returned by the public
+    /// session pump methods for compatibility.
     pub completed_command_outputs: Vec<(usize, CompletedCommandOutput)>,
     /// Provenance-aware additive completion stream. Boundary-inferred Agent
     /// termination appears only here; the compatibility field above retains
     /// its historical shell-reported-only behavior.
     pub completed_command_events: Vec<(usize, CompletedCommandEvent)>,
+}
+
+impl BackgroundPumpResult {
+    fn with_legacy_completed_outputs(mut self) -> Self {
+        self.completed_command_outputs = self
+            .completed_command_events
+            .iter()
+            .filter(|(_, event)| event.completion_provenance == CompletionProvenance::ShellReported)
+            .map(|(index, event)| (*index, event.completed.clone()))
+            .collect();
+        self
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SessionPumpScope<'a> {
+    All,
+    Inactive {
+        visible_session_indices: &'a [usize],
+        window_focused: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -682,6 +703,7 @@ impl SessionManager {
     /// byte budget. Visible split panes are considered first, then hidden tabs
     /// are rotated between frames. This keeps every visible pane live and
     /// prevents bounded PTY channels from permanently back-pressuring jobs.
+    #[allow(dead_code)] // The binary uses the event-only pump.
     pub fn pump_inactive_sessions(
         &mut self,
         total_budget: usize,
@@ -690,57 +712,83 @@ impl SessionManager {
         protocol_input_barriers: &SessionInputBarriers,
         window_focused: bool,
     ) -> BackgroundPumpResult {
-        self.pump_sessions(total_budget, visible_session_indices, mouse_barrier_session_id,
-            protocol_input_barriers, window_focused, false)
+        self.pump_session_events(
+            total_budget,
+            mouse_barrier_session_id,
+            protocol_input_barriers,
+            SessionPumpScope::Inactive {
+                visible_session_indices,
+                window_focused,
+            },
+        )
+        .with_legacy_completed_outputs()
     }
 
     /// Advance every owner while no root UI pass runs. Uses the same bounded
     /// response queues and fair parse budget as visible/background processing.
+    #[allow(dead_code)] // The binary uses the event-only pump.
     pub fn pump_all_sessions(
         &mut self,
         total_budget: usize,
         mouse_barrier_session_id: Option<&str>,
         protocol_input_barriers: &SessionInputBarriers,
     ) -> BackgroundPumpResult {
-        self.pump_sessions(total_budget, &[], mouse_barrier_session_id,
-            protocol_input_barriers, false, true)
+        self.pump_session_events(
+            total_budget,
+            mouse_barrier_session_id,
+            protocol_input_barriers,
+            SessionPumpScope::All,
+        )
+        .with_legacy_completed_outputs()
     }
 
-    fn pump_sessions(
+    pub(crate) fn pump_session_events(
         &mut self,
         total_budget: usize,
-        visible_session_indices: &[usize],
         mouse_barrier_session_id: Option<&str>,
         protocol_input_barriers: &SessionInputBarriers,
-        window_focused: bool,
-        include_active: bool,
+        scope: SessionPumpScope<'_>,
     ) -> BackgroundPumpResult {
+        let (active_index, visible_session_indices, window_focused) = match scope {
+            SessionPumpScope::All => (usize::MAX, &[][..], false),
+            SessionPumpScope::Inactive {
+                visible_session_indices,
+                window_focused,
+            } => (self.active_index, visible_session_indices, window_focused),
+        };
         let order = background_pump_order(
-            if include_active { usize::MAX } else { self.active_index },
-            self.sessions.len(), visible_session_indices, self.background_pump_cursor,
+            active_index,
+            self.sessions.len(),
+            visible_session_indices,
+            self.background_pump_cursor,
         );
+        // Take a readiness snapshot so idle tabs do not reserve bytes from
+        // the busy panes that run before them. Visit every live PTY below.
+        let order: Vec<_> = order
+            .into_iter()
+            .filter(|&index| self.sessions[index].purpose != SessionPurpose::RetainedCommand)
+            .map(|index| (index, self.sessions[index].shell.has_pending_output()))
+            .collect();
         if self.sessions.len() > 1 {
             self.background_pump_cursor = (self.background_pump_cursor + 1) % self.sessions.len();
         }
 
         let mut result = BackgroundPumpResult::default();
         let mut remaining_budget = total_budget;
-        let mut remaining_sessions = order.len();
+        let mut remaining_ready = order.iter().filter(|(_, ready)| *ready).count();
 
-        for session_idx in order {
-            // Recompute the share after idle sessions so unused capacity flows
-            // to busy sessions later in the order without exceeding the global
-            // frame budget.
+        for (session_idx, output_ready) in order {
+            // Probe for disconnects or output that raced the snapshot without
+            // reserving a full share for each quiet PTY.
             let mut share = if remaining_budget == 0 {
                 0
+            } else if output_ready {
+                (remaining_budget / remaining_ready.max(1)).max(1)
             } else {
-                (remaining_budget / remaining_sessions.max(1)).max(1)
+                1
             };
-            remaining_sessions = remaining_sessions.saturating_sub(1);
+            remaining_ready -= usize::from(output_ready);
             let session = &mut self.sessions[session_idx];
-            if session.purpose == SessionPurpose::RetainedCommand {
-                continue;
-            }
             let protocol_responses = self.protocol_responses[session_idx].clone();
             if let Err(error) = protocol_responses.flush(&session.shell) {
                 if !error.is_backpressure() {
@@ -839,16 +887,12 @@ impl SessionManager {
                 }
                 result.bells.push(session_idx);
             }
-            for event in terminal.take_completed_command_events() {
-                if event.completion_provenance
-                    == crate::block_mode::CompletionProvenance::ShellReported
-                {
-                    result
-                        .completed_command_outputs
-                        .push((session_idx, event.completed.clone()));
-                }
-                result.completed_command_events.push((session_idx, event));
-            }
+            result.completed_command_events.extend(
+                terminal
+                    .take_completed_command_events()
+                    .into_iter()
+                    .map(|event| (session_idx, event)),
+            );
             drop(terminal);
             if let Err(error) = protocol_responses.flush(&session.shell) {
                 if !error.is_backpressure() {
@@ -1474,8 +1518,10 @@ mod tests {
         background_pump_order, bell_sets_unseen, refreshed_unseen_output,
         restored_or_fresh_session_id, retry_pending_input, user_input_flush_block,
         user_input_is_blocked, ProtocolResponseLimits, ProtocolResponseQueueError,
-        ProtocolResponseSender, SessionInputBarriers, SessionManager, UserInputFlushBlock,
+        ProtocolResponseSender, SessionInputBarriers, SessionManager, SessionPumpScope,
+        UserInputFlushBlock,
     };
+    use crate::block_mode::CompletionProvenance;
     use crate::session::{Session, SessionPurpose};
     use crate::shell::{ShellSession, ShellWriteError};
     use crate::terminal::TerminalState;
@@ -1729,6 +1775,219 @@ mod tests {
         assert_eq!(background_pump_order(usize::MAX, 1, &[], 0), vec![0]);
         assert_eq!(background_pump_order(usize::MAX, 3, &[], 1), vec![1, 2, 0]);
         assert_eq!(background_pump_order(usize::MAX, 3, &[], 2), vec![2, 0, 1]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_pumps_move_command_events_and_public_pumps_keep_legacy_outputs() {
+        let repaint = egui::Context::default();
+        let argv = vec!["/bin/sh".into(), "-c".into(), "exit 0".into()];
+        let shell = ShellSession::new_with_cwd(
+            80,
+            24,
+            Some("/tmp"),
+            None,
+            None,
+            Some(&argv),
+            crate::runtime_wake::egui_wake(repaint.clone()),
+        )
+        .unwrap();
+        let active = Session::new(
+            "Active".into(),
+            Vec::new(),
+            Arc::new(ParkingMutex::new(TerminalState::new(80, 24))),
+            shell,
+        );
+        let mut manager = SessionManager::new(active, repaint, None);
+        let background = manager
+            .new_command_session_in_cwd("Background".into(), argv, Path::new("/tmp"), 80, 24, 1500)
+            .unwrap();
+        assert!(manager.switch_session(0));
+        let index = background.session_index;
+        let visible = [index];
+        let barriers = SessionInputBarriers::default();
+        let payload = "completed command output\n".repeat(1024);
+        let pty_output = payload.replace('\n', "\r\n");
+        let scopes = [
+            SessionPumpScope::All,
+            SessionPumpScope::Inactive {
+                visible_session_indices: &visible,
+                window_focused: true,
+            },
+        ];
+        for (attempt, (scope, legacy)) in scopes
+            .into_iter()
+            .flat_map(|scope| [(scope, false), (scope, true)])
+            .enumerate()
+        {
+            let id = format!("cmd-{attempt}");
+            {
+                let mut terminal = manager.sessions()[index].terminal.lock();
+                terminal.process_input(
+                    format!("\x1b]133;A;id={id}\x07$ \x1b]133;B;id={id}\x07").as_bytes(),
+                );
+                terminal.arm_agent_execution(41, "echo approved").unwrap();
+                terminal.process_input(
+                    format!("echo other\r\n\x1b]133;C;id={id};cmdline_url=echo%20other\x07")
+                        .as_bytes(),
+                );
+                terminal.process_input(pty_output.as_bytes());
+                terminal.process_input(format!("\x1b]133;D;0;id={id}\x07").as_bytes());
+            }
+            let result = match (scope, legacy) {
+                (SessionPumpScope::All, true) => manager.pump_all_sessions(4096, None, &barriers),
+                (SessionPumpScope::Inactive { .. }, true) => {
+                    manager.pump_inactive_sessions(4096, &visible, None, &barriers, true)
+                }
+                (_, false) => manager.pump_session_events(4096, None, &barriers, scope),
+            };
+            let [(inferred_index, inferred), (reported_index, reported)] =
+                result.completed_command_events.as_slice()
+            else {
+                panic!("expected inferred Agent termination followed by shell completion");
+            };
+            assert_eq!((*inferred_index, *reported_index), (index, index));
+            assert_eq!(
+                inferred.completion_provenance,
+                CompletionProvenance::BoundaryInferred
+            );
+            assert_eq!(inferred.agent_generation, Some(41));
+            assert_eq!(
+                reported.completion_provenance,
+                CompletionProvenance::ShellReported
+            );
+            assert_eq!(reported.id, id);
+            assert_eq!(reported.output, payload);
+            assert!(reported.output_available);
+            assert_eq!(
+                manager.sessions()[index]
+                    .terminal
+                    .lock()
+                    .command_output_text(&id, payload.len())
+                    .unwrap()
+                    .text,
+                payload
+            );
+            if legacy {
+                let [(legacy_index, snapshot)] = result.completed_command_outputs.as_slice() else {
+                    panic!("legacy pumps must return only the shell-reported output");
+                };
+                assert_eq!(*legacy_index, index);
+                assert_eq!(snapshot, &reported.completed);
+                assert_ne!(snapshot.output.as_ptr(), reported.output.as_ptr());
+            } else {
+                assert_eq!(result.completed_command_outputs.capacity(), 0);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_command_leaves_the_full_pump_budget_for_the_running_pty() {
+        let repaint = egui::Context::default();
+        let argv = vec!["/bin/sh".into(), "-c".into(), "exit 0".into()];
+        let shell = ShellSession::new_with_cwd(
+            80,
+            24,
+            Some("/tmp"),
+            None,
+            None,
+            Some(&argv),
+            crate::runtime_wake::egui_wake(repaint.clone()),
+        )
+        .unwrap();
+        let mut first = Session::new(
+            "Finished command".into(),
+            Vec::new(),
+            Arc::new(ParkingMutex::new(TerminalState::new(80, 24))),
+            shell,
+        );
+        first.purpose = SessionPurpose::EphemeralCommand;
+        let first_id = first.metadata.session_id.clone();
+        let mut manager = SessionManager::new(first, repaint, None);
+        assert_eq!(wait_for_exit(&mut manager, &first_id).exit_code, Some(0));
+        assert!(manager.retain_exited_command(&first_id));
+
+        let running = manager
+            .new_command_session_in_cwd(
+                "Output fixture".into(),
+                vec!["/bin/sh".into(), "-c".into(), "printf '%0256d' 0".into()],
+                Path::new("/tmp"),
+                80,
+                24,
+                100,
+            )
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !manager.sessions()[running.session_index]
+            .shell
+            .has_pending_output()
+        {
+            assert!(std::time::Instant::now() < deadline, "PTY produced no output");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // The rotation can visit a running PTY before a retained tab.
+        manager.background_pump_cursor = running.session_index;
+        let result = manager.pump_all_sessions(64, None, &SessionInputBarriers::default());
+        assert_eq!(result.bytes_processed, 64);
+        assert!(result.has_more);
+        assert_eq!(wait_for_exit(&mut manager, &running.session_id).exit_code, Some(0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn idle_tab_leaves_the_full_pump_budget_for_the_visible_pty() {
+        let repaint = egui::Context::default();
+        let argv = vec!["/bin/sh".into(), "-c".into(), "read line".into()];
+        let shell = ShellSession::new_with_cwd(
+            80,
+            24,
+            Some("/tmp"),
+            None,
+            None,
+            Some(&argv),
+            crate::runtime_wake::egui_wake(repaint.clone()),
+        )
+        .unwrap();
+        let first = Session::new(
+            "Focused fixture".into(),
+            Vec::new(),
+            Arc::new(ParkingMutex::new(TerminalState::new(80, 24))),
+            shell,
+        );
+        let mut manager = SessionManager::new(first, repaint, None);
+        let idle = manager
+            .new_command_session_in_cwd("Idle fixture".into(), argv, Path::new("/tmp"), 80, 24, 100)
+            .unwrap();
+        let running = manager
+            .new_command_session_in_cwd(
+                "Output fixture".into(),
+                vec!["/bin/sh".into(), "-c".into(), "printf '%0256d' 0; read line".into()],
+                Path::new("/tmp"),
+                80,
+                24,
+                100,
+            )
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !manager.sessions()[running.session_index].shell.has_pending_output() {
+            assert!(std::time::Instant::now() < deadline, "PTY produced no output");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let idle_index = manager.index_of(&idle.session_id).unwrap();
+        assert!(!manager.sessions()[idle_index].shell.has_pending_output());
+        let result = manager.pump_session_events(
+            64,
+            None,
+            &SessionInputBarriers::default(),
+            SessionPumpScope::Inactive {
+                visible_session_indices: &[0, running.session_index],
+                window_focused: true,
+            },
+        );
+        assert_eq!(result.bytes_processed, 64);
+        assert!(result.has_more);
     }
 
     #[test]

@@ -10060,16 +10060,26 @@ fn sync_watchdog_strict_boundary_and_idle_checks() {
     terminal.dirty_region.clear();
     terminal.check_sync_output_timeout();
     assert!(terminal.dirty_region.rows.is_empty());
+    assert_eq!(terminal.sync_output_timeout_delay(), None);
     terminal.process_input(b"\x1b[?2026hhello");
+    assert_eq!(
+        terminal.sync_output_timeout_delay(),
+        Some(std::time::Duration::from_secs(1))
+    );
     terminal.dirty_region.clear();
     *now.lock().unwrap() += std::time::Duration::from_secs(1);
     terminal.check_sync_output_timeout();
+    assert_eq!(
+        terminal.sync_output_timeout_delay(),
+        Some(std::time::Duration::ZERO)
+    );
     assert!(terminal.vt.sync_output.active);
     assert!(terminal.vt.protocol.modes().contains(&2026));
     assert!(terminal.dirty_region.rows.is_empty());
     assert!(terminal.last_synced_primary_screen_snapshot.is_empty());
     *now.lock().unwrap() += std::time::Duration::from_nanos(1);
     terminal.check_sync_output_timeout();
+    assert_eq!(terminal.sync_output_timeout_delay(), None);
     assert!(!terminal.vt.sync_output.active);
     assert!(!terminal.vt.protocol.modes().contains(&2026));
     assert!(terminal.vt.sync_output.started.is_none());

@@ -122,7 +122,9 @@ pub(crate) use jterm_core::char_width;
 use jterm_engine::mouse::MousePosition;
 use parking_lot::Mutex as ParkingMutex;
 use session::Session;
-use session_manager::{ProtocolResponseQueueError, ProtocolResponseSender, SessionManager};
+use session_manager::{
+    ProtocolResponseQueueError, ProtocolResponseSender, SessionManager, SessionPumpScope,
+};
 use shell::{OutputNotice, OutputProgress, ShellSession};
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
@@ -2733,6 +2735,30 @@ struct FsDeleteDialog {
 }
 
 impl TerminalApp {
+    fn request_idle_repaint(&self, ctx: &egui::Context) {
+        let next_publication = self
+            .layout()
+            .panes()
+            .iter()
+            .filter_map(|pane| {
+                let terminal = self
+                    .session_manager
+                    .sessions()
+                    .get(pane.session_idx)?
+                    .terminal
+                    .try_lock()?;
+                terminal.sync_output_timeout_delay()
+            })
+            .min();
+        if let Some(delay) = next_publication {
+            // An earlier idle paint would still show the held frame and
+            // could keep the renderer busy across the publication deadline.
+            session::request_publication_repaint(ctx, delay);
+        } else {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
     /// Apply owner effects identically with or without a painted root frame.
     fn dispatch_runtime_effects(
         &mut self, ctx: &egui::Context,
@@ -6379,6 +6405,14 @@ impl eframe::App for TerminalApp {
             raw_input.hovered_files.clear();
             return;
         }
+        if raw_input.viewport().visible() == Some(false) {
+            // eframe retains raw events until the next visible pass. A cached
+            // focus gain cannot own the PTY while the viewport is hidden,
+            // but egui still needs the blur to clear held input on restore.
+            raw_input
+                .events
+                .retain(|event| !matches!(event, egui::Event::WindowFocused(true)));
+        }
         for event in &raw_input.events {
             if let egui::Event::WindowFocused(focused) = event {
                 self.sync_terminal_focus(ctx, *focused);
@@ -6492,6 +6526,12 @@ impl eframe::App for TerminalApp {
         self.service_terminal_ime_reset(ctx);
     }
 
+    fn background_logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) && self.poll_native_agent_runtime(ctx, frame) {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+
     fn logic_only(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.logic(ctx, frame);
         if ctx.viewport_id() != egui::ViewportId::ROOT { return; }
@@ -6504,6 +6544,7 @@ impl eframe::App for TerminalApp {
             } else { ctx.request_repaint(); }
             return;
         }
+        self.background_logic(ctx, frame);
         // Complete already-admitted mouse controls in order, without deriving
         // new controls from the stale last UI frame.
         let pending_mouse_result = self.terminal_mouse_capture.as_mut()
@@ -6525,8 +6566,11 @@ impl eframe::App for TerminalApp {
         for session in self.session_manager.sessions() {
             session.terminal.lock().set_host_window_focused(false);
         }
-        let mut pump = self.session_manager.pump_all_sessions(
-            self.adaptive_frame_budget, barrier.as_deref(), &self.osc_paste_input_barriers,
+        let mut pump = self.session_manager.pump_session_events(
+            self.adaptive_frame_budget,
+            barrier.as_deref(),
+            &self.osc_paste_input_barriers,
+            SessionPumpScope::All,
         );
         self.dispatch_runtime_effects(ctx, &mut pump, &[], false, true);
         // PTY wakeups normally schedule us. A bounded timer also services silent
@@ -6535,7 +6579,7 @@ impl eframe::App for TerminalApp {
         else { ctx.request_repaint_after(Duration::from_millis(100)); }
     }
 
-    fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, root_ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         if root_ui.ctx().viewport_id()!=egui::ViewportId::ROOT {return;}
         let mut frame_keyboard = std::mem::take(&mut self.frame_keyboard);
         // eframe 0.35 起将原来的 App::update 拆成了 `logic` 和 `ui` 两段:
@@ -6572,7 +6616,8 @@ impl eframe::App for TerminalApp {
                 &self.reference_terminal_theme(),
             ));
         self.poll_task_creation(ctx);
-        self.poll_native_agent_runtime(ctx);
+        self.catch_up_native_agent_after_focus(ctx);
+        self.poll_native_agent_runtime(ctx, frame);
         self.poll_session_export(ctx);
         self.poll_workflow_library(ctx);
         self.poll_history_library(ctx);
@@ -6642,12 +6687,14 @@ impl eframe::App for TerminalApp {
         let background_parse_started = std::time::Instant::now();
         let window_focused = ctx.input(|input| input.viewport().focused.unwrap_or(true));
         self.sync_terminal_focus(ctx, window_focused);
-        let mut background_pump = self.session_manager.pump_inactive_sessions(
+        let mut background_pump = self.session_manager.pump_session_events(
             background_budget,
-            &visible_sessions,
             mouse_input_barrier_session_id.as_deref(),
             &self.osc_paste_input_barriers,
-            window_focused,
+            SessionPumpScope::Inactive {
+                visible_session_indices: &visible_sessions,
+                window_focused,
+            },
         );
         let mut terminal_parse_time = background_parse_started.elapsed();
         if self.dispatch_runtime_effects(ctx, &mut background_pump, &visible_sessions, window_focused, false) {
@@ -6658,7 +6705,6 @@ impl eframe::App for TerminalApp {
             .adaptive_frame_budget
             .saturating_sub(background_processed_bytes)
             .max(1);
-        let background_had_output = background_pump.had_output;
         let background_has_more = background_pump.has_more;
 
         // Collect events once per frame to avoid multiple clones
@@ -7463,7 +7509,7 @@ impl eframe::App for TerminalApp {
         };
         let mut has_more_data = progress.has_more;
         let active_processed_bytes = progress.bytes_applied;
-        let mut has_new_output = active_processed_bytes != 0 || progress.parked;
+        let mut output_followup_needed = progress.parked;
         if progress.parked {
             self.organism.watch_parked(&active_session_id);
         }
@@ -7480,7 +7526,7 @@ impl eframe::App for TerminalApp {
                 shell_exit_observed = true;
                 shell_exit_code = code;
                 retain_exited_terminal = active_task_terminal.is_some();
-                has_new_output |= code.is_some();
+                output_followup_needed |= code.is_some();
                 shell_exited = true;
                 if let Some(code) = code {
                     crate::debug_log!("[SHELL EXIT] shell exited with code: {}", code);
@@ -7502,7 +7548,7 @@ impl eframe::App for TerminalApp {
             Some(OutputNotice::Error(error)) => {
                 self.status_message = format!("Error: {error}");
                 self.status_expires_at = Some(Instant::now() + Duration::from_secs(6));
-                has_new_output = true;
+                output_followup_needed = true;
             }
             None => {}
         }
@@ -7634,7 +7680,6 @@ impl eframe::App for TerminalApp {
 
         // Step 8: 光标闪烁
         // 优化逻辑：只有在完全空闲时才闪烁，有活动时保持常显
-        let mut cursor_state_changed = false;
         {
             let renderer = active_pane_renderer_idx
                 .and_then(|index| self.pane_renderers.get(index))
@@ -7648,30 +7693,23 @@ impl eframe::App for TerminalApp {
 
                 if idle_duration < IDLE_THRESHOLD {
                     // 有活动或刚有活动，光标保持常显
-                    if !self.cursor_visible {
-                        self.cursor_visible = true;
-                        cursor_state_changed = true;
-                    }
+                    self.cursor_visible = true;
                     // 重置下次闪烁时间为空闲阈值后
                     self.next_cursor_blink_time = self.last_activity_time + IDLE_THRESHOLD;
-                } else {
+                } else if now >= self.next_cursor_blink_time {
                     // 完全空闲，开始闪烁
-                    if now >= self.next_cursor_blink_time {
-                        self.cursor_visible = !self.cursor_visible;
-                        cursor_state_changed = true;
+                    self.cursor_visible = !self.cursor_visible;
 
-                        debug_log!(
-                            "[CURSOR] idle blink toggle: {}, next in 1000ms",
-                            self.cursor_visible
-                        );
+                    debug_log!(
+                        "[CURSOR] idle blink toggle: {}, next in 1000ms",
+                        self.cursor_visible
+                    );
 
-                        // 计算下一次改变的时间
-                        self.next_cursor_blink_time = now + Duration::from_millis(1000);
-                    }
+                    // 计算下一次改变的时间
+                    self.next_cursor_blink_time = now + Duration::from_millis(1000);
                 }
-            } else if self.cursor_visible {
+            } else {
                 self.cursor_visible = false;
-                cursor_state_changed = true;
             }
         }
 
@@ -9037,18 +9075,18 @@ impl eframe::App for TerminalApp {
         if has_more_data || background_has_more {
             ctx.request_repaint();
         } else {
-            // 二次检查：render_ui 期间 PTY 线程可能又发送了新数据
-            let has_pending_data = if !has_new_output {
+            // Both pumps ran before rendering. Recheck for bytes that arrived
+            // during rendering, separate from output already drawn this pass.
+            let has_pending_data = {
                 let session = self.session_manager.get_active_session_mut();
                 session.purpose != crate::session::SessionPurpose::RetainedCommand
                     && session.shell.has_pending_output()
-            } else {
-                false
             };
-            let has_new_output = has_new_output || background_had_output || has_pending_data;
 
-            let should_repaint = has_new_output
-                || cursor_state_changed
+            // The current frame has already drawn the updated cursor. Wait
+            // for its next deadline unless another input or output is pending.
+            let should_repaint = output_followup_needed
+                || has_pending_data
                 || has_keyboard_input
                 || has_cursor_move_input
                 || has_mouse_input
@@ -9066,7 +9104,7 @@ impl eframe::App for TerminalApp {
                 }
             } else {
                 // 安全网：1000ms 超时防止极端竞态
-                ctx.request_repaint_after(std::time::Duration::from_millis(1000));
+                self.request_idle_repaint(ctx);
             }
         }
 
