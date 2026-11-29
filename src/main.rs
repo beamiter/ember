@@ -8068,9 +8068,8 @@ impl eframe::App for TerminalApp {
                         } else {
                             std::borrow::Cow::Owned(
                                 self.link_detector
-                                    .detect_links_in_visible_cells_with_wrapping_and_hyperlinks(
-                                        mouse_projection_viewport.cells(),
-                                        mouse_projection_viewport.row_wrapped(),
+                                    .detect_links_in_projected_viewport(
+                                        &mouse_projection_viewport,
                                         |id| terminal.hyperlink_uri(id).map(str::to_owned),
                                     ),
                             )
@@ -8780,9 +8779,8 @@ impl eframe::App for TerminalApp {
                 if needs_refresh {
                     let links = self
                         .link_detector
-                        .detect_links_in_visible_cells_with_wrapping_and_hyperlinks(
-                            mouse_projection_viewport.cells(),
-                            mouse_projection_viewport.row_wrapped(),
+                        .detect_links_in_projected_viewport(
+                            &mouse_projection_viewport,
                             |id| terminal.hyperlink_uri(id).map(str::to_owned),
                         );
                     if let Some(renderer) = self.pane_renderers.get_mut(renderer_idx) {
@@ -8811,9 +8809,8 @@ impl eframe::App for TerminalApp {
                 {
                     self.cached_links = self
                         .link_detector
-                        .detect_links_in_visible_cells_with_wrapping_and_hyperlinks(
-                            mouse_projection_viewport.cells(),
-                            mouse_projection_viewport.row_wrapped(),
+                        .detect_links_in_projected_viewport(
+                            &mouse_projection_viewport,
                             |id| terminal.hyperlink_uri(id).map(str::to_owned),
                         );
                     self.cached_links_projection_key = Some(projection_key);

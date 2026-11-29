@@ -2302,6 +2302,7 @@ pub struct ProjectedViewport {
     key: ProjectionCacheKey,
     cells: Arc<Vec<Vec<TerminalCell>>>,
     row_wrapped: Arc<Vec<bool>>,
+    link_wrap_margins: Arc<Vec<jterm_engine::WrapMargin>>,
     origins_by_display: Arc<Vec<OriginSpan>>,
     origins_by_raw: Arc<Vec<OriginSpan>>,
     row_kinds: Arc<Vec<ProjectedRowKind>>,
@@ -2376,6 +2377,7 @@ impl ProjectedViewport {
             key,
             cells,
             row_wrapped: Arc::new(row_wrapped),
+            link_wrap_margins: Arc::default(),
             origins_by_display: Arc::new(origins),
             origins_by_raw: Arc::new(origins_by_raw),
             row_kinds: Arc::new(vec![ProjectedRowKind::Raw; key.rows]),
@@ -2425,6 +2427,7 @@ impl ProjectedViewport {
             key,
             cells: Arc::new(cells),
             row_wrapped: Arc::new(row_wrapped),
+            link_wrap_margins: Arc::default(),
             origins_by_display: Arc::new(origins),
             origins_by_raw: Arc::new(origins_by_raw),
             row_kinds: Arc::new(row_kinds),
@@ -2480,6 +2483,15 @@ impl ProjectedViewport {
 
     pub fn row_wrapped(&self) -> &[bool] {
         self.row_wrapped.as_slice()
+    }
+
+    pub(super) fn with_link_wrap_margins(mut self, margins: Vec<jterm_engine::WrapMargin>) -> Self {
+        self.link_wrap_margins = Arc::new(margins);
+        self
+    }
+
+    pub fn link_wrap_margins(&self) -> &[jterm_engine::WrapMargin] {
+        self.link_wrap_margins.as_slice()
     }
 
     pub fn row_kinds(&self) -> &[ProjectedRowKind] {

@@ -5527,15 +5527,18 @@ impl super::TerminalState {
         };
         let viewport = match &self.transformed_viewport_cache {
             Some((cached_key, viewport)) if *cached_key == viewport_key => viewport.clone(),
-            _ => self
-                .materialize_chat_or_block_viewport(
+            _ => {
+                let viewport = self.materialize_chat_or_block_viewport(
                     &plan,
                     document_start,
                     viewport_rows,
                     cursor_row_id,
                     view_state.offset_from_bottom,
                 )
-                .with_canvas_margin(margin),
+                .with_canvas_margin(margin);
+                let margins = self.projected_link_wrap_margins(&viewport);
+                viewport.with_link_wrap_margins(margins)
+            }
         };
         let viewport = viewport.with_validity(std::sync::Arc::clone(&self.projection_frame_valid));
         if self
@@ -6056,6 +6059,91 @@ impl super::TerminalState {
         (origins, row_sources)
     }
 
+    /// A projection may pad rows, reflow history or separate a dock from its
+    /// source. Certify a link seam only when the next displayed glyph still
+    /// starts the next raw row and the displayed edge maps to its predecessor.
+    fn projected_link_wrap_margins(
+        &self,
+        viewport: &ProjectedViewport,
+    ) -> Vec<jterm_engine::WrapMargin> {
+        use jterm_engine::WrapMargin;
+
+        let mut margins = vec![WrapMargin::Unknown; viewport.rows()];
+        for (row, pair) in viewport.cells().windows(2).enumerate() {
+            let Some(edge) = pair[0].len().checked_sub(1) else {
+                continue;
+            };
+            if pair[0][edge].character != ' '
+                || pair[0][edge].flags.wide_continuation()
+                || !pair[1].first().is_some_and(|cell| cell.flags.wide())
+                || viewport.row_kind(row) != Some(ProjectedRowKind::Raw)
+                || viewport.row_kind(row + 1) != Some(ProjectedRowKind::Raw)
+            {
+                continue;
+            }
+
+            let Some(next) = viewport.row_source_at(row + 1) else {
+                continue;
+            };
+            if viewport.raw_anchor_at(DisplayPoint::new(row + 1, 0))
+                != Some(RawCellAnchor {
+                    row_id: next.raw_row,
+                    column: 0,
+                })
+            {
+                continue;
+            }
+            let Some(absolute) = next.raw_absolute_row.checked_sub(1) else {
+                continue;
+            };
+            let Some((row_id, columns)) = self.retained_raw_row(absolute) else {
+                continue;
+            };
+            let Some(column) = columns.checked_sub(1) else {
+                continue;
+            };
+            let at_display_edge = |display_column, raw_column| {
+                viewport.raw_anchor_at(DisplayPoint::new(row, display_column))
+                    == Some(RawCellAnchor {
+                        row_id,
+                        column: raw_column,
+                    })
+            };
+            let backed = at_display_edge(edge, column);
+            let raw_wrapped = viewport.row_wrapped().get(row) == Some(&true);
+            let margin = if let Some(line) = self.scrollback.get(absolute) {
+                // The legacy scrolled view does not expose historical wraps.
+                // A retained source may supply one only at an exact raw edge.
+                if !line.is_wrapped || (viewport.is_transformed() && !raw_wrapped) {
+                    continue;
+                }
+                if line.synthetic_margin_gap() == Some(column) {
+                    // Reflow can already have dropped the raw gap and then
+                    // left an unmapped cell when placing the next wide glyph.
+                    let projected_gap = edge > 0
+                        && column > 0
+                        && viewport.raw_anchor_at(DisplayPoint::new(row, edge)).is_none()
+                        && at_display_edge(edge - 1, column - 1);
+                    if backed || projected_gap {
+                        WrapMargin::SyntheticGap
+                    } else {
+                        WrapMargin::Unknown
+                    }
+                } else if backed && pair[0][edge].is_written_space() {
+                    WrapMargin::WrittenSpace
+                } else {
+                    WrapMargin::Unknown
+                }
+            } else if raw_wrapped && backed {
+                self.vt.screen.grid.wrap_margin(absolute - self.scrollback.len())
+            } else {
+                WrapMargin::Unknown
+            };
+            margins[row] = margin;
+        }
+        margins
+    }
+
     /// Materialize the current viewport through the versioned history
     /// projection boundary. P0 is deliberately identity-only: it shares the
     /// exact visible-cell allocation and wraps it with stable provenance and
@@ -6124,7 +6212,10 @@ impl super::TerminalState {
             row_sources,
             DisplayPoint::new(self.vt.screen.cursor_row, self.vt.screen.cursor_col),
         );
-        let viewport = viewport.with_validity(std::sync::Arc::clone(&self.projection_frame_valid));
+        let margins = self.projected_link_wrap_margins(&viewport);
+        let viewport = viewport
+            .with_link_wrap_margins(margins)
+            .with_validity(std::sync::Arc::clone(&self.projection_frame_valid));
         self.projected_viewport_cache = Some(viewport.clone());
         viewport
     }
