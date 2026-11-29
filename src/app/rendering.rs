@@ -2500,17 +2500,39 @@ impl TerminalApp {
         } else {
             None
         };
-        if !block_workspace_should_show(
+        let should_show = block_workspace_should_show(
             self.config.command_cards_enabled() && !self.config.chat_mode_enabled(),
             self.block_bar_user_hidden,
             terminal.is_alt_buffer_active(),
             self.renderer.native_vim9_frame.is_some(),
             running_command.or(foreground_process.as_deref()),
-        ) || !block_workspace_has_room(
+        ) && block_workspace_has_room(
             ui.available_size(),
             self.renderer.line_height,
             workspace_height,
-        ) {
+        );
+        let geometry_id = egui::Id::new("block-workspace-allocated-height");
+        let next_height = if should_show { workspace_height } else { 0.0 };
+        // Focusing a pane can show or hide the shared toolbar. Keep the
+        // painted link under the pointer until its matching release.
+        if self
+            .pending_link_activation
+            .as_ref()
+            .is_some_and(|link| link.hold_block_workspace_geometry && link.released_at.is_none())
+        {
+            let previous_height = ctx.data(|data| data.get_temp::<f32>(geometry_id));
+            if let Some(height) = previous_height.filter(|height| *height != next_height) {
+                if height > 0.0 {
+                    ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), height),
+                        egui::Sense::hover(),
+                    );
+                }
+                return;
+            }
+        }
+        ctx.data_mut(|data| data.insert_temp(geometry_id, next_height));
+        if !should_show {
             drop(terminal);
             if block_workspace_has_focus(ctx) {
                 self.return_focus_to_terminal(ctx);

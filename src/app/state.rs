@@ -80,6 +80,7 @@ pub struct PendingLinkActivation {
     pub local_cwd: Option<std::path::PathBuf>,
     pub session_id: String,
     pub plain_preview: bool,
+    pub hold_block_workspace_geometry: bool,
     pub link: link::Link,
     pub origin: egui::Pos2,
     pub cancelled: bool,

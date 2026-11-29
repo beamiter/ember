@@ -6890,6 +6890,7 @@ impl eframe::App for TerminalApp {
                         .iter()
                         .any(|event| matches!(event, egui::Event::MouseWheel { .. }))
             });
+        let session_before_pointer_focus = self.session_manager.active_index();
         if pointer_targets_terminal && self.layout().panes().len() > 1 {
             if let Some(pos) =
                 ctx.input(|input| input.pointer.interact_pos().or(input.pointer.hover_pos()))
@@ -8102,6 +8103,8 @@ impl eframe::App for TerminalApp {
                                 session_id: active_session_id.clone(),
                                 local_cwd,
                                 plain_preview,
+                                hold_block_workspace_geometry: plain_preview
+                                    && session_before_pointer_focus != active_session_idx,
                                 link,
                                 origin,
                                 cancelled: false,
