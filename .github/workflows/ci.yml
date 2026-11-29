@@ -383,7 +383,7 @@ jobs:
           apt_network=(-o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
           sudo apt-get "${apt_network[@]}" update
           sudo apt-get "${apt_network[@]}" install --no-install-recommends -y \
-            xvfb openbox xdotool xclip x11-utils sway wtype wl-clipboard grim \
+            vim neovim less htop tmux xvfb openbox xdotool xclip x11-utils sway wtype wl-clipboard grim \
             dbus python3-dbus python3-pil at-spi2-core imagemagick tesseract-ocr fonts-dejavu-core fonts-noto-cjk mesa-vulkan-drivers mesa-utils libxkbcommon-x11-0 libwayland-bin vim ripgrep
 
       - name: Stage optimized desktop candidate
@@ -434,9 +434,13 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - name: Extract the alternate-screen probe from the locked core archive
+        run: |
+          (cd packaging && sha256sum -c jterm-core-src.tar.gz.sha256)
+          tar -xzf packaging/jterm-core-src.tar.gz -C "$RUNNER_TEMP" tests/terminal-family/alternate
       - name: Gate X11 installed release interactions
         if: steps.desktop-install.outcome == 'success'
-        run: python3 scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/ember-installed/bin/ember" --backend x11 --output native-smoke-artifacts/x11
+        run: python3 scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/ember-installed/bin/ember" --backend x11 --output native-smoke-artifacts/x11 --alternate-probe "$RUNNER_TEMP/tests/terminal-family/alternate/in_window.py"
 
       - name: Gate X11 active and hidden PTY exit tails
         if: ${{ !cancelled() && steps.desktop-install.outcome == 'success' }}
@@ -564,7 +568,7 @@ jobs:
         if: ${{ !cancelled() && steps.desktop-install.outcome == 'success' }}
         run: |
           python3 scripts/test-native-clipboard-readback.py
-          python3 scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/ember-installed/bin/ember" --backend wayland --output native-smoke-artifacts/wayland
+          python3 scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/ember-installed/bin/ember" --backend wayland --output native-smoke-artifacts/wayland --alternate-probe "$RUNNER_TEMP/tests/terminal-family/alternate/in_window.py"
 
       - name: Gate Wayland active and hidden PTY exit tails
         if: ${{ !cancelled() && steps.desktop-install.outcome == 'success' && steps.desktop-pointer.outcome == 'success' }}

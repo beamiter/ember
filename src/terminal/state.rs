@@ -307,6 +307,8 @@ impl super::TerminalState {
         kitty_graphics.resize(cols, rows);
 
         TerminalState {
+            #[cfg(test)]
+            replay_legacy_alternate: false,
             vt: jterm_engine::native_terminal::NativeTerminal::adopt(
                 jterm_engine::native_terminal::NativeProfile::Ember,
                 screen,
@@ -1338,12 +1340,18 @@ impl super::TerminalState {
         let wheel_generation = self.alternate_scroll_generation.and_then(|value| value.checked_add(1));
         let host_window_focused = self.host_window_focused;
         let mut previous_protocol = std::mem::take(&mut self.vt.protocol);
+        #[cfg(test)]
+        let replay_legacy_alternate = self.replay_legacy_alternate;
         *self = Self::new_with_host_context_and_sync_output_clock(
             cols,
             rows,
             self.host_context.clone(),
             self.sync_output_clock.clone(),
         );
+        #[cfg(test)]
+        {
+            self.replay_legacy_alternate = replay_legacy_alternate;
+        }
         if previous_protocol.modes().supports_pixel_mouse() {
             self.enable_pixel_mouse();
         }

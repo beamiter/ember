@@ -531,6 +531,8 @@ pub(crate) struct PtyWindowPixels {
 }
 
 pub struct TerminalState {
+    #[cfg(test)]
+    replay_legacy_alternate: bool,
     /// Live VT storage and drawing state; history and host effects remain here.
     pub vt: jterm_engine::native_terminal::NativeTerminal,
     pub(crate) pty_window_pixels: Option<PtyWindowPixels>,

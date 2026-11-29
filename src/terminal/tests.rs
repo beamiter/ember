@@ -2638,7 +2638,8 @@ fn identity_projection_alt_screen_bypasses_semantics_and_maps_only_active_origin
     let mut terminal = TerminalState::new(4, 2);
     terminal.process_input(b"primary");
     let primary_id = terminal.vt.screen.grid.row_id(0);
-    terminal.process_input(b"\x1b[?1049hALT");
+    // Paint the known origin explicitly; DECSET 1049 retains the cursor.
+    terminal.process_input(b"\x1b[?1049h\x1b[HALT");
     let alt_id = terminal.vt.screen.grid.row_id(0);
 
     let viewport = terminal.projected_viewport(HistoryProjection::identity(), true);
@@ -2991,11 +2992,8 @@ fn appending_scrollback_invalidates_a_cached_historical_viewport() {
     assert_eq!(after[1][0].character, 'C');
 }
 
-/// The alternate buffer is a separate screen, not a costume: DECSTBM and the
-/// active OSC 8 link belong to whichever buffer set them, and leaving restores
-/// the primary screen's drawing state rather than zeroing it.
 #[test]
-fn alt_screen_does_not_inherit_or_export_the_scroll_region() {
+fn dec_1049_preserves_the_global_scroll_region_in_both_directions() {
     let mut terminal = TerminalState::new(20, 10);
     terminal.process_input(b"\x1b[3;7r");
     assert_eq!(
@@ -3012,7 +3010,7 @@ fn alt_screen_does_not_inherit_or_export_the_scroll_region() {
             terminal.vt.screen.scroll_region_top,
             terminal.vt.screen.scroll_region_bottom
         ),
-        (0, 9)
+        (2, 6)
     );
 
     terminal.process_input(b"\x1b[2;4r");
@@ -3022,7 +3020,7 @@ fn alt_screen_does_not_inherit_or_export_the_scroll_region() {
             terminal.vt.screen.scroll_region_top,
             terminal.vt.screen.scroll_region_bottom
         ),
-        (0, 9)
+        (1, 3)
     );
 }
 
@@ -10613,4 +10611,44 @@ fn alternate_scroll_generation_tracks_eligible_aba_and_lifecycle_without_output_
     assert_eq!(terminal.alternate_scroll_generation(), before);
     terminal.on_resize(13, 4);
     assert_ne!(terminal.alternate_scroll_generation(), before);
+}
+
+#[test]
+fn dec_1047_entry_preserves_the_retained_alternate_grid() {
+    let mut terminal = TerminalState::new(8, 3);
+    for byte in b"\x1b[?47h\x1b[HA\x1b[?47l\x1b[?1047h" {
+        terminal.process_input(std::slice::from_ref(byte));
+    }
+    assert_eq!(terminal.vt.screen.grid[0][0].character, 'A');
+    terminal.process_input(b"\x1b[?47$p\x1b[?1047$p\x1b[?1049$p");
+    assert_eq!(
+        terminal.output_buffer.as_slice(),
+        b"\x1b[?47;1$y\x1b[?1047;1$y\x1b[?1049;1$y"
+    );
+}
+
+#[test]
+fn dec_1047_reset_clears_the_alternate_grid_before_restoring_primary() {
+    let mut terminal = TerminalState::new(8, 3);
+    terminal.process_input(b"P\x1b[?47h\x1b[HB\x1b[?1047l");
+    assert_eq!(terminal.vt.screen.grid[0][0].character, 'P');
+    terminal.process_input(b"\x1b[?47h");
+    assert_eq!(terminal.vt.screen.grid[0][0].character, ' ');
+}
+
+#[test]
+fn repeated_dec_1049_clears_stale_selection_without_archiving_or_losing_primary_cursor() {
+    let mut terminal = TerminalState::new(8, 3);
+    terminal.process_input(b"main\x1b[2;3H\x1b[?1049h\x1b[Habc");
+    terminal.start_selection((0, 0));
+    terminal.update_selection((0, 2));
+    assert!(terminal.has_text_selection());
+    let history = terminal.scrollback_len();
+    terminal.process_input(b"\x1b[?1049h");
+    assert!(terminal.is_alt_buffer_active());
+    assert!(!terminal.has_text_selection());
+    assert_eq!(terminal.vt.screen.grid[0][0].character, ' ');
+    assert_eq!(terminal.scrollback_len(), history);
+    terminal.process_input(b"\x1b[3;6H\x1b[?1048h\x1b[?1049l\x1b[6n");
+    assert_eq!(terminal.output_buffer.as_slice(), b"\x1b[2;3R");
 }

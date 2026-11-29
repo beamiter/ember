@@ -185,6 +185,7 @@ pub(super) fn snapshot(t: &TerminalState) -> std::collections::BTreeMap<String, 
 
 pub(super) fn seeded(seed: usize) -> TerminalState {
     let mut t = super::structural_parity_tests::seeded();
+    t.replay_legacy_alternate = true;
     t.process_input(b"\x1b[1;1H\x1b]133;A\x07\x1b]133;C;id=finished\x07AA\x1b]133;D;0;id=finished\x07\x1b[2;1H\x1b]133;A\x07\x1b]133;C;id=active\x07BB");
     t.process_input(b"\x1b[1;1H\x1b_Ga=T,i=41,f=32,s=1,v=1,r=2,c=1,C=1;/wAA/w==\x1b\\");
     // Seed a distinct hidden placement too, to detect clearing the wrong screen.
@@ -220,19 +221,31 @@ pub(super) fn seeded(seed: usize) -> TerminalState {
     t
 }
 
-fn transition(t: &mut TerminalState, operation: usize, reference: bool) {
+fn transition(t: &mut TerminalState, operation: usize, reference_blink: Option<&mut Option<bool>>) {
     match operation % 6 {
         0..=3 => {
             let save = operation & 1 != 0;
             let clear = operation & 2 != 0;
-            if reference {
+            if let Some(saved_blink) = reference_blink {
+                if !t.vt.screen.use_alt_buffer {
+                    *saved_blink = Some(t.vt.protocol.modes().contains(&12));
+                }
                 t.reference_enter_alt_screen(save, clear);
             } else {
                 t.enter_alt_screen(save, clear);
             }
         }
         _ => {
-            if reference {
+            if let Some(saved_blink) = reference_blink {
+                if t.vt.screen.use_alt_buffer {
+                    if let Some(blinking) = saved_blink.take() {
+                        if blinking {
+                            t.vt.protocol.modes_mut().insert(12);
+                        } else {
+                            t.vt.protocol.modes_mut().remove(&12);
+                        }
+                    }
+                }
                 t.reference_exit_alt_screen(operation & 1 != 0);
             } else {
                 t.exit_alt_screen(operation & 1 != 0);
@@ -243,12 +256,13 @@ fn transition(t: &mut TerminalState, operation: usize, reference: bool) {
 
 #[test]
 fn alternate_transition_independent_host_snapshots() {
-    // 422 comparisons of production state against the frozen host algorithm.
+    // 422 comparisons of the legacy compatibility entry points with the frozen host algorithm.
     // Repeated entry must not clear/save; mixed 47/1047/1049 exits restore the
     // dedicated primary snapshot without replacing the shared DECSC slot.
     for seed in 0..211 {
         let mut actual = seeded(seed);
         let mut reference = seeded(seed);
+        let mut reference_blink = None;
         for step in 0..2 {
             let operation = if step == 0 { seed % 4 } else { seed % 6 };
             for t in [&mut actual, &mut reference] {
@@ -261,8 +275,8 @@ fn alternate_transition_independent_host_snapshots() {
             }
             let actual_epoch = actual.search_scrollback_epoch;
             let reference_epoch = reference.search_scrollback_epoch;
-            transition(&mut actual, operation, false);
-            transition(&mut reference, operation, true);
+            transition(&mut actual, operation, None);
+            transition(&mut reference, operation, Some(&mut reference_blink));
             assert_eq!(
                 actual.search_scrollback_epoch != actual_epoch,
                 reference.search_scrollback_epoch != reference_epoch,
@@ -284,6 +298,7 @@ fn alternate_transition_old_algorithm_sequences() {
     for seed in 0..250 {
         let mut actual = seeded(seed);
         let mut reference = seeded(seed);
+        let mut reference_blink = None;
         let mut random = seed as u64 + 1;
         for step in 0..48 {
             random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -298,8 +313,8 @@ fn alternate_transition_old_algorithm_sequences() {
             }
             let actual_epoch = actual.search_scrollback_epoch;
             let reference_epoch = reference.search_scrollback_epoch;
-            transition(&mut actual, operation, false);
-            transition(&mut reference, operation, true);
+            transition(&mut actual, operation, None);
+            transition(&mut reference, operation, Some(&mut reference_blink));
             assert_eq!(
                 actual.search_scrollback_epoch != actual_epoch,
                 reference.search_scrollback_epoch != reference_epoch,

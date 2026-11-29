@@ -693,6 +693,7 @@ fn historical_legacy_parser_migration_recorded_oracle() {
     for (name, bytes) in cases {
         for cut in 0..=bytes.len() {
             let mut terminal = TerminalState::new(24, 6);
+            terminal.replay_legacy_alternate = true;
             // Frozen pre-extraction evidence includes legacy overflow/cancel
             // behavior. Keep that scanner explicit, never regenerate the oracle.
             // Production bounded behavior has separate security and ordinary
@@ -732,6 +733,7 @@ fn historical_legacy_parser_migration_recorded_oracle() {
             bytes.len(),
         ] {
             let mut terminal = TerminalState::new(24, 6);
+            terminal.replay_legacy_alternate = true;
             // Frozen pre-extraction evidence includes legacy overflow/cancel
             // behavior. Keep that scanner explicit, never regenerate the oracle.
             // Production bounded behavior has separate security and ordinary

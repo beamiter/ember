@@ -6,6 +6,8 @@ type Snapshot = BTreeMap<String, String>;
 
 fn seeded(cols: usize, rows: usize, variant: usize) -> TerminalState {
     let mut t = TerminalState::new(cols, rows);
+    // Replay the DEC screen policy in force when the geometry fixture was captured.
+    t.replay_legacy_alternate = true;
     for (buffer, grid) in [&mut t.vt.screen.grid, &mut t.vt.screen.alt_grid]
         .into_iter()
         .enumerate()

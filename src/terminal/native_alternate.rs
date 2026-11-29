@@ -43,7 +43,8 @@ impl jterm_engine::native_alternate::NativeAlternateHost for TerminalState {
                 self.row_versions.fill(self.grid_version);
                 self.dirty_region.mark_all(self.vt.screen.grid.rows());
             }
-            Hook::ClearSelection | Hook::ClearAlternate | Hook::FinalizeAlternate => {
+            Hook::ClearSelection => self.clear_text_selection(),
+            Hook::ClearAlternate | Hook::FinalizeAlternate => {
                 unreachable!("Frost-only alternate-screen hook")
             }
         }

@@ -191,12 +191,14 @@ impl super::TerminalState {
         self.kitty_graphics.clear_placements();
     }
 
+    #[cfg(test)]
     pub(super) fn enter_alt_screen(&mut self, save_cursor: bool, clear: bool) {
         let before = self.vt.screen.use_alt_buffer;
         jterm_engine::native_alternate::enter_ember(self, save_cursor, clear);
         if before != self.vt.screen.use_alt_buffer { self.retire_alternate_scroll(); }
     }
 
+    #[cfg(test)]
     pub(super) fn exit_alt_screen(&mut self, restore_cursor: bool) {
         let before = self.vt.screen.use_alt_buffer;
         jterm_engine::native_alternate::leave_ember(self, restore_cursor);
@@ -264,17 +266,25 @@ impl super::TerminalState {
                 self.retire_alternate_scroll();
             }
             NativeModeEffect::AlternateScreen { mode, enabled } => {
-                if enabled {
-                    match mode {
-                        47 => self.enter_alt_screen(false, false),
-                        1047 => self.enter_alt_screen(false, true),
-                        1049 => self.enter_alt_screen(true, true),
-                        _ => unreachable!("shared alternate mode"),
+                // Recorded pre-migration host fixtures replay their original DEC policy.
+                #[cfg(test)]
+                if self.replay_legacy_alternate {
+                    if enabled {
+                        match mode {
+                            47 => self.enter_alt_screen(false, false),
+                            1047 => self.enter_alt_screen(false, true),
+                            1049 => self.enter_alt_screen(true, true),
+                            _ => unreachable!("shared alternate mode"),
+                        }
+                        self.vt.protocol.modes_mut().insert(mode);
+                    } else {
+                        self.exit_alt_screen(mode == 1049);
+                        self.vt.protocol.modes_mut().remove(&mode);
                     }
-                    self.vt.protocol.modes_mut().insert(mode);
-                } else {
-                    self.exit_alt_screen(mode == 1049);
-                    self.vt.protocol.modes_mut().remove(&mode);
+                    return;
+                }
+                if jterm_engine::native_alternate::apply_ember_mode(self, mode, enabled) {
+                    self.retire_alternate_scroll();
                 }
             }
             NativeModeEffect::SynchronizedOutput { enabled } => {

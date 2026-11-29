@@ -852,7 +852,27 @@ PS1='\[\e]133;A\a\]EMBER_SMOKE> \[\e]133;B\a\]'
         assert actual == payload.encode(), ('wrong raw PTY bytes', actual.hex(), payload.encode().hex())
         time.sleep(0.3)
 
-    def exercise(self):
+    def run_alternate_probe(self, probe):
+        report = self.out / 'alternate-screen.json'
+        status = self.out / 'alternate-screen.exit'
+        wrapper = Path(self.env['HOME']) / '.family-alt'
+        command = shlex.join(['python3', str(probe), '--host', 'ember', '--output', str(report)])
+        wrapper.write_text(command + '\nprintf "%s\\n" "$?" > ' + shlex.quote(str(status)) + '\n')
+        self.text('bash ~/.family-alt')
+        self.key('Return')
+        code = wait_for(lambda: status.read_text().strip() if status.exists() else '',
+                        'alternate-screen real applications', timeout=240)
+        if code != '0':
+            raise RuntimeError(f'alternate-screen probe exit {code}; see {report}')
+        result = json.loads(report.read_text())
+        expected = {'vim', 'nvim', 'less', 'less-X', 'htop', 'tmux'}
+        cases = result['cases']
+        if (result['host'] != 'ember' or len(cases) != len(expected)
+                or {case['app'] for case in cases} != expected
+                or any(case['status'] != 'passed' for case in cases)):
+            raise RuntimeError(f'incomplete alternate-screen probe report: {report}')
+
+    def exercise(self, alternate_probe=None):
         config = ('shell = "/bin/bash"\nterminal_mode = "normal"\n'
                   'initial_width = 1100\ninitial_height = 800\nrestore_session = false\n')
         if getattr(self, 'renderer', None) is not None:
@@ -867,6 +887,8 @@ PS1='\[\e]133;A\a\]EMBER_SMOKE> \[\e]133;B\a\]'
         assert app.poll() is None
         self.screenshot('normal-startup')
         identity = self.command('normal-typed')
+        if alternate_probe:
+            self.run_alternate_probe(alternate_probe)
         self.raw_punctuation_oracle(identity, 'normal')
         self.find_clipboard_ownership(identity, 'initial-normal')
         assert self.command('normal-paste', paste=True) == identity
@@ -924,10 +946,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', required=True, type=Path)
     parser.add_argument('--backend', required=True, choices=['x11', 'wayland'])
+    parser.add_argument('--alternate-probe', type=Path, help='Run the pinned core in_window.py inside the normal pane')
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--renderer', choices=['wgpu', 'glow'],
                         help='Select a supported native renderer; default uses the product default')
     args = parser.parse_args()
+    if args.alternate_probe:
+        args.alternate_probe = args.alternate_probe.resolve(strict=True)
     args.binary = args.binary.resolve(strict=True)
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=False)
@@ -939,7 +964,7 @@ def main():
     smoke.renderer = args.renderer
     try:
         smoke.start_desktop()
-        result.update(smoke.exercise())
+        result.update(smoke.exercise(args.alternate_probe))
         result['status'] = 'pass'
     except Exception as error:
         result.update(status='fail', error=str(error))

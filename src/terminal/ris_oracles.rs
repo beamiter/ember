@@ -35,6 +35,7 @@ impl TerminalState {
         kitty_graphics.resize(cols, rows);
 
         TerminalState {
+            replay_legacy_alternate: true,
             vt: jterm_engine::native_terminal::NativeTerminal::adopt(jterm_engine::native_terminal::NativeProfile::Ember, ScreenState::with_grids(grid, alt_grid), ProtocolState::with_modes(modes), jterm_engine::parser::Parser::with_bounded_profile(
                 jterm_engine::parser::ParserLimits {
                     pending_bytes: MAX_PENDING_ESCAPE,
