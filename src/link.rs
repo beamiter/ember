@@ -420,7 +420,9 @@ impl LinkDetector {
                 // A wide glyph that cannot fit can leave an unmarked blank in
                 // the previous last cell. The grid cannot prove whether that
                 // blank was typed; fail closed instead of inventing a filename.
-                if rows[index].last().is_some_and(|cell| cell.character == ' ')
+                if rows[index]
+                    .last()
+                    .is_some_and(|cell| cell.character == ' ' && !cell.flags.wide_continuation())
                     && rows[index + 1]
                         .first()
                         .is_some_and(|cell| cell.flags.wide())
@@ -449,10 +451,9 @@ impl LinkDetector {
         }
         let rows: Vec<_> = text_rows.iter().map(String::as_str).collect();
         let mut references = crate::delimited_reference::detect(&rows, &safe_wraps);
-        references.extend(jterm_core::link::detect_quoted_file_references_with_wrapping(
-            &rows,
-            soft_wraps,
-        ));
+        references.extend(
+            jterm_core::link::detect_explicit_file_references_with_wrapping(&rows, soft_wraps),
+        );
         // Delimiters can be literal filename bytes inside an enclosing
         // destination. Reserve its complete visible span before inner hits.
         references.sort_by_key(|reference| {
@@ -470,7 +471,7 @@ impl LinkDetector {
             }
             let (last, end) = reference.spans.last().unwrap();
             covered_until = (*last, end.end);
-            // Identify the full quoted region even across ambiguous padding
+            // Identify the full explicit region even across ambiguous padding
             // so declining it cannot reveal a shorter ordinary file link.
             let blocked_reference = reference.blocked
                 || (*first != *last
@@ -847,6 +848,73 @@ mod tests {
         assert!(physical
             .iter()
             .all(|link| link.text != target && link.location.is_none()));
+    }
+
+    #[test]
+    fn markdown_angle_links_include_only_the_complete_destination() {
+        let detector = LinkDetector::new(LinkDetectionConfig::default());
+        for (text, target, start, end) in [
+            (
+                "[Release notes](<./docs/Read Me.md>)",
+                "./docs/Read Me.md",
+                17,
+                34,
+            ),
+            (
+                "[手册](<./docs/中文 手册.md>)",
+                "./docs/中文 手册.md",
+                8,
+                27,
+            ),
+        ] {
+            let (cells, wraps) = parsed_link_cells(text, 80);
+            let links = detector.detect_links_in_visible_cells_with_wrapping(&cells, &wraps);
+            assert_eq!(links.len(), 1, "{links:?}");
+            let link = &links[0];
+            assert_eq!(link.text, target);
+            assert_eq!(link.location, None);
+            assert_eq!((link.line, link.col_start, link.col_end), (0, start, end));
+        }
+        let (cells, wraps) = parsed_link_cells("[Release notes](<./docs/Read Me.md:3:2>)", 80);
+        assert!(detector
+            .detect_links_in_visible_cells_with_wrapping(&cells, &wraps)
+            .is_empty());
+    }
+
+    #[test]
+    fn markdown_angle_links_follow_known_wraps_without_joining_physical_lines() {
+        let detector = LinkDetector::new(LinkDetectionConfig::default());
+        let target = "./docs/Read Me.md";
+        let (cells, wraps) = parsed_link_cells("[Release notes](<./docs/Read Me.md>)", 28);
+        assert!(wraps[0]);
+        let links = detector.detect_links_in_visible_cells_with_wrapping(&cells, &wraps);
+        assert_eq!(links.len(), 2, "{links:?}");
+        for (link, (row, start, end)) in links.iter().zip([(0, 17, 28), (1, 0, 6)]) {
+            assert_eq!(link.text, target);
+            assert_eq!((link.line, link.col_start, link.col_end), (row, start, end));
+            assert!(links[0].same_reference(link));
+        }
+        assert!(detector
+            .detect_links_in_visible_cells_with_wrapping(&cells, &[])
+            .iter()
+            .all(|link| link.text != target));
+    }
+
+    #[test]
+    fn markdown_angle_wrap_after_wide_continuation_preserves_both_cjk_glyphs() {
+        let detector = LinkDetector::new(LinkDetectionConfig::default());
+        let (cells, wraps) = parsed_link_cells("[手册](<./docs/中文 手册.md>)", 22);
+        assert!(wraps[0]);
+        assert_eq!(cells[0][21].character, ' ');
+        assert!(cells[0][21].flags.wide_continuation());
+        assert!(cells[1][0].flags.wide());
+        let links = detector.detect_links_in_visible_cells_with_wrapping(&cells, &wraps);
+        assert_eq!(links.len(), 2, "{links:?}");
+        for (link, (row, start, end)) in links.iter().zip([(0, 8, 22), (1, 0, 5)]) {
+            assert_eq!(link.text, "./docs/中文 手册.md");
+            assert_eq!((link.line, link.col_start, link.col_end), (row, start, end));
+            assert!(links[0].same_reference(link));
+        }
     }
 
     #[test]
