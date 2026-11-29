@@ -21,7 +21,7 @@ class WorkspaceProfileTests(unittest.TestCase):
 
     def test_revision3_dark_canvas_has_exact_registered_bounds_and_real_mode_witness(self):
         left, right, evidence = smoke.workspace_header_bounds(self.fixture(), 'ember')
-        self.assertEqual((left, right), (330, 1110))
+        self.assertEqual((left, right), (328, 1110))
         self.assertEqual(evidence['paint_witness']['selected_mode'], 'block')
         self.assertIn('Registered', evidence['scope'])
 

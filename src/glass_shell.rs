@@ -156,7 +156,11 @@ pub fn bounded_ui<R>(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui) -> 
 /// Production rendering and headless panel regressions share these margins.
 pub fn center_panel_margin(layout: &Layout) -> egui::Margin {
     egui::Margin {
-        left: token::LEFT_GAP as i8,
+        left: if layout.navigation.is_some() {
+            0
+        } else {
+            token::RAIL_CENTER_GAP as i8
+        },
         right: if layout.inspector.is_some() {
             0
         } else {
@@ -291,6 +295,7 @@ pub const NAVIGATION_MAX_WIDTH: f32 = 360.0;
 pub const INSPECTOR_MIN_WIDTH: f32 = 260.0;
 pub const INSPECTOR_MAX_WIDTH: f32 = 520.0;
 pub const CENTER_MIN_WIDTH: f32 = 300.0;
+const NAVIGATION_RESIZE_HANDLE_WIDTH: f32 = 2.0;
 
 /// Requested widths remain independent of responsive effective allocation.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -357,7 +362,6 @@ impl Layout {
         let available = (width
             - token::OUTER_LEFT
             - rail
-            - token::LEFT_GAP
             - token::OUTER_RIGHT
             - CENTER_MIN_WIDTH
             - if docked_inspector {
@@ -391,10 +395,15 @@ impl Layout {
         } else {
             0.0
         };
+        let center_left_gap = if navigation_visible {
+            0.0
+        } else {
+            token::RAIL_CENTER_GAP
+        };
         let inspector_width = if docked_inspector {
             requested
                 .inspector()
-                .min((available - nav).max(INSPECTOR_MIN_WIDTH))
+                .min((available - nav - center_left_gap).max(INSPECTOR_MIN_WIDTH))
         } else {
             0.0
         };
@@ -409,7 +418,7 @@ impl Layout {
             token::NAVIGATION_BOTTOM_GAP
         };
         let inspector = docked_inspector;
-        let center_x = token::OUTER_LEFT + rail + nav + token::LEFT_GAP;
+        let center_x = token::OUTER_LEFT + rail + nav + center_left_gap;
         let right = width
             - token::OUTER_RIGHT
             - if inspector {
@@ -552,19 +561,19 @@ pub struct SidebarResizeOutcome {
     pub edited_edge: Option<SidebarEdge>,
 }
 
-/// The docked handles live entirely in the existing panel gaps. A compact
-/// drawer owns its inner left border, away from both content and terminal input.
+/// The navigation handle uses its own right edge. The inspector handle uses
+/// its gap when docked or its inner left edge in a compact drawer.
 pub fn sidebar_resize_handles(
     layout: Layout,
     drawer: Option<EguiRect>,
 ) -> Vec<(SidebarEdge, EguiRect, f32)> {
     let mut handles = Vec::new();
     if let Some(nav) = layout.navigation {
-        let x = nav.x + nav.width + token::LEFT_GAP / 2.0;
+        let right = nav.x + nav.width;
         let bottom = (nav.y + nav.height).min(layout.center.y + layout.center.height);
         let rect = EguiRect::from_min_max(
-            egui::pos2(x - token::LEFT_GAP.min(8.0) / 2.0, nav.y + 18.0),
-            egui::pos2(x + token::LEFT_GAP.min(8.0) / 2.0, bottom - 18.0),
+            egui::pos2(right - NAVIGATION_RESIZE_HANDLE_WIDTH, nav.y + 18.0),
+            egui::pos2(right, bottom - 18.0),
         );
         if rect.is_positive() {
             handles.push((SidebarEdge::Navigation, rect, nav.width));
@@ -699,28 +708,32 @@ impl SidebarResizeState {
                 if response.hovered() || active {
                     ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                 }
-                // A quiet grab indicator becomes clear on hover, without a
-                // hit region extending into either pane's content.
-                let color = if active {
-                    rgba(token::ACCENT_TOP)
-                } else if response.hovered() {
-                    rgba(token::MUTED_TEXT)
-                } else {
-                    rgba(token::BORDER).gamma_multiply(0.45)
-                };
-                let grip = EguiRect::from_center_size(
-                    rect.center(),
-                    egui::vec2(
-                        if active || response.hovered() {
-                            3.0
-                        } else {
-                            2.0
-                        },
-                        36.0_f32.min(rect.height()),
-                    ),
-                );
-                ctx.layer_painter(response.layer_id)
-                    .rect_filled(grip, 2, color);
+                let highlighted = active || response.hovered();
+                // The docked navigation borders already mark its resize edge.
+                if edge != SidebarEdge::Navigation || highlighted {
+                    let color = if active {
+                        rgba(token::ACCENT_TOP)
+                    } else if highlighted {
+                        rgba(token::MUTED_TEXT)
+                    } else {
+                        rgba(token::BORDER).gamma_multiply(0.45)
+                    };
+                    let grip = EguiRect::from_center_size(
+                        rect.center(),
+                        egui::vec2(
+                            if edge == SidebarEdge::Navigation {
+                                rect.width()
+                            } else if highlighted {
+                                3.0
+                            } else {
+                                2.0
+                            },
+                            36.0_f32.min(rect.height()),
+                        ),
+                    );
+                    ctx.layer_painter(response.layer_id)
+                        .rect_filled(grip, 2, color);
+                }
                 response.on_hover_text("Drag to resize · Double-click to reset width");
             }
             if let Some(gesture) = self.gesture {
@@ -806,7 +819,8 @@ mod tests {
             assert!(layout.center.width >= CENTER_MIN_WIDTH - 0.01);
             if let Some(nav) = layout.navigation {
                 assert!((NAVIGATION_MIN_WIDTH..=NAVIGATION_MAX_WIDTH).contains(&nav.width));
-                assert!(nav.x + nav.width < layout.center.x);
+                assert_eq!(nav.x, layout.rail.x + layout.rail.width);
+                assert_eq!(nav.x + nav.width, layout.center.x);
             }
             if let Some(inspector) = layout.inspector {
                 assert!((INSPECTOR_MIN_WIDTH..=INSPECTOR_MAX_WIDTH).contains(&inspector.width));
@@ -826,7 +840,12 @@ mod tests {
         let wide = Layout::with_sidebar_widths(1612.0, 850.0, requested);
         assert_eq!(wide.navigation.unwrap().width, 360.0);
         assert_eq!(wide.inspector.unwrap().width, 520.0);
-        assert!(wide.without_navigation().navigation.is_none());
+        let hidden_navigation = wide.without_navigation();
+        assert!(hidden_navigation.navigation.is_none());
+        assert_eq!(
+            hidden_navigation.center.x,
+            wide.rail.x + wide.rail.width + token::RAIL_CENTER_GAP
+        );
         assert_eq!(wide.without_inspector().navigation.unwrap().width, 360.0);
         assert_eq!(wide.requested, requested);
     }
@@ -1048,7 +1067,7 @@ mod tests {
                 l.center.x,
                 l.inspector.unwrap().x
             ),
-            (0.0, 48.0, 330.0, 1324.0)
+            (0.0, 48.0, 328.0, 1324.0)
         );
         assert_eq!(
             (
@@ -1057,7 +1076,7 @@ mod tests {
                 l.composer.width,
                 l.composer.height
             ),
-            (358.0, 930.0, 936.0, 36.0)
+            (356.0, 930.0, 938.0, 36.0)
         );
         let hidden = l.without_inspector();
         assert_eq!(hidden.center.width - l.center.width, 290.0);

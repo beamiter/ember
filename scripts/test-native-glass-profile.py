@@ -37,9 +37,9 @@ class GlassProfileTests(unittest.TestCase):
     def test_reference_domains_use_full_input_and_exclude_actual_control_row(self):
         p = g.layout(dict(x=0,y=0,width=1612,height=976))
         self.assertEqual(p['header'], dict(x=0,y=0,width=1612,height=42))
-        self.assertEqual(p['center'], dict(x=330,y=91,width=992,height=875))
-        self.assertEqual(p['terminal'], dict(x=358,y=101,width=936,height=821))
-        self.assertEqual(p['native_body'], dict(x=358,y=101,width=936,height=834))
+        self.assertEqual(p['center'], dict(x=328,y=91,width=994,height=875))
+        self.assertEqual(p['terminal'], dict(x=356,y=101,width=938,height=821))
+        self.assertEqual(p['native_body'], dict(x=356,y=101,width=938,height=834))
         self.assertEqual(p['native_body']['y']+p['native_body']['height'],935)
 
     def test_revision3_domains_register_native_rows_and_columns_at_the_same_cell_size(self):
@@ -83,8 +83,8 @@ class GlassProfileTests(unittest.TestCase):
             offset=g.layout(dict(x=24,y=25,width=width,height=height))
             for name in ('header','center','native_body','terminal'):
                 self.assertEqual(offset[name], dict(plain[name],x=plain[name]['x']+24,y=plain[name]['y']+25))
-        self.assertEqual(g.layout(dict(x=0,y=0,width=1179,height=704))['center']['width'],849)
-        self.assertEqual(g.layout(dict(x=0,y=0,width=1180,height=704))['center']['width'],560)
+        self.assertEqual(g.layout(dict(x=0,y=0,width=1179,height=704))['center']['width'],851)
+        self.assertEqual(g.layout(dict(x=0,y=0,width=1180,height=704))['center']['width'],562)
         for bad in [dict(x=0,y=0,width=699,height=640),dict(x=0,y=0,width=1280.5,height=900),dict(x=-1,y=0,width=1280,height=900)]:
             with self.assertRaises(RuntimeError):g.layout(bad)
 

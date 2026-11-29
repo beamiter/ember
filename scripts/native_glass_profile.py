@@ -82,7 +82,7 @@ def registration():
     tokens = {name: float(value) for name, value in re.findall(
         r'^pub const (\w+): f32 = ([0-9.]+);$', data.decode(), re.M)}
     names = ('TOPBAR_HEIGHT', 'MAIN_TOP', 'OUTER_LEFT', 'OUTER_RIGHT',
-             'RAIL_WIDTH', 'NAVIGATION_WIDTH', 'LEFT_GAP', 'INSPECTOR_WIDTH',
+             'RAIL_WIDTH', 'NAVIGATION_WIDTH', 'RAIL_CENTER_GAP', 'INSPECTOR_WIDTH',
              'INSPECTOR_GAP', 'MAIN_BOTTOM_GAP', 'HEADER_HEIGHT',
              'TERMINAL_INSET_LEFT', 'TERMINAL_INSET_RIGHT', 'TERMINAL_TOP_GAP',
              'TERMINAL_FOOTER_GAP', 'TOOLBAR_HEIGHT', 'INSPECTOR_DRAWER_BREAKPOINT',
@@ -124,14 +124,15 @@ def layout(owned):
     width, height = owned['width'], owned['height']
     rail, nav = t['RAIL_WIDTH'], t['NAVIGATION_WIDTH']
     docked = width >= t['INSPECTOR_DRAWER_BREAKPOINT']
-    available = max(0, width - t['OUTER_LEFT'] - rail - t['LEFT_GAP']
+    available = max(0, width - t['OUTER_LEFT'] - rail
                     - t['OUTER_RIGHT'] - t['CENTER_MIN_WIDTH'] - (t['INSPECTOR_GAP'] if docked else 0))
     if available < t['NAVIGATION_MIN_WIDTH'] + (t['INSPECTOR_MIN_WIDTH'] if docked else 0):
         nav = 0
     else:
         nav = min(nav, max(t['NAVIGATION_MIN_WIDTH'], available - (t['INSPECTOR_MIN_WIDTH'] if docked else 0)))
-    x = t['OUTER_LEFT'] + rail + nav + t['LEFT_GAP']
-    inspector = (min(t['INSPECTOR_WIDTH'], max(t['INSPECTOR_MIN_WIDTH'], available - nav))
+    left_gap = 0 if nav else t['RAIL_CENTER_GAP']
+    x = t['OUTER_LEFT'] + rail + nav + left_gap
+    inspector = (min(t['INSPECTOR_WIDTH'], max(t['INSPECTOR_MIN_WIDTH'], available - nav - left_gap))
                  + t['INSPECTOR_GAP']) if docked else 0
     right = width - t['OUTER_RIGHT'] - inspector
     short = height < t['SHORT_HEIGHT']
