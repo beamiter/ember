@@ -318,23 +318,38 @@ impl LinkDetector {
         let mut columns: Vec<(usize, usize)> = Vec::new();
         let mut rows: Vec<(usize, usize, usize)> = Vec::new();
 
-        for (row, cells) in visible_cells.iter().enumerate() {
-            let start = columns.len();
-            for (col, cell) in cells.iter().enumerate() {
-                if cell.flags.wide_continuation() {
-                    if columns.len() > start {
-                        columns.last_mut().unwrap().1 = col + 1;
-                    }
-                    continue;
-                }
-                text.push(cell.character);
-                columns.push((col, col + 1));
-            }
-            rows.push((row, start, columns.len()));
+        let mut logical_line_start = 0;
+        for (row, _) in visible_cells.iter().enumerate() {
             // Missing/malformed metadata means separate physical lines. Ordinary
             // spaces, including row-end padding, remain text; never guess a wrap.
             if wraps_valid && row_wrapped[row] && row + 1 < visible_cells.len() {
                 continue;
+            }
+            let first_row = logical_line_start;
+            let logical_line = &visible_cells[first_row..=row];
+            logical_line_start = row + 1;
+            // Every URL, IP and file-path pattern requires a slash or a dot.
+            // Check the whole wrapped line before building its text and columns.
+            if !logical_line
+                .iter()
+                .flatten()
+                .any(|cell| matches!(cell.character, '/' | '.'))
+            {
+                continue;
+            }
+            for (index, cells) in logical_line.iter().enumerate() {
+                let start = columns.len();
+                for (col, cell) in cells.iter().enumerate() {
+                    if cell.flags.wide_continuation() {
+                        if columns.len() > start {
+                            columns.last_mut().unwrap().1 = col + 1;
+                        }
+                        continue;
+                    }
+                    text.push(cell.character);
+                    columns.push((col, col + 1));
+                }
+                rows.push((first_row + index, start, columns.len()));
             }
             for link in self.detect_links_in_line(&text, 0) {
                 // Start at the first overlapping row instead of rescanning the
@@ -364,8 +379,7 @@ impl LinkDetector {
             columns.clear();
             rows.clear();
         }
-        let (delimited, blocked) =
-            Self::detect_delimited_links(visible_cells.iter().map(|row| row.as_ref()), row_wrapped);
+        let (delimited, blocked) = Self::detect_delimited_links(visible_cells, row_wrapped);
         keep_uncovered(&mut all_links, &blocked);
         keep_uncovered(&mut all_links, &delimited);
         all_links.extend(delimited.into_iter().filter(|link| match link.link_type {
@@ -381,11 +395,13 @@ impl LinkDetector {
         all_links
     }
 
-    fn detect_delimited_links<'a>(
-        rows: impl Iterator<Item = &'a [crate::terminal::TerminalCell]>,
+    fn detect_delimited_links(
+        rows: &[Vec<crate::terminal::TerminalCell>],
         soft_wraps: &[bool],
     ) -> (Vec<Link>, Vec<Link>) {
-        let rows: Vec<_> = rows.collect();
+        if !rows.iter().flatten().any(|cell| cell.character == '(') {
+            return (Vec::new(), Vec::new());
+        }
         let mut safe_wraps = soft_wraps.to_vec();
         if safe_wraps.len() == rows.len() {
             for index in 0..rows.len().saturating_sub(1) {
@@ -400,12 +416,6 @@ impl LinkDetector {
                     safe_wraps[index] = false;
                 }
             }
-        }
-        if !rows
-            .iter()
-            .any(|row| row.iter().any(|cell| cell.character == '('))
-        {
-            return (Vec::new(), Vec::new());
         }
         let mut text_rows = Vec::with_capacity(rows.len());
         let mut columns = Vec::with_capacity(rows.len());
@@ -913,6 +923,22 @@ mod tests {
                 (links[0].line, links[0].col_start, links[0].col_end),
                 (0, 0, 22)
             );
+        }
+    }
+
+    #[test]
+    fn parsed_file_link_can_have_all_punctuation_in_a_later_wrapped_row() {
+        let detector = LinkDetector::new(LinkDetectionConfig::default());
+        let (cells, wraps) = parsed_link_cells("filename.txt", 8);
+        assert!(wraps[0]);
+        let links = detector.detect_links_in_visible_cells_with_wrapping(&cells, &wraps);
+        assert_eq!(links.len(), 2);
+        for (row, (link, width)) in links.iter().zip([8, 4]).enumerate() {
+            assert_eq!(link.line, row);
+            assert_eq!((link.col_start, link.col_end), (0, width));
+            assert_eq!(link.group, Some((0, 0)));
+            assert_eq!(link.link_type, LinkType::FilePath);
+            assert_eq!(link.text, "filename.txt");
         }
     }
 
