@@ -1,7 +1,7 @@
 {
-  "published_core_commit": "5c898295fd79dbc17598c849fcac56ca6d1eada3",
-  "published_core_tree": "d7b5eaf2c5d90c0a18598ad2a9ddf78313b939a9",
-  "archive_sha256": "f339d171befc3bf49771b1cb3b3b646574adb55c3365f069383a021b6366e6ec",
+  "published_core_commit": "8a87d3f74cedd4ad0a3971820ef6050c8d40915d",
+  "published_core_tree": "a2290fe5822ceda6948c80a0c8902be42439e7f0",
+  "archive_sha256": "7abc2d684eaf6a38cec2b1a140098662743ed7d7aaa2526369eac00462243740",
   "archive_members": 604,
   "archive_files": 551,
   "omitted_paths": 67,
