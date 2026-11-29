@@ -570,6 +570,19 @@ impl TerminalApp {
             || self.reference_inspector_drawer_rect(ctx).is_some()
     }
 
+    pub(crate) fn reference_file_preview_rect(&self, ctx: &egui::Context) -> Option<egui::Rect> {
+        if !self.active_file_preview_is_open() || !self.reference_inspector_visible(ctx) {
+            return None;
+        }
+        self.reference_inspector_drawer_rect(ctx).or_else(|| {
+            let panel = self.reference_layout(ctx).inspector?;
+            Some(egui::Rect::from_min_size(
+                ctx.viewport_rect().min + egui::vec2(panel.x, panel.y),
+                egui::vec2(panel.width, panel.height),
+            ))
+        })
+    }
+
     pub(crate) fn reference_open_inspector(&mut self, ctx: &egui::Context) {
         self.reference_inspector.navigation_drawer = false;
         self.reference_inspector.open = true;

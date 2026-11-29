@@ -1319,6 +1319,7 @@ impl TerminalApp {
     }
 
     pub(crate) fn return_focus_to_terminal(&mut self, ctx: &egui::Context) {
+        self.local_preview_panel.set_escape_owner(false);
         egui::Popup::close_all(ctx);
         if let Some(id) = ctx.memory(|memory| memory.focused()) {
             ctx.memory_mut(|memory| memory.surrender_focus(id));
@@ -2854,12 +2855,53 @@ impl TerminalApp {
                 .frame_events
                 .iter()
                 .any(|e| matches!(e, egui::Event::WindowFocused(false)));
+        let preview_rect = self.reference_file_preview_rect(ctx);
+        let pane_count = self.layout().panes().len();
+        let terminal_hit = |point| {
+            if pane_count > 1 {
+                self.pane_renderers.iter().take(pane_count).any(|renderer| {
+                    renderer.last_content_rect.is_some_and(|rect| rect.contains(point))
+                })
+            } else {
+                self.renderer.last_content_rect.is_some_and(|rect| rect.contains(point))
+            }
+        };
         let mut escape_claimed = false;
+        let mut preview_closed = false;
         self.frame_events.retain(|event| {
-            let claimed = self.organism.eva.route_close_escape(event, ctx, focused);
+            if self.organism.eva.route_close_escape(event, ctx, focused) {
+                escape_claimed = true;
+                return false;
+            }
+            let preview = &mut self.local_preview_panel;
+            if let (
+                Some(rect),
+                egui::Event::PointerButton { pos, pressed: true, .. },
+            ) = (preview_rect, event)
+            {
+                if rect.contains(*pos) {
+                    preview.set_escape_owner(true);
+                } else if terminal_hit(*pos) {
+                    preview.set_escape_owner(false);
+                }
+            }
+            let route = preview.route_escape(
+                event,
+                preview_rect.is_some() && !preview_closed && !ui_input_blocked,
+                focused,
+            );
+            if route == companion_host::CancelKeyAction::Cancel {
+                preview.close();
+                preview_closed = true;
+            }
+            let claimed = route != companion_host::CancelKeyAction::Pass;
             escape_claimed |= claimed;
             !claimed
         });
+        if preview_closed {
+            self.return_focus_to_terminal(ctx);
+            ctx.request_repaint();
+        }
         if escape_claimed {
             ctx.input_mut(|i| {
                 i.events.retain(|event| {

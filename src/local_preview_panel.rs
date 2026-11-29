@@ -1,6 +1,7 @@
 //! Read-only source-bound previews, with one worker and one current inspector page.
 use crate::local_reference::SourceLocationCandidate;
 use crate::preview_navigation::{match_background, ImageZoom, SourceMatches};
+use companion_host::{CancelKeyAction, CancelKeyLease};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
@@ -111,6 +112,8 @@ pub struct LocalPreviewPanel {
     session_id: String,
     path: PathBuf,
     visible: bool,
+    owns_escape: bool,
+    escape_key: CancelKeyLease,
     pending: Option<(u64, Receiver<PreviewResult>)>,
     text: Option<PreviewText>,
     texture: Option<egui::TextureHandle>,
@@ -187,6 +190,7 @@ impl LocalPreviewPanel {
         self.session_id = session_id;
         self.path = path.to_path_buf();
         self.visible = true;
+        self.owns_escape = true;
     }
 
     fn start_read(&mut self) {
@@ -249,10 +253,47 @@ impl LocalPreviewPanel {
         self.visible && self.session_id == session_id
     }
 
+    pub(crate) fn set_escape_owner(&mut self, owns_escape: bool) {
+        self.owns_escape = owns_escape;
+    }
+
+    pub(crate) fn route_escape(
+        &mut self,
+        event: &egui::Event,
+        available: bool,
+        focused: bool,
+    ) -> CancelKeyAction {
+        match event {
+            egui::Event::WindowFocused(false) => self.escape_key.focus_lost(),
+            egui::Event::Key {
+                key: egui::Key::Escape,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } => {
+                return self.escape_key.press(
+                    available && self.owns_escape && focused && modifiers.is_none(),
+                    *repeat,
+                );
+            }
+            egui::Event::Key {
+                key: egui::Key::Escape,
+                pressed: false,
+                ..
+            } if self.escape_key.release(focused) => return CancelKeyAction::Suppress,
+            egui::Event::Key { pressed: true, .. }
+            | egui::Event::PointerButton { pressed: true, .. } => self.escape_key.other_input(),
+            _ => {}
+        }
+        CancelKeyAction::Pass
+    }
+
     pub fn close(&mut self) {
         // Keep the receiver until completion so a blocked read still holds the worker slot.
         self.content_revision = self.content_revision.wrapping_add(1);
         self.visible = false;
+        self.owns_escape = false;
         self.path.clear();
         self.candidate = None;
         self.last_request = None;

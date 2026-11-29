@@ -6824,6 +6824,10 @@ impl eframe::App for TerminalApp {
             frame_keyboard = Default::default();
             self.kitty_keyboard.clear();
         }
+        // An Escape can close the preview while this batch still contains a
+        // pointer edge that was over the drawer at the start of the frame.
+        let inspector_owned_pointer_at_frame_start =
+            self.reference_inspector_drawer_owns_pointer(ctx);
         let (keybinding_requested_close, selection_postdates_terminal_input, accepted_ime_input) =
             self.handle_keybindings(
                 ctx,
@@ -6866,7 +6870,8 @@ impl eframe::App for TerminalApp {
                 && self.pane_drag.is_none(),
         );
         // The compact inspector overlays live cells without resizing the PTY.
-        let inspector_drawer_owns_pointer = self.reference_inspector_drawer_owns_pointer(ctx);
+        let inspector_drawer_owns_pointer = inspector_owned_pointer_at_frame_start
+            || self.reference_inspector_drawer_owns_pointer(ctx);
 
         // Route pointer input to the pane under the pointer before taking the
         // active-session borrow below. The renderer used to switch focus only
