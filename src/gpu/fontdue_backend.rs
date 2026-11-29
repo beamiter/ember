@@ -10,6 +10,14 @@ use std::sync::{Arc, OnceLock};
 
 const PROCESS_SHAPED_RUN_BYTES: usize = 16 * 1024 * 1024;
 
+struct FontBytes(Arc<eframe::egui::FontData>);
+
+impl AsRef<[u8]> for FontBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.font.as_ref()
+    }
+}
+
 /// Cache key for a shaped run: run text + style + subpixel bin.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ShapeCacheKey {
@@ -234,7 +242,7 @@ impl ShapingFont {
 pub struct FontdueAtlas {
     font_regular: fontdue::Font,
     font_bold: Option<fontdue::Font>,
-    fallback_fonts: Vec<fontdue::Font>,
+    fallback_fonts: Vec<fontdue::CodepointFont<FontBytes>>,
     font_size_px: f32,
     font_weight: f32,
     bitmap: Vec<u8>,
@@ -287,7 +295,7 @@ impl FontdueAtlas {
         queue: &wgpu::Queue,
         font_data_regular: &[u8],
         font_data_bold: Option<&[u8]>,
-        fallback_font_data: &[Vec<u8>],
+        fallback_font_data: &[Arc<eframe::egui::FontData>],
         font_size_px: f32,
         font_weight: f32,
         subpixel_rendering: bool,
@@ -300,9 +308,10 @@ impl FontdueAtlas {
         let font_bold = font_data_bold.map(|data| {
             fontdue::Font::from_bytes(data, settings).expect("failed to load bold font")
         });
-        let fallback_fonts: Vec<fontdue::Font> = fallback_font_data
+        let fallback_fonts = fallback_font_data
             .iter()
-            .filter_map(|data| fontdue::Font::from_bytes(data.as_slice(), settings).ok())
+            .cloned()
+            .filter_map(|data| fontdue::CodepointFont::from_bytes(FontBytes(data), settings).ok())
             .collect();
 
         let width = INITIAL_ATLAS_SIZE;
@@ -687,9 +696,9 @@ impl FontBackend for FontdueAtlas {
         // If no glyph in primary font (or we want fallback for missing chars), try fallback fonts
         if !has_glyph && ch != ' ' && !ch.is_control() {
             for fb in &self.fallback_fonts {
-                let fb_glyph_index = fb.lookup_glyph_index(ch);
-                if fb_glyph_index != 0 {
-                    let (fb_metrics, fb_bitmap) = rasterize(fb);
+                if let Some((fb_metrics, fb_bitmap)) =
+                    fb.rasterize(ch, self.font_size_px, use_subpixel)
+                {
                     return self.rasterize_and_place(
                         &fb_metrics,
                         raster_input(use_subpixel, &fb_bitmap),

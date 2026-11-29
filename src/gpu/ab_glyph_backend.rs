@@ -6,6 +6,7 @@ use ab_glyph::{point, Font, FontVec, GlyphId, PxScale, ScaleFont};
 use lru::LruCache;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 fn is_cjk_or_wide(ch: char) -> bool {
     matches!(ch as u32,
@@ -56,7 +57,7 @@ impl AbGlyphAtlas {
         queue: &wgpu::Queue,
         font_data_regular: &[u8],
         font_data_bold: Option<&[u8]>,
-        fallback_font_data: &[Vec<u8>],
+        fallback_font_data: &[Arc<eframe::egui::FontData>],
         font_size_px: f32,
         font_weight: f32,
     ) -> Self {
@@ -66,7 +67,7 @@ impl AbGlyphAtlas {
             .map(|data| FontVec::try_from_vec(data.to_vec()).expect("failed to load bold font"));
         let fallback_fonts: Vec<FontVec> = fallback_font_data
             .iter()
-            .filter_map(|data| FontVec::try_from_vec(data.clone()).ok())
+            .filter_map(|data| FontVec::try_from_vec(data.font.to_vec()).ok())
             .collect();
 
         let width = INITIAL_ATLAS_SIZE;

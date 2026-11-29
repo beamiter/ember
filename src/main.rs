@@ -337,7 +337,7 @@ fn create_font_backend(
     cfg: &config::Config,
     font_bytes: &[u8],
     bold_font_data: Option<&[u8]>,
-    fallback_font_data: &[Vec<u8>],
+    fallback_font_data: &[std::sync::Arc<egui::FontData>],
     font_size_px: f32,
 ) -> Box<dyn gpu::font_backend::FontBackend> {
     match cfg.font_backend {
@@ -373,25 +373,14 @@ fn load_first_matching_font(
     prepend: bool,
 ) -> bool {
     let mut seen_paths = HashSet::new();
-    let mut resolved_paths = Vec::new();
-
-    for family in family_candidates {
-        if let Some(path) = fontconfig_match_file(family) {
-            if seen_paths.insert(path.clone()) {
-                resolved_paths.push(path);
-            }
-        }
-    }
-
-    for path in path_candidates {
-        let path = (*path).to_owned();
-        if seen_paths.insert(path.clone()) {
-            resolved_paths.push(path);
-        }
-    }
-
-    for path in resolved_paths {
-        if load_font_from_path(fonts, loaded_paths, &path, font_name, families, prepend) {
+    let candidates = family_candidates
+        .iter()
+        .filter_map(|family| fontconfig_match_file(family))
+        .chain(path_candidates.iter().map(|path| (*path).to_owned()));
+    for path in candidates {
+        if seen_paths.insert(path.clone())
+            && load_font_from_path(fonts, loaded_paths, &path, font_name, families, prepend)
+        {
             return true;
         }
     }
@@ -650,17 +639,6 @@ fn configure_fonts_and_gpu(
         eprintln!("[Fonts] Warning: no symbol fallback font file could be loaded");
     }
 
-    let mono_font_data: Option<Vec<u8>> = fonts
-        .font_data
-        .get("monospace_unicode")
-        .map(|fd| fd.font.to_vec());
-    let fallback_font_data: Vec<Vec<u8>> = cjk_fallbacks
-        .iter()
-        .chain(symbol_fallbacks.iter())
-        .filter_map(|font_name| fonts.font_data.get(font_name))
-        .map(|fd| fd.font.to_vec())
-        .collect();
-
     // Try to load bold variant of the configured monospace font
     let bold_font_data: Option<Vec<u8>> = {
         let family = cfg.get_font_family();
@@ -699,10 +677,10 @@ fn configure_fonts_and_gpu(
         .get(&egui::FontFamily::Monospace)
         .cloned()
         .unwrap_or_default();
-    if let Some(bytes) = bold_font_data.as_ref() {
+    if let Some(bytes) = bold_font_data {
         fonts.font_data.insert(
             "organism-monospace-bold".to_owned(),
-            egui::FontData::from_owned(bytes.clone()).into(),
+            egui::FontData::from_owned(bytes).into(),
         );
         organism_bold_fallbacks.insert(0, "organism-monospace-bold".to_owned());
     }
@@ -732,16 +710,26 @@ fn configure_fonts_and_gpu(
             chrome_bold.push(fallback);
         }
     }
-    ctx.set_fonts(fonts);
-
-    if let (Some(render_state), Some(font_bytes)) = (wgpu_render_state, mono_font_data) {
+    if let (Some(render_state), Some(mono_font)) =
+        (wgpu_render_state, fonts.font_data.get("monospace_unicode"))
+    {
+        let bold_font_data = fonts
+            .font_data
+            .get("organism-monospace-bold")
+            .map(|font| font.font.as_ref());
+        let fallback_font_data: Vec<_> = cjk_fallbacks
+            .iter()
+            .chain(symbol_fallbacks.iter())
+            .filter_map(|name| fonts.font_data.get(name))
+            .cloned()
+            .collect();
         let font_size_px = cfg.font_size * ctx.pixels_per_point();
         let atlas = create_font_backend(
             &render_state.device,
             &render_state.queue,
             cfg,
-            &font_bytes,
-            bold_font_data.as_deref(),
+            mono_font.font.as_ref(),
+            bold_font_data,
             &fallback_font_data,
             font_size_px,
         );
@@ -767,6 +755,7 @@ fn configure_fonts_and_gpu(
     } else {
         eprintln!("[Renderer] Using low-memory Glow renderer; terminal GPU callbacks disabled");
     }
+    ctx.set_fonts(fonts);
 }
 
 fn apply_theme_visuals(ctx: &egui::Context, _theme: &theme::Theme) {
@@ -906,6 +895,10 @@ fn main() -> Result<(), eframe::Error> {
                 cc.wgpu_render_state.clone(),
             )
             .map(|mut app| {
+                let wake = crate::runtime_wake::egui_wake(cc.egui_ctx.clone());
+                if let Err(error) = jterm_core::vim9::set_shell_vim_wake(wake) {
+                    log::warn!("Could not register the Vim9 shell host wake: {error}");
+                }
                 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
                 let native = cc
                     .window_handle()
@@ -6520,7 +6513,7 @@ impl eframe::App for TerminalApp {
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if ctx.viewport_id()!=egui::ViewportId::ROOT {return;}
-        self.poll_shell_vim(ctx);
+        self.poll_shell_vim();
         self.guard_window_close(ctx);
         self.observe_organism_visibility(ctx);
         self.service_terminal_ime_reset(ctx);

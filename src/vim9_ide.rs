@@ -1564,9 +1564,7 @@ impl Drop for Workbench {
 }
 
 impl TerminalApp {
-    pub(crate) fn poll_shell_vim(&mut self, ctx: &egui::Context) {
-        // A shell may be waiting without producing any terminal output.
-        ctx.request_repaint_after(Duration::from_millis(100));
+    pub(crate) fn poll_shell_vim(&mut self) {
         for invocation in jterm_core::vim9::take_shell_vim_requests() {
             let origin = self
                 .session_manager

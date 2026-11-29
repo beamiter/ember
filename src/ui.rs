@@ -1759,13 +1759,14 @@ pub struct TerminalRenderer {
 
     // Dirty-region rendering cache
     cached_instances: std::sync::Arc<Vec<gpu::instance::CellInstance>>,
+    instance_revision: u64,
     row_instance_offsets: std::sync::Arc<Vec<usize>>,
     row_instance_counts: std::sync::Arc<Vec<usize>>,
     last_rendered_grid_version: u64,
     last_rendered_projection_layout_key: Option<ProjectionLayoutKey>,
     last_rendered_selection: Option<crate::terminal::Selection>,
     last_rendered_selection_revision: u64,
-    last_rendered_search_hash: u64,
+    last_rendered_search_hash: Option<u64>,
     last_search_match_lines: Vec<usize>,
     last_rendered_hovered_link: Option<crate::link::Link>,
     last_rendered_cols: usize,
@@ -1888,13 +1889,14 @@ impl TerminalRenderer {
             cached_links_terminal_ptr: usize::MAX,
             // Dirty-region rendering cache (initialized empty)
             cached_instances: std::sync::Arc::new(Vec::new()),
+            instance_revision: 0,
             row_instance_offsets: std::sync::Arc::new(Vec::new()),
             row_instance_counts: std::sync::Arc::new(Vec::new()),
             last_rendered_grid_version: 0,
             last_rendered_projection_layout_key: None,
             last_rendered_selection: None,
             last_rendered_selection_revision: 0,
-            last_rendered_search_hash: 0,
+            last_rendered_search_hash: None,
             last_search_match_lines: Vec::new(),
             last_rendered_hovered_link: None,
             last_rendered_cols: 0,
@@ -6665,22 +6667,16 @@ impl TerminalRenderer {
         let current_projection_layout_key = current_projection_key.layout_key();
         let current_selection = terminal.selection;
         let current_selection_revision = terminal.selection_revision();
-        // Hashing the whole match list every frame is the other half of the
-        // closed-panel cost: a query like "e" over a large scrollback yields
-        // tens of thousands of matches. With the panel shut the overlay cannot
-        // be drawn at all, so a constant is the correct key — and it differs
-        // from any open-panel hash, so closing the panel dirties the rows once
-        // and the stale highlights actually clear.
-        let search_hash = if has_search {
+        // Closed Find retains its results. The absent hash clears the previous
+        // highlights once without hashing or projecting the retained matches.
+        let search_hash = has_search.then(|| {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             search_state.query.hash(&mut h);
             search_state.matches.hash(&mut h);
             search_state.current_match_index.hash(&mut h);
             h.finish()
-        } else {
-            0
-        };
+        });
         let block_backdrop_hash = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -6695,6 +6691,9 @@ impl TerminalRenderer {
             || self.last_rendered_cols != cols
             || (retained && self.last_rendered_grid_version != current_grid_version)
             || self.last_rendered_projection_layout_key != Some(current_projection_layout_key);
+        let search_changed = self.last_rendered_search_hash != search_hash;
+        let mut search_map = (has_search && (search_changed || need_full_rebuild))
+            .then(|| viewport_search_map(terminal, viewport, &search_state.matches, rows));
 
         // 跨帧复用 dirty_rows 缓冲:make_mut 在上一帧 callback 已 drop(refcount==1)时
         // 原地复用底层 buffer,避免每帧重新分配 Vec<bool>。
@@ -6727,7 +6726,7 @@ impl TerminalRenderer {
             }
 
             // Search overlay changes - only mark matching lines dirty
-            if self.last_rendered_search_hash != search_hash {
+            if search_changed {
                 // Mark all previously matched lines as dirty (to clear old highlights)
                 for &old_line in &self.last_search_match_lines {
                     if old_line < dirty_rows.len() {
@@ -6736,12 +6735,9 @@ impl TerminalRenderer {
                 }
 
                 // Mark all currently matched lines as dirty
-                for m in &search_state.matches {
-                    if let Some((viewport_row, _, _)) =
-                        search_match_in_projection(terminal, viewport, *m)
-                            .filter(|(viewport_row, _, _)| *viewport_row < dirty_rows.len())
-                    {
-                        dirty_rows[viewport_row] = true;
+                if let Some(search_map) = &search_map {
+                    for (dirty, matches) in dirty_rows.iter_mut().zip(search_map) {
+                        *dirty |= !matches.is_empty();
                     }
                 }
             }
@@ -6775,7 +6771,7 @@ impl TerminalRenderer {
         let ligatures = self.font_ligatures;
         // 记录是否在脏行打补丁阶段触发了整表重建(宽字符出现/消失导致行实例数变化)。
         // 一旦发生,后续行的偏移已整体平移,必须全量上传 GPU buffer;否则只传脏行会让
-        // buffer 残留旧布局,渲染错乱。见末尾 use_partial_upload 的计算。
+        // buffer 残留旧布局,渲染错乱。
         let mut did_full_relayout = false;
         let mut font_generation_after = font_generation_before;
         if !any_dirty && !self.cached_instances.is_empty() {
@@ -6816,10 +6812,14 @@ impl TerminalRenderer {
                     map
                 };
 
-                let search_map = if !has_search {
-                    Vec::new()
+                let search_map = if has_search {
+                    search_map
+                        .get_or_insert_with(|| {
+                            viewport_search_map(terminal, viewport, &search_state.matches, rows)
+                        })
+                        .as_slice()
                 } else {
-                    viewport_search_map(terminal, viewport, &search_state.matches, rows)
+                    &[]
                 };
 
                 if need_full_rebuild {
@@ -6842,7 +6842,7 @@ impl TerminalRenderer {
                             viewport,
                             search_state,
                             &link_map,
-                            &search_map,
+                            search_map,
                             hovered_link,
                             &self.theme,
                             default_bg,
@@ -6878,7 +6878,7 @@ impl TerminalRenderer {
                             viewport,
                             search_state,
                             &link_map,
-                            &search_map,
+                            search_map,
                             hovered_link,
                             &self.theme,
                             default_bg,
@@ -6928,7 +6928,7 @@ impl TerminalRenderer {
                                 viewport,
                                 search_state,
                                 &link_map,
-                                &search_map,
+                                search_map,
                                 hovered_link,
                                 &self.theme,
                                 default_bg,
@@ -6960,6 +6960,12 @@ impl TerminalRenderer {
             return false;
         }
 
+        let partial_from_revision = (any_dirty && !need_full_rebuild && !did_full_relayout)
+            .then_some(self.instance_revision);
+        if need_full_rebuild || any_dirty {
+            self.instance_revision = self.instance_revision.wrapping_add(1);
+        }
+
         // Update tracking state
         self.last_rendered_terminal_ptr = terminal_ptr;
         self.last_rendered_grid_version = current_grid_version;
@@ -6968,12 +6974,18 @@ impl TerminalRenderer {
         self.last_rendered_selection_revision = current_selection_revision;
         self.last_rendered_search_hash = search_hash;
         self.last_rendered_block_backdrop_hash = block_backdrop_hash;
-        // Update last_search_match_lines for next frame's dirty tracking
-        self.last_search_match_lines.clear();
-        for m in &search_state.matches {
-            if let Some((viewport_row, _, _)) = search_match_in_projection(terminal, viewport, *m) {
-                self.last_search_match_lines.push(viewport_row);
-            }
+        if let Some(search_map) = search_map {
+            // Keep projected rows current after scrolling so close and query
+            // changes invalidate the highlights on the visible surface.
+            self.last_search_match_lines.clear();
+            self.last_search_match_lines.extend(
+                search_map
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(row, matches)| (!matches.is_empty()).then_some(row)),
+            );
+        } else if !has_search {
+            self.last_search_match_lines.clear();
         }
         // 绝大多数帧 hovered_link 不变,先比较再 clone 以省去 String 堆分配。
         if self.last_rendered_hovered_link != *hovered_link {
@@ -7038,7 +7050,8 @@ impl TerminalRenderer {
             row_offsets: self.row_instance_offsets.clone(),
             row_counts: self.row_instance_counts.clone(),
             dirty_rows: self.dirty_rows.clone(),
-            use_partial_upload: !need_full_rebuild && !did_full_relayout && any_dirty,
+            instance_revision: self.instance_revision,
+            partial_from_revision,
             expected_font_generation: font_generation_after,
         };
 

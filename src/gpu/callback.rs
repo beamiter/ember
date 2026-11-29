@@ -46,6 +46,28 @@ pub struct GpuResources {
 struct DrawSurfaceEntry {
     surface: GridDrawSurface,
     last_used_frame: u64,
+    uploaded_revision: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InstanceUpload {
+    Unchanged,
+    DirtyRows,
+    Full,
+}
+
+fn instance_upload(
+    uploaded_revision: Option<u64>,
+    revision: u64,
+    partial_from_revision: Option<u64>,
+) -> InstanceUpload {
+    if uploaded_revision == Some(revision) {
+        InstanceUpload::Unchanged
+    } else if uploaded_revision.is_some() && uploaded_revision == partial_from_revision {
+        InstanceUpload::DirtyRows
+    } else {
+        InstanceUpload::Full
+    }
 }
 
 impl GpuResources {
@@ -126,16 +148,14 @@ impl GpuResources {
     }
 
     /// Ensure that a surface exists and is bound to the current atlas
-    /// generation. Returns true when a fresh instance buffer was allocated;
-    /// callers must fully upload it rather than applying a dirty-row patch.
+    /// generation. A fresh instance buffer starts with no uploaded revision.
     fn ensure_draw_surface(
         &mut self,
         device: &wgpu::Device,
         surface_id: GridSurfaceId,
         frame_nr: u64,
-    ) -> bool {
-        let created = !self.draw_surfaces.contains_key(&surface_id);
-        if created {
+    ) {
+        if !self.draw_surfaces.contains_key(&surface_id) {
             let (atlas_view, atlas_sampler) = self.atlas.gpu_resources();
             let surface = self.pipeline.create_draw_surface(
                 device,
@@ -152,6 +172,7 @@ impl GpuResources {
                 DrawSurfaceEntry {
                     surface,
                     last_used_frame: frame_nr,
+                    uploaded_revision: None,
                 },
             );
         }
@@ -182,7 +203,6 @@ impl GpuResources {
         if let Some(entry) = self.draw_surfaces.get_mut(&surface_id) {
             entry.last_used_frame = frame_nr;
         }
-        created
     }
 
     #[cfg(test)]
@@ -201,7 +221,9 @@ pub struct GridBackgroundCallback {
     pub row_offsets: Arc<Vec<usize>>,
     pub row_counts: Arc<Vec<usize>>,
     pub dirty_rows: Arc<Vec<bool>>,
-    pub use_partial_upload: bool,
+    pub instance_revision: u64,
+    /// Dirty rows are relative to this CPU revision. It may have missed GPU preparation.
+    pub partial_from_revision: Option<u64>,
     /// Generation used when the CPU instances and atlas UVs were built.
     /// A later pane can grow/reset the shared atlas before callbacks paint.
     pub expected_font_generation: (u64, u64),
@@ -229,7 +251,7 @@ impl egui_wgpu::CallbackTrait for GridBackgroundCallback {
             return Vec::new();
         }
         res.prune_stale_surfaces(self.frame_nr, self.surface_id);
-        let surface_created = res.ensure_draw_surface(device, self.surface_id, self.frame_nr);
+        res.ensure_draw_surface(device, self.surface_id, self.frame_nr);
         let entry = match res.draw_surfaces.get_mut(&self.surface_id) {
             Some(entry) => entry,
             None => return Vec::new(),
@@ -237,20 +259,26 @@ impl egui_wgpu::CallbackTrait for GridBackgroundCallback {
 
         entry.surface.update_uniforms(queue, &self.uniforms);
 
-        if !surface_created && self.use_partial_upload && !self.dirty_rows.is_empty() {
-            entry.surface.update_instances_partial(
+        match instance_upload(
+            entry.uploaded_revision,
+            self.instance_revision,
+            self.partial_from_revision,
+        ) {
+            InstanceUpload::Unchanged => {}
+            InstanceUpload::DirtyRows => entry.surface.update_instances_partial(
                 device,
                 queue,
                 &self.instances,
                 &self.row_offsets[..],
                 &self.row_counts[..],
                 &self.dirty_rows,
-            );
-        } else {
-            entry
+            ),
+            InstanceUpload::Full => entry
                 .surface
-                .update_instances(device, queue, &self.instances);
+                .update_instances(device, queue, &self.instances),
         }
+        // The painter submits writes queued by preparation even if it cannot acquire a frame.
+        entry.uploaded_revision = Some(self.instance_revision);
 
         Vec::new()
     }
@@ -366,6 +394,18 @@ mod tests {
     #[test]
     fn drawing_surface_ids_are_unique() {
         assert_ne!(GridSurfaceId::allocate(), GridSurfaceId::allocate());
+    }
+
+    #[test]
+    fn instance_upload_repairs_missed_preparation_and_reuses_current_buffer() {
+        assert_eq!(instance_upload(None, 4, Some(3)), InstanceUpload::Full);
+        assert_eq!(instance_upload(Some(2), 4, Some(3)), InstanceUpload::Full);
+        assert_eq!(instance_upload(Some(3), 4, None), InstanceUpload::Full);
+        assert_eq!(
+            instance_upload(Some(3), 4, Some(3)),
+            InstanceUpload::DirtyRows
+        );
+        assert_eq!(instance_upload(Some(4), 4, None), InstanceUpload::Unchanged);
     }
 
     #[test]

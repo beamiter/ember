@@ -7,15 +7,16 @@ oracle source locks: those identify the original production implementation.
 
 ## Update live dependencies and metadata
 
-1. Update root `Cargo.toml` production and development `jterm_core` pins and
-   `jterm_engine`, then let Cargo update `Cargo.lock` from the published Git source.
+1. Update the production and development `jterm_core` pins and the
+   `jterm_engine` and `jterm_protocol` pins in root `Cargo.toml`. Let Cargo
+   update `Cargo.lock` from the published Git source.
 2. Update both `font-group-harness/Cargo.toml` core/engine pins and regenerate its
    separate `Cargo.lock` with Cargo. Do not merely edit the lockfile source string.
 3. Update the exact core URL in `deny.toml` `sources.allow-git`. Keep unknown Git
    sources denied; do not widen the allowlist to accommodate a forgotten pin.
-4. Update `vendor/host-adapter-bundle.json` `public_core_base`. Preserve
-   `adapter_source_core_base`, companion revision, source hashes, and all bundled
-   source bytes unless the adapter itself is intentionally being changed.
+4. Update `frontend_core_revision` in `vendor/host-adapter-bundle.json`.
+   Preserve `public_core_base`, `adapter_source_core_base`, the companion
+   revision, source hashes and bundled bytes as historical export records.
 5. Run `bash scripts/package-shared-core.sh /path/to/core-git-repository` with a
    repository containing the published commit. Commit all four generated outputs:
    `packaging/jterm-core-src.tar.gz`, its `.sha256`, `jterm-core-revision`, and
@@ -37,7 +38,7 @@ git diff --check
 ```
 
 Run the exporter twice and compare output hashes for reproducibility. Review
-root and harness Cargo lock sources, host `public_core_base`, exact deny allowlist
+root and harness Cargo lock sources, host `frontend_core_revision`, exact deny allowlist
 URL, and packaging revision/origin together. Search the previous revision across
 the repository; classify every remaining hit as historical evidence or a live
 dependency before committing. Do not rewrite frozen test baselines to pass a
