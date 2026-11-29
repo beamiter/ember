@@ -6071,10 +6071,14 @@ impl super::TerminalState {
     }
 
     fn retained_reference_boundary_before(&self, absolute: usize) -> bool {
-        absolute
-            .checked_sub(1)
-            .and_then(|previous| self.scrollback.get(previous))
-            .is_some_and(|line| line.has_uncertain_reference_boundary())
+        let Some(previous) = absolute.checked_sub(1) else {
+            return false;
+        };
+        if let Some(line) = self.scrollback.get(previous) {
+            return line.has_uncertain_reference_boundary();
+        }
+        self.vt.screen.grid.wrap_margin(previous - self.scrollback.len())
+            == jterm_engine::WrapMargin::Resized
     }
 
     fn projected_reference_boundaries(
@@ -6126,16 +6130,42 @@ impl super::TerminalState {
             let Some(edge) = pair[0].len().checked_sub(1) else {
                 continue;
             };
-            if pair[0][edge].character != ' '
-                || pair[0][edge].flags.wide_continuation()
-                || !pair[1].first().is_some_and(|cell| cell.flags.wide())
-                || viewport.row_kind(row) != Some(ProjectedRowKind::Raw)
+            if viewport.row_kind(row) != Some(ProjectedRowKind::Raw)
                 || viewport.row_kind(row + 1) != Some(ProjectedRowKind::Raw)
             {
                 continue;
             }
 
             let raw_wrapped = viewport.row_wrapped().get(row) == Some(&true);
+            let next = viewport.row_source_at(row + 1);
+            let previous = next.and_then(|next| next.raw_absolute_row.checked_sub(1));
+            let next_origin_is_raw = next.is_some_and(|next| {
+                viewport.raw_anchor_at(DisplayPoint::new(row + 1, 0)) == Some(RawCellAnchor {
+                    row_id: next.raw_row,
+                    column: 0,
+                })
+            });
+            if let Some(previous) = previous {
+                if raw_wrapped && next_origin_is_raw && previous >= self.scrollback.len() {
+                    let grid_row = previous - self.scrollback.len();
+                    if self.vt.screen.grid.wrap_margin(grid_row) == WrapMargin::Resized
+                        && viewport.raw_anchor_at(DisplayPoint::new(row, edge))
+                            == Some(RawCellAnchor {
+                                row_id: self.vt.screen.grid.row_id(grid_row),
+                                column: edge,
+                            })
+                    {
+                        margins[row] = WrapMargin::Resized;
+                        continue;
+                    }
+                }
+            }
+            if pair[0][edge].character != ' '
+                || pair[0][edge].flags.wide_continuation()
+                || !pair[1].first().is_some_and(|cell| cell.flags.wide())
+            {
+                continue;
+            }
             // A wide glyph may wrap at a different cell after the view is
             // resized. Trust the projected seam only between consecutive
             // planned rows, and omit only padding recorded by the planner.
@@ -6160,18 +6190,10 @@ impl super::TerminalState {
                 }
             }
 
-            let Some(next) = viewport.row_source_at(row + 1) else {
-                continue;
-            };
-            if viewport.raw_anchor_at(DisplayPoint::new(row + 1, 0))
-                != Some(RawCellAnchor {
-                    row_id: next.raw_row,
-                    column: 0,
-                })
-            {
+            if !next_origin_is_raw {
                 continue;
             }
-            let Some(absolute) = next.raw_absolute_row.checked_sub(1) else {
+            let Some(absolute) = previous else {
                 continue;
             };
             let Some((row_id, columns)) = self.retained_raw_row(absolute) else {

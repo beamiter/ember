@@ -369,6 +369,7 @@ impl LinkDetector {
         // extent includes any following wide-character continuation cells.
         let mut columns: Vec<(usize, usize)> = Vec::new();
         let mut rows: Vec<(usize, usize, usize)> = Vec::new();
+        let mut resized_seams: Vec<std::ops::Range<usize>> = Vec::new();
 
         let mut logical_line_start = 0;
         for (row, _) in visible_cells.iter().enumerate() {
@@ -403,9 +404,24 @@ impl LinkDetector {
                     text.push(cell.character);
                     columns.push((col, col + 1));
                 }
+                if wrap_margins.get(first_row + index) == Some(&WrapMargin::Resized) {
+                    let (trailing, leading) = jterm_core::link::resized_file_token_lengths(
+                        cells,
+                        logical_line.get(index + 1).map_or(&[], Vec::as_slice),
+                    );
+                    let end = columns.len();
+                    resized_seams.push(end - trailing..end + leading);
+                }
                 rows.push((first_row + index, start, columns.len()));
             }
             for link in self.detect_links_in_line(&text, 0) {
+                if link.link_type == LinkType::FilePath
+                    && resized_seams
+                        .iter()
+                        .any(|seam| link.col_start < seam.end && seam.start < link.col_end)
+                {
+                    continue;
+                }
                 // Start at the first overlapping row instead of rescanning the
                 // entire wrapped paragraph for every detected link.
                 let first = rows.partition_point(|&(_, _, end)| end <= link.col_start);
@@ -442,6 +458,7 @@ impl LinkDetector {
             text.clear();
             columns.clear();
             rows.clear();
+            resized_seams.clear();
         }
         let (delimited, blocked) = Self::detect_delimited_links(
             visible_cells,
@@ -546,6 +563,8 @@ impl LinkDetector {
             // so declining it cannot reveal a shorter ordinary file link.
             let blocked_reference = reference.blocked
                 || crosses_uncertain_boundary
+                || (!reference.web
+                    && (*first..*last).any(|row| wrap_margins.get(row) == Some(&WrapMargin::Resized)))
                 || (*first != *last
                     && safe_wraps
                         .get(*first..*last)
@@ -1141,6 +1160,43 @@ mod tests {
         assert!(detector
             .detect_links_in_projected_viewport(&resized, |_| None)
             .is_empty());
+    }
+
+    #[test]
+    fn physical_resize_does_not_make_file_tokens_at_the_join_clickable() {
+        use crate::terminal::{HistoryProjection, TerminalState};
+
+        let detector = LinkDetector::new(LinkDetectionConfig::default());
+        for (prefix, tail, target) in [
+            ("a.md `./docs/ABCD", "ef.md` b.md", "./docs/ABCDef.md"),
+            ("a.md ./docs/ABCDE", "f.md b.md", "./docs/ABCDEf.md"),
+        ] {
+            let old_cols = prefix.len();
+            for cols in [old_cols, old_cols - 2, old_cols + 2] {
+                let mut terminal = TerminalState::new(old_cols, 4);
+                terminal.process_input(format!("{prefix}{tail}").as_bytes());
+                terminal.on_resize(cols, 4);
+                let view = terminal.projected_viewport(HistoryProjection::identity(), true);
+                assert!(view.row_wrapped()[0], "{prefix} at {cols}");
+                assert_eq!(
+                    view.link_wrap_margins()[0] == WrapMargin::Resized,
+                    cols != old_cols,
+                );
+                let links = detector.detect_links_in_projected_viewport(&view, |_| None);
+                assert!(links.iter().any(|link| link.text == "a.md"), "{links:?}");
+                assert!(links.iter().any(|link| link.text == "b.md"), "{links:?}");
+                let path: Vec<_> = links
+                    .iter()
+                    .filter(|link| link.text != "a.md" && link.text != "b.md")
+                    .collect();
+                if cols == old_cols {
+                    assert_eq!(path.len(), 2, "{links:?}");
+                    assert!(path.iter().all(|link| link.text == target), "{links:?}");
+                } else {
+                    assert!(path.is_empty(), "{links:?}");
+                }
+            }
+        }
     }
 
     #[test]
