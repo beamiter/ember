@@ -1,4 +1,5 @@
 /// 链接检测和交互模块
+use jterm_core::link::SourceLocation;
 use regex::Regex;
 
 /// Preserve balanced URL parentheses while dropping only excess trailing closers.
@@ -49,6 +50,8 @@ pub struct Link {
     pub link_type: LinkType,
     /// 链接文本/URL
     pub text: String,
+    /// Coordinates explicitly written after a quoted filename.
+    pub location: Option<SourceLocation>,
 }
 
 impl Link {
@@ -57,6 +60,7 @@ impl Link {
             other.group == Some(group)
                 && self.link_type == other.link_type
                 && self.text == other.text
+                && self.location == other.location
         } else {
             self == other
         }
@@ -172,6 +176,7 @@ impl LinkDetector {
             if self.config.detect_urls && crate::terminal::is_supported_hyperlink_uri(url) {
                 links.push(Link {
                     group: None,
+                    location: None,
                     line: line_idx,
                     col_start,
                     col_end,
@@ -208,6 +213,7 @@ impl LinkDetector {
                 {
                     links.push(Link {
                         group: None,
+                        location: None,
                         line: line_idx,
                         col_start,
                         col_end,
@@ -255,6 +261,7 @@ impl LinkDetector {
                 {
                     links.push(Link {
                         group: None,
+                        location: None,
                         line: line_idx,
                         col_start,
                         col_end,
@@ -366,6 +373,7 @@ impl LinkDetector {
                     if from < to {
                         all_links.push(Link {
                             group,
+                            location: link.location,
                             line,
                             col_start: columns[from].0,
                             col_end: columns[to - 1].1,
@@ -441,7 +449,10 @@ impl LinkDetector {
         }
         let rows: Vec<_> = text_rows.iter().map(String::as_str).collect();
         let mut references = crate::delimited_reference::detect(&rows, &safe_wraps);
-        references.extend(jterm_core::link::detect_quoted_file_references(&rows));
+        references.extend(jterm_core::link::detect_quoted_file_references_with_wrapping(
+            &rows,
+            soft_wraps,
+        ));
         // Delimiters can be literal filename bytes inside an enclosing
         // destination. Reserve its complete visible span before inner hits.
         references.sort_by_key(|reference| {
@@ -459,6 +470,13 @@ impl LinkDetector {
             }
             let (last, end) = reference.spans.last().unwrap();
             covered_until = (*last, end.end);
+            // Identify the full quoted region even across ambiguous padding
+            // so declining it cannot reveal a shorter ordinary file link.
+            let blocked_reference = reference.blocked
+                || (*first != *last
+                    && safe_wraps
+                        .get(*first..*last)
+                        .is_none_or(|wraps| wraps.contains(&false)));
             let link_type = if reference.web {
                 LinkType::Url
             } else {
@@ -471,13 +489,14 @@ impl LinkDetector {
                 let cells = &columns[line];
                 let start = cells.partition_point(|&(byte, _, _)| byte < span.start);
                 let end = cells.partition_point(|&(byte, _, _)| byte < span.end);
-                let destination = if reference.blocked {
+                let destination = if blocked_reference {
                     &mut blocked
                 } else {
                     &mut links
                 };
                 destination.push(Link {
                     group,
+                    location: reference.location,
                     line,
                     col_start: cells[start].1,
                     col_end: cells[end - 1].2,
@@ -521,6 +540,7 @@ impl LinkDetector {
                 if let Some(target) = resolve_hyperlink(id) {
                     explicit_links.push(Link {
                         group: None,
+                        location: None,
                         line: line_idx,
                         col_start,
                         col_end: col,
@@ -720,6 +740,7 @@ mod tests {
             assert!(cells[0].iter().any(|cell| cell.flags.wide_continuation()));
             let expected = vec![Link {
                 group: None,
+                location: None,
                 line: 0,
                 col_start: start,
                 col_end: end,
@@ -775,6 +796,7 @@ mod tests {
                 links,
                 vec![Link {
                     group: None,
+                    location: None,
                     line: 0,
                     col_start: start,
                     col_end: end,
@@ -784,6 +806,47 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn outside_location_shares_reference_identity_without_changing_the_path() {
+        let detector = LinkDetector::new(LinkDetectionConfig::default());
+        let (cells, wraps) = parsed_link_cells("\"Read Me.md\":3:2", 80);
+        let links = detector.detect_links_in_visible_cells_with_wrapping(&cells, &wraps);
+        let location = Some(SourceLocation {
+            line: 3,
+            column: Some(2),
+        });
+        assert_eq!(links.len(), 2, "{links:?}");
+        for (link, (start, end)) in links.iter().zip([(1, 11), (12, 16)]) {
+            assert_eq!(link.text, "Read Me.md");
+            assert_eq!(link.location, location);
+            assert_eq!((link.col_start, link.col_end), (start, end));
+            assert!(links[0].same_reference(link));
+        }
+        let mut changed = links[1].clone();
+        changed.location = None;
+        assert!(!links[0].same_reference(&changed));
+    }
+
+    #[test]
+    fn wrapped_quoted_location_follows_authoritative_wraps() {
+        let detector = LinkDetector::new(LinkDetectionConfig::default());
+        let target = "./docs/read report.md";
+        let (cells, wraps) = parsed_link_cells("\"./docs/read report.md\":3:2", 14);
+        assert!(wraps[0]);
+        let links = detector.detect_links_in_visible_cells_with_wrapping(&cells, &wraps);
+        assert_eq!(links.len(), 3, "{links:?}");
+        for (link, (row, start, end)) in links.iter().zip([(0, 1, 14), (1, 0, 8), (1, 9, 13)]) {
+            assert_eq!(link.text, target);
+            assert_eq!(link.location, Some(SourceLocation { line: 3, column: Some(2) }));
+            assert_eq!((link.line, link.col_start, link.col_end), (row, start, end));
+            assert!(links[0].same_reference(link));
+        }
+        let physical = detector.detect_links_in_visible_cells_with_wrapping(&cells, &[]);
+        assert!(physical
+            .iter()
+            .all(|link| link.text != target && link.location.is_none()));
     }
 
     #[test]
@@ -864,15 +927,19 @@ mod tests {
     #[test]
     fn wide_wrap_padding_cannot_become_a_different_filename() {
         let detector = LinkDetector::new(LinkDetectionConfig::default());
-        // The opening parenthesis plus reports/a consumes ten columns. A
-        // two-cell glyph cannot fit in the eleventh remaining cell.
-        let (cells, wraps) = parsed_link_cells("(reports/a界.md)", 11);
-        assert!(wraps[0]);
-        assert_eq!(cells[0].last().unwrap().character, ' ');
-        assert!(cells[1][0].flags.wide());
-        assert!(detector
-            .detect_links_in_visible_cells_with_wrapping(&cells, &wraps)
-            .is_empty());
+        for (text, cols) in [("(reports/a界.md)", 11), ("\"./report draft/界.md\":3:2", 17)] {
+            // A two-cell glyph cannot fit in the one remaining cell.
+            let (cells, wraps) = parsed_link_cells(text, cols);
+            assert!(wraps[0]);
+            assert_eq!(cells[0].last().unwrap().character, ' ');
+            assert!(cells[1][0].flags.wide());
+            assert!(
+                detector
+                    .detect_links_in_visible_cells_with_wrapping(&cells, &wraps)
+                    .is_empty(),
+                "{text}",
+            );
+        }
     }
 
     #[test]
@@ -938,6 +1005,7 @@ mod tests {
             vec![
                 Link {
                     group: Some((0, 0)),
+                    location: None,
                     line: 0,
                     col_start: 0,
                     col_end: 22,
@@ -946,6 +1014,7 @@ mod tests {
                 },
                 Link {
                     group: Some((0, 0)),
+                    location: None,
                     line: 1,
                     col_start: 0,
                     col_end: 1,
@@ -1025,6 +1094,7 @@ mod tests {
             links,
             vec![Link {
                 group: None,
+                location: None,
                 line: 7,
                 col_start: 2,
                 col_end: 2 + target.chars().count(),
@@ -1057,6 +1127,7 @@ mod tests {
             vec![
                 Link {
                     group: Some((0, 2)),
+                    location: None,
                     line: 0,
                     col_start: 2,
                     col_end: 10,
@@ -1065,6 +1136,7 @@ mod tests {
                 },
                 Link {
                     group: Some((0, 2)),
+                    location: None,
                     line: 1,
                     col_start: 0,
                     col_end: 12,
@@ -1073,6 +1145,7 @@ mod tests {
                 },
                 Link {
                     group: Some((0, 2)),
+                    location: None,
                     line: 2,
                     col_start: 0,
                     col_end: 7,
@@ -1081,6 +1154,7 @@ mod tests {
                 },
                 Link {
                     group: None,
+                    location: None,
                     line: 3,
                     col_start: 0,
                     col_end: 9,
@@ -1177,6 +1251,7 @@ mod tests {
         ] {
             let link = Link {
                 group: None,
+                location: None,
                 line: 0,
                 col_start: 0,
                 col_end: 1,

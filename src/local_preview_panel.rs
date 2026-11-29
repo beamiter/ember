@@ -1,15 +1,22 @@
 //! Read-only source-bound previews, with one worker and one current inspector page.
-use crate::local_reference::SourceLocationCandidate;
 use crate::preview_navigation::{match_background, ImageZoom, SourceMatches};
 use companion_host::{CancelKeyAction, CancelKeyLease};
+use jterm_core::link::SourceLocation;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
 #[derive(Clone)]
 struct ReadTarget {
     path: PathBuf,
-    fallback: Option<(PathBuf, SourceLocationCandidate)>,
+    location: ReadLocation,
     remote: Option<RemoteRead>,
+}
+
+#[derive(Clone)]
+enum ReadLocation {
+    None,
+    Exact(SourceLocation),
+    Fallback(PathBuf, SourceLocation),
 }
 
 #[derive(Clone)]
@@ -23,12 +30,16 @@ impl ReadTarget {
     fn exact(path: PathBuf) -> Self {
         Self {
             path,
-            fallback: None,
+            location: ReadLocation::None,
             remote: None,
         }
     }
 
-    fn reference(target: &str, cwd: &Path) -> Result<Self, String> {
+    fn reference(
+        target: &str,
+        cwd: &Path,
+        explicit: Option<SourceLocation>,
+    ) -> Result<Self, String> {
         let candidate = crate::local_reference::parse_candidate(target)
             .ok_or_else(|| "Unsupported local file reference".to_string())?;
         if !cwd.is_absolute() {
@@ -46,38 +57,50 @@ impl ReadTarget {
             }
         };
         let path = join(&candidate.exact_path)?;
-        let fallback = candidate
-            .source_location
-            .map(|location| join(&location.path).map(|path| (path, location)))
-            .transpose()?;
+        let location = match (explicit, candidate.source_location) {
+            (Some(location), _) => ReadLocation::Exact(location),
+            (None, Some(location)) => ReadLocation::Fallback(
+                join(&location.path)?,
+                SourceLocation {
+                    line: location.line.get() as usize,
+                    column: location.column.map(|column| column.get() as usize),
+                },
+            ),
+            (None, None) => ReadLocation::None,
+        };
         Ok(Self {
             path,
-            fallback,
+            location,
             remote: None,
         })
     }
 
-    fn resolve(self) -> Result<(PathBuf, Option<SourceLocationCandidate>), String> {
+    fn resolve(self) -> Result<(PathBuf, Option<SourceLocation>), String> {
         if self.remote.is_some() {
             return Ok((self.path, None));
         }
-        match std::fs::symlink_metadata(&self.path) {
-            Ok(_) => Ok((self.path, None)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self
-                .fallback
-                .map(|(path, location)| (path, Some(location)))
-                .ok_or_else(|| "Local file not found".into()),
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+        match (std::fs::symlink_metadata(&self.path), self.location) {
+            (Ok(_), ReadLocation::Exact(location)) => Ok((self.path, Some(location))),
+            (Ok(_), _) => Ok((self.path, None)),
+            (Err(error), ReadLocation::Fallback(path, location))
+                if error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Ok((path, Some(location)))
+            }
+            (Err(error), _) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err("Local file not found".into())
+            }
+            (Err(error), _) if error.kind() == std::io::ErrorKind::PermissionDenied => {
                 Err("Permission denied reading the local file".into())
             }
-            Err(_) => Err("Cannot inspect local file".into()),
+            (Err(_), _) => Err("Cannot inspect local file".into()),
         }
     }
 }
 
 struct LoadedPreview {
     path: PathBuf,
-    location: Option<SourceLocationCandidate>,
+    location: Option<SourceLocation>,
     content: crate::local_preview::PreviewContent,
     remote: Option<RemoteRead>,
 }
@@ -120,7 +143,7 @@ pub struct LocalPreviewPanel {
     error: Option<String>,
     candidate: Option<ReadTarget>,
     last_request: Option<ReadTarget>,
-    location: Option<SourceLocationCandidate>,
+    location: Option<SourceLocation>,
     seek_pending: bool,
     line_input: String,
     selected_line: Option<usize>,
@@ -135,7 +158,17 @@ pub struct LocalPreviewPanel {
 
 impl LocalPreviewPanel {
     pub fn open(&mut self, session_id: String, target: String, cwd: PathBuf) -> Result<(), String> {
-        let target = ReadTarget::reference(&target, &cwd)?;
+        self.open_reference(session_id, &target, &cwd, None)
+    }
+
+    pub(crate) fn open_reference(
+        &mut self,
+        session_id: String,
+        target: &str,
+        cwd: &Path,
+        location: Option<SourceLocation>,
+    ) -> Result<(), String> {
+        let target = ReadTarget::reference(target, cwd, location)?;
         self.present(session_id, &target.path);
         self.candidate = Some(target);
         Ok(())
@@ -164,7 +197,7 @@ impl LocalPreviewPanel {
         self.present(session_id, &path);
         self.last_request = Some(ReadTarget {
             path,
-            fallback: None,
+            location: ReadLocation::None,
             remote: Some(RemoteRead {
                 host,
                 label,
@@ -334,11 +367,11 @@ impl LocalPreviewPanel {
                 self.path = loaded.path;
                 self.last_request = Some(ReadTarget {
                     path: self.path.clone(),
-                    fallback: None,
+                    location: ReadLocation::None,
                     remote: loaded.remote,
                 });
                 if let Some(location) = loaded.location {
-                    self.selected_line = Some(location.line.get() as usize);
+                    self.selected_line = Some(location.line);
                     self.location = Some(location);
                 }
                 match loaded.content {
@@ -433,12 +466,18 @@ impl LocalPreviewPanel {
                 .show(ui, |ui| {
                     ui.label("Confirm that the terminal reference belongs to this computer before reading.");
                     ui.label(&path);
-                    if let Some((fallback, location)) = &target.fallback {
-                        ui.label(format!(
-                            "If this filename is missing, read {} ({})",
-                            display_path(fallback),
-                            location_label(location),
-                        ));
+                    match &target.location {
+                        ReadLocation::Exact(location) => {
+                            ui.label(location_label(location));
+                        }
+                        ReadLocation::Fallback(fallback, location) => {
+                            ui.label(format!(
+                                "If this filename is missing, read {} ({})",
+                                display_path(fallback),
+                                location_label(location),
+                            ));
+                        }
+                        ReadLocation::None => {}
                     }
                     if let Some(error) = &self.error {
                         ui.colored_label(ui.visuals().error_fg_color, error);
@@ -624,7 +663,7 @@ impl LocalPreviewPanel {
                 ui.small(self.matches.status());
             }
         }
-        let target = self.selected_line.filter(|line| *line <= count);
+        let target = self.selected_line.filter(|line| (1..=count).contains(line));
         if let Some(error) = &self.line_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         } else if self.selected_line.is_some() && target.is_none() {
@@ -735,7 +774,7 @@ fn display_path(path: &Path) -> String {
     jterm_core::review_input::safe_inline_display(&value, 32 * 1024)
 }
 
-fn location_label(location: &SourceLocationCandidate) -> String {
+fn location_label(location: &SourceLocation) -> String {
     match location.column {
         Some(column) => format!("Line {}, column {column} (reported)", location.line),
         None => format!("Line {}", location.line),
@@ -749,8 +788,8 @@ mod tests {
     fn resolve(
         target: &str,
         cwd: &Path,
-    ) -> Result<(PathBuf, Option<SourceLocationCandidate>), String> {
-        ReadTarget::reference(target, cwd)?.resolve()
+    ) -> Result<(PathBuf, Option<SourceLocation>), String> {
+        ReadTarget::reference(target, cwd, None)?.resolve()
     }
     #[test]
     fn candidate_requires_explicit_local_choice_before_io() {
@@ -780,14 +819,44 @@ mod tests {
         assert!(resolve("view.tsx:12:3", &dir).unwrap().1.is_none());
         std::fs::remove_file(dir.join("view.tsx:12:3")).unwrap();
         let location = resolve("view.tsx:12:3", &dir).unwrap().1.unwrap();
-        assert_eq!(location.line.get(), 12);
-        assert_eq!(location.column.unwrap().get(), 3);
+        assert_eq!(location.line, 12);
+        assert_eq!(location.column, Some(3));
         assert_eq!(
             resolve("view.tsx:12:3", &dir).unwrap().0,
             dir.join("view.tsx")
         );
         assert!(resolve("https://host/x.tsx", &dir).is_err());
         assert!(resolve("view.tsx", std::path::Path::new("relative")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn explicit_source_location_uses_only_the_quoted_filename() {
+        let dir =
+            std::env::temp_dir().join(format!("ember-preview-explicit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Read Me.md"), "source").unwrap();
+        std::fs::write(dir.join("Read Me.md:3:2"), "literal").unwrap();
+        let location = SourceLocation {
+            line: 3,
+            column: Some(2),
+        };
+        assert_eq!(
+            ReadTarget::reference("Read Me.md", &dir, Some(location))
+                .unwrap()
+                .resolve()
+                .unwrap(),
+            (dir.join("Read Me.md"), Some(location)),
+        );
+        assert_eq!(
+            resolve("Read Me.md:3:2", &dir).unwrap(),
+            (dir.join("Read Me.md:3:2"), None),
+        );
+        std::fs::remove_file(dir.join("Read Me.md:3:2")).unwrap();
+        assert!(ReadTarget::reference("Read Me.md:3:2", &dir, Some(location))
+            .unwrap()
+            .resolve()
+            .is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
@@ -930,7 +999,7 @@ mod tests {
         let host = crate::config::default_remote_hosts()[0].clone();
         let target = ReadTarget {
             path: PathBuf::from("/remote-only-no-local-copy"),
-            fallback: None,
+            location: ReadLocation::None,
             remote: Some(RemoteRead {
                 host,
                 label: "SSH selected".into(),
@@ -994,9 +1063,10 @@ mod tests {
         tx.send(Ok(LoadedPreview {
             remote: None,
             path: PathBuf::from("/tmp/view.tsx"),
-            location: crate::local_reference::parse_candidate("view.tsx:1500:3")
-                .unwrap()
-                .source_location,
+            location: Some(SourceLocation {
+                line: 1500,
+                column: Some(3),
+            }),
             content: crate::local_preview::PreviewContent::Text(
                 (1..=2000).map(|line| format!("row_{line}\n")).collect(),
             ),
@@ -1163,7 +1233,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(panel.path, dir.join("view.tsx"));
-        assert_eq!(panel.location.as_ref().unwrap().line.get(), 2);
+        assert_eq!(panel.location.as_ref().unwrap().line, 2);
         assert!(panel.text.as_ref().unwrap().line(1).starts_with("<script>"));
         assert!(panel.error.is_none());
         std::fs::remove_dir_all(dir).unwrap();

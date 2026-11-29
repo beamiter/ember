@@ -9025,7 +9025,14 @@ impl eframe::App for TerminalApp {
                 {
                     pending.local_cwd.as_deref()
                         .ok_or_else(|| "Local session working directory is unavailable; remote preview is not supported".to_string())
-                        .and_then(|cwd| self.local_preview_panel.open(pending.session_id, link.text.clone(), cwd.to_path_buf()))
+                        .and_then(|cwd| {
+                            self.local_preview_panel.open_reference(
+                                pending.session_id,
+                                &link.text,
+                                cwd,
+                                link.location,
+                            )
+                        })
                         .map_err(|error| std::io::Error::other(error).into())
                 } else if link.text.to_ascii_lowercase().starts_with("file:") {
                     Err(std::io::Error::other(
@@ -10217,6 +10224,7 @@ mod tests {
 
         let link = crate::link::Link {
             group: None,
+            location: None,
             line: summary_row,
             col_start: 0,
             col_end: 1,
@@ -10237,6 +10245,7 @@ mod tests {
 
         let live_link = crate::link::Link {
             group: None,
+            location: None,
             line: live_row,
             col_start: 0,
             col_end: 1,

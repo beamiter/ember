@@ -65,6 +65,7 @@ pub(crate) fn detect(rows: &[&str], soft_wraps: &[bool]) -> Vec<DelimitedReferen
             // even if its suffix would not itself qualify for preview.
             if ambiguous && spans.len() == raw.as_str().split('\n').count() {
                 references.push(DelimitedReference {
+                    location: None,
                     target,
                     web: false,
                     blocked: true,
@@ -84,6 +85,7 @@ pub(crate) fn detect(rows: &[&str], soft_wraps: &[bool]) -> Vec<DelimitedReferen
                 || target.contains(['\\', '<', '>', '|'])
                 || !FILE_END.is_match(&target);
             references.push(DelimitedReference {
+                location: None,
                 target,
                 web: false,
                 blocked,
@@ -108,6 +110,7 @@ pub(crate) fn detect(rows: &[&str], soft_wraps: &[bool]) -> Vec<DelimitedReferen
                 })
                 .collect();
             references.push(DelimitedReference {
+                location: None,
                 target: raw.as_str().to_owned(),
                 web: true,
                 blocked: true,
