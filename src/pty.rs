@@ -457,9 +457,15 @@ mod unix_pty {
                     // Bash function. Its own disabled setting still wins.
                     command_environment.push(("JTERM_VIM9_AUTO_GUI".into(), "0".into()));
                 }
-                let extra_environment: Vec<_> = command_environment
-                    .iter()
-                    .map(|(key, value)| (key.as_str(), value.as_str()))
+                // Codex checks TERM_PROGRAM to select the Kitty graphics
+                // protocol. TERM still selects the xterm-256color entry.
+                let extra_environment: Vec<_> = [("TERM_PROGRAM", "ember-kitty")]
+                    .into_iter()
+                    .chain(
+                        command_environment
+                            .iter()
+                            .map(|(key, value)| (key.as_str(), value.as_str())),
+                    )
                     .collect();
                 let env_cstrings =
                     jterm_core::child_env::envp(&child_environment(), &extra_environment)
@@ -1557,7 +1563,8 @@ mod tests {
         let argv = vec![
             "/bin/sh".to_string(),
             "-c".to_string(),
-            "printf 'argv0=%s arg=%s' \"$0\" \"$1\"".to_string(),
+            "printf 'argv0=%s term=%s program=%s arg=%s' \"$0\" \"$TERM\" \"$TERM_PROGRAM\" \"$1\""
+                .to_string(),
             "jterm-command-label".to_string(),
             "payload".to_string(),
         ];
@@ -1587,6 +1594,7 @@ mod tests {
             seen.contains("arg=payload"),
             "remaining arguments must reach the child: {seen:?}"
         );
+        assert!(seen.contains("term=xterm-256color program=ember-kitty"));
     }
 
     #[cfg(unix)]
