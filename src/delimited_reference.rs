@@ -1,17 +1,10 @@
 //! Recover the parenthesized destinations that a TUI may wrap before printing.
-use std::ops::Range;
+use jterm_core::link::DelimitedReference;
 use std::sync::LazyLock;
 
 const MAX_BYTES: usize = 4096;
 
-pub(crate) struct Reference {
-    pub target: String,
-    pub web: bool,
-    pub ambiguous: bool,
-    pub spans: Vec<(usize, Range<usize>)>,
-}
-
-pub(crate) fn detect(rows: &[(&str, bool)], soft_wraps: &[bool]) -> Vec<Reference> {
+pub(crate) fn detect(rows: &[&str], soft_wraps: &[bool]) -> Vec<DelimitedReference> {
     static DESTINATION: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
             r"\(((?:(?i:https?)://|(?:\.{0,2}|~)/|[\p{L}\p{N}_][\p{L}\p{N}\p{M}_.-]*/)[^()\r\n]*(?:\n[^()\r\n]+){0,7})\)",
@@ -25,12 +18,12 @@ pub(crate) fn detect(rows: &[(&str, bool)], soft_wraps: &[bool]) -> Vec<Referenc
         .unwrap()
     });
 
-    if !rows.iter().any(|(text, _)| text.contains('(')) {
+    if !rows.iter().any(|text| text.contains('(')) {
         return Vec::new();
     }
     let mut text = String::new();
     let mut row_starts = Vec::with_capacity(rows.len());
-    for (row, _) in rows {
+    for row in rows {
         row_starts.push(text.len());
         text.push_str(row);
         text.push('\n');
@@ -71,10 +64,10 @@ pub(crate) fn detect(rows: &[(&str, bool)], soft_wraps: &[bool]) -> Vec<Referenc
             // Suppress every fragment of an ambiguous physical-line group,
             // even if its suffix would not itself qualify for preview.
             if ambiguous && spans.len() == raw.as_str().split('\n').count() {
-                references.push(Reference {
+                references.push(DelimitedReference {
                     target,
                     web: false,
-                    ambiguous: true,
+                    blocked: true,
                     spans,
                 });
                 continue;
@@ -82,16 +75,18 @@ pub(crate) fn detect(rows: &[(&str, bool)], soft_wraps: &[bool]) -> Vec<Referenc
             if spans.len() != raw.as_str().split('\n').count() {
                 continue;
             }
-            if spans.len() == 1 && !target.contains(char::is_whitespace) {
+            if spans.len() == 1
+                && !target.contains(|ch: char| ch.is_whitespace() || matches!(ch, '\'' | '"' | '`'))
+            {
                 continue;
             }
-            let ambiguous = target.contains("://")
+            let blocked = target.contains("://")
                 || target.contains(['\\', '<', '>', '|'])
                 || !FILE_END.is_match(&target);
-            references.push(Reference {
+            references.push(DelimitedReference {
                 target,
                 web: false,
-                ambiguous,
+                blocked,
                 spans,
             });
             continue;
@@ -112,10 +107,10 @@ pub(crate) fn detect(rows: &[(&str, bool)], soft_wraps: &[bool]) -> Vec<Referenc
                     (first_row + index, start..start + fragment.len())
                 })
                 .collect();
-            references.push(Reference {
+            references.push(DelimitedReference {
                 target: raw.as_str().to_owned(),
                 web: true,
-                ambiguous: true,
+                blocked: true,
                 spans,
             });
         }
@@ -130,11 +125,8 @@ mod tests {
     #[test]
     fn joins_delimited_paths_with_wide_text_and_real_spaces() {
         let rows = [
-            ("路线图 (/tmp/中 文/PMG-SOTA-", false),
-            (
-                "    roadmap.canvas.tsx) · 报告 (reports/接触 优化.md)",
-                false,
-            ),
+            "路线图 (/tmp/中 文/PMG-SOTA-",
+            "    roadmap.canvas.tsx) · 报告 (reports/接触 优化.md)",
         ];
         let references = detect(&rows, &[]);
         assert_eq!(references.len(), 2);
@@ -142,23 +134,20 @@ mod tests {
             references[0].target,
             "/tmp/中 文/PMG-SOTA-    roadmap.canvas.tsx"
         );
-        assert!(references[0].ambiguous);
+        assert!(references[0].blocked);
         assert_eq!(references[0].spans[1], (1, 0..22));
         assert_eq!(references[1].target, "reports/接触 优化.md");
     }
 
     #[test]
     fn joins_only_with_a_supported_boundary_and_delimiter() {
-        assert!(detect(&[("(/tmp/first", false), ("second.md)", false)], &[])[0].ambiguous);
-        assert!(detect(&[("(/tmp/first-", false), ("second.md", false)], &[]).is_empty());
-        let rejected = detect(&[("(https://user@host/a-", false), ("b)", false)], &[]);
+        assert!(detect(&["(/tmp/first", "second.md)"], &[])[0].blocked);
+        assert!(detect(&["(/tmp/first-", "second.md"], &[]).is_empty());
+        let rejected = detect(&["(https://user@host/a-", "b)"], &[]);
         assert!(!jterm_core::link::is_openable_url(&rejected[0].target));
-        let links = detect(
-            &[("(https://example.org/one-", false), ("two)", false)],
-            &[],
-        );
+        let links = detect(&["(https://example.org/one-", "two)"], &[]);
         assert!(links[0].web);
-        assert!(links[0].ambiguous);
+        assert!(links[0].blocked);
         assert_eq!(links[0].target, "https://example.org/one-\ntwo");
     }
 }

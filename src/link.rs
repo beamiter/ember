@@ -399,7 +399,11 @@ impl LinkDetector {
         rows: &[Vec<crate::terminal::TerminalCell>],
         soft_wraps: &[bool],
     ) -> (Vec<Link>, Vec<Link>) {
-        if !rows.iter().flatten().any(|cell| cell.character == '(') {
+        if !rows
+            .iter()
+            .flatten()
+            .any(|cell| matches!(cell.character, '(' | '\'' | '"' | '`' | '「' | '“'))
+        {
             return (Vec::new(), Vec::new());
         }
         let mut safe_wraps = soft_wraps.to_vec();
@@ -432,29 +436,34 @@ impl LinkDetector {
                     text.push(cell.character);
                 }
             }
-            let fills_width = row
-                .iter()
-                .rposition(|cell| !cell.flags.wide_continuation() && cell.character != ' ')
-                .is_some_and(|column| {
-                    column + 1 + usize::from(row[column].flags.wide())
-                        >= row.len().saturating_sub(1)
-                });
-            text_rows.push((text, fills_width));
+            text_rows.push(text);
             columns.push(cells);
         }
-        let rows: Vec<_> = text_rows
-            .iter()
-            .map(|(text, fills)| (text.as_str(), *fills))
-            .collect();
+        let rows: Vec<_> = text_rows.iter().map(String::as_str).collect();
+        let mut references = crate::delimited_reference::detect(&rows, &safe_wraps);
+        references.extend(jterm_core::link::detect_quoted_file_references(&rows));
+        // Delimiters can be literal filename bytes inside an enclosing
+        // destination. Reserve its complete visible span before inner hits.
+        references.sort_by_key(|reference| {
+            let (first, start) = &reference.spans[0];
+            let (last, end) = reference.spans.last().unwrap();
+            ((*first, start.start), std::cmp::Reverse((*last, end.end)))
+        });
         let mut links = Vec::new();
         let mut blocked = Vec::new();
-        for reference in crate::delimited_reference::detect(&rows, &safe_wraps) {
+        let mut covered_until = (0, 0);
+        for reference in references {
+            let (first, start) = &reference.spans[0];
+            if (*first, start.start) < covered_until {
+                continue;
+            }
+            let (last, end) = reference.spans.last().unwrap();
+            covered_until = (*last, end.end);
             let link_type = if reference.web {
                 LinkType::Url
             } else {
                 LinkType::FilePath
             };
-            let (first, start) = &reference.spans[0];
             let first_cell = columns[*first].partition_point(|&(byte, _, _)| byte < start.start);
             let group =
                 (reference.spans.len() > 1).then_some((*first, columns[*first][first_cell].1));
@@ -462,7 +471,7 @@ impl LinkDetector {
                 let cells = &columns[line];
                 let start = cells.partition_point(|&(byte, _, _)| byte < span.start);
                 let end = cells.partition_point(|&(byte, _, _)| byte < span.end);
-                let destination = if reference.ambiguous {
+                let destination = if reference.blocked {
                     &mut blocked
                 } else {
                     &mut links
@@ -744,6 +753,48 @@ mod tests {
         assert!(cells[0][1].flags.wide_continuation());
         assert!(cells[0][3].flags.wide_continuation());
         assert!(cells[0][6].flags.wide_continuation());
+    }
+
+    #[test]
+    fn delimited_file_links_keep_literal_quotes_and_cover_wide_cells() {
+        let detector = LinkDetector::new(LinkDetectionConfig::default());
+        for (text, target, start, end) in [
+            (
+                "\"./目录/字'号` file.md:3:2\"",
+                "./目录/字'号` file.md:3:2",
+                1,
+                26,
+            ),
+            ("(./目录/字'号`.md:3:2)", "./目录/字'号`.md:3:2", 1, 21),
+            ("「./目录/甲 乙.md:3:2」", "./目录/甲 乙.md:3:2", 2, 21),
+            ("\"Read Me.md:3:2\"", "Read Me.md:3:2", 1, 15),
+        ] {
+            let (cells, wraps) = parsed_link_cells(text, 80);
+            let links = detector.detect_links_in_visible_cells_with_wrapping(&cells, &wraps);
+            assert_eq!(
+                links,
+                vec![Link {
+                    group: None,
+                    line: 0,
+                    col_start: start,
+                    col_end: end,
+                    link_type: LinkType::FilePath,
+                    text: target.into(),
+                }],
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_outer_path_suppresses_parenthesized_inner_path() {
+        let detector = LinkDetector::new(LinkDetectionConfig::default());
+        let target = "./outer (./inner file.md:3)/file.md:3:2";
+        let (cells, wraps) = parsed_link_cells(&format!("\"{target}\""), 80);
+        let links = detector.detect_links_in_visible_cells_with_wrapping(&cells, &wraps);
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(links[0].text, target);
+        assert_eq!((links[0].col_start, links[0].col_end), (1, 1 + target.len()));
     }
 
     #[test]
