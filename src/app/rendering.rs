@@ -3206,7 +3206,12 @@ impl TerminalApp {
 
             // 点击某个窗格 → 切换输入焦点到该窗格(忽略落在分隔线上的点击,
             // 那是用于拖拽调整比例的)。
-            if (terminal_interaction_enabled || (!self.session_manager.sessions()[self.session_manager.active_index()].shell.view_attached() && !self.terminal_input_blocked(ctx)))
+            if (terminal_interaction_enabled
+                || (!self.session_manager.sessions()[self.session_manager.active_index()]
+                    .shell
+                    .view_attached()
+                    && !self.terminal_input_blocked(ctx)
+                    && !self.reference_inspector_drawer_owns_pointer(ctx)))
                 && self.dragging_divider.is_none()
                 && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary))
             {

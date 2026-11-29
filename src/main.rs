@@ -6865,6 +6865,8 @@ impl eframe::App for TerminalApp {
                 && self.dragging_tab_session_id.is_none()
                 && self.pane_drag.is_none(),
         );
+        // The compact inspector overlays live cells without resizing the PTY.
+        let inspector_drawer_owns_pointer = self.reference_inspector_drawer_owns_pointer(ctx);
 
         // Route pointer input to the pane under the pointer before taking the
         // active-session borrow below. The renderer used to switch focus only
@@ -6872,6 +6874,7 @@ impl eframe::App for TerminalApp {
         // coordinates) to the previously focused PTY.
         let pointer_targets_terminal = !ui_input_blocked
             && !sidebar_resize_pointer_claimed
+            && !inspector_drawer_owns_pointer
             && !app::input::semantic_paste_precedes_mouse_input(&self.frame_events)
             && ctx.input(|input| {
                 input.pointer.button_pressed(egui::PointerButton::Primary)
@@ -6895,7 +6898,10 @@ impl eframe::App for TerminalApp {
 
         let native_vim9_pointer_claimed = self.handle_vim9_input(
             ctx,
-            !ui_input_blocked && !terminal_input_blocked && !sidebar_resize_pointer_claimed,
+            !ui_input_blocked
+                && !terminal_input_blocked
+                && !sidebar_resize_pointer_claimed
+                && !inspector_drawer_owns_pointer,
         );
         self.prepare_organism(ctx);
         let active_session_idx = self.session_manager.active_index();
@@ -7209,8 +7215,9 @@ impl eframe::App for TerminalApp {
             semantic_paste_blocks_pointer,
         );
 
-        terminal_pointer_input_blocked |=
-            native_vim9_pointer_claimed || sidebar_resize_pointer_claimed;
+        terminal_pointer_input_blocked |= native_vim9_pointer_claimed
+            || sidebar_resize_pointer_claimed
+            || inspector_drawer_owns_pointer;
         // An admitted organism control is GUI chrome, so its pointer gesture
         // must not become terminal selection/input or trigger typing retreat.
         let organism_pointer_claimed = !terminal_pointer_input_blocked
@@ -8530,7 +8537,7 @@ impl eframe::App for TerminalApp {
                 let pixel_mode = space != MouseReportSpace::Cells;
                 let frame_route = app_mouse_frame_route(
                     mouse_uses_active_projection,
-                    mouse_uses_active_projection.then(|| {
+                    (mouse_uses_active_projection && !inspector_drawer_owns_pointer).then(|| {
                         pointer_pos
                             .filter(|_| !pixel_mode || pointer_app_mouse_eligible)
                             .and_then(position_at)

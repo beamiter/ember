@@ -1163,6 +1163,9 @@ impl TerminalApp {
         );
         let wheel_changes_pane = interaction_pos.is_some_and(|pos| {
             self.layout().panes().len() > 1
+                && !self
+                    .reference_inspector_drawer_rect(ctx)
+                    .is_some_and(|rect| rect.contains(pos))
                 && self.layout().divider_at(pos).is_none()
                 && self.layout().panes().iter().any(|pane| {
                     pane.rect.contains(pos)

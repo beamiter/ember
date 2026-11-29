@@ -546,6 +546,22 @@ impl TerminalApp {
         rect.is_positive().then_some(rect)
     }
 
+    pub(crate) fn reference_inspector_drawer_owns_pointer(&self, ctx: &egui::Context) -> bool {
+        self.reference_inspector_drawer_rect(ctx)
+            .is_some_and(|rect| {
+                ctx.input(|input| {
+                    input
+                        .pointer
+                        .interact_pos()
+                        .or(input.pointer.hover_pos())
+                        .is_some_and(|pos| rect.contains(pos))
+                        || input.events.iter().any(|event| {
+                            matches!(event, egui::Event::PointerButton { pos, .. } if rect.contains(*pos))
+                        })
+                })
+            })
+    }
+
     pub(crate) fn reference_inspector_visible(&self, ctx: &egui::Context) -> bool {
         if self.reference_navigation_drawer_rect(ctx).is_some() {
             return false;
