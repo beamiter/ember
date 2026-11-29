@@ -1432,6 +1432,22 @@ fn link_at_pointer(
         .cloned()
 }
 
+fn link_at_renderer_pointer(
+    links: &[link::Link],
+    renderer: &TerminalRenderer,
+    position: egui::Pos2,
+    viewport: &terminal::ProjectedViewport,
+) -> Option<link::Link> {
+    link_at_pointer(
+        links,
+        renderer.canvas_pointer_position(position),
+        renderer.canvas_mapping_rect(renderer.last_content_rect?),
+        renderer.char_width,
+        renderer.line_height,
+        viewport,
+    )
+}
+
 fn projected_viewport_for_session(
     session: &mut Session,
     renderer: &TerminalRenderer,
@@ -1698,6 +1714,23 @@ fn app_mouse_frame_route<P: Copy>(
 
 const LINK_ACTIVATION_DRAG_THRESHOLD: f32 = 4.0;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkPressIntent {
+    Control,
+    LocalPreview,
+}
+
+impl LinkPressIntent {
+    fn accepts(self, kind: link::LinkType, app_pointer: bool, alternate_screen: bool) -> bool {
+        match self {
+            Self::Control => link::host_activation_allowed(kind, app_pointer),
+            Self::LocalPreview => {
+                kind == link::LinkType::FilePath && !app_pointer && !alternate_screen
+            }
+        }
+    }
+}
+
 // A hover popup must not cover the text currently being composed. Only its
 // presentation is suppressed; hover detection and Ctrl-link activation remain
 // unchanged, and the popup is eligible again after commit/cancel.
@@ -1705,7 +1738,9 @@ fn link_tooltip_visible(link_eligible: bool, has_preedit: bool) -> bool {
     link_eligible && !has_preedit
 }
 
-fn link_activation_press(input: &egui::InputState) -> Option<(bool, bool, egui::Pos2)> {
+fn link_activation_press(
+    input: &egui::InputState,
+) -> Option<(Option<LinkPressIntent>, bool, egui::Pos2)> {
     input.events.iter().find_map(|event| {
         let egui::Event::PointerButton {
             pos,
@@ -1716,10 +1751,17 @@ fn link_activation_press(input: &egui::InputState) -> Option<(bool, bool, egui::
         else {
             return None;
         };
+        // Use the modifiers from the press rather than the end of the frame.
+        // On Linux/Windows, `command` aliases Ctrl.
+        let intent = if *modifiers == egui::Modifiers::NONE {
+            Some(LinkPressIntent::LocalPreview)
+        } else if modifiers.matches_exact(egui::Modifiers::CTRL) && !modifiers.mac_cmd {
+            Some(LinkPressIntent::Control)
+        } else {
+            None
+        };
         Some((
-            // On Linux/Windows, `command` aliases Ctrl. Use the press event:
-            // Ctrl may already be released and the pointer moved this frame.
-            modifiers.matches_exact(egui::Modifiers::CTRL) && !modifiers.mac_cmd,
+            intent,
             input
                 .pointer
                 .button_double_clicked(egui::PointerButton::Primary)
@@ -7963,71 +8005,98 @@ impl eframe::App for TerminalApp {
                 )
             });
 
-        // Resolve Ctrl-only link ownership before creating a PTY mouse
-        // capture. Host link activation owns this press on any real grid cell
-        // except a finished command header, so a mouse-reporting foreground
-        // application must never receive the same press as the host opener.
+        // Resolve the link at press time. Explicit Ctrl links can claim the
+        // gesture. Plain local previews leave selection and click counting
+        // on their normal host route until a completed single click.
         let link_press = ctx.input(link_activation_press);
         let mut link_press_override = false;
-        if let Some((ctrl_only, multiple_click, origin)) = link_press {
+        if let Some((intent, multiple_click, origin)) = link_press {
             self.pending_link_activation = None;
-            if !terminal_pointer_input_blocked && ctrl_only && !multiple_click {
+            if let Some(intent) =
+                intent.filter(|_| !terminal_pointer_input_blocked && !multiple_click)
+            {
                 let renderer = active_pane_renderer_idx
                     .and_then(|index| self.pane_renderers.get(index))
                     .unwrap_or(&self.renderer);
-                let local_cwd = (session.purpose == crate::session::SessionPurpose::Interactive
-                    && matches!(
-                        ssh_files_follow::observe_session(session),
-                        ssh_files_follow::Observation::None
-                    ))
-                .then(|| {
-                    session
-                        .shell
-                        .foreground_pgid()
-                        .and_then(jterm_core::process::process_cwd)
-                        .map(std::path::PathBuf::from)
-                })
-                .flatten();
-                let terminal = session.terminal.lock();
-                if renderer.pointer_link_eligible_projected(
-                    &terminal,
-                    &mouse_projection_viewport,
-                    origin,
-                ) {
-                    let links = self
-                        .link_detector
-                        .detect_links_in_visible_cells_with_wrapping_and_hyperlinks(
-                            mouse_projection_viewport.cells(),
-                            mouse_projection_viewport.row_wrapped(),
-                            |id| terminal.hyperlink_uri(id).map(str::to_owned),
-                        );
-                    let content_rect = renderer
-                        .last_content_rect
-                        .unwrap_or_else(|| ctx.viewport_rect());
-                    if let Some(link) = link_at_pointer(
-                        &links,
-                        renderer.canvas_pointer_position(origin),
-                        renderer.canvas_mapping_rect(content_rect),
-                        renderer.char_width,
-                        renderer.line_height,
-                        &mouse_projection_viewport,
-                    )
-                    .filter(|link| {
-                        link::host_activation_allowed(
-                            link.link_type,
-                            terminal.application_owns_pointer(),
+                let link = {
+                    let terminal_ptr = Arc::as_ptr(&session.terminal) as usize;
+                    let terminal = session.terminal.lock();
+                    let app_pointer = terminal.application_owns_pointer();
+                    let alternate_screen = terminal.is_alt_buffer_active();
+                    let preview_allowed = intent.accepts(
+                        link::LinkType::FilePath,
+                        app_pointer,
+                        alternate_screen,
+                    );
+                    if (intent == LinkPressIntent::Control || preview_allowed)
+                        && renderer.pointer_link_eligible_projected(
+                            &terminal,
+                            &mouse_projection_viewport,
+                            origin,
                         )
-                    }) {
+                    {
+                        let (cached, cached_key, cached_terminal) =
+                            if active_pane_renderer_idx.is_some() {
+                                (
+                                    renderer.cached_links.as_slice(),
+                                    renderer.cached_links_projection_key,
+                                    renderer.cached_links_terminal_ptr,
+                                )
+                            } else {
+                                (
+                                    self.cached_links.as_slice(),
+                                    self.cached_links_projection_key,
+                                    self.cached_links_terminal_ptr,
+                                )
+                            };
+                        let links = if cached_key == Some(mouse_projection_viewport.key())
+                            && cached_terminal == terminal_ptr
+                        {
+                            std::borrow::Cow::Borrowed(cached)
+                        } else {
+                            std::borrow::Cow::Owned(
+                                self.link_detector
+                                    .detect_links_in_visible_cells_with_wrapping_and_hyperlinks(
+                                        mouse_projection_viewport.cells(),
+                                        mouse_projection_viewport.row_wrapped(),
+                                        |id| terminal.hyperlink_uri(id).map(str::to_owned),
+                                    ),
+                            )
+                        };
+                        link_at_renderer_pointer(&links, renderer, origin, &mouse_projection_viewport)
+                            .filter(|link| intent.accepts(link.link_type, app_pointer, alternate_screen))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(link) = link {
+                    let local_cwd = (link.link_type == link::LinkType::FilePath
+                        && session.purpose == crate::session::SessionPurpose::Interactive
+                        && matches!(
+                            ssh_files_follow::observe_session(session),
+                            ssh_files_follow::Observation::None
+                        ))
+                    .then(|| {
+                        session
+                            .shell
+                            .foreground_pgid()
+                            .and_then(jterm_core::process::process_cwd)
+                            .map(std::path::PathBuf::from)
+                    })
+                    .flatten();
+                    let plain_preview = intent == LinkPressIntent::LocalPreview;
+                    if !plain_preview || local_cwd.is_some() {
                         self.pending_link_activation =
                             Some(crate::app::state::PendingLinkActivation {
                                 session_id: active_session_id.clone(),
                                 local_cwd,
+                                plain_preview,
                                 link,
                                 origin,
                                 cancelled: false,
                                 released_at: None,
                             });
-                        link_press_override = true;
+                        link_press_override = !plain_preview;
                     }
                 }
             }
@@ -8754,6 +8823,36 @@ impl eframe::App for TerminalApp {
             self.hovered_link = self.hovered_link.take().filter(|link| {
                 link::host_activation_allowed(link.link_type, terminal.application_owns_pointer())
             });
+            let plain_preview_available = LinkPressIntent::LocalPreview.accepts(
+                link::LinkType::FilePath,
+                terminal.application_owns_pointer(),
+                terminal.is_alt_buffer_active(),
+            );
+            let plain_release_target = self
+                .pending_link_activation
+                .as_ref()
+                .filter(|pending| {
+                    pending.plain_preview && pending.released_at.is_none() && plain_preview_available
+                })
+                .and_then(|_| {
+                    let (position, modifiers) =
+                        ctx.input(|input| app_mouse_button_edge(&input.events, 0, false))?;
+                    let pane_renderer =
+                        active_pane_renderer_idx.and_then(|index| self.pane_renderers.get(index));
+                    let renderer = pane_renderer.unwrap_or(&self.renderer);
+                    if modifiers != egui::Modifiers::NONE
+                        || !renderer.pointer_link_eligible_projected(
+                            &terminal,
+                            &mouse_projection_viewport,
+                            position,
+                        )
+                    {
+                        return None;
+                    }
+                    let links = pane_renderer
+                        .map_or(self.cached_links.as_slice(), |pane| pane.cached_links.as_slice());
+                    link_at_renderer_pointer(links, renderer, position, &mouse_projection_viewport)
+                });
             let hovered_link_eligible = pointer.is_some_and(|pos| {
                 let renderer = active_pane_renderer_idx
                     .and_then(|index| self.pane_renderers.get(index))
@@ -8785,17 +8884,24 @@ impl eframe::App for TerminalApp {
                             egui::Frame::popup(ui.style()).show(ui, |ui| {
                                 ui.set_max_width(520.0);
                                 ui.label(egui::RichText::new(&link.text).monospace());
-                                ui.label(egui::RichText::new("Ctrl+Click to open").small().weak());
+                                let hint = if link.link_type == link::LinkType::FilePath
+                                    && plain_preview_available
+                                {
+                                    "Click to preview local file"
+                                } else {
+                                    "Ctrl+Click to open"
+                                };
+                                ui.label(egui::RichText::new(hint).small().weak());
                             });
                         });
                 }
             }
 
-            // The stable Ctrl-link target was captured before PTY mouse-route
-            // ownership above. Modifier release does not change that target;
-            // only a drag/session change/multiclick cancels it here.
+            // Retain the press target across modifier changes. A plain preview
+            // also requires a matching release while the host owns the pointer.
             if let Some(pending) = self.pending_link_activation.as_mut() {
                 if pending.session_id != active_session_id
+                    || (pending.plain_preview && !plain_preview_available)
                     || (pending.released_at.is_none()
                         && ctx.input(|input| {
                             let start = input
@@ -8855,7 +8961,10 @@ impl eframe::App for TerminalApp {
                             &active_session_id,
                             pending.cancelled,
                             link_release.1,
-                        )
+                        ) && (!pending.plain_preview
+                            || plain_release_target
+                                .as_ref()
+                                .is_some_and(|target| pending.link.same_reference(target)))
                     });
                 if releasable {
                     let released_at = ctx.input(|input| input.time);
@@ -8881,6 +8990,13 @@ impl eframe::App for TerminalApp {
                 0.3
             };
             let now = ctx.input(|input| input.time);
+            if self
+                .pending_link_activation
+                .as_ref()
+                .is_some_and(|pending| pending.cancelled)
+            {
+                self.pending_link_activation = None;
+            }
             let link = self
                 .pending_link_activation
                 .as_ref()
@@ -9253,7 +9369,8 @@ mod tests {
         should_notify_long_command, should_send_alternate_scroll, show_desktop_notification,
         snapshot_age_label, take_tagged_cursor_move, track_middle_paste_gesture,
         workspace_drag_pointer_cancelled, ClipboardRequestGuard, DesktopNotification,
-        MiddlePastePress, Osc52ReadRateLimit, PasteOrigin, PasteWriteError, PrimaryCopyRoute,
+        LinkPressIntent, MiddlePastePress, Osc52ReadRateLimit, PasteOrigin, PasteWriteError,
+        PrimaryCopyRoute,
         DESKTOP_NOTIFICATION_QUEUE_CAPACITY, KITTY_BASE64_CHUNK_BYTES, MAX_OSC52_READS_PER_WINDOW,
         OSC52_READ_RATE_WINDOW, OSC_5522_DATA_CHUNK_BYTES,
     };
@@ -11431,17 +11548,17 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_link_press_accepts_native_ctrl_and_rejects_other_chords() {
+    fn link_press_distinguishes_plain_preview_and_native_ctrl() {
         let native_ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
         let origin = egui::pos2(10.0, 10.0);
         for (modifiers, expected) in [
-            (native_ctrl, true),
-            (egui::Modifiers::CTRL, true),
-            (native_ctrl | egui::Modifiers::SHIFT, false),
-            (native_ctrl | egui::Modifiers::ALT, false),
-            (native_ctrl | egui::Modifiers::MAC_CMD, false),
-            (egui::Modifiers::COMMAND | egui::Modifiers::MAC_CMD, false),
-            (egui::Modifiers::NONE, false),
+            (native_ctrl, Some(LinkPressIntent::Control)),
+            (egui::Modifiers::CTRL, Some(LinkPressIntent::Control)),
+            (native_ctrl | egui::Modifiers::SHIFT, None),
+            (native_ctrl | egui::Modifiers::ALT, None),
+            (native_ctrl | egui::Modifiers::MAC_CMD, None),
+            (egui::Modifiers::COMMAND | egui::Modifiers::MAC_CMD, None),
+            (egui::Modifiers::NONE, Some(LinkPressIntent::LocalPreview)),
         ] {
             let ctx = egui::Context::default();
             let mut press = None;
@@ -11463,6 +11580,20 @@ mod tests {
             output.textures_delta.clear();
             assert_eq!(press, Some((expected, false, origin)), "{modifiers:?}");
         }
+    }
+
+    #[test]
+    fn plain_click_can_preview_only_host_owned_primary_screen_file_paths() {
+        use crate::link::LinkType::{FilePath, IpAddress, Url};
+
+        let preview = LinkPressIntent::LocalPreview;
+        assert!(preview.accepts(FilePath, false, false));
+        assert!(!preview.accepts(FilePath, true, false));
+        assert!(!preview.accepts(FilePath, false, true));
+        assert!(!preview.accepts(Url, false, false));
+        assert!(!preview.accepts(IpAddress, false, false));
+        assert!(LinkPressIntent::Control.accepts(Url, true, true));
+        assert!(!LinkPressIntent::Control.accepts(FilePath, true, false));
     }
 
     #[test]
@@ -11502,7 +11633,7 @@ mod tests {
             },
         );
         output.textures_delta.clear();
-        assert_eq!(press, Some((true, false, origin)));
+        assert_eq!(press, Some((Some(LinkPressIntent::Control), false, origin)));
     }
 
     #[test]

@@ -1632,7 +1632,7 @@ mod tests {
                 "{seen:?}"
             );
             let enabled = std::env::var_os("JTERM_AGENT_SCROLLBACK").as_deref()
-                != Some(std::ffi::OsStr::new("0"));
+                == Some(std::ffi::OsStr::new("1"));
             assert_eq!(
                 seen.contains("argument=--no-alt-screen"),
                 name == "codex" && enabled,

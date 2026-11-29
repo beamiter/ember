@@ -1,8 +1,8 @@
 # Local file preview
 
-In **Files**, right-click a single file in the local tree and choose **Preview file**. The inspector reads its exact filename. Ctrl + primary click on a detected reference in terminal output opens a candidate with the absolute local path and any source-location fallback. Choose **Preview local file** to start the read. Known SSH and non-interactive sessions are rejected. A foreground application with mouse reporting enabled retains the click.
+In **Files**, right-click a single file in the local tree and choose **Preview file**. The inspector reads its exact filename. A primary single-click on a detected file path in host-owned primary-screen terminal output opens a candidate with the absolute local path and any source-location fallback. Choose **Preview local file** to start the read. The terminal also supports Ctrl + primary click on file paths, and web links use Ctrl + primary click. Alternate-screen applications and foreground applications that own the mouse keep their ordinary clicks.
 
-The base directory is captured from the originating PTY foreground process at pointer press, not from terminal-controlled OSC 7 or the assistant process cwd. A delayed click is cancelled on session changes as before. A preview is shown only for its originating session. File reads and image decoding happen on one worker, so slow filesystems cannot create an unbounded thread queue.
+The base directory comes from the originating local PTY foreground process at pointer press. Known SSH and non-interactive sessions cannot open candidates with a plain click. Plain preview requires the same reference at release and waits through the double-click interval to preserve text selection. Dragging or changing sessions cancels activation. A preview is shown only for its originating session. File reads and image decoding use one worker.
 
 The preview uses the existing Inspector, including its compact drawer.
 **Go to line** highlights a one-based source line. **Copy text** copies the
