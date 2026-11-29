@@ -2983,11 +2983,10 @@ impl TerminalApp {
                         || terminal_ptr != renderer.cached_links_terminal_ptr
                     {
                         renderer.cached_links = std::sync::Arc::new(
-                            self.link_detector
-                                .detect_links_in_visible_cells_with_wrapping(
-                                    viewport.cells(),
-                                    viewport.row_wrapped(),
-                                ),
+                            self.link_detector.detect_links_in_projected_viewport(
+                                &viewport,
+                                |id| terminal_guard.hyperlink_uri(id).map(str::to_owned),
+                            ),
                         );
                         renderer.cached_links_projection_key = Some(projection_key);
                         renderer.cached_links_terminal_ptr = terminal_ptr;
@@ -3287,9 +3286,9 @@ impl TerminalApp {
                 {
                     self.cached_links = self
                         .link_detector
-                        .detect_links_in_visible_cells_with_wrapping(
-                            viewport.cells(),
-                            viewport.row_wrapped(),
+                        .detect_links_in_projected_viewport(
+                            &viewport,
+                            |id| terminal_guard.hyperlink_uri(id).map(str::to_owned),
                         );
                     self.cached_links_projection_key = Some(projection_key);
                     self.cached_links_terminal_ptr = terminal_ptr;
