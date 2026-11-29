@@ -403,6 +403,8 @@ pub(super) struct ProjectionPlanRow {
     pub(super) raw_slices: SmallVec<[RawSlice; 2]>,
     pub(super) row_source: Option<RawRowSource>,
     pub(super) wrapped: bool,
+    /// The planner left one display cell free to keep a wide glyph intact.
+    pub(super) wide_wrap_padding: bool,
     pub(super) kind: ProjectedRowKind,
 }
 
@@ -780,6 +782,7 @@ impl ProjectionPlan {
             raw_slices,
             row_source,
             wrapped: layout.wrapped,
+            wide_wrap_padding: false,
             kind: ProjectedRowKind::Raw,
         });
     }
@@ -804,6 +807,7 @@ impl ProjectionPlan {
                 raw_slices: SmallVec::new(),
                 row_source: group_first_source,
                 wrapped: false,
+                wide_wrap_padding: false,
                 kind: ProjectedRowKind::Raw,
             });
             return;
@@ -842,6 +846,7 @@ impl ProjectionPlan {
                             raw_absolute_row: raw_slice.source.absolute_row,
                         }),
                         wrapped: true,
+                        wide_wrap_padding: false,
                         kind: ProjectedRowKind::Raw,
                     });
                 }
@@ -902,9 +907,9 @@ impl ProjectionPlan {
             {
                 wide_cursor += 1;
             }
-            if end < logical_len
-                && logical_wide_continuations.get(wide_cursor).copied() == Some(end)
-            {
+            let wide_wrap_padding = end < logical_len
+                && logical_wide_continuations.get(wide_cursor).copied() == Some(end);
+            if wide_wrap_padding {
                 end -= 1;
             }
 
@@ -948,6 +953,7 @@ impl ProjectionPlan {
                 raw_slices,
                 row_source,
                 wrapped: end < logical_len,
+                wide_wrap_padding,
                 kind: ProjectedRowKind::Raw,
             });
             logical_offset = end;
@@ -1087,6 +1093,7 @@ impl ProjectionPlan {
             raw_slices: slices,
             row_source,
             wrapped,
+            wide_wrap_padding: false,
             kind: ProjectedRowKind::Raw,
         });
     }
@@ -1273,6 +1280,7 @@ impl ProjectionPlan {
                         raw_slices: SmallVec::new(),
                         row_source: None,
                         wrapped: false,
+                        wide_wrap_padding: false,
                         kind: ProjectedRowKind::CollapsedSummary {
                             key: SyntheticRowKey {
                                 zone_id: collapse.range.zone_id,
@@ -1353,6 +1361,7 @@ impl ProjectionPlan {
                         raw_slices: SmallVec::new(),
                         row_source: None,
                         wrapped: false,
+                        wide_wrap_padding: false,
                         kind: ProjectedRowKind::BlockSpacer { before },
                     });
                     self.spacer_count += 1;
@@ -1415,6 +1424,7 @@ impl ProjectionPlan {
                         raw_slices: SmallVec::new(),
                         row_source: None,
                         wrapped: false,
+                        wide_wrap_padding: false,
                         kind: ProjectedRowKind::BlockHeader {
                             before,
                             sequence: key.zone_id,
@@ -1430,6 +1440,7 @@ impl ProjectionPlan {
                             raw_slices: SmallVec::new(),
                             row_source: None,
                             wrapped: false,
+                            wide_wrap_padding: false,
                             kind,
                         });
                         self.chrome_row_count += 1;
@@ -2303,6 +2314,7 @@ pub struct ProjectedViewport {
     cells: Arc<Vec<Vec<TerminalCell>>>,
     row_wrapped: Arc<Vec<bool>>,
     link_wrap_margins: Arc<Vec<jterm_engine::WrapMargin>>,
+    reference_boundaries: Arc<Vec<(usize, usize)>>,
     origins_by_display: Arc<Vec<OriginSpan>>,
     origins_by_raw: Arc<Vec<OriginSpan>>,
     row_kinds: Arc<Vec<ProjectedRowKind>>,
@@ -2378,6 +2390,7 @@ impl ProjectedViewport {
             cells,
             row_wrapped: Arc::new(row_wrapped),
             link_wrap_margins: Arc::default(),
+            reference_boundaries: Arc::default(),
             origins_by_display: Arc::new(origins),
             origins_by_raw: Arc::new(origins_by_raw),
             row_kinds: Arc::new(vec![ProjectedRowKind::Raw; key.rows]),
@@ -2428,6 +2441,7 @@ impl ProjectedViewport {
             cells: Arc::new(cells),
             row_wrapped: Arc::new(row_wrapped),
             link_wrap_margins: Arc::default(),
+            reference_boundaries: Arc::default(),
             origins_by_display: Arc::new(origins),
             origins_by_raw: Arc::new(origins_by_raw),
             row_kinds: Arc::new(row_kinds),
@@ -2485,13 +2499,23 @@ impl ProjectedViewport {
         self.row_wrapped.as_slice()
     }
 
-    pub(super) fn with_link_wrap_margins(mut self, margins: Vec<jterm_engine::WrapMargin>) -> Self {
+    pub(super) fn with_link_provenance(
+        mut self,
+        margins: Vec<jterm_engine::WrapMargin>,
+        boundaries: Vec<(usize, usize)>,
+    ) -> Self {
         self.link_wrap_margins = Arc::new(margins);
+        self.reference_boundaries = Arc::new(boundaries);
         self
     }
 
     pub fn link_wrap_margins(&self) -> &[jterm_engine::WrapMargin] {
         self.link_wrap_margins.as_slice()
+    }
+
+    /// Display coordinates between cells where retained file paths cannot be joined.
+    pub fn reference_boundaries(&self) -> &[(usize, usize)] {
+        self.reference_boundaries.as_slice()
     }
 
     pub fn row_kinds(&self) -> &[ProjectedRowKind] {

@@ -15,6 +15,15 @@ fn cells_without_margin_gap(
     }
 }
 
+fn crosses_reference_boundary(
+    boundaries: &[(usize, usize)],
+    start: (usize, usize),
+    end: (usize, usize),
+) -> bool {
+    let first = boundaries.partition_point(|boundary| *boundary <= start);
+    boundaries.get(first).is_some_and(|boundary| *boundary < end)
+}
+
 /// Preserve balanced URL parentheses while dropping only excess trailing closers.
 /// Count once: rescanning the whole URL after each ')' made link refresh quadratic
 /// for process-controlled output with a long run of closing parentheses.
@@ -330,7 +339,7 @@ impl LinkDetector {
         visible_cells: &[Vec<crate::terminal::TerminalCell>],
         row_wrapped: &[bool],
     ) -> Vec<Link> {
-        self.detect_links_with_margin_provenance(visible_cells, row_wrapped, &[])
+        self.detect_links_with_margin_provenance(visible_cells, row_wrapped, &[], &[])
     }
 
     fn detect_links_with_margin_provenance(
@@ -338,6 +347,7 @@ impl LinkDetector {
         visible_cells: &[Vec<crate::terminal::TerminalCell>],
         row_wrapped: &[bool],
         wrap_margins: &[WrapMargin],
+        reference_boundaries: &[(usize, usize)],
     ) -> Vec<Link> {
         let mut all_links = Vec::new();
         let wraps_valid = row_wrapped.len() == visible_cells.len();
@@ -400,7 +410,16 @@ impl LinkDetector {
                 // entire wrapped paragraph for every detected link.
                 let first = rows.partition_point(|&(_, _, end)| end <= link.col_start);
                 let (line, _, end) = rows[first];
-                let group = (link.col_end > end).then(|| (line, columns[link.col_start].0));
+                let display_start = (line, columns[link.col_start].0);
+                if link.link_type == LinkType::FilePath && !reference_boundaries.is_empty() {
+                    let last = rows.partition_point(|&(_, _, end)| end < link.col_end);
+                    let display_end = (rows[last].0, columns[link.col_end - 1].1);
+                    if crosses_reference_boundary(reference_boundaries, display_start, display_end)
+                    {
+                        continue;
+                    }
+                }
+                let group = (link.col_end > end).then_some(display_start);
                 for &(line, start, end) in &rows[first..] {
                     if start >= link.col_end {
                         break;
@@ -424,8 +443,12 @@ impl LinkDetector {
             columns.clear();
             rows.clear();
         }
-        let (delimited, blocked) =
-            Self::detect_delimited_links(visible_cells, &row_wrapped, wrap_margins);
+        let (delimited, blocked) = Self::detect_delimited_links(
+            visible_cells,
+            &row_wrapped,
+            wrap_margins,
+            reference_boundaries,
+        );
         keep_uncovered(&mut all_links, &blocked);
         keep_uncovered(&mut all_links, &delimited);
         all_links.extend(delimited.into_iter().filter(|link| match link.link_type {
@@ -445,6 +468,7 @@ impl LinkDetector {
         rows: &[Vec<crate::terminal::TerminalCell>],
         soft_wraps: &[bool],
         wrap_margins: &[WrapMargin],
+        reference_boundaries: &[(usize, usize)],
     ) -> (Vec<Link>, Vec<Link>) {
         if !rows
             .iter()
@@ -511,9 +535,17 @@ impl LinkDetector {
             }
             let (last, end) = reference.spans.last().unwrap();
             covered_until = (*last, end.end);
+            let first_cell = columns[*first].partition_point(|&(byte, _, _)| byte < start.start);
+            let display_start = (*first, columns[*first][first_cell].1);
+            let crosses_uncertain_boundary = !reference.web && !reference_boundaries.is_empty() && {
+                let last_cell = columns[*last].partition_point(|&(byte, _, _)| byte < end.end);
+                let display_end = (*last, columns[*last][last_cell - 1].2);
+                crosses_reference_boundary(reference_boundaries, display_start, display_end)
+            };
             // Identify the full explicit region even across ambiguous padding
             // so declining it cannot reveal a shorter ordinary file link.
             let blocked_reference = reference.blocked
+                || crosses_uncertain_boundary
                 || (*first != *last
                     && safe_wraps
                         .get(*first..*last)
@@ -523,9 +555,7 @@ impl LinkDetector {
             } else {
                 LinkType::FilePath
             };
-            let first_cell = columns[*first].partition_point(|&(byte, _, _)| byte < start.start);
-            let group =
-                (reference.spans.len() > 1).then_some((*first, columns[*first][first_cell].1));
+            let group = (reference.spans.len() > 1).then_some(display_start);
             for (line, span) in reference.spans {
                 let cells = &columns[line];
                 let start = cells.partition_point(|&(byte, _, _)| byte < span.start);
@@ -561,7 +591,7 @@ impl LinkDetector {
     where
         F: FnMut(crate::terminal::HyperlinkId) -> Option<String>,
     {
-        self.detect_links_with_hyperlinks(visible_cells, row_wrapped, &[], resolve_hyperlink)
+        self.detect_links_with_hyperlinks(visible_cells, row_wrapped, &[], &[], resolve_hyperlink)
     }
 
     pub fn detect_links_in_projected_viewport<F>(
@@ -579,6 +609,7 @@ impl LinkDetector {
             viewport.cells(),
             viewport.row_wrapped(),
             viewport.link_wrap_margins(),
+            viewport.reference_boundaries(),
             resolve_hyperlink,
         )
     }
@@ -588,6 +619,7 @@ impl LinkDetector {
         visible_cells: &[Vec<crate::terminal::TerminalCell>],
         row_wrapped: &[bool],
         wrap_margins: &[WrapMargin],
+        reference_boundaries: &[(usize, usize)],
         mut resolve_hyperlink: F,
     ) -> Vec<Link>
     where
@@ -624,8 +656,12 @@ impl LinkDetector {
             }
         }
 
-        let mut detected =
-            self.detect_links_with_margin_provenance(visible_cells, row_wrapped, wrap_margins);
+        let mut detected = self.detect_links_with_margin_provenance(
+            visible_cells,
+            row_wrapped,
+            wrap_margins,
+            reference_boundaries,
+        );
         keep_uncovered(&mut detected, &explicit_links);
         explicit_links.extend(detected);
         explicit_links
@@ -1019,7 +1055,9 @@ mod tests {
 
     #[test]
     fn retained_markdown_wrap_keeps_provenance_at_the_exact_projected_edge() {
-        use crate::terminal::{HistoryProjection, ProjectionPolicy, ProjectionViewState, TerminalState};
+        use crate::terminal::{
+            HistoryProjection, ProjectionPolicy, ProjectionViewState, TerminalState,
+        };
 
         let detector = LinkDetector::new(LinkDetectionConfig::default());
         for (path, margin) in [
@@ -1027,11 +1065,7 @@ mod tests {
             ("./docs/wrap report/ 界.md", WrapMargin::WrittenSpace),
         ] {
             let mut terminal = TerminalState::new(28, 4);
-            // Keep the literal edge cell in the retained layout as paint.
-            terminal.process_input(
-                format!("\x1b[48;2;1;2;3m[手册](<{path}>)\x1b[0m\r\n1\r\n2\r\n3\r\n4")
-                    .as_bytes(),
-            );
+            terminal.process_input(format!("[手册](<{path}>)\r\n1\r\n2\r\n3\r\n4").as_bytes());
             assert!(terminal.scrollback.len() >= 2);
             let mut policy = ProjectionPolicy::new();
             policy.set_retain_identity_canvas(true);
@@ -1054,7 +1088,59 @@ mod tests {
             let links = detector.detect_links_in_projected_viewport(&retained, |_| None);
             assert_eq!(links.len(), 2, "{links:?}");
             assert!(links.iter().all(|link| link.text == path));
+
+            for width in [23, 29, 42, 28] {
+                terminal.on_resize(width, 4);
+                let resized = terminal.projected_viewport_with_state(
+                    HistoryProjection::identity(),
+                    true,
+                    &policy,
+                    &mut state,
+                );
+                let links = detector.detect_links_in_projected_viewport(&resized, |_| None);
+                assert!(!links.is_empty(), "{path:?} at width {width}");
+                assert!(links.iter().all(|link| link.text == path), "{links:?}");
+                if width == 29 && margin == WrapMargin::WrittenSpace {
+                    assert!(resized.link_wrap_margins().contains(&WrapMargin::SyntheticGap));
+                }
+            }
         }
+    }
+
+    #[test]
+    fn uncertain_retained_margin_does_not_turn_into_a_same_row_local_link() {
+        use crate::terminal::{
+            HistoryProjection, ProjectionPolicy, ProjectionViewState, TerminalState,
+        };
+
+        let mut terminal = TerminalState::new(28, 4);
+        terminal.process_input(
+            "\x1b[1;28H\x1b[X\x1b[1;1H[手册](<./docs/wrap report/界.md>)\r\n1\r\n2\r\n3\r\n4"
+                .as_bytes(),
+        );
+        assert!(terminal.scrollback[0].has_uncertain_reference_boundary());
+        let mut policy = ProjectionPolicy::new();
+        policy.set_retain_identity_canvas(true);
+        let mut state = ProjectionViewState::default();
+        let live = terminal.projected_viewport_with_state(
+            HistoryProjection::identity(),
+            true,
+            &policy,
+            &mut state,
+        );
+        state.scroll(isize::MAX, &live);
+        terminal.on_resize(42, 4);
+        let resized = terminal.projected_viewport_with_state(
+            HistoryProjection::identity(),
+            true,
+            &policy,
+            &mut state,
+        );
+        let detector = LinkDetector::new(LinkDetectionConfig::default());
+        assert!(!resized.reference_boundaries().is_empty());
+        assert!(detector
+            .detect_links_in_projected_viewport(&resized, |_| None)
+            .is_empty());
     }
 
     #[test]

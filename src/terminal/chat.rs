@@ -212,6 +212,7 @@ impl super::TerminalState {
                             raw_slices: SmallVec::new(),
                             row_source: None,
                             wrapped: false,
+                            wide_wrap_padding: false,
                             kind: ProjectedRowKind::BlockSpacer {
                                 before: RawCellAnchor {
                                     row_id: origin.row,
@@ -342,6 +343,7 @@ impl super::TerminalState {
                                 raw_slices: SmallVec::new(),
                                 row_source: None,
                                 wrapped: false,
+                                wide_wrap_padding: false,
                                 kind: ProjectedRowKind::CompanionStatus {
                                     before,
                                     index,
@@ -386,6 +388,7 @@ impl super::TerminalState {
                 raw_slices: SmallVec::new(),
                 row_source: None,
                 wrapped: false,
+                wide_wrap_padding: false,
                 kind: ProjectedRowKind::BlockSpacer { before },
             },
         );

@@ -4523,7 +4523,7 @@ impl super::TerminalState {
                 RawRowLayout::new(
                     source_base.saturating_add(absolute_row),
                     line.raw_row_id(),
-                    line.reflow_content_len(),
+                    line.reference_content_len(),
                     line.reflow_wide_continuations()
                         .iter()
                         .copied()
@@ -5019,7 +5019,7 @@ impl super::TerminalState {
             .take(appended.min(self.scrollback.len()))
         {
             let extra = row
-                .reflow_content_len()
+                .reference_content_len()
                 .div_ceil(new_key.cols.saturating_sub(1).max(1))
                 .max(1);
             let Some(sum) = appended_upper.checked_add(extra) else {
@@ -5095,7 +5095,7 @@ impl super::TerminalState {
             RawRowLayout::new(
                 source_base.saturating_add(absolute),
                 line.raw_row_id(),
-                line.reflow_content_len(),
+                line.reference_content_len(),
                 line.reflow_wide_continuations()
                     .iter()
                     .copied()
@@ -5536,8 +5536,9 @@ impl super::TerminalState {
                     view_state.offset_from_bottom,
                 )
                 .with_canvas_margin(margin);
-                let margins = self.projected_link_wrap_margins(&viewport);
-                viewport.with_link_wrap_margins(margins)
+                let margins = self.projected_link_wrap_margins(&viewport, Some(&plan));
+                let boundaries = self.projected_reference_boundaries(&viewport, &plan);
+                viewport.with_link_provenance(margins, boundaries)
             }
         };
         let viewport = viewport.with_validity(std::sync::Arc::clone(&self.projection_frame_valid));
@@ -5635,7 +5636,7 @@ impl super::TerminalState {
         let mut logical_cells = 0usize;
         loop {
             let line = &lines[next];
-            logical_cells = logical_cells.saturating_add(line.reflow_content_len());
+            logical_cells = logical_cells.saturating_add(line.reference_content_len());
             next += 1;
             if !line.is_wrapped || next >= end {
                 break;
@@ -5700,7 +5701,8 @@ impl super::TerminalState {
                 let mut logical_line = Vec::new();
                 for line in lines.range(source..next) {
                     let decompressed = line.decompress();
-                    logical_line.extend_from_slice(Self::strip_trailing_blanks(&decompressed));
+                    let extent = line.reference_content_len().min(decompressed.len());
+                    logical_line.extend_from_slice(&decompressed[..extent]);
                 }
 
                 let first_chunk = target_start.saturating_sub(visual_start);
@@ -5921,12 +5923,14 @@ impl super::TerminalState {
     ) -> (
         Vec<super::projection::OriginSpan>,
         Vec<Option<super::projection::RawRowSource>>,
+        Vec<(usize, usize)>,
     ) {
         if viewport_rows == 0 || cols == 0 {
-            return (Vec::new(), vec![None; viewport_rows]);
+            return (Vec::new(), vec![None; viewport_rows], Vec::new());
         }
 
         let mut origins = Vec::with_capacity(viewport_rows);
+        let mut reference_boundaries = Vec::new();
         let mut row_sources: Vec<Option<super::projection::RawRowSource>> =
             vec![None; viewport_rows];
         let grid_source = |grid_row: usize| super::projection::RawRowSource {
@@ -5950,7 +5954,7 @@ impl super::TerminalState {
                 );
                 *slot = Some(grid_source(row));
             }
-            return (origins, row_sources);
+            return (origins, row_sources, reference_boundaries);
         }
 
         let start_idx = self
@@ -6000,7 +6004,7 @@ impl super::TerminalState {
                     for (raw_index, raw_row) in
                         self.scrollback.iter().enumerate().take(next).skip(source)
                     {
-                        let raw_len = raw_row.reflow_content_len();
+                        let raw_len = raw_row.reference_content_len();
                         let raw_end = logical_start.saturating_add(raw_len);
                         if !owner_found && raw_end > chunk_start {
                             owner = raw_index;
@@ -6009,6 +6013,13 @@ impl super::TerminalState {
                         let intersection_start = chunk_start.max(logical_start);
                         let intersection_end = chunk_end.min(raw_end);
                         if intersection_start < intersection_end {
+                            if raw_index > source
+                                && intersection_start == logical_start
+                                && self.retained_reference_boundary_before(raw_index)
+                            {
+                                reference_boundaries
+                                    .push((display_row, intersection_start - chunk_start));
+                            }
                             Self::append_projected_origin_span(
                                 &mut origins,
                                 DisplayPoint::new(display_row, intersection_start - chunk_start),
@@ -6056,7 +6067,48 @@ impl super::TerminalState {
             display_row = display_row.saturating_add(1);
         }
 
-        (origins, row_sources)
+        (origins, row_sources, reference_boundaries)
+    }
+
+    fn retained_reference_boundary_before(&self, absolute: usize) -> bool {
+        absolute
+            .checked_sub(1)
+            .and_then(|previous| self.scrollback.get(previous))
+            .is_some_and(|line| line.has_uncertain_reference_boundary())
+    }
+
+    fn projected_reference_boundaries(
+        &self,
+        viewport: &ProjectedViewport,
+        plan: &ProjectionPlan,
+    ) -> Vec<(usize, usize)> {
+        let mut boundaries = Vec::new();
+        for row in 0..viewport.rows() {
+            let Some(planned) = viewport
+                .view_document_row(row)
+                .and_then(|row| plan.row(row))
+            else {
+                continue;
+            };
+            for slice in &planned.raw_slices {
+                let Some(origin) = slice.origin.filter(|origin| origin.col_start == 0) else {
+                    continue;
+                };
+                let display = DisplayPoint::new(row, slice.view_col_start);
+                if self
+                    .projection_source_to_absolute(slice.source.absolute_row)
+                    .is_some_and(|absolute| self.retained_reference_boundary_before(absolute))
+                    && viewport.raw_anchor_at(display)
+                        == Some(RawCellAnchor {
+                            row_id: origin.row,
+                            column: 0,
+                        })
+                {
+                    boundaries.push((row, slice.view_col_start));
+                }
+            }
+        }
+        boundaries
     }
 
     /// A projection may pad rows, reflow history or separate a dock from its
@@ -6065,6 +6117,7 @@ impl super::TerminalState {
     fn projected_link_wrap_margins(
         &self,
         viewport: &ProjectedViewport,
+        plan: Option<&ProjectionPlan>,
     ) -> Vec<jterm_engine::WrapMargin> {
         use jterm_engine::WrapMargin;
 
@@ -6080,6 +6133,31 @@ impl super::TerminalState {
                 || viewport.row_kind(row + 1) != Some(ProjectedRowKind::Raw)
             {
                 continue;
+            }
+
+            let raw_wrapped = viewport.row_wrapped().get(row) == Some(&true);
+            // A wide glyph may wrap at a different cell after the view is
+            // resized. Trust the projected seam only between consecutive
+            // planned rows, and omit only padding recorded by the planner.
+            if let Some(planned) = plan.filter(|_| raw_wrapped).and_then(|plan| {
+                let document = viewport.view_document_row(row)?;
+                let next = viewport.view_document_row(row + 1)?;
+                (document.checked_add(1) == Some(next))
+                    .then(|| plan.row(document))
+                    .flatten()
+            }) {
+                let edge_anchor = viewport.raw_anchor_at(DisplayPoint::new(row, edge));
+                let next_anchor = viewport.raw_anchor_at(DisplayPoint::new(row + 1, 0));
+                if next_anchor.is_some() {
+                    if planned.wide_wrap_padding && edge_anchor.is_none() {
+                        margins[row] = WrapMargin::SyntheticGap;
+                        continue;
+                    }
+                    if pair[0][edge].is_written_space() && edge_anchor.is_some() {
+                        margins[row] = WrapMargin::WrittenSpace;
+                        continue;
+                    }
+                }
             }
 
             let Some(next) = viewport.row_source_at(row + 1) else {
@@ -6110,7 +6188,6 @@ impl super::TerminalState {
                     })
             };
             let backed = at_display_edge(edge, column);
-            let raw_wrapped = viewport.row_wrapped().get(row) == Some(&true);
             let margin = if let Some(line) = self.scrollback.get(absolute) {
                 // The legacy scrolled view does not expose historical wraps.
                 // A retained source may supply one only at an exact raw edge.
@@ -6203,7 +6280,8 @@ impl super::TerminalState {
         // owns the legacy incremental/live and lazy historical caches.
         let cells = self.get_visible_cells();
         let row_wrapped = self.get_visible_row_wrapped();
-        let (origins, row_sources) = self.identity_projection_geometry(cells.len(), columns);
+        let (origins, row_sources, boundaries) =
+            self.identity_projection_geometry(cells.len(), columns);
         let viewport = ProjectedViewport::new(
             key,
             cells,
@@ -6212,9 +6290,9 @@ impl super::TerminalState {
             row_sources,
             DisplayPoint::new(self.vt.screen.cursor_row, self.vt.screen.cursor_col),
         );
-        let margins = self.projected_link_wrap_margins(&viewport);
+        let margins = self.projected_link_wrap_margins(&viewport, None);
         let viewport = viewport
-            .with_link_wrap_margins(margins)
+            .with_link_provenance(margins, boundaries)
             .with_validity(std::sync::Arc::clone(&self.projection_frame_valid));
         self.projected_viewport_cache = Some(viewport.clone());
         viewport

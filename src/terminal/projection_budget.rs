@@ -245,7 +245,7 @@ impl TerminalState {
                 b.wide_scratch,
                 ProjectionUnavailable::WideScratch,
             )?;
-            logical = add(logical, line.reflow_content_len())?;
+            logical = add(logical, line.reference_content_len())?;
             open = true;
             if !line.is_wrapped {
                 rows = limited(
@@ -386,7 +386,7 @@ impl TerminalState {
             let mut len = 0;
             loop {
                 let row = &self.scrollback[end];
-                len = add(len, row.reflow_content_len())?;
+                len = add(len, row.reference_content_len())?;
                 end += 1;
                 if !row.is_wrapped || end == self.scrollback.len() {
                     break;
