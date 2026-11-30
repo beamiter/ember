@@ -373,12 +373,26 @@ impl AiCommandSuggestion {
             .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -200.0))
             .frame(crate::theme::workspace_frame(12))
             .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new(format!("{cwd} · {provider} · review only"))
-                        .weak()
-                        .small(),
-                );
+                *ui.visuals_mut() = crate::theme::workspace_visuals();
+                let accent = crate::glass_shell::paint_color(crate::glass_shell::color::ACCENT);
+                ui.horizontal(|ui| {
+                    egui::Frame::new()
+                        .fill(accent.gamma_multiply(0.16))
+                        .stroke(egui::Stroke::new(1.0, accent.gamma_multiply(0.42)))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(7, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{provider} · review only"))
+                                    .color(egui::Color32::from_rgb(192, 214, 255))
+                                    .small(),
+                            );
+                        });
+                    ui.label(egui::RichText::new(cwd.as_str()).weak().small());
+                });
+                ui.add_space(4.0);
                 ui.label(format!("Request: {request_line}"));
+                ui.add_space(4.0);
 
                 if self.busy {
                     ui.horizontal(|ui| {
@@ -411,14 +425,28 @@ impl AiCommandSuggestion {
                     edit_response = Some(response);
                 }
 
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if self.busy {
-                        if ui.button("Stop").clicked() {
+                        let stop_btn = egui::Button::new(
+                            egui::RichText::new("Stop")
+                                .color(egui::Color32::from_rgb(255, 132, 140)),
+                        )
+                        .fill(egui::Color32::from_rgb(59, 34, 46));
+                        if ui.add(stop_btn).clicked() {
                             stop = true;
                         }
                     } else {
                         if self.card.is_some()
-                            && ui.button("Insert for review").clicked()
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Insert for review")
+                                            .color(egui::Color32::WHITE),
+                                    )
+                                    .fill(accent),
+                                )
+                                .clicked()
                         {
                             accept = true;
                         }
@@ -430,6 +458,7 @@ impl AiCommandSuggestion {
                         }
                     }
                 });
+                ui.separator();
                 ui.label(
                     egui::RichText::new(
                         "Enter uses the labelled action · generated commands never run automatically",

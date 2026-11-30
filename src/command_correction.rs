@@ -397,11 +397,25 @@ impl CorrectionMonitor {
             .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -24.0))
             .frame(crate::theme::workspace_frame(12))
             .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new(card.proposal.candidate().display_badge(exit_code))
-                        .weak()
-                        .small(),
-                );
+                *ui.visuals_mut() = crate::theme::workspace_visuals();
+                let accent = crate::glass_shell::paint_color(crate::glass_shell::color::ACCENT);
+                ui.horizontal(|ui| {
+                    egui::Frame::new()
+                        .fill(accent.gamma_multiply(0.16))
+                        .stroke(egui::Stroke::new(1.0, accent.gamma_multiply(0.42)))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(7, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(
+                                    card.proposal.candidate().display_badge(exit_code),
+                                )
+                                .color(egui::Color32::from_rgb(192, 214, 255))
+                                .small(),
+                            );
+                        });
+                });
+                ui.add_space(4.0);
                 // Both halves are pre-sanitised by the engine: the model's
                 // prose is collapsed to one display line with spoofing replaced
                 // at candidate construction, and the failed command is bounded
@@ -411,6 +425,7 @@ impl CorrectionMonitor {
                         .candidate()
                         .display_description(&original_command),
                 );
+                ui.add_space(4.0);
                 let edit_response = ui.add(
                     egui::TextEdit::singleline(card.proposal.draft_mut())
                         .font(egui::TextStyle::Monospace)
@@ -438,25 +453,50 @@ impl CorrectionMonitor {
                 // thing all along. Recomputed after the edit, so a draft the
                 // user made destructive is labelled on the same frame.
                 if let Some(reason) = card.proposal.risk() {
-                    ui.colored_label(
-                        ui.visuals().error_fg_color,
-                        format!("⚠ destructive: {reason}"),
-                    );
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgba_unmultiplied(230, 82, 92, 28))
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgba_unmultiplied(230, 82, 92, 96),
+                        ))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(255, 132, 140),
+                                format!("⚠ destructive: {reason}"),
+                            );
+                        });
                 }
                 if let Some(feedback) = card.proposal.feedback() {
+                    ui.add_space(4.0);
                     ui.colored_label(ui.visuals().error_fg_color, feedback);
                 }
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     // Asked after this frame's edit was applied, so the label
                     // and the action it triggers cannot disagree: any edit
                     // downgrades a verified proposal to insert-only.
-                    let primary_label = primary_action_label(card.proposal.run_allowed());
-                    if ui.button(primary_label).clicked() {
+                    let run_allowed = card.proposal.run_allowed();
+                    let primary_label = primary_action_label(run_allowed);
+                    let primary_btn = egui::Button::new(
+                        egui::RichText::new(primary_label).color(egui::Color32::WHITE),
+                    )
+                    .fill(accent);
+                    if ui.add(primary_btn).clicked() {
                         accept = true;
                     }
                     if ui.button("Dismiss").clicked() {
                         dismiss = true;
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new("Enter Accepts · Esc Dismiss")
+                                .weak()
+                                .small(),
+                        );
+                    });
                 });
                 // The edit field owns Enter/Escape while focused, and a focused
                 // text edit already blocks terminal input routing, so neither

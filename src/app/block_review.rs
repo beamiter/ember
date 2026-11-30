@@ -762,24 +762,36 @@ fn draw_review_comparison(ui: &mut egui::Ui, comparison: &ReviewComparisonDispla
     }
     ui.weak("− removed from the earlier run · + added in the later run");
     let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
-    egui::ScrollArea::both()
-        .id_salt("review-comparison-output")
-        .max_height(300.0)
-        .show_rows(ui, row_height, comparison.lines.len(), |ui, range| {
-            for index in range {
-                let line = &comparison.text[comparison.lines[index].clone()];
-                let color = match (line.as_bytes().first(), ui.visuals().dark_mode) {
-                    (Some(b'+'), true) => egui::Color32::from_rgb(100, 205, 130),
-                    (Some(b'+'), false) => egui::Color32::from_rgb(25, 115, 65),
-                    (Some(b'-'), true) => egui::Color32::from_rgb(235, 130, 130),
-                    (Some(b'-'), false) => egui::Color32::from_rgb(170, 35, 35),
-                    _ => ui.visuals().text_color(),
-                };
-                ui.add(
-                    egui::Label::new(egui::RichText::new(line).monospace().color(color))
-                        .selectable(true),
-                );
-            }
+    egui::Frame::new()
+        .fill(crate::glass_shell::paint_color(
+            crate::glass_shell::color::TERMINAL,
+        ))
+        .stroke(egui::Stroke::new(
+            1.0,
+            crate::glass_shell::paint_color(crate::glass_shell::color::DARK_BORDER),
+        ))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            egui::ScrollArea::both()
+                .id_salt("review-comparison-output")
+                .max_height(300.0)
+                .show_rows(ui, row_height, comparison.lines.len(), |ui, range| {
+                    for index in range {
+                        let line = &comparison.text[comparison.lines[index].clone()];
+                        let color = match (line.as_bytes().first(), ui.visuals().dark_mode) {
+                            (Some(b'+'), true) => egui::Color32::from_rgb(100, 205, 130),
+                            (Some(b'+'), false) => egui::Color32::from_rgb(25, 115, 65),
+                            (Some(b'-'), true) => egui::Color32::from_rgb(235, 130, 130),
+                            (Some(b'-'), false) => egui::Color32::from_rgb(170, 35, 35),
+                            _ => ui.visuals().text_color(),
+                        };
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(line).monospace().color(color))
+                                .selectable(true),
+                        );
+                    }
+                });
         });
 }
 
@@ -819,9 +831,32 @@ fn draw_review(
     let displayed_index = review.active;
     let armed = review.armed;
     let size = ctx.content_rect().size();
-    let response = egui::Modal::new(egui::Id::new("block-review")).show(ctx, |ui| {
+    let response = egui::Modal::new(egui::Id::new("block-review"))
+        .frame(crate::theme::workspace_frame(14))
+        .show(ctx, |ui| {
+        *ui.visuals_mut() = crate::theme::workspace_visuals();
+        let accent = crate::glass_shell::paint_color(crate::glass_shell::color::ACCENT);
+        let code_bg = crate::glass_shell::paint_color(crate::glass_shell::color::TERMINAL);
+        let border_col = crate::glass_shell::paint_color(crate::glass_shell::color::DARK_BORDER);
         ui.set_width((size.x - 48.0).clamp(80.0, 760.0));
-        ui.heading("Review command blocks");
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("◫").size(15.0).color(accent));
+            ui.heading(egui::RichText::new("Review command blocks").size(16.0).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                egui::Frame::new()
+                    .fill(accent.gamma_multiply(0.18))
+                    .stroke(egui::Stroke::new(1.0, accent.gamma_multiply(0.45)))
+                    .corner_radius(egui::CornerRadius::same(99))
+                    .inner_margin(egui::Margin::symmetric(8, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{} selected", review.sequences.len()))
+                                .size(11.0)
+                                .color(egui::Color32::from_rgb(192, 214, 255)),
+                        );
+                    });
+            });
+        });
         ui.weak(format!("{} selected · terminal order · nothing runs here", review.sequences.len()));
         if !view.unavailable { ui.label(&view.summary); }
         ui.separator();
@@ -850,11 +885,30 @@ fn draw_review(
                     ui.horizontal_wrapped(|ui| {
                         if ui.add_enabled(armed && displayed_index > 0, egui::Button::new("Previous block")).clicked() { review.active = displayed_index - 1; }
                         if ui.add_enabled(armed && displayed_index + 1 < view.rows.len(), egui::Button::new("Next block")).clicked() { review.active = displayed_index + 1; }
-                        ui.strong(format!("{} / {}", displayed_index + 1, view.rows.len()));
+                        egui::Frame::new()
+                            .fill(accent.gamma_multiply(0.16))
+                            .stroke(egui::Stroke::new(1.0, accent.gamma_multiply(0.42)))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(7, 2))
+                            .show(ui, |ui| {
+                                ui.strong(format!("{} / {}", displayed_index + 1, view.rows.len()));
+                            });
                     });
+                    ui.add_space(4.0);
                     ui.label(&view.status);
-                    ui.add(egui::Label::new(egui::RichText::new(view.command.as_ref()).monospace()).selectable(true).wrap());
-                    ui.add(egui::Label::new(egui::RichText::new(view.cwd.as_ref()).weak()).selectable(true).wrap());
+                    egui::Frame::new()
+                        .fill(code_bg)
+                        .stroke(egui::Stroke::new(1.0, border_col))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.add(egui::Label::new(egui::RichText::new(view.command.as_ref()).monospace()).selectable(true).wrap());
+                            if !view.cwd.is_empty() {
+                                ui.add_space(3.0);
+                                ui.add(egui::Label::new(egui::RichText::new(view.cwd.as_ref()).weak().size(11.0)).selectable(true).wrap());
+                            }
+                        });
                     ui.collapsing("Command provenance", |ui| { ui.label(&view.provenance); });
                     ui.separator();
                     if view.comparison_stale {
@@ -864,7 +918,15 @@ fn draw_review(
                     ui.weak(&view.notice);
                     ui.small("Display capped at 256 KiB; control and bidi characters are shown escaped.");
                     if !view.output.is_empty() {
-                        ui.add(egui::Label::new(egui::RichText::new(view.output.as_ref()).monospace()).selectable(true).wrap());
+                        egui::Frame::new()
+                            .fill(code_bg)
+                            .stroke(egui::Stroke::new(1.0, border_col))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.add(egui::Label::new(egui::RichText::new(view.output.as_ref()).monospace()).selectable(true).wrap());
+                            });
                     }
                 }
             });
@@ -876,7 +938,14 @@ fn draw_review(
         ui.horizontal_wrapped(|ui| {
             if ui.button("Close review").clicked() && armed { action = Some(ReviewAction::Close); }
             if ui.add_enabled(armed && view.copy_issue.is_none() && !view.unavailable, egui::Button::new("Copy commands")).on_disabled_hover_text(view.copy_issue.as_deref().unwrap_or("Reviewed blocks are unavailable")).clicked() && !enter_pressed { action = Some(ReviewAction::Copy); }
-            if ui.add_enabled(armed && view.ready && !view.unavailable, egui::Button::new("Insert at prompt")).clicked() && !enter_pressed { action = Some(ReviewAction::Insert); }
+            let insert_enabled = armed && view.ready && !view.unavailable;
+            let insert_btn = if insert_enabled {
+                egui::Button::new(egui::RichText::new("Insert at prompt").color(egui::Color32::WHITE))
+                    .fill(accent)
+            } else {
+                egui::Button::new("Insert at prompt")
+            };
+            if ui.add_enabled(insert_enabled, insert_btn).clicked() && !enter_pressed { action = Some(ReviewAction::Insert); }
         });
         if !view.unavailable {
             ui.horizontal_wrapped(|ui| {

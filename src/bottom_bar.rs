@@ -148,6 +148,14 @@ fn paint_clickable_segment(
     if kind == SegmentKind::Cwd {
         response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
         response = response.on_hover_text("Open this directory in Files");
+        if response.hovered() {
+            let pill = rect.expand2(egui::vec2(4.0, 2.0));
+            ui.painter().rect_filled(
+                pill,
+                egui::CornerRadius::same(4),
+                Color32::from_rgba_unmultiplied(92, 126, 240, 38),
+            );
+        }
     }
     ui.painter().galley(pos, galley, color);
     response.clicked()

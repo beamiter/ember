@@ -499,12 +499,30 @@ impl ConfigPanel {
             self.organism_preview.close();
         }
         let screen_rect = ctx.viewport_rect();
-        let panel_width = 580.0;
-        let panel_height = 560.0;
+        let panel_width = (screen_rect.width() - 32.0).clamp(360.0, 600.0);
+        let panel_height = (screen_rect.height() - 32.0).clamp(360.0, 580.0);
         let panel_pos = egui::pos2(
             (screen_rect.width() - panel_width) / 2.0,
-            (screen_rect.height() - panel_height) / 3.0,
+            ((screen_rect.height() - panel_height) / 3.0).max(16.0),
         );
+
+        let accent = crate::glass_shell::paint_color(crate::glass_shell::color::ACCENT);
+        let border_col = crate::glass_shell::paint_color(crate::glass_shell::color::DARK_BORDER);
+
+        // Non-stealing dim backdrop keeps focus on Settings without covering ComboBox popups.
+        egui::Area::new(egui::Id::new("config_panel_scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen_rect.min)
+            .movable(false)
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.set_min_size(screen_rect.size());
+                ui.painter().rect_filled(
+                    screen_rect,
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(4, 9, 18, 108),
+                );
+            });
 
         egui::Window::new("Settings")
             .title_bar(false)
@@ -512,34 +530,84 @@ impl ConfigPanel {
             .movable(true)
             .default_pos(panel_pos)
             .fixed_size([panel_width, panel_height])
-            .frame(crate::theme::workspace_frame(12))
+            .frame(crate::theme::workspace_frame(14))
             .show(ctx, |ui| {
                 *ui.visuals_mut() = crate::theme::workspace_visuals();
                 // 标题栏
                 ui.horizontal(|ui| {
-                    ui.heading(RichText::new("Settings").size(18.0).strong());
+                    ui.label(RichText::new("⚙").size(16.0).color(accent));
+                    ui.heading(RichText::new("Settings").size(17.0).strong());
+                    if self.has_changes {
+                        egui::Frame::new()
+                            .fill(egui::Color32::from_rgba_unmultiplied(242, 197, 114, 30))
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                egui::Color32::from_rgba_unmultiplied(242, 197, 114, 90),
+                            ))
+                            .corner_radius(egui::CornerRadius::same(99))
+                            .inner_margin(egui::Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("Unsaved changes")
+                                        .size(10.5)
+                                        .color(egui::Color32::from_rgb(242, 197, 114)),
+                                );
+                            });
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("✕").clicked() {
+                        if ui
+                            .add(egui::Button::new(RichText::new("✕").size(13.0)).frame(false))
+                            .on_hover_text("Close Settings (Esc)")
+                            .clicked()
+                        {
                             self.is_open = false;
                             self.editing_theme = None;
                         }
                     });
                 });
-                ui.separator();
+                ui.add_space(4.0);
 
-                // Tab 栏
+                // Tab 栏（胶囊分页）
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.active_tab, ConfigTab::Font, "Font");
-                    ui.selectable_value(&mut self.active_tab, ConfigTab::Appearance, "Appearance");
-                    ui.selectable_value(&mut self.active_tab, ConfigTab::Advanced, "Advanced");
-                    ui.selectable_value(&mut self.active_tab, ConfigTab::Ai, "AI");
-                    ui.selectable_value(&mut self.active_tab, ConfigTab::Remote, "Remote");
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (tab, label) in [
+                        (ConfigTab::Font, "Font"),
+                        (ConfigTab::Appearance, "Appearance"),
+                        (ConfigTab::Advanced, "Advanced"),
+                        (ConfigTab::Ai, "AI"),
+                        (ConfigTab::Remote, "Remote"),
+                    ] {
+                        let selected = self.active_tab == tab;
+                        let btn = egui::Button::new(
+                            RichText::new(label)
+                                .size(12.0)
+                                .color(if selected {
+                                    egui::Color32::WHITE
+                                } else {
+                                    egui::Color32::from_rgb(176, 192, 218)
+                                }),
+                        )
+                        .fill(if selected {
+                            accent
+                        } else {
+                            egui::Color32::from_rgb(24, 37, 57)
+                        })
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            if selected { accent } else { border_col },
+                        ))
+                        .corner_radius(egui::CornerRadius::same(7));
+                        if ui.add(btn).clicked() {
+                            self.active_tab = tab;
+                        }
+                    }
                 });
+                ui.add_space(4.0);
                 ui.separator();
 
                 // 内容区域
                 egui::ScrollArea::vertical()
-                    .max_height(panel_height - 140.0)
+                    .max_height((panel_height - 152.0).max(120.0))
                     .auto_shrink([false; 2])
                     .show(ui, |ui| match self.active_tab {
                         ConfigTab::Font => {
@@ -566,13 +634,29 @@ impl ConfigPanel {
                         actions.push(ConfigAction::ResetToDefaults);
                         self.has_changes = true;
                     }
-                    if self.has_changes {
-                        ui.label(RichText::new("*").color(accent_color(theme)).size(12.0));
-                    }
+                    ui.label(
+                        RichText::new("Esc Close")
+                            .size(11.0)
+                            .color(muted_text_color(theme)),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Save").clicked() {
-                            actions.push(ConfigAction::SaveRequested);
-                        }
+                        ui.scope(|ui| {
+                            if self.has_changes {
+                                let w = &mut ui.visuals_mut().widgets;
+                                w.inactive.weak_bg_fill = accent;
+                                w.inactive.bg_fill = accent;
+                                w.inactive.fg_stroke.color = egui::Color32::WHITE;
+                                w.hovered.weak_bg_fill = accent.linear_multiply(1.08);
+                                w.hovered.bg_fill = accent.linear_multiply(1.08);
+                                w.hovered.fg_stroke.color = egui::Color32::WHITE;
+                                w.active.weak_bg_fill = accent.linear_multiply(0.92);
+                                w.active.bg_fill = accent.linear_multiply(0.92);
+                                w.active.fg_stroke.color = egui::Color32::WHITE;
+                            }
+                            if ui.button("Save").clicked() {
+                                actions.push(ConfigAction::SaveRequested);
+                            }
+                        });
                     });
                 });
             });
