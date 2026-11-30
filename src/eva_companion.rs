@@ -2290,19 +2290,19 @@ impl EvaHost {
         surface: Option<(String, String, egui::Rect)>,
         interactive: bool,
     ) {
-        let anchor = surface
-            .as_ref()
-            .map(|(session, block, _)| (session.clone(), block.clone()));
-        if self.anchor != anchor {
-            self.anchor = anchor;
-            self.geometry = None;
-            self.cache = None;
-        }
-        let safe = surface.map(|(_, _, rect)| rect);
         let pass = ui.ctx().cumulative_pass_nr();
         if self.painted_pass == Some(pass) {
             return;
         }
+        let anchor = surface
+            .as_ref()
+            .map(|(session, block, _)| (session.clone(), block.clone()));
+        let anchor_changed = self.anchor != anchor;
+        if anchor_changed {
+            self.anchor = anchor;
+            self.cache = None;
+        }
+        let safe = surface.map(|(_, _, rect)| rect);
         let selecting = ui.input(|i| i.pointer.any_down());
         let active = self.card
             || !interactive
@@ -2328,7 +2328,9 @@ impl EvaHost {
             width: r.width() as f64,
             height: r.height() as f64,
         });
-        if geometry != self.geometry {
+        // Keep the last advertised rect until the new offer is sent. A lost
+        // anchor must publish empty candidates to revoke its old eligibility.
+        if anchor_changed || geometry != self.geometry {
             self.geometry = geometry;
             self.revision += 1;
             let viewport = ui.clip_rect();
