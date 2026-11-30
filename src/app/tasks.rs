@@ -2014,7 +2014,15 @@ impl TerminalApp {
                 self.task_sidebar.show_dashboard();
                 if authored {
                     if let Some(op) = self.task_sidebar.composer.eva_operation.take() {
-                        self.organism.eva.handoff_created(&op, &id.to_string());
+                        #[cfg(feature = "eva-handoff-recovery")]
+                        if let Some(binding) = self.organism.eva.handoff_binding(&op) {
+                            if let Err(error) = self.task_manager.bind_eva_handoff(id, binding) {
+                                log::warn!(
+                                    "Eva task recovery could not record the origin: {error}"
+                                );
+                            }
+                        }
+                        self.organism.eva.handoff_created(&op, id);
                     }
                     self.task_sidebar.dashboard_query.clear();
                     self.task_sidebar.dashboard_view = jterm_core::agent_task::DashboardView::All;
@@ -3650,6 +3658,10 @@ impl TerminalApp {
         ctx: &egui::Context,
         frame: &mut eframe::Frame,
     ) -> bool {
+        #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+        if self.workspace_wake.as_ref().is_some_and(crate::runtime_wake::WorkspaceWake::take_catalog_hint) {
+            self.agent_runtime.invalidate_hosted_catalog();
+        }
         let current_policy = NativePromptPolicy {
             share_command_context: self.config.ai_enabled && self.config.ai_share_command_context,
             redact_secrets: self.config.ai_redact_secrets,
@@ -3667,6 +3679,10 @@ impl TerminalApp {
         let report = self
             .agent_runtime
             .poll(&mut self.task_manager, current_policy);
+        #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+        if let Some(wake) = &self.workspace_wake {
+            wake.finish_poll(self.agent_runtime.hosted_catalog_refresh_pending());
+        }
         let mut changed = report.made_progress() || !report.completions.is_empty();
         for outcome in self.agent_runtime.take_prompt_outcomes() {
             if let Some((task_id, version, text)) =

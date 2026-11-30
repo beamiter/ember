@@ -401,6 +401,9 @@ impl TerminalApp {
     }
 
     pub(crate) fn reference_layout(&self, ctx: &egui::Context) -> shell::Layout {
+        if let Some(layout) = self.reference_eva_dock(ctx) {
+            return layout;
+        }
         let size = ctx.viewport_rect().size();
         let mut layout =
             shell::Layout::with_sidebar_widths(size.x, size.y, self.reference_sidebar_widths());
@@ -411,6 +414,61 @@ impl TerminalApp {
             layout = layout.without_inspector();
         }
         layout.with_chrome_font_size(self.config.effective_ui_font_size())
+    }
+
+    pub(crate) fn reference_eva_dock(&self, ctx: &egui::Context) -> Option<shell::Layout> {
+        if !self.organism.eva.card_owns_input() || self.layout().panes().len() > 1 {
+            return None;
+        }
+        let size = ctx.viewport_rect().size();
+        let mut widths = self.reference_sidebar_widths();
+        widths.inspector = Some(
+            widths
+                .inspector
+                .filter(|width| width.is_finite())
+                .unwrap_or(360.0)
+                .clamp(320.0, 420.0),
+        );
+        let mut layout = shell::Layout::with_sidebar_widths(size.x, size.y, widths);
+        if !self.sidebar.visible {
+            layout = layout.without_navigation();
+        }
+        let layout = layout.with_chrome_font_size(self.config.effective_ui_font_size());
+        let inspector = layout.inspector?;
+        let content = shell::terminal_content_rect(
+            egui::Rect::from_min_size(
+                egui::pos2(layout.center.x, layout.center.y),
+                egui::vec2(layout.center.width, layout.center.height),
+            ),
+            layout.header.height,
+        );
+        let (columns, _) = self.renderer.grid_dimensions(content.size());
+        (inspector.width >= 320.0 && columns >= 80).then_some(layout)
+    }
+
+    pub(crate) fn eva_card_owns_terminal_input(&self, ctx: &egui::Context) -> bool {
+        if !self.organism.eva.card_owns_input() {
+            return false;
+        }
+        let Some(panel) = self.reference_eva_dock(ctx).and_then(|layout| layout.inspector) else {
+            return true;
+        };
+        let rect = egui::Rect::from_min_size(
+            ctx.viewport_rect().min + egui::vec2(panel.x, panel.y),
+            egui::vec2(panel.width, panel.height),
+        );
+        let layer = egui::LayerId::new(
+            egui::Order::Middle, egui::Id::new(crate::eva_companion::CARD_LAYER_ID),
+        );
+        ctx.memory(|memory| memory.focused())
+            .and_then(|id| ctx.read_response(id))
+            .is_some_and(|response| response.layer_id == layer)
+            || egui::Popup::is_any_open(ctx)
+            || ctx.input(|input| {
+                input.events.iter().any(|event| matches!(
+                    event, egui::Event::PointerButton { pos, pressed: true, .. } if rect.contains(*pos)
+                ))
+            })
     }
 
     fn reference_sidebar_widths(&self) -> shell::SidebarWidths {
@@ -600,7 +658,9 @@ impl TerminalApp {
     }
 
     pub(crate) fn reference_inspector_visible(&self, ctx: &egui::Context) -> bool {
-        if self.reference_navigation_drawer_rect(ctx).is_some() {
+        if self.reference_navigation_drawer_rect(ctx).is_some()
+            || self.reference_eva_dock(ctx).is_some()
+        {
             return false;
         }
         self.reference_layout(ctx).inspector.is_some()
@@ -964,7 +1024,7 @@ impl TerminalApp {
                         Some(headline) => format!("Eva notice: {headline} · Alt+Shift+E"),
                         None => "Eva companion · Alt+Shift+E".to_owned(),
                     };
-                    if ui
+                    let response = ui
                         .put(
                             dock,
                             egui::Button::new("")
@@ -972,10 +1032,16 @@ impl TerminalApp {
                                 .stroke(Stroke::new(1.0, shell::rgba(shell::token::BORDER)))
                                 .corner_radius(shell::CONTROL_RADIUS),
                         )
-                        .on_hover_text(hover)
-                        .clicked()
-                    {
+                        .on_hover_text(hover);
+                    if response.clicked() {
                         self.organism.eva.toggle_card();
+                    }
+                    if self.organism.eva.card_owns_input() {
+                        ui.painter().rect_filled(
+                            dock.shrink(1.0),
+                            shell::CONTROL_RADIUS,
+                            ui.visuals().selection.bg_fill,
+                        );
                     }
                     ui.painter().with_clip_rect(dock).text(
                         dock.center(),
@@ -984,6 +1050,7 @@ impl TerminalApp {
                         FontId::proportional(10.0 * scale),
                         shell::rgba(shell::token::TEXT),
                     );
+                    self.organism.eva.trace_topbar(response.clicked(), ui.clip_rect().contains_rect(dock));
                 }
                 let settings = toggle.translate(egui::vec2(-toggle_w - 6.0 - eva_reserve, 0.0));
                 let response = ui.put(
@@ -1128,7 +1195,7 @@ impl TerminalApp {
                         ))
                         .clicked()
                     {
-                        self.command_palette.open();
+                        self.open_command_palette();
                     }
                     icon(
                         ui,
@@ -1304,7 +1371,7 @@ impl TerminalApp {
                                 crate::keybindings::Command::SidebarToggle,
                             );
                         } else if key == "search" {
-                            self.command_palette.open();
+                            self.open_command_palette();
                         } else {
                             self.reference_request_sidebar_view(view, ui.ctx());
                         }
@@ -2454,7 +2521,7 @@ impl TerminalApp {
                                         ui.close();
                                     }
                                     if ui.button("Command launcher").clicked() {
-                                        self.command_palette.open();
+                                        self.open_command_palette();
                                         ui.close();
                                     }
                                     if ui

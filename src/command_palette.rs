@@ -701,6 +701,30 @@ impl CommandPalette {
                 crate::keybindings::Command::HelpToggle,
             ),
             CommandInfo::new(
+                "Ask Eva",
+                CommandCategory::Window,
+                "Open the Eva work card",
+                crate::keybindings::Command::EvaAsk,
+            ),
+            CommandInfo::new(
+                "Explain selection",
+                CommandCategory::Window,
+                "Review the current terminal selection for one Eva message",
+                crate::keybindings::Command::EvaExplainSelection,
+            ),
+            CommandInfo::new(
+                "Show needs you",
+                CommandCategory::Window,
+                "Review tasks waiting for your input in Eva",
+                crate::keybindings::Command::EvaNeedsYou,
+            ),
+            CommandInfo::new(
+                "Pause cloud",
+                CommandCategory::Window,
+                "Switch Eva to local companion mode",
+                crate::keybindings::Command::EvaPauseCloud,
+            ),
+            CommandInfo::new(
                 "ASCII Organism: Say hello",
                 CommandCategory::Window,
                 "Greet the local companion in Full or Calm mode; shared 8-second cooldown",
@@ -1371,6 +1395,23 @@ mod tests {
         assert!(palette.contains("self.command_palette.ask_ai_row_id(&request)"));
         assert!(!palette.contains(".with(\"palette_click\")"));
         assert!(!palette.contains(".with(\"palette_ask_ai\")"));
+    }
+
+    #[test]
+    fn eva_actions_are_searchable_and_bindable() {
+        use crate::keybindings::Command;
+        let mut palette = CommandPalette::new();
+        palette.open();
+        for (name, command) in [
+            ("Ask Eva", Command::EvaAsk),
+            ("Explain selection", Command::EvaExplainSelection),
+            ("Show needs you", Command::EvaNeedsYou),
+            ("Pause cloud", Command::EvaPauseCloud),
+        ] {
+            palette.set_query(name);
+            assert!(palette.get_results().iter().any(|(row, _)| row.name == name && row.command == command));
+            assert_eq!(command.to_string().parse(), Ok(command));
+        }
     }
 
     #[test]

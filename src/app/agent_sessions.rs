@@ -2081,23 +2081,32 @@ impl TerminalApp {
         ctx: &egui::Context,
         task: &jterm_core::agent_workspace::WorkspaceMissionTaskRef,
     ) {
+        self.workspace_open_exact_task(ctx, task.task_id, &task.conversation);
+    }
+
+    pub(crate) fn workspace_open_exact_task(
+        &mut self,
+        ctx: &egui::Context,
+        task_id: jterm_core::agent_task::TaskId,
+        conversation: &jterm_core::agent_workspace::ConversationId,
+    ) {
         if !self.config.experimental_task_sidebar
             || !self
                 .workspace_task_rows()
                 .iter()
-                .any(|(id, row)| *id == task.task_id && row.id == task.conversation)
+                .any(|(id, row)| *id == task_id && &row.id == conversation)
         {
             return;
         }
-        self.agent_runtime.select_hosted_view(Some(task.task_id));
+        self.agent_runtime.select_hosted_view(Some(task_id));
         self.ai_chat_panel.close();
         self.agent_sessions.cancel_resume();
         self.agent_sessions.workspace_pending = false;
-        self.agent_sessions.workspace_task = Some(task.task_id);
-        self.task_sidebar.open_workspace_task(task.task_id);
+        self.agent_sessions.workspace_task = Some(task_id);
+        self.task_sidebar.open_workspace_task(task_id);
         self.agent_sessions
             .review
-            .select_task(task.conversation.clone());
+            .select_task(conversation.clone());
         self.reference_navigation_entered_canvas(ctx);
     }
 

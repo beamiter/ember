@@ -21,6 +21,8 @@ mod debug;
 mod debug_panel;
 mod delimited_reference;
 mod eva_companion;
+mod eva_native_trace;
+mod eva_task_attention;
 mod eva_glyphs;
 mod execution_journal;
 mod fold_preview;
@@ -3062,6 +3064,9 @@ impl TerminalApp {
         repaint_ctx: egui::Context,
         wgpu_render_state: Option<egui_wgpu::RenderState>,
     ) -> std::result::Result<Self, String> {
+        let terminal_font_pixels_per_point = repaint_ctx.pixels_per_point();
+        #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+        let workspace_ui_wake = runtime_wake::egui_wake(repaint_ctx.clone());
         crate::pty::set_auto_vim_gui(cfg.vim9.auto_gui);
         let startup_request = vim9_ide::startup_target()?;
         let shell_entry = startup_request
@@ -3314,6 +3319,11 @@ impl TerminalApp {
             .as_ref()
             .map(|_| std::time::Instant::now() + Duration::from_secs(10));
         let initial_status_message = startup_notice.unwrap_or_default();
+        let agent_runtime = agent::AgentRuntimeManager::hosted(
+            app::agent_sessions::workspace_task_namespace(),
+        );
+        #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+        let workspace_wake = runtime_wake::WorkspaceWake::attach(&agent_runtime, workspace_ui_wake);
 
         Ok(TerminalApp {
             session_manager,
@@ -3326,6 +3336,7 @@ impl TerminalApp {
             vim9_shell_entry_session,
             vim9_shell_tabs: Default::default(),
             renderer,
+            terminal_font_pixels_per_point,
             clipboard,
             clipboard_request_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             osc52_read_allowed: Arc::new(AtomicBool::new(cfg.osc52_clipboard_read)),
@@ -3435,9 +3446,9 @@ impl TerminalApp {
             ai_command_suggestion: None,
             agent_diff: agent::AgentDiffPanel::new(),
             task_manager: agent::TaskManager::new(),
-            agent_runtime: agent::AgentRuntimeManager::hosted(
-                app::agent_sessions::workspace_task_namespace(),
-            ),
+            agent_runtime,
+            #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+            workspace_wake,
             jsh_notice: jsh_ui::JshNotice::default(),
             config: cfg.clone(),
             config_save_pending: false,
@@ -3559,10 +3570,13 @@ impl TerminalApp {
     /// (subprocess per candidate), re-reads the font files from disk and swaps
     /// the whole egui font atlas — none of which a size change needs, and all
     /// of which makes interactive zooming stutter. Resize the live GPU atlas in
-    /// place and refresh the renderers' cell metrics instead.
+    /// place and refresh the renderers' cell metrics instead. Native output
+    /// scale changes also alter the atlas's physical raster size.
     fn apply_font_size_change(&mut self, ctx: &egui::Context) {
+        let pixels_per_point = ctx.pixels_per_point();
+        self.terminal_font_pixels_per_point = pixels_per_point;
         if let Some(render_state) = self.renderer.wgpu_render_state.as_ref() {
-            let font_size_px = self.config.font_size * ctx.pixels_per_point();
+            let font_size_px = self.config.font_size * pixels_per_point;
             let mut renderer = render_state.renderer.write();
             if let Some(gpu_res) = renderer
                 .callback_resources
@@ -6328,9 +6342,9 @@ impl TerminalApp {
         self.render_reference_inspector(root_ui);
         self.render_reference_files_navigation(root_ui);
         self.render_sidebar(root_ui, preview_was_open);
+        let layout = self.reference_layout(ctx);
         self.render_organism(root_ui);
         self.render_vim9_workbench(root_ui);
-        let layout = self.reference_layout(ctx);
         let frame =
             egui::Frame::NONE.inner_margin(crate::glass_shell::center_panel_margin(&layout));
         let main_panel = egui::CentralPanel::default()
@@ -6384,7 +6398,7 @@ impl TerminalApp {
                     self.sidebar.visible = true;
                     self.sidebar.view = sidebar::SidebarView::Files;
                 }
-                "launcher" => self.command_palette.open(),
+                "launcher" => self.open_command_palette(),
                 "settings" => self.config_panel.open(&self.config),
                 _ => {}
             }
@@ -6679,6 +6693,12 @@ impl eframe::App for TerminalApp {
         // 与 root_ui 的可变借用互不冲突。
         let ctx_owned = root_ui.ctx().clone();
         let ctx = &ctx_owned;
+        if self.terminal_font_pixels_per_point != ctx.pixels_per_point() {
+            // Grid allocation uses logical cell metrics. Match the GPU atlas
+            // to this frame's output before measuring cells or resizing PTYs.
+            self.apply_font_size_change(ctx);
+        }
+        self.organism.eva.begin_trace_draw();
         (|| {
             // Capture before any command, panel, dialog, or pane interaction in
             // this frame. SSH follow is drained only after rendering, so a first
@@ -6806,9 +6826,13 @@ impl eframe::App for TerminalApp {
             // Collect events once per frame to avoid multiple clones
             self.frame_events.clear();
             ctx.input(|i| self.frame_events.extend(i.events.iter().cloned()));
-            self.organism
+            let eva_owns_keyboard = self.eva_card_owns_terminal_input(ctx);
+            if self.organism
                 .eva
-                .route_card_shortcut(ctx, &mut self.frame_events);
+                .route_card_shortcut(ctx, &mut self.frame_events, eva_owns_keyboard)
+            {
+                self.return_focus_to_terminal(ctx);
+            }
             self.discard_stale_frame_ime();
             if self.advance_vim9_deferred_input(ctx) {
                 // Replayed input belongs to a different native batch.

@@ -217,6 +217,7 @@ pub struct TerminalApp {
         std::collections::HashMap<String, (String, jterm_core::vim9::Vim9ShellCompletion)>,
     pub(crate) vim9_shell_entry_session: Option<String>,
     pub renderer: TerminalRenderer,
+    pub(crate) terminal_font_pixels_per_point: f32,
     pub clipboard: Option<ClipboardManager>,
     /// Serializes OSC 5522 clipboard reads. Clipboard owners are external
     /// processes, so allowing the PTY to spawn overlapping reads would turn a
@@ -458,6 +459,8 @@ pub struct TerminalApp {
     /// This state is process-local and is never included in session
     /// persistence; every child is cancelled and reaped during shutdown.
     pub agent_runtime: crate::agent::AgentRuntimeManager,
+    #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+    pub(crate) workspace_wake: Option<crate::runtime_wake::WorkspaceWake>,
     /// Background "is a newer jsh published?" check and the offer it produced.
     pub jsh_notice: crate::jsh_ui::JshNotice,
 

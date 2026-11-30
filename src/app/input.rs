@@ -1417,7 +1417,7 @@ impl TerminalApp {
             || self.remote_picker.is_open
             || self.help_panel.is_open
             || self.reference_navigation_drawer_rect(ctx).is_some()
-            || self.organism.eva.card_owns_input()
+            || self.eva_card_owns_terminal_input(ctx)
             || self.block_review.is_some()
             || self.agent_sessions.is_open
             || self.agent_sessions.remote.open
@@ -1901,13 +1901,29 @@ impl TerminalApp {
                     self.command_palette.close();
                     self.set_status("Command palette closed");
                 } else {
-                    self.command_palette.open();
-                    self.command_palette.organism_target = self
-                        .session_manager
-                        .sessions()
-                        .get(self.session_manager.active_index())
-                        .map(|session| session.metadata.session_id.clone());
+                    self.open_command_palette();
                     self.set_status("Command palette open — type to search commands");
+                }
+            }
+            keybindings::Command::EvaAsk
+            | keybindings::Command::EvaExplainSelection
+            | keybindings::Command::EvaNeedsYou
+            | keybindings::Command::EvaPauseCloud => {
+                self.organism.eva.configure(self.config.eva_companion_enabled);
+                if !self.organism.eva.enabled() {
+                    self.set_status("Enable Eva in Settings first.");
+                } else if command == keybindings::Command::EvaPauseCloud {
+                    let message = self.organism.eva.pause_cloud(ctx)
+                        .map_or_else(|reason| reason, |()| "Cloud pause requested.");
+                    self.set_status(message);
+                } else {
+                    self.organism.eva.open_palette_chat(command == keybindings::Command::EvaNeedsYou);
+                    if command == keybindings::Command::EvaExplainSelection {
+                        if let Err(reason) = self.organism.eva.queue_selection_review(true) {
+                            self.set_status(reason);
+                        }
+                    }
+                    ctx.request_repaint();
                 }
             }
             keybindings::Command::OrganismHello => {
@@ -2049,6 +2065,22 @@ impl TerminalApp {
         let query_id = self.command_palette.query_widget_id;
         self.command_palette.close();
         self.save_ui_history();
+        if matches!(command, keybindings::Command::EvaAsk
+            | keybindings::Command::EvaExplainSelection
+            | keybindings::Command::EvaNeedsYou
+            | keybindings::Command::EvaPauseCloud)
+        {
+            if let Some(id) = query_id {
+                ctx.memory_mut(|memory| memory.surrender_focus(id));
+            }
+            if command == keybindings::Command::EvaExplainSelection && hello_target.as_deref().is_none_or(|target| {
+                self.session_manager.sessions().get(self.session_manager.active_index())
+                    .is_none_or(|session| session.metadata.session_id != target)
+            }) {
+                self.set_status("The source pane changed. Reopen the command palette in the pane to review.");
+                return false;
+            }
+        }
         if command == keybindings::Command::OrganismHello {
             // Release only this palette's actual editor, never another overlay.
             if let Some(id) = query_id {
@@ -2093,6 +2125,13 @@ impl TerminalApp {
             return false;
         }
         self.dispatch_command(ctx, command)
+    }
+
+    pub(crate) fn open_command_palette(&mut self) {
+        self.command_palette.open();
+        self.command_palette.organism_target = self.session_manager.sessions()
+            .get(self.session_manager.active_index())
+            .map(|session| session.metadata.session_id.clone());
     }
 
     /// 切换活跃会话并同步分屏布局。会话归某个 tab 的某个窗格所有，因此这里

@@ -35,6 +35,7 @@ use crate::theme::ThemeExt;
 use crate::watch_adapter::WatchAdapter;
 
 const BATCH_RECORD_LIMIT: usize = 32;
+const COMPACT_EVA_WIDTH: f32 = 480.0;
 
 // The fixed strip is still allocated when hidden, so terminal grid size stays
 // stable. Geometry only controls ownership, physiology and repaint scheduling.
@@ -2759,7 +2760,9 @@ impl crate::TerminalApp {
             }
             self.organism.eva.draw(
                 ui,
-                if local {
+                // Compact windows keep the title entry. Returning no geometry
+                // uses the usual native body withdrawal and receipt path.
+                if local && ui.ctx().viewport_rect().width() >= COMPACT_EVA_WIDTH {
                     surface.map(|(session, block, _, rect)| (session, block, rect))
                 } else {
                     None
@@ -2857,7 +2860,56 @@ impl crate::TerminalApp {
                     task.map(|(_, rev)| rev).unwrap_or(1),
                 );
             }
-            self.organism.eva.root(ui, self.vim9_editors.is_empty());
+            if self.organism.eva.card_owns_input() {
+                let rows = if self.config.experimental_task_sidebar {
+                    self.workspace_task_rows()
+                } else {
+                    Vec::new()
+                };
+                self.organism.eva.set_task_attention(rows, self.task_manager.tasks());
+            }
+            let card_rect = if self.organism.eva.card_owns_input() {
+                use crate::glass_shell::{token, BoundedPanel as _};
+                let layout = self.reference_layout(ui.ctx());
+                let viewport = ui.ctx().viewport_rect();
+                let dock = self
+                    .reference_eva_dock(ui.ctx())
+                    .and_then(|layout| layout.inspector);
+                let rect = if let Some(panel) = dock {
+                    egui::Panel::right("eva-card-dock")
+                        .exact_size(panel.width + token::INSPECTOR_GAP + token::OUTER_RIGHT)
+                        .resizable(false)
+                        .show_separator_line(false)
+                        .frame(egui::Frame::NONE)
+                        .show_bounded(ui, |_| {});
+                    egui::Rect::from_min_size(
+                        viewport.min + egui::vec2(panel.x, panel.y),
+                        egui::vec2(panel.width, panel.height),
+                    )
+                } else {
+                    egui::Rect::from_min_max(
+                        viewport.min + egui::vec2(layout.center.x, layout.center.y),
+                        egui::pos2(
+                            viewport.right() - token::OUTER_RIGHT,
+                            viewport.top() + layout.center.y + layout.center.height,
+                        ),
+                    )
+                };
+                rect.is_positive().then_some(rect)
+            } else {
+                None
+            };
+            let was_open = self.organism.eva.card_owns_input();
+            self.organism
+                .eva
+                .root(ui, self.vim9_editors.is_empty(), card_rect, self.config.ai_chat_send_on_enter);
+            if was_open && !self.organism.eva.card_owns_input() {
+                self.return_focus_to_terminal(ui.ctx());
+            }
+            if let Some(item) = self.organism.eva.take_attention_open() {
+                self.organism.eva.toggle_card();
+                self.workspace_open_exact_task(ui.ctx(), item.task_id, &item.conversation);
+            }
             // Approved Eva handoffs open the task composer; the task runtime's
             // own state is reported back for tasks created from them.
             while let Some(handoff) = self.organism.eva.take_handoff() {
@@ -2867,7 +2919,7 @@ impl crate::TerminalApp {
             self.organism
                 .eva
                 .report_agent_tasks(self.task_manager.tasks());
-            if self.organism.eva.take_capture_request() {
+            if let Some(one_use) = self.organism.eva.take_capture_request() {
                 let selected = self
                     .session_manager
                     .sessions()
@@ -2891,7 +2943,7 @@ impl crate::TerminalApp {
                             None
                         }
                     });
-                self.organism.eva.captured_selection(selected);
+                self.organism.eva.captured_selection(selected, one_use);
             }
             return;
         }

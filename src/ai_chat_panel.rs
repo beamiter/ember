@@ -55,13 +55,18 @@ const RECENT_HISTORY_TURNS: usize = 5;
 /// IME confirmation and a held Return belong to the editor, including across
 /// frames. Only a fresh, explicit send gesture may start a provider request.
 #[derive(Clone, Default)]
-struct ComposerKeys {
+pub(crate) struct ComposerKeys {
     composing: bool,
     enter_held: bool,
 }
 
 impl ComposerKeys {
-    fn submit(&mut self, events: &[egui::Event], focused: bool, enter_sends: bool) -> bool {
+    pub(crate) fn submit(
+        &mut self,
+        events: &[egui::Event],
+        focused: bool,
+        enter_sends: bool,
+    ) -> bool {
         let ime_batch = events
             .iter()
             .any(|event| matches!(event, egui::Event::Ime(_)));
