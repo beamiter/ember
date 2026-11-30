@@ -103,7 +103,10 @@ impl HelpPanel {
                                     egui::Label::new(
                                         RichText::new(text)
                                             .monospace()
-                                            .size((crate::theme::workspace_font_size(ui) - 0.5).max(9.0))
+                                            .size(
+                                                (crate::theme::workspace_font_size(ui) - 0.5)
+                                                    .max(9.0),
+                                            )
                                             .color(fg),
                                     )
                                     .truncate(),
@@ -226,7 +229,8 @@ impl HelpPanel {
                                     }
                                 } else {
                                     let joined = binds.join(" / ");
-                                    if matches_query(&c.name, &joined) || matches_query(&id, &joined)
+                                    if matches_query(&c.name, &joined)
+                                        || matches_query(&id, &joined)
                                     {
                                         bound.push((c.name.clone(), joined));
                                     }

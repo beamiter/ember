@@ -790,8 +790,14 @@ fn kitty_release_orders_a_later_ime_commit_only_when_held() {
     let bindings = keybindings::KeyBindings::default_bindings();
     let held = ordered_key_presses_with_releases(&events, &bindings, &[0]);
     let ordinary = ordered_key_presses_with_releases(&events, &bindings, &[]);
-    assert!(!ime_commit_can_queue_now(false, &held.trailing_ime_commits[0]));
-    assert!(ime_commit_can_queue_now(false, &ordinary.trailing_ime_commits[0]));
+    assert!(!ime_commit_can_queue_now(
+        false,
+        &held.trailing_ime_commits[0]
+    ));
+    assert!(ime_commit_can_queue_now(
+        false,
+        &ordinary.trailing_ime_commits[0]
+    ));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1147,24 +1153,23 @@ impl TerminalApp {
     /// Local quarantine remains in force until native Closed/Opened/Commit
     /// events retire it. Observers never reach this ROOT-only service.
     pub(crate) fn service_terminal_ime_reset(&mut self, ctx: &egui::Context) {
-        if ctx.viewport_id() != egui::ViewportId::ROOT
-            || !self.terminal_ime.take_native_reset()
-        {
+        if ctx.viewport_id() != egui::ViewportId::ROOT || !self.terminal_ime.take_native_reset() {
             return;
         }
         self.renderer.reset_ime_state();
         for renderer in &mut self.pane_renderers {
             renderer.reset_ime_state();
         }
-        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::IMEAllowed(false));
+        ctx.send_viewport_cmd_to(
+            egui::ViewportId::ROOT,
+            egui::ViewportCommand::IMEAllowed(false),
+        );
         ctx.request_repaint();
     }
 
     pub(crate) fn finish_terminal_ime_reset(&mut self, ctx: &egui::Context) {
         self.service_terminal_ime_reset(ctx);
-        if ctx.viewport_id() != egui::ViewportId::ROOT
-            || !self.terminal_ime.take_native_restore()
-        {
+        if ctx.viewport_id() != egui::ViewportId::ROOT || !self.terminal_ime.take_native_restore() {
             return;
         }
         // Resolve the NEW input owner after pointer/modal/pane dispatch and
@@ -1366,9 +1371,12 @@ impl TerminalApp {
             && !self.block_chrome_owns_keyboard(ctx)
             && !self.active_terminal_is_read_only()
             && !self.active_projection_unavailable())
-            .then_some(active);
+        .then_some(active);
         let changed = crate::terminal_focus::reconcile(
-            self.session_manager.sessions().iter().map(|session| session.terminal.as_ref()),
+            self.session_manager
+                .sessions()
+                .iter()
+                .map(|session| session.terminal.as_ref()),
             owner,
         );
         if changed {
@@ -1448,7 +1456,8 @@ impl TerminalApp {
             .sessions()
             .get(self.session_manager.active_index())
             .is_some_and(|session| {
-                session.purpose == crate::session::SessionPurpose::RetainedCommand || !session.shell.view_attached()
+                session.purpose == crate::session::SessionPurpose::RetainedCommand
+                    || !session.shell.view_attached()
             })
     }
 
@@ -2716,9 +2725,7 @@ impl TerminalApp {
                 egui::Key::PageUp => self
                     .remote_picker
                     .select_page(&self.config.remote_hosts, -6),
-                egui::Key::PageDown => self
-                    .remote_picker
-                    .select_page(&self.config.remote_hosts, 6),
+                egui::Key::PageDown => self.remote_picker.select_page(&self.config.remote_hosts, 6),
                 egui::Key::P if ctrl_only => {
                     self.remote_picker.select_prev(&self.config.remote_hosts)
                 }
@@ -2925,7 +2932,8 @@ impl TerminalApp {
                 // Explicit terminal navigation is safe while filling a
                 // workflow. Ordinary Tab, text, Enter and IME remain owned by
                 // the form, even when a user rebinds an app shortcut.
-                self.workflow_args.is_some() && (modifiers.ctrl || modifiers.alt || modifiers.command)
+                self.workflow_args.is_some()
+                    && (modifiers.ctrl || modifiers.alt || modifiers.command)
             }
             keybindings::Command::SearchReplaceToggle => self.search_replace_panel.is_open,
             _ => false,
@@ -2994,10 +3002,14 @@ impl TerminalApp {
         let terminal_hit = |point| {
             if pane_count > 1 {
                 self.pane_renderers.iter().take(pane_count).any(|renderer| {
-                    renderer.last_content_rect.is_some_and(|rect| rect.contains(point))
+                    renderer
+                        .last_content_rect
+                        .is_some_and(|rect| rect.contains(point))
                 })
             } else {
-                self.renderer.last_content_rect.is_some_and(|rect| rect.contains(point))
+                self.renderer
+                    .last_content_rect
+                    .is_some_and(|rect| rect.contains(point))
             }
         };
         let mut escape_claimed = false;
@@ -3010,7 +3022,9 @@ impl TerminalApp {
             let preview = &mut self.local_preview_panel;
             if let (
                 Some(rect),
-                egui::Event::PointerButton { pos, pressed: true, .. },
+                egui::Event::PointerButton {
+                    pos, pressed: true, ..
+                },
             ) = (preview_rect, event)
             {
                 if rect.contains(*pos) {
@@ -3081,10 +3095,15 @@ impl TerminalApp {
             let session = self.session_manager.get_active_session_mut();
             let (flags, alternate_screen) = {
                 let terminal = session.terminal.lock();
-                (terminal.keyboard_enhancement_flags(), terminal.is_alt_buffer_active())
+                (
+                    terminal.keyboard_enhancement_flags(),
+                    terminal.is_alt_buffer_active(),
+                )
             };
             let releases = if self.kitty_keyboard.targets(
-                &session.metadata.session_id, flags, alternate_screen,
+                &session.metadata.session_id,
+                flags,
+                alternate_screen,
             ) {
                 frame_keyboard.held_release_positions(&self.frame_events, &self.kitty_keyboard)
             } else {
@@ -3094,8 +3113,11 @@ impl TerminalApp {
         } else {
             (0, Default::default())
         };
-        let batch =
-            ordered_key_presses_with_releases(&self.frame_events, &self.keybindings, &held_releases);
+        let batch = ordered_key_presses_with_releases(
+            &self.frame_events,
+            &self.keybindings,
+            &held_releases,
+        );
         let mut terminal_input_seen = false;
         let mut selection_postdates_terminal_input = false;
         let mut accepted_ime_input = false;

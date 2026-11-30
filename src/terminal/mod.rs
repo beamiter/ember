@@ -1,7 +1,7 @@
 mod completed_history;
-mod native_alternate;
 #[cfg(test)]
 mod composition_oracles;
+mod native_alternate;
 mod projection_budget;
 use completed_history::ARCHIVED_COMMAND_ID_PREFIX;
 pub use projection_budget::ProjectionUnavailable;
@@ -517,7 +517,9 @@ struct ProjectedSelectionEndpoint {
     anchor: ProjectedSelectionAnchor,
 }
 
-pub use jterm_engine::osc5522::{EmberReadKind as ClipboardReadKind, EmberReadRequest as ClipboardReadRequest};
+pub use jterm_engine::osc5522::{
+    EmberReadKind as ClipboardReadKind, EmberReadRequest as ClipboardReadRequest,
+};
 #[cfg(test)]
 type PendingPasteGrant = jterm_engine::osc5522::PendingPasteGrant<std::time::Instant>;
 
@@ -573,7 +575,6 @@ pub struct TerminalState {
 
     // Global background color set by vim (CSI ... m)
     pub global_bg: Color,
-
 
     // IME support
     pub ime_enabled: bool,

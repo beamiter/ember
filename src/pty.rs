@@ -1065,7 +1065,11 @@ mod tests {
     fn measured_native_resize_changes_pixels_for_the_existing_grid() {
         use super::Pty;
 
-        let argv = ["/bin/sh".to_owned(), "-c".to_owned(), "read -r line".to_owned()];
+        let argv = [
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "read -r line".to_owned(),
+        ];
         let mut pty = Pty::new_with_cwd(80, 24, None, None, None, Some(&argv)).unwrap();
         let read_size = |pty: &Pty| {
             let mut size = libc::winsize {

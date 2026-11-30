@@ -1,19 +1,12 @@
-mod alternate_scroll;
-mod terminal_focus;
-pub(crate) mod terminal_attachment;
-mod terminal_views;
-mod observer;
-mod observer_window;
-mod observer_identity;
 mod agent;
 mod agent_cli;
 mod agent_panel;
 mod ai_chat_panel;
 mod ai_chat_store;
 mod ai_command_suggestion;
+mod alternate_scroll;
 mod app;
 mod block_export;
-mod completed_history;
 mod block_mode;
 mod block_search;
 mod bottom_bar;
@@ -21,6 +14,7 @@ mod clipboard;
 mod color;
 mod command_correction;
 mod command_palette;
+mod completed_history;
 mod config;
 mod config_panel;
 mod debug;
@@ -41,6 +35,12 @@ mod history_picker;
 mod image_drop;
 mod immersive_command;
 mod jsh_ui;
+mod observer;
+mod observer_identity;
+mod observer_window;
+pub(crate) mod terminal_attachment;
+mod terminal_focus;
+mod terminal_views;
 use jterm_core::jterm_remote_client as jwm_remote_session;
 mod keybindings;
 mod kitty_graphics;
@@ -111,8 +111,8 @@ fn widen_native_window_id(value: impl Into<u64>) -> u64 {
 use crate::glass_shell::BoundedPanel as _;
 use crate::theme::ThemeExt as _;
 use app::events::{
-    restore_missing_image_paste_key_event,
-    semantic_paste_modifiers, semantic_shortcut_modifiers, should_restore_terminal_shortcut_event,
+    restore_missing_image_paste_key_event, semantic_paste_modifiers, semantic_shortcut_modifiers,
+    should_restore_terminal_shortcut_event,
 };
 use app::mouse::{MouseMotion, MouseReportSpace};
 use base64::Engine;
@@ -1520,7 +1520,9 @@ fn application_mouse_position(
         )
         .map(|(row, column)| MousePosition::Cell { column, row }),
         MouseReportSpace::Pixels(Some(pixels)) => {
-            let rect = renderer.last_content_rect.filter(|rect| rect.contains(pointer))?;
+            let rect = renderer
+                .last_content_rect
+                .filter(|rect| rect.contains(pointer))?;
             pixels.position_at(
                 mapped_pointer,
                 renderer.canvas_mapping_rect(rect),
@@ -1827,26 +1829,24 @@ fn app_mouse_button_edge(
     button: u8,
     pressed: bool,
 ) -> Option<(egui::Pos2, egui::Modifiers)> {
-    events
-        .iter()
-        .find_map(|event| match event {
-            egui::Event::PointerButton {
-                pos,
-                button: edge,
-                pressed: down,
-                modifiers,
-            } if *down == pressed
-                && match edge {
-                    egui::PointerButton::Primary => button == 0,
-                    egui::PointerButton::Middle => button == 1,
-                    egui::PointerButton::Secondary => button == 2,
-                    _ => false,
-                } =>
-            {
-                Some((*pos, *modifiers))
-            }
-            _ => None,
-        })
+    events.iter().find_map(|event| match event {
+        egui::Event::PointerButton {
+            pos,
+            button: edge,
+            pressed: down,
+            modifiers,
+        } if *down == pressed
+            && match edge {
+                egui::PointerButton::Primary => button == 0,
+                egui::PointerButton::Middle => button == 1,
+                egui::PointerButton::Secondary => button == 2,
+                _ => false,
+            } =>
+        {
+            Some((*pos, *modifiers))
+        }
+        _ => None,
+    })
 }
 
 fn mouse_capture_accepts_new_press(capture_active: bool) -> bool {
@@ -2796,9 +2796,12 @@ impl TerminalApp {
 
     /// Apply owner effects identically with or without a painted root frame.
     fn dispatch_runtime_effects(
-        &mut self, ctx: &egui::Context,
+        &mut self,
+        ctx: &egui::Context,
         background_pump: &mut session_manager::BackgroundPumpResult,
-        visible_sessions: &[usize], window_focused: bool, hidden: bool,
+        visible_sessions: &[usize],
+        window_focused: bool,
+        hidden: bool,
     ) -> bool {
         for (session_idx, completed) in background_pump.completed_command_events.drain(..) {
             if let Some(session) = self.session_manager.sessions().get(session_idx) {
@@ -2962,8 +2965,11 @@ impl TerminalApp {
                 continue;
             }
             if hidden && session_idx == self.session_manager.active_index() {
-                if self.session_manager.len() == 1 && exit_code.is_some_and(|code| code != 0)
-                    && self.session_manager.sessions()[session_idx].shell.uptime() < SHELL_STARTUP_GRACE {
+                if self.session_manager.len() == 1
+                    && exit_code.is_some_and(|code| code != 0)
+                    && self.session_manager.sessions()[session_idx].shell.uptime()
+                        < SHELL_STARTUP_GRACE
+                {
                     self.status_message = format!(
                         "Shell failed to start (exit code {}). Check the `shell` setting in the config panel.", exit_code.unwrap());
                     if let Some(notice) = background_exit_notice.take() {
@@ -2974,8 +2980,10 @@ impl TerminalApp {
                     self.session_manager.retain_failed_startup(&session_id);
                     continue;
                 }
-                if had_exit_notice && self.session_manager.len() == 1
-                    && self.session_manager.retain_incomplete_exit(&session_id) {
+                if had_exit_notice
+                    && self.session_manager.len() == 1
+                    && self.session_manager.retain_incomplete_exit(&session_id)
+                {
                     continue;
                 }
                 if self.session_manager.len() == 1 {
@@ -3213,7 +3221,9 @@ impl TerminalApp {
         let mut pane_history = completed_history::PaneHistory::default();
         // Attach history only to pane IDs admitted by the restored layout.
         if let Some(snap) = saved_snapshot {
-            if !session_persistence_blocked && jterm_core::execution_journal::output_capture_enabled() {
+            if !session_persistence_blocked
+                && jterm_core::execution_journal::output_capture_enabled()
+            {
                 if let Ok(path) = cfg.resolved_session_history_path() {
                     pane_history.bind_layout(&path, &snap);
                 }
@@ -5836,14 +5846,21 @@ impl TerminalApp {
             }
             FsMenuAction::Open(path) => self.open_workspace_file(path, false),
             FsMenuAction::Preview(path) => {
-                let session_id=self.session_manager.get_active_session_mut().metadata.session_id.clone();
+                let session_id = self
+                    .session_manager
+                    .get_active_session_mut()
+                    .metadata
+                    .session_id
+                    .clone();
                 if self.sidebar.location().is_remote() {
                     match self.sidebar.preview_remote_target() {
-                        Ok((host,label,context))=>self.local_preview_panel.open_remote_tree_file(session_id,path,host,label,context),
-                        Err(error)=>self.set_status(error),
+                        Ok((host, label, context)) => self
+                            .local_preview_panel
+                            .open_remote_tree_file(session_id, path, host, label, context),
+                        Err(error) => self.set_status(error),
                     }
                 } else {
-                    self.local_preview_panel.open_tree_file(session_id,path);
+                    self.local_preview_panel.open_tree_file(session_id, path);
                 }
             }
             FsMenuAction::Refresh(dir) => {
@@ -6304,7 +6321,8 @@ impl TerminalApp {
         self.render_reference_optional_controls(root_ui);
         self.render_reference_rail(root_ui);
         self.render_reference_navigation_scrim(root_ui);
-        self.local_preview_panel.validate_files_source(&self.sidebar);
+        self.local_preview_panel
+            .validate_files_source(&self.sidebar);
         self.local_preview_panel.poll(root_ui.ctx());
         let preview_was_open = self.active_file_preview_is_open();
         self.render_reference_inspector(root_ui);
@@ -6354,7 +6372,11 @@ impl TerminalApp {
         {
             match intent.as_str() {
                 "observer" => {
-                    if let Some(index)=ctx.data_mut(|data|data.remove_temp::<usize>(egui::Id::new("read-only-observer-request"))) { self.open_read_only_observer(index); }
+                    if let Some(index) = ctx.data_mut(|data| {
+                        data.remove_temp::<usize>(egui::Id::new("read-only-observer-request"))
+                    }) {
+                        self.open_read_only_observer(index);
+                    }
                 }
                 "terminal" => self.return_focus_to_terminal(ctx),
                 "search" => self.search_state.open(),
@@ -6414,19 +6436,23 @@ impl eframe::App for TerminalApp {
     ) {
         if raw_input.viewport_id == egui::ViewportId::ROOT {
             if !raw_input.focused
-                || raw_input.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false)))
+                || raw_input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::WindowFocused(false)))
             {
                 self.kitty_keyboard.clear();
             }
-            self.frame_keyboard = if !keyboard.events.is_empty() && !self.block_chrome_owns_keyboard(ctx) {
-                native_keypad::FrameKeyboard::capture(
-                    raw_input,
-                    keyboard,
-                    self.kitty_keyboard.has_held_keys(),
-                )
-            } else {
-                Default::default()
-            };
+            self.frame_keyboard =
+                if !keyboard.events.is_empty() && !self.block_chrome_owns_keyboard(ctx) {
+                    native_keypad::FrameKeyboard::capture(
+                        raw_input,
+                        keyboard,
+                        self.kitty_keyboard.has_held_keys(),
+                    )
+                } else {
+                    Default::default()
+                };
         }
         self.raw_input_hook(ctx, raw_input);
     }
@@ -6435,7 +6461,14 @@ impl eframe::App for TerminalApp {
         if raw_input.viewport_id != egui::ViewportId::ROOT {
             // Child viewers have no keyboard, drop, scroll or global zoom authority.
             // Keep only pointer events for their own Close observer button.
-            raw_input.events.retain(|event|matches!(event,egui::Event::PointerMoved(_) | egui::Event::PointerButton{..} | egui::Event::PointerGone));
+            raw_input.events.retain(|event| {
+                matches!(
+                    event,
+                    egui::Event::PointerMoved(_)
+                        | egui::Event::PointerButton { .. }
+                        | egui::Event::PointerGone
+                )
+            });
             raw_input.dropped_files.clear();
             raw_input.hovered_files.clear();
             return;
@@ -6455,7 +6488,8 @@ impl eframe::App for TerminalApp {
         }
         // Preserve only route-relevant ordered events before font zoom removes
         // Ctrl+wheel, together with the real frame-start pointer position.
-        self.alternate_scroll_wheel.capture_frame(self.last_pointer_pos, &raw_input.events);
+        self.alternate_scroll_wheel
+            .capture_frame(self.last_pointer_pos, &raw_input.events);
         // Remove Ctrl+wheel before egui creates global zoom or scroll velocity.
         self.font_zoom
             .collect(&mut raw_input.events, raw_input.focused);
@@ -6554,7 +6588,9 @@ impl eframe::App for TerminalApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if ctx.viewport_id()!=egui::ViewportId::ROOT {return;}
+        if ctx.viewport_id() != egui::ViewportId::ROOT {
+            return;
+        }
         self.poll_shell_vim();
         self.guard_window_close(ctx);
         self.observe_organism_visibility(ctx);
@@ -6562,32 +6598,45 @@ impl eframe::App for TerminalApp {
     }
 
     fn background_logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        if !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) && self.poll_native_agent_runtime(ctx, frame) {
+        if !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) && self.poll_native_agent_runtime(ctx, frame)
+        {
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
     }
 
     fn logic_only(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.logic(ctx, frame);
-        if ctx.viewport_id() != egui::ViewportId::ROOT { return; }
+        if ctx.viewport_id() != egui::ViewportId::ROOT {
+            return;
+        }
         self.kitty_keyboard.clear();
         // No UI pass runs: never replay the last frame's keyboard/IME events,
         // resize the PTY, publish a fake presentation, or touch observer input.
         if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
             if self.organism.eva.can_close_now() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            } else { ctx.request_repaint(); }
+            } else {
+                ctx.request_repaint();
+            }
             return;
         }
         self.background_logic(ctx, frame);
         // Complete already-admitted mouse controls in order, without deriving
         // new controls from the stale last UI frame.
-        let pending_mouse_result = self.terminal_mouse_capture.as_mut()
+        let pending_mouse_result = self
+            .terminal_mouse_capture
+            .as_mut()
             .filter(|capture| capture.reported_to_app && !capture.pending_controls.is_empty())
             .map(|capture| flush_mouse_controls(capture, &self.osc_paste_input_barriers));
-        let retire_mouse = pending_mouse_result.as_ref().is_some_and(|result|
-            result.as_ref().err().is_some_and(|error| !error.is_backpressure()))
-            || self.terminal_mouse_capture.as_ref().is_some_and(mouse_capture_is_complete);
+        let retire_mouse = pending_mouse_result.as_ref().is_some_and(|result| {
+            result
+                .as_ref()
+                .err()
+                .is_some_and(|error| !error.is_backpressure())
+        }) || self
+            .terminal_mouse_capture
+            .as_ref()
+            .is_some_and(mouse_capture_is_complete);
         if let Some(Err(error)) = pending_mouse_result {
             log::warn!("hidden terminal mouse report: {error}");
         }
@@ -6595,7 +6644,9 @@ impl eframe::App for TerminalApp {
             self.terminal_mouse_capture = None;
             self.last_terminal_mouse_motion = None;
         }
-        let barrier = self.terminal_mouse_capture.as_ref()
+        let barrier = self
+            .terminal_mouse_capture
+            .as_ref()
             .filter(|capture| capture.reported_to_app && !capture.pending_controls.is_empty())
             .map(|capture| capture.session_id.clone());
         for session in self.session_manager.sessions() {
@@ -6610,12 +6661,17 @@ impl eframe::App for TerminalApp {
         self.dispatch_runtime_effects(ctx, &mut pump, &[], false, true);
         // PTY wakeups normally schedule us. A bounded timer also services silent
         // protocol timeouts and writer completion races without busy polling.
-        if pump.has_more { ctx.request_repaint(); }
-        else { ctx.request_repaint_after(Duration::from_millis(100)); }
+        if pump.has_more {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
     }
 
     fn ui(&mut self, root_ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        if root_ui.ctx().viewport_id()!=egui::ViewportId::ROOT {return;}
+        if root_ui.ctx().viewport_id() != egui::ViewportId::ROOT {
+            return;
+        }
         let mut frame_keyboard = std::mem::take(&mut self.frame_keyboard);
         // eframe 0.35 起将原来的 App::update 拆成了 `logic` 和 `ui` 两段:
         // 这里把整个 update 的逻辑迁到 ui 中。许多下游代码(viewport 命令、输入查询、重绘请求)
@@ -6624,1382 +6680,1263 @@ impl eframe::App for TerminalApp {
         let ctx_owned = root_ui.ctx().clone();
         let ctx = &ctx_owned;
         (|| {
-        // Capture before any command, panel, dialog, or pane interaction in
-        // this frame. SSH follow is drained only after rendering, so a first
-        // observation must still yield to an explicit Files intent that ran
-        // earlier in the same frame.
-        self.sync_desktop_sessions(ctx);
-        let frame_start_files_user_intent = self.sidebar.files_user_intent_generation();
-        self.flush_vim9_tab_closes(ctx);
+            // Capture before any command, panel, dialog, or pane interaction in
+            // this frame. SSH follow is drained only after rendering, so a first
+            // observation must still yield to an explicit Files intent that ran
+            // earlier in the same frame.
+            self.sync_desktop_sessions(ctx);
+            let frame_start_files_user_intent = self.sidebar.files_user_intent_generation();
+            self.flush_vim9_tab_closes(ctx);
 
-        // 检查是否收到退出信号（SIGINT/SIGTERM）
-        if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
-            crate::debug_log!("[SIGNAL] Shutdown requested, exiting gracefully");
-            if self.organism.eva.can_close_now() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            } else {
-                ctx.request_repaint();
+            // 检查是否收到退出信号（SIGINT/SIGTERM）
+            if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+                crate::debug_log!("[SIGNAL] Shutdown requested, exiting gracefully");
+                if self.organism.eva.can_close_now() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    ctx.request_repaint();
+                }
+                return;
             }
-            return;
-        }
 
-        self.debug_panel.record_frame();
-        // Terminals answer OSC 10/11/12/4 and DSR 996 from the theme colours;
-        // a no-op unless the theme changed or a session has not seen it yet.
-        self.session_manager
-            .set_terminal_default_colors(session_manager::terminal_default_colors(
-                &self.reference_terminal_theme(),
-            ));
-        self.poll_task_creation(ctx);
-        self.catch_up_native_agent_after_focus(ctx);
-        self.poll_native_agent_runtime(ctx, frame);
-        self.poll_session_export(ctx);
-        self.poll_workflow_library(ctx);
-        self.poll_history_library(ctx);
-
-        // A stateful mouse edge admitted in an earlier frame is older than
-        // every keyboard/IME event arriving now. Retry it before any session
-        // gets a chance to flush user input. If capacity is still unavailable,
-        // keep accepting bytes only into that session's bounded retry buffer
-        // and hold a one-frame admission barrier for the captured writer.
-        let mut retire_mouse_capture = false;
-        let mut prior_mouse_write_error = None;
-        let protocol_input_barriers = self.osc_paste_input_barriers.clone();
-        let prior_mouse_control_result = self
-            .terminal_mouse_capture
-            .as_mut()
-            .filter(|capture| capture.reported_to_app && !capture.pending_controls.is_empty())
-            .map(|capture| flush_mouse_controls(capture, &protocol_input_barriers));
-        if let Some(Err(error)) = prior_mouse_control_result {
-            retire_mouse_capture = !error.is_backpressure();
-            prior_mouse_write_error = Some(error);
-        }
-        if self
-            .terminal_mouse_capture
-            .as_ref()
-            .is_some_and(mouse_capture_is_complete)
-        {
-            retire_mouse_capture = true;
-        }
-        if retire_mouse_capture {
-            self.terminal_mouse_capture = None;
-            self.last_terminal_mouse_motion = None;
-        }
-        let mouse_input_barrier_session_id = self
-            .terminal_mouse_capture
-            .as_ref()
-            .filter(|capture| capture.reported_to_app && !capture.pending_controls.is_empty())
-            .map(|capture| capture.session_id.clone());
-        if let Some(error) = prior_mouse_write_error {
-            self.set_status_for(
-                format!("Mouse report failed: {error}"),
-                Duration::from_secs(3),
+            self.debug_panel.record_frame();
+            // Terminals answer OSC 10/11/12/4 and DSR 996 from the theme colours;
+            // a no-op unless the theme changed or a session has not seen it yet.
+            self.session_manager.set_terminal_default_colors(
+                session_manager::terminal_default_colors(&self.reference_terminal_theme()),
             );
-            if error.is_backpressure() {
-                ctx.request_repaint_after(Duration::from_millis(10));
+            self.poll_task_creation(ctx);
+            self.catch_up_native_agent_after_focus(ctx);
+            self.poll_native_agent_runtime(ctx, frame);
+            self.poll_session_export(ctx);
+            self.poll_workflow_library(ctx);
+            self.poll_history_library(ctx);
+
+            // A stateful mouse edge admitted in an earlier frame is older than
+            // every keyboard/IME event arriving now. Retry it before any session
+            // gets a chance to flush user input. If capacity is still unavailable,
+            // keep accepting bytes only into that session's bounded retry buffer
+            // and hold a one-frame admission barrier for the captured writer.
+            let mut retire_mouse_capture = false;
+            let mut prior_mouse_write_error = None;
+            let protocol_input_barriers = self.osc_paste_input_barriers.clone();
+            let prior_mouse_control_result = self
+                .terminal_mouse_capture
+                .as_mut()
+                .filter(|capture| capture.reported_to_app && !capture.pending_controls.is_empty())
+                .map(|capture| flush_mouse_controls(capture, &protocol_input_barriers));
+            if let Some(Err(error)) = prior_mouse_control_result {
+                retire_mouse_capture = !error.is_backpressure();
+                prior_mouse_write_error = Some(error);
             }
-        }
+            if self
+                .terminal_mouse_capture
+                .as_ref()
+                .is_some_and(mouse_capture_is_complete)
+            {
+                retire_mouse_capture = true;
+            }
+            if retire_mouse_capture {
+                self.terminal_mouse_capture = None;
+                self.last_terminal_mouse_motion = None;
+            }
+            let mouse_input_barrier_session_id = self
+                .terminal_mouse_capture
+                .as_ref()
+                .filter(|capture| capture.reported_to_app && !capture.pending_controls.is_empty())
+                .map(|capture| capture.session_id.clone());
+            if let Some(error) = prior_mouse_write_error {
+                self.set_status_for(
+                    format!("Mouse report failed: {error}"),
+                    Duration::from_secs(3),
+                );
+                if error.is_backpressure() {
+                    ctx.request_repaint_after(Duration::from_millis(10));
+                }
+            }
 
-        // Render-time click navigation is tagged with its originating
-        // terminal and staged now, before this frame's IME, Ctrl commands, or
-        // keyboard bytes. A modal that already owned input when the frame
-        // began discards the stale navigation instead.
-        let initially_blocked =
-            self.terminal_input_blocked(ctx) || self.active_terminal_is_read_only();
-        let (has_cursor_move_input, cursor_move_retry_overflow) =
-            self.stage_prior_cursor_moves(initially_blocked);
+            // Render-time click navigation is tagged with its originating
+            // terminal and staged now, before this frame's IME, Ctrl commands, or
+            // keyboard bytes. A modal that already owned input when the frame
+            // began discards the stale navigation instead.
+            let initially_blocked =
+                self.terminal_input_blocked(ctx) || self.active_terminal_is_read_only();
+            let (has_cursor_move_input, cursor_move_retry_overflow) =
+                self.stage_prior_cursor_moves(initially_blocked);
 
-        // Keep every PTY moving, not just the focused tab. All visible panes
-        // receive priority, while hidden tabs rotate fairly. Background
-        // parsing consumes at most half of the global adaptive byte budget;
-        // whatever it does not use remains available to the active session.
-        let visible_sessions: Vec<usize> = self.layout().session_indices();
-        let background_budget = if self.session_manager.len() > 1 {
-            self.adaptive_frame_budget / 2
-        } else {
-            0
-        };
-        let background_parse_started = std::time::Instant::now();
-        let window_focused = ctx.input(|input| input.viewport().focused.unwrap_or(true));
-        self.sync_terminal_focus(ctx, window_focused);
-        let mut background_pump = self.session_manager.pump_session_events(
-            background_budget,
-            mouse_input_barrier_session_id.as_deref(),
-            &self.osc_paste_input_barriers,
-            SessionPumpScope::Inactive {
-                visible_session_indices: &visible_sessions,
+            // Keep every PTY moving, not just the focused tab. All visible panes
+            // receive priority, while hidden tabs rotate fairly. Background
+            // parsing consumes at most half of the global adaptive byte budget;
+            // whatever it does not use remains available to the active session.
+            let visible_sessions: Vec<usize> = self.layout().session_indices();
+            let background_budget = if self.session_manager.len() > 1 {
+                self.adaptive_frame_budget / 2
+            } else {
+                0
+            };
+            let background_parse_started = std::time::Instant::now();
+            let window_focused = ctx.input(|input| input.viewport().focused.unwrap_or(true));
+            self.sync_terminal_focus(ctx, window_focused);
+            let mut background_pump = self.session_manager.pump_session_events(
+                background_budget,
+                mouse_input_barrier_session_id.as_deref(),
+                &self.osc_paste_input_barriers,
+                SessionPumpScope::Inactive {
+                    visible_session_indices: &visible_sessions,
+                    window_focused,
+                },
+            );
+            let mut terminal_parse_time = background_parse_started.elapsed();
+            if self.dispatch_runtime_effects(
+                ctx,
+                &mut background_pump,
+                &visible_sessions,
                 window_focused,
-            },
-        );
-        let mut terminal_parse_time = background_parse_started.elapsed();
-        if self.dispatch_runtime_effects(ctx, &mut background_pump, &visible_sessions, window_focused, false) {
-            return;
-        }
-        let background_processed_bytes = background_pump.bytes_processed;
-        let active_output_budget = self
-            .adaptive_frame_budget
-            .saturating_sub(background_processed_bytes)
-            .max(1);
-        let background_has_more = background_pump.has_more;
+                false,
+            ) {
+                return;
+            }
+            let background_processed_bytes = background_pump.bytes_processed;
+            let active_output_budget = self
+                .adaptive_frame_budget
+                .saturating_sub(background_processed_bytes)
+                .max(1);
+            let background_has_more = background_pump.has_more;
 
-        // Collect events once per frame to avoid multiple clones
-        self.frame_events.clear();
-        ctx.input(|i| self.frame_events.extend(i.events.iter().cloned()));
-        self.organism
-            .eva
-            .route_card_shortcut(ctx, &mut self.frame_events);
-        self.discard_stale_frame_ime();
-        if self.advance_vim9_deferred_input(ctx) {
-            // Replayed input belongs to a different native batch.
-            frame_keyboard = Default::default();
-            self.kitty_keyboard.clear();
-        }
-        app::input::guard_prompt_fill_enter(
-            ctx,
-            &mut self.prompt_fill_enter_down,
-            &mut self.prompt_fill_enter_latch,
-            &mut self.frame_events,
-        );
+            // Collect events once per frame to avoid multiple clones
+            self.frame_events.clear();
+            ctx.input(|i| self.frame_events.extend(i.events.iter().cloned()));
+            self.organism
+                .eva
+                .route_card_shortcut(ctx, &mut self.frame_events);
+            self.discard_stale_frame_ime();
+            if self.advance_vim9_deferred_input(ctx) {
+                // Replayed input belongs to a different native batch.
+                frame_keyboard = Default::default();
+                self.kitty_keyboard.clear();
+            }
+            app::input::guard_prompt_fill_enter(
+                ctx,
+                &mut self.prompt_fill_enter_down,
+                &mut self.prompt_fill_enter_latch,
+                &mut self.frame_events,
+            );
 
-        let mut ui_input_blocked = self.terminal_input_blocked(ctx);
-        let terminal_input_blocked_at_frame_start =
-            ui_input_blocked || self.active_terminal_is_read_only();
-        let mut terminal_input_blocked = terminal_input_blocked_at_frame_start;
-        let has_preedit = if terminal_input_blocked {
-            // UI text fields and modal dialogs own IME/keyboard input while open.
-            // In particular, an IME commit must never be mirrored into the PTY.
-            self.session_manager
-                .get_active_session_mut()
-                .terminal
-                .lock()
-                .clear_preedit();
-            false
-        } else {
-            self.handle_ime_events(ctx)
-        };
+            let mut ui_input_blocked = self.terminal_input_blocked(ctx);
+            let terminal_input_blocked_at_frame_start =
+                ui_input_blocked || self.active_terminal_is_read_only();
+            let mut terminal_input_blocked = terminal_input_blocked_at_frame_start;
+            let has_preedit = if terminal_input_blocked {
+                // UI text fields and modal dialogs own IME/keyboard input while open.
+                // In particular, an IME commit must never be mirrored into the PTY.
+                self.session_manager
+                    .get_active_session_mut()
+                    .terminal
+                    .lock()
+                    .clear_preedit();
+                false
+            } else {
+                self.handle_ime_events(ctx)
+            };
 
-        // Step 2: 处理快捷键 - 使用可配置的快捷键系统。
-        // 命令面板与帮助面板也通过 Command 派发，确保按键会被消费且
-        // 帮助文案始终反映当前绑定。
+            // Step 2: 处理快捷键 - 使用可配置的快捷键系统。
+            // 命令面板与帮助面板也通过 Command 派发，确保按键会被消费且
+            // 帮助文案始终反映当前绑定。
 
-        let agent_sessions_owned_input = self.handle_agent_sessions_input(ctx);
-        let (palette_requested_close, palette_owned_input) = if agent_sessions_owned_input {
-            (false, false)
-        } else {
-            self.handle_command_palette_input(ctx)
-        };
-        if palette_requested_close {
-            return;
-        }
+            let agent_sessions_owned_input = self.handle_agent_sessions_input(ctx);
+            let (palette_requested_close, palette_owned_input) = if agent_sessions_owned_input {
+                (false, false)
+            } else {
+                self.handle_command_palette_input(ctx)
+            };
+            if palette_requested_close {
+                return;
+            }
 
-        // Block-search picker keys (Enter/Escape/arrows), routed like the
-        // palette's so the overlay owns the whole frame's keyboard input.
-        let block_search_owned_input =
-            !agent_sessions_owned_input && !palette_owned_input && self.handle_block_search_input();
-        // 历史命令选择器同理：浮层打开期间拥有整帧键盘输入。
-        let history_picker_owned_input = !agent_sessions_owned_input
-            && !palette_owned_input
-            && !block_search_owned_input
-            && self.handle_history_picker_input();
-        // 工作流选择器与参数对话框同理。
-        let workflow_picker_owned_input = !agent_sessions_owned_input
-            && !palette_owned_input
-            && !block_search_owned_input
-            && !history_picker_owned_input
-            && self.handle_workflow_picker_input();
-        let remote_picker_owned_input = !agent_sessions_owned_input
-            && !palette_owned_input
-            && !block_search_owned_input
-            && !history_picker_owned_input
-            && !workflow_picker_owned_input
-            && self.handle_remote_picker_input();
-        let vim9_dialog_owned_input = !agent_sessions_owned_input
-            && !palette_owned_input
-            && !block_search_owned_input
-            && !history_picker_owned_input
-            && !workflow_picker_owned_input
-            && !remote_picker_owned_input
-            && self.handle_vim9_dialog_input(ctx);
-        let overlay_owned_input = agent_sessions_owned_input
-            || palette_owned_input
-            || block_search_owned_input
-            || history_picker_owned_input
-            || workflow_picker_owned_input
-            || remote_picker_owned_input
-            || vim9_dialog_owned_input;
+            // Block-search picker keys (Enter/Escape/arrows), routed like the
+            // palette's so the overlay owns the whole frame's keyboard input.
+            let block_search_owned_input = !agent_sessions_owned_input
+                && !palette_owned_input
+                && self.handle_block_search_input();
+            // 历史命令选择器同理：浮层打开期间拥有整帧键盘输入。
+            let history_picker_owned_input = !agent_sessions_owned_input
+                && !palette_owned_input
+                && !block_search_owned_input
+                && self.handle_history_picker_input();
+            // 工作流选择器与参数对话框同理。
+            let workflow_picker_owned_input = !agent_sessions_owned_input
+                && !palette_owned_input
+                && !block_search_owned_input
+                && !history_picker_owned_input
+                && self.handle_workflow_picker_input();
+            let remote_picker_owned_input = !agent_sessions_owned_input
+                && !palette_owned_input
+                && !block_search_owned_input
+                && !history_picker_owned_input
+                && !workflow_picker_owned_input
+                && self.handle_remote_picker_input();
+            let vim9_dialog_owned_input = !agent_sessions_owned_input
+                && !palette_owned_input
+                && !block_search_owned_input
+                && !history_picker_owned_input
+                && !workflow_picker_owned_input
+                && !remote_picker_owned_input
+                && self.handle_vim9_dialog_input(ctx);
+            let overlay_owned_input = agent_sessions_owned_input
+                || palette_owned_input
+                || block_search_owned_input
+                || history_picker_owned_input
+                || workflow_picker_owned_input
+                || remote_picker_owned_input
+                || vim9_dialog_owned_input;
 
-        if !frame_keyboard.is_empty() && self.block_chrome_owns_keyboard(ctx) {
-            frame_keyboard = Default::default();
-            self.kitty_keyboard.clear();
-        }
-        // An Escape can close the preview while this batch still contains a
-        // pointer edge that was over the drawer at the start of the frame.
-        let inspector_owned_pointer_at_frame_start =
-            self.reference_inspector_drawer_owns_pointer(ctx);
-        let (keybinding_requested_close, selection_postdates_terminal_input, accepted_ime_input) =
-            self.handle_keybindings(
+            if !frame_keyboard.is_empty() && self.block_chrome_owns_keyboard(ctx) {
+                frame_keyboard = Default::default();
+                self.kitty_keyboard.clear();
+            }
+            // An Escape can close the preview while this batch still contains a
+            // pointer edge that was over the drawer at the start of the frame.
+            let inspector_owned_pointer_at_frame_start =
+                self.reference_inspector_drawer_owns_pointer(ctx);
+            let (
+                keybinding_requested_close,
+                selection_postdates_terminal_input,
+                accepted_ime_input,
+            ) = self.handle_keybindings(
                 ctx,
                 ui_input_blocked || overlay_owned_input,
                 terminal_input_blocked || overlay_owned_input,
                 &frame_keyboard,
             );
-        if keybinding_requested_close {
-            return;
-        }
+            if keybinding_requested_close {
+                return;
+            }
 
-        // A command handled above may have opened or closed a modal. Re-evaluate
-        // newly opened surfaces, but never release a frame that a UI surface
-        // owned at its start: later events in the same OS batch must not escape
-        // into the PTY after the modal-closing shortcut.
-        ui_input_blocked = app::input::terminal_input_blocked_after_commands(
-            ui_input_blocked,
-            overlay_owned_input,
-            self.terminal_input_blocked(ctx),
-        );
-        terminal_input_blocked = app::input::terminal_input_blocked_after_commands(
-            terminal_input_blocked_at_frame_start,
-            overlay_owned_input,
-            self.terminal_input_blocked(ctx) || self.active_terminal_is_read_only(),
-        );
-        if terminal_input_blocked {
-            let mut terminal = self
-                .session_manager
-                .get_active_session_mut()
-                .terminal
-                .lock();
-            app::input::clear_terminal_preedit_for_ui_owner(&mut terminal, true);
-        }
+            // A command handled above may have opened or closed a modal. Re-evaluate
+            // newly opened surfaces, but never release a frame that a UI surface
+            // owned at its start: later events in the same OS batch must not escape
+            // into the PTY after the modal-closing shortcut.
+            ui_input_blocked = app::input::terminal_input_blocked_after_commands(
+                ui_input_blocked,
+                overlay_owned_input,
+                self.terminal_input_blocked(ctx),
+            );
+            terminal_input_blocked = app::input::terminal_input_blocked_after_commands(
+                terminal_input_blocked_at_frame_start,
+                overlay_owned_input,
+                self.terminal_input_blocked(ctx) || self.active_terminal_is_read_only(),
+            );
+            if terminal_input_blocked {
+                let mut terminal = self
+                    .session_manager
+                    .get_active_session_mut()
+                    .terminal
+                    .lock();
+                app::input::clear_terminal_preedit_for_ui_owner(&mut terminal, true);
+            }
 
-        let sidebar_resize_pointer_claimed = self.handle_reference_sidebar_resize(
-            ctx,
-            !ui_input_blocked
-                && !egui::Popup::is_any_open(ctx)
-                && self.dragging_tab_session_id.is_none()
-                && self.pane_drag.is_none(),
-        );
-        // The compact inspector overlays live cells without resizing the PTY.
-        let inspector_drawer_owns_pointer = inspector_owned_pointer_at_frame_start
-            || self.reference_inspector_drawer_owns_pointer(ctx);
+            let sidebar_resize_pointer_claimed = self.handle_reference_sidebar_resize(
+                ctx,
+                !ui_input_blocked
+                    && !egui::Popup::is_any_open(ctx)
+                    && self.dragging_tab_session_id.is_none()
+                    && self.pane_drag.is_none(),
+            );
+            // The compact inspector overlays live cells without resizing the PTY.
+            let inspector_drawer_owns_pointer = inspector_owned_pointer_at_frame_start
+                || self.reference_inspector_drawer_owns_pointer(ctx);
 
-        // Route pointer input to the pane under the pointer before taking the
-        // active-session borrow below. The renderer used to switch focus only
-        // at the end of the frame, which sent a click (and mouse protocol
-        // coordinates) to the previously focused PTY.
-        let pointer_targets_terminal = !ui_input_blocked
-            && !sidebar_resize_pointer_claimed
-            && !inspector_drawer_owns_pointer
-            && !app::input::semantic_paste_precedes_mouse_input(&self.frame_events)
-            && ctx.input(|input| {
-                input.pointer.button_pressed(egui::PointerButton::Primary)
-                    || input.pointer.button_pressed(egui::PointerButton::Secondary)
-                    || input.pointer.button_pressed(egui::PointerButton::Middle)
-                    || input
-                        .events
-                        .iter()
-                        .any(|event| matches!(event, egui::Event::MouseWheel { .. }))
-            });
-        let session_before_pointer_focus = self.session_manager.active_index();
-        if pointer_targets_terminal && self.layout().panes().len() > 1 {
-            if let Some(pos) =
-                ctx.input(|input| input.pointer.interact_pos().or(input.pointer.hover_pos()))
-            {
-                let on_divider = self.layout().divider_at(pos).is_some();
-                if !on_divider && self.layout_mut().focus_pane_at(pos).is_some() {
-                    self.sync_active_session_to_focused_pane();
+            // Route pointer input to the pane under the pointer before taking the
+            // active-session borrow below. The renderer used to switch focus only
+            // at the end of the frame, which sent a click (and mouse protocol
+            // coordinates) to the previously focused PTY.
+            let pointer_targets_terminal = !ui_input_blocked
+                && !sidebar_resize_pointer_claimed
+                && !inspector_drawer_owns_pointer
+                && !app::input::semantic_paste_precedes_mouse_input(&self.frame_events)
+                && ctx.input(|input| {
+                    input.pointer.button_pressed(egui::PointerButton::Primary)
+                        || input.pointer.button_pressed(egui::PointerButton::Secondary)
+                        || input.pointer.button_pressed(egui::PointerButton::Middle)
+                        || input
+                            .events
+                            .iter()
+                            .any(|event| matches!(event, egui::Event::MouseWheel { .. }))
+                });
+            let session_before_pointer_focus = self.session_manager.active_index();
+            if pointer_targets_terminal && self.layout().panes().len() > 1 {
+                if let Some(pos) =
+                    ctx.input(|input| input.pointer.interact_pos().or(input.pointer.hover_pos()))
+                {
+                    let on_divider = self.layout().divider_at(pos).is_some();
+                    if !on_divider && self.layout_mut().focus_pane_at(pos).is_some() {
+                        self.sync_active_session_to_focused_pane();
+                    }
                 }
             }
-        }
 
-        let native_vim9_pointer_claimed = self.handle_vim9_input(
-            ctx,
-            !ui_input_blocked
-                && !terminal_input_blocked
-                && !sidebar_resize_pointer_claimed
-                && !inspector_drawer_owns_pointer,
-        );
-        self.prepare_organism(ctx);
-        let active_session_idx = self.session_manager.active_index();
-        let active_pane_renderer_idx = (self.layout().panes().len() > 1).then(|| {
-            self.layout()
-                .panes()
-                .iter()
-                .position(|pane| pane.id == self.layout().focused_pane_id)
-        });
-        let active_pane_renderer_idx = active_pane_renderer_idx.flatten();
-        let active_terminal_content_rect = if let Some(index) = active_pane_renderer_idx {
-            self.pane_renderers
-                .get(index)
-                .and_then(|renderer| renderer.last_content_rect)
-        } else {
-            self.renderer.last_content_rect
-        };
-        let pointer_over_active_terminal = ctx
-            .input(|input| input.pointer.interact_pos().or(input.pointer.hover_pos()))
-            .zip(active_terminal_content_rect)
-            .is_some_and(|(pointer, rect)| rect.contains(pointer));
-
-        // 获取当前活跃会话（在所有快捷键处理完后）
-        let session_count_before = self.session_manager.len();
-        let mut shell_exited = false;
-        let mut shell_exit_observed = false;
-        let mut shell_exit_code = None;
-        let mut retain_exited_terminal = false;
-        // A shell that dies before it could ever have shown a prompt is a
-        // startup failure, not the user leaving. Closing the window on it
-        // makes ember look like it "exits as soon as it runs", hiding the
-        // real cause (bad `shell =` config, unusable cwd, wrong binary).
-        let mut shell_startup_failed = false;
-
-        // Step 2.5: 搜索面板事件处理
-        if self.pending_paste_confirm.is_none() && !self.search_replace_panel.is_open {
-            self.handle_search_panel_input();
-        }
-
-        if let Some(Err(error)) = self
-            .session_manager
-            .flush_protocol_responses(active_session_idx)
-        {
-            if !error.is_backpressure() {
-                log::warn!("active protocol response queue stopped: {error}");
-            }
-        }
-        let active_protocol_responses = self
-            .session_manager
-            .protocol_response_sender(active_session_idx)
-            .expect("active session has an aligned protocol response queue");
-
-        self.discard_stale_frame_ime();
-
-        // Snapshot active session index before mutably borrowing session_manager;
-        // we use it to tag pending-paste confirmations so they only deliver to
-        // the same tab if the user hasn't switched away.
-        // A dismissed modal can still own this input batch. Reacquire focus
-        // at the final reconciliation, after its keys have been consumed.
-        let active_terminal_focus_allowed =
-            self.sync_terminal_focus(ctx, window_focused && !terminal_input_blocked);
-        let session = self.session_manager.get_active_session_mut();
-        let active_session_id = session.metadata.session_id.clone();
-        let active_task_terminal = self
-            .task_manager
-            .task_and_role_for_terminal_session(&active_session_id)
-            .map(|(task, role)| (task.provider.display_name(), role));
-
-        // Step 3: semantic application paste events. Host copy/paste keyboard
-        // shortcuts are dispatched above through configurable commands.
-        let events_copy =
-            app::input::routed_terminal_events(&self.frame_events, terminal_input_blocked);
-        let mut consumed_keys = std::collections::HashSet::new();
-
-        let mut accepted_paste_input = false;
-        let paste_confirmation_was_open = self.pending_paste_confirm.is_some();
-        let mut semantic_paste_claims_rest = false;
-        let mut rejected_mouse_prefix_allows_pointer = false;
-        let saw_semantic_paste = events_copy
-            .iter()
-            .find_map(|event| match event {
-                egui::Event::Paste(content) => Some(content),
-                _ => None,
-            })
-            .inspect(|_content| {
-                crate::debug_log!(
-                    "[EVENT] detected Paste event: {:?}",
-                    if _content.is_empty() {
-                        "empty"
-                    } else {
-                        "has content"
-                    }
-                );
-            })
-            .is_some();
-
-        if saw_semantic_paste {
-            crate::debug_log!("[PASTE] ===== Semantic Paste triggered =====");
-            if app::input::semantic_paste_has_mouse_prefix(&events_copy) {
-                // Pointer input is dispatched later in the frame and cannot be
-                // staged ahead of an asynchronous OSC 5522 notification. Keep
-                // that older pointer input intact and reject this Paste. The
-                // Paste and its keyboard/IME suffix remain claimed so retrying
-                // cannot accidentally duplicate or submit them.
-                semantic_paste_claims_rest = true;
-                rejected_mouse_prefix_allows_pointer = true;
-                self.status_message =
-                    "Earlier mouse input is still in this frame; retry paste".to_string();
-                self.status_expires_at = Some(std::time::Instant::now() + Duration::from_secs(3));
-                consumed_keys.insert("PasteEvent".to_string());
+            let native_vim9_pointer_claimed = self.handle_vim9_input(
+                ctx,
+                !ui_input_blocked
+                    && !terminal_input_blocked
+                    && !sidebar_resize_pointer_claimed
+                    && !inspector_drawer_owns_pointer,
+            );
+            self.prepare_organism(ctx);
+            let active_session_idx = self.session_manager.active_index();
+            let active_pane_renderer_idx = (self.layout().panes().len() > 1).then(|| {
+                self.layout()
+                    .panes()
+                    .iter()
+                    .position(|pane| pane.id == self.layout().focused_pane_id)
+            });
+            let active_pane_renderer_idx = active_pane_renderer_idx.flatten();
+            let active_terminal_content_rect = if let Some(index) = active_pane_renderer_idx {
+                self.pane_renderers
+                    .get(index)
+                    .and_then(|renderer| renderer.last_content_rect)
             } else {
-                let paste_events_enabled = {
-                    let terminal = session.terminal.lock();
-                    let paste_events_enabled = terminal.is_paste_events_enabled();
-                    crate::debug_log!(
-                        "[PASTE] terminal paste_events_enabled (mode 5522): {}",
-                        paste_events_enabled
-                    );
-                    paste_events_enabled
-                };
+                self.renderer.last_content_rect
+            };
+            let pointer_over_active_terminal = ctx
+                .input(|input| input.pointer.interact_pos().or(input.pointer.hover_pos()))
+                .zip(active_terminal_content_rect)
+                .is_some_and(|(pointer, rect)| rect.contains(pointer));
 
-                if paste_events_enabled && self.clipboard.is_some() {
-                    // An asynchronous paste notification may only establish its
-                    // protocol barrier at a clean FIFO boundary. Otherwise an
-                    // older Text/IME/key prefix (or pending input from a prior
-                    // frame) would be forced behind the notification.
-                    semantic_paste_claims_rest = true;
-                    let route_blocked = crate::session_manager::user_input_flush_block(
-                        &session.metadata.session_id,
-                        mouse_input_barrier_session_id.as_deref(),
-                        &self.osc_paste_input_barriers,
-                        &active_protocol_responses,
-                    )
-                    .is_some();
-                    let clean_route = app::input::osc_paste_route_is_clean(
-                        !session.pending_input.is_empty(),
-                        route_blocked,
-                        &events_copy,
-                    );
-                    // MIME discovery is host clipboard I/O and build_paste_event
-                    // replaces the terminal's single-use grant. Serialize it with
-                    // OSC reads so concurrent Paste events cannot race tokens or
-                    // create an unbounded helper/thread population.
-                    if !clean_route {
-                        self.status_message =
-                            "The terminal still has earlier input; retry paste after it is delivered".to_string();
-                        self.status_expires_at =
-                            Some(std::time::Instant::now() + Duration::from_secs(3));
-                    } else if self
-                        .clipboard_request_in_flight
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                    {
-                        crate::debug_log!(
-                            "[PASTE] app supports paste events, building paste event"
-                        );
-                        let terminal = Arc::clone(&session.terminal);
-                        let response_tx = active_protocol_responses.clone();
-                        let in_flight = Arc::clone(&self.clipboard_request_in_flight);
-                        let paste_input_barrier = self
-                            .osc_paste_input_barriers
-                            .acquire(active_session_id.clone());
-                        let spawn_result = std::thread::Builder::new()
-                            .name("paste-event-sender".to_string())
-                            .spawn(move || {
-                                let _guard = ClipboardRequestGuard(in_flight);
-                                // Release only after enqueue_blocking returns. Until
-                                // then this stable session's pending_input cannot
-                                // overtake the asynchronous paste notification.
-                                let _paste_input_barrier = paste_input_barrier;
-                                let mime_types = ClipboardManager::new()
-                                    .and_then(|clipboard| clipboard.available_mime_types())
-                                    .unwrap_or_default();
-                                crate::debug_log!("[PASTE] available MIME types: {:?}", mime_types);
-                                let bytes = terminal.lock().build_paste_event(&mime_types);
-                                crate::debug_log!(
-                                    "[OSC5522] sending unsolicited paste MIME list ({} bytes)",
-                                    bytes.len()
-                                );
-                                if let Err(error) = response_tx.enqueue_blocking(bytes) {
-                                    log::debug!(
-                                        "OSC 5522 unsolicited paste event cancelled: {error}"
-                                    );
-                                }
-                            });
-                        match spawn_result {
-                            Ok(_) => {
-                                accepted_paste_input = true;
-                            }
-                            Err(error) => {
-                                self.clipboard_request_in_flight
-                                    .store(false, Ordering::Release);
-                                log::warn!("failed to spawn OSC 5522 paste event worker: {error}");
-                                self.status_message = "Clipboard is busy; retry paste".to_string();
-                                self.status_expires_at =
-                                    Some(std::time::Instant::now() + Duration::from_secs(3));
-                            }
+            // 获取当前活跃会话（在所有快捷键处理完后）
+            let session_count_before = self.session_manager.len();
+            let mut shell_exited = false;
+            let mut shell_exit_observed = false;
+            let mut shell_exit_code = None;
+            let mut retain_exited_terminal = false;
+            // A shell that dies before it could ever have shown a prompt is a
+            // startup failure, not the user leaving. Closing the window on it
+            // makes ember look like it "exits as soon as it runs", hiding the
+            // real cause (bad `shell =` config, unusable cwd, wrong binary).
+            let mut shell_startup_failed = false;
+
+            // Step 2.5: 搜索面板事件处理
+            if self.pending_paste_confirm.is_none() && !self.search_replace_panel.is_open {
+                self.handle_search_panel_input();
+            }
+
+            if let Some(Err(error)) = self
+                .session_manager
+                .flush_protocol_responses(active_session_idx)
+            {
+                if !error.is_backpressure() {
+                    log::warn!("active protocol response queue stopped: {error}");
+                }
+            }
+            let active_protocol_responses = self
+                .session_manager
+                .protocol_response_sender(active_session_idx)
+                .expect("active session has an aligned protocol response queue");
+
+            self.discard_stale_frame_ime();
+
+            // Snapshot active session index before mutably borrowing session_manager;
+            // we use it to tag pending-paste confirmations so they only deliver to
+            // the same tab if the user hasn't switched away.
+            // A dismissed modal can still own this input batch. Reacquire focus
+            // at the final reconciliation, after its keys have been consumed.
+            let active_terminal_focus_allowed =
+                self.sync_terminal_focus(ctx, window_focused && !terminal_input_blocked);
+            let session = self.session_manager.get_active_session_mut();
+            let active_session_id = session.metadata.session_id.clone();
+            let active_task_terminal = self
+                .task_manager
+                .task_and_role_for_terminal_session(&active_session_id)
+                .map(|(task, role)| (task.provider.display_name(), role));
+
+            // Step 3: semantic application paste events. Host copy/paste keyboard
+            // shortcuts are dispatched above through configurable commands.
+            let events_copy =
+                app::input::routed_terminal_events(&self.frame_events, terminal_input_blocked);
+            let mut consumed_keys = std::collections::HashSet::new();
+
+            let mut accepted_paste_input = false;
+            let paste_confirmation_was_open = self.pending_paste_confirm.is_some();
+            let mut semantic_paste_claims_rest = false;
+            let mut rejected_mouse_prefix_allows_pointer = false;
+            let saw_semantic_paste = events_copy
+                .iter()
+                .find_map(|event| match event {
+                    egui::Event::Paste(content) => Some(content),
+                    _ => None,
+                })
+                .inspect(|_content| {
+                    crate::debug_log!(
+                        "[EVENT] detected Paste event: {:?}",
+                        if _content.is_empty() {
+                            "empty"
+                        } else {
+                            "has content"
                         }
-                    } else {
-                        self.status_message = "Clipboard is busy; retry paste shortly".to_string();
-                        self.status_expires_at =
-                            Some(std::time::Instant::now() + Duration::from_secs(3));
-                    }
+                    );
+                })
+                .is_some();
+
+            if saw_semantic_paste {
+                crate::debug_log!("[PASTE] ===== Semantic Paste triggered =====");
+                if app::input::semantic_paste_has_mouse_prefix(&events_copy) {
+                    // Pointer input is dispatched later in the frame and cannot be
+                    // staged ahead of an asynchronous OSC 5522 notification. Keep
+                    // that older pointer input intact and reject this Paste. The
+                    // Paste and its keyboard/IME suffix remain claimed so retrying
+                    // cannot accidentally duplicate or submit them.
+                    semantic_paste_claims_rest = true;
+                    rejected_mouse_prefix_allows_pointer = true;
+                    self.status_message =
+                        "Earlier mouse input is still in this frame; retry paste".to_string();
+                    self.status_expires_at =
+                        Some(std::time::Instant::now() + Duration::from_secs(3));
                     consumed_keys.insert("PasteEvent".to_string());
                 } else {
-                    if self.clipboard.is_none() {
-                        crate::debug_log!("[PASTE] clipboard not available");
-                    } else {
-                        crate::debug_log!("[PASTE] app does NOT support paste events");
-                    }
-                    // 应用不支持粘贴事件协议，需要特殊处理不同类型的内容
-                    crate::debug_log!(
-                        "[PASTE] fallback: app doesn't support paste events, handling content directly"
-                    );
-                    if let Some(clipboard) = &self.clipboard {
-                        if let Ok(content) = clipboard.paste_contents() {
-                            match content {
-                                ClipboardContent::Text(text) => {
+                    let paste_events_enabled = {
+                        let terminal = session.terminal.lock();
+                        let paste_events_enabled = terminal.is_paste_events_enabled();
+                        crate::debug_log!(
+                            "[PASTE] terminal paste_events_enabled (mode 5522): {}",
+                            paste_events_enabled
+                        );
+                        paste_events_enabled
+                    };
+
+                    if paste_events_enabled && self.clipboard.is_some() {
+                        // An asynchronous paste notification may only establish its
+                        // protocol barrier at a clean FIFO boundary. Otherwise an
+                        // older Text/IME/key prefix (or pending input from a prior
+                        // frame) would be forced behind the notification.
+                        semantic_paste_claims_rest = true;
+                        let route_blocked = crate::session_manager::user_input_flush_block(
+                            &session.metadata.session_id,
+                            mouse_input_barrier_session_id.as_deref(),
+                            &self.osc_paste_input_barriers,
+                            &active_protocol_responses,
+                        )
+                        .is_some();
+                        let clean_route = app::input::osc_paste_route_is_clean(
+                            !session.pending_input.is_empty(),
+                            route_blocked,
+                            &events_copy,
+                        );
+                        // MIME discovery is host clipboard I/O and build_paste_event
+                        // replaces the terminal's single-use grant. Serialize it with
+                        // OSC reads so concurrent Paste events cannot race tokens or
+                        // create an unbounded helper/thread population.
+                        if !clean_route {
+                            self.status_message =
+                            "The terminal still has earlier input; retry paste after it is delivered".to_string();
+                            self.status_expires_at =
+                                Some(std::time::Instant::now() + Duration::from_secs(3));
+                        } else if self
+                            .clipboard_request_in_flight
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            crate::debug_log!(
+                                "[PASTE] app supports paste events, building paste event"
+                            );
+                            let terminal = Arc::clone(&session.terminal);
+                            let response_tx = active_protocol_responses.clone();
+                            let in_flight = Arc::clone(&self.clipboard_request_in_flight);
+                            let paste_input_barrier = self
+                                .osc_paste_input_barriers
+                                .acquire(active_session_id.clone());
+                            let spawn_result = std::thread::Builder::new()
+                                .name("paste-event-sender".to_string())
+                                .spawn(move || {
+                                    let _guard = ClipboardRequestGuard(in_flight);
+                                    // Release only after enqueue_blocking returns. Until
+                                    // then this stable session's pending_input cannot
+                                    // overtake the asynchronous paste notification.
+                                    let _paste_input_barrier = paste_input_barrier;
+                                    let mime_types = ClipboardManager::new()
+                                        .and_then(|clipboard| clipboard.available_mime_types())
+                                        .unwrap_or_default();
                                     crate::debug_log!(
-                                        "[PASTE] fallback: TEXT content ({} chars)",
-                                        text.len()
+                                        "[PASTE] available MIME types: {:?}",
+                                        mime_types
                                     );
-                                    match paste_text_into_session(
-                                        session,
-                                        text,
-                                        self.config.paste_confirm,
-                                        PasteOrigin::Clipboard,
-                                        false,
-                                        app::input::semantic_paste_direct_input_blocked(
-                                            crate::session_manager::user_input_flush_block(
-                                                &session.metadata.session_id,
-                                                mouse_input_barrier_session_id.as_deref(),
-                                                &self.osc_paste_input_barriers,
-                                                &active_protocol_responses,
-                                            )
-                                            .is_some(),
-                                            &events_copy,
-                                        ),
-                                        &mut self.pending_paste_confirm,
-                                    ) {
-                                        Ok(true) => {
-                                            accepted_paste_input =
-                                                self.pending_paste_confirm.is_none();
-                                            consumed_keys.insert("PasteEvent".to_string());
-                                        }
-                                        Ok(false) => {
-                                            crate::debug_log!("[PASTE] fallback: text is empty");
-                                        }
-                                        Err(error) => {
-                                            self.status_message = format!("Paste failed: {error}");
-                                            self.status_expires_at = Some(
-                                                std::time::Instant::now() + Duration::from_secs(4),
-                                            );
-                                        }
+                                    let bytes = terminal.lock().build_paste_event(&mime_types);
+                                    crate::debug_log!(
+                                        "[OSC5522] sending unsolicited paste MIME list ({} bytes)",
+                                        bytes.len()
+                                    );
+                                    if let Err(error) = response_tx.enqueue_blocking(bytes) {
+                                        log::debug!(
+                                            "OSC 5522 unsolicited paste event cancelled: {error}"
+                                        );
                                     }
+                                });
+                            match spawn_result {
+                                Ok(_) => {
+                                    accepted_paste_input = true;
                                 }
-                                ClipboardContent::Binary(_bytes) => {
-                                    crate::debug_log!(
-                                        "[PASTE] fallback: BINARY content ({} bytes)",
-                                        _bytes.len()
-                                    );
-                                    crate::debug_log!(
-                                        "[PASTE] refusing to send {} binary bytes as PTY input; app did not negotiate OSC 5522",
-                                        _bytes.len()
+                                Err(error) => {
+                                    self.clipboard_request_in_flight
+                                        .store(false, Ordering::Release);
+                                    log::warn!(
+                                        "failed to spawn OSC 5522 paste event worker: {error}"
                                     );
                                     self.status_message =
-                                        "Image paste requires the application to support OSC 5522"
-                                            .to_string();
+                                        "Clipboard is busy; retry paste".to_string();
                                     self.status_expires_at =
-                                        Some(std::time::Instant::now() + Duration::from_secs(4));
-                                    consumed_keys.insert("PasteEvent".to_string());
+                                        Some(std::time::Instant::now() + Duration::from_secs(3));
                                 }
                             }
                         } else {
-                            crate::debug_log!("[PASTE] fallback: failed to get clipboard content");
+                            self.status_message =
+                                "Clipboard is busy; retry paste shortly".to_string();
+                            self.status_expires_at =
+                                Some(std::time::Instant::now() + Duration::from_secs(3));
                         }
+                        consumed_keys.insert("PasteEvent".to_string());
                     } else {
-                        crate::debug_log!("[PASTE] fallback: clipboard not available");
+                        if self.clipboard.is_none() {
+                            crate::debug_log!("[PASTE] clipboard not available");
+                        } else {
+                            crate::debug_log!("[PASTE] app does NOT support paste events");
+                        }
+                        // 应用不支持粘贴事件协议，需要特殊处理不同类型的内容
+                        crate::debug_log!(
+                        "[PASTE] fallback: app doesn't support paste events, handling content directly"
+                    );
+                        if let Some(clipboard) = &self.clipboard {
+                            if let Ok(content) = clipboard.paste_contents() {
+                                match content {
+                                    ClipboardContent::Text(text) => {
+                                        crate::debug_log!(
+                                            "[PASTE] fallback: TEXT content ({} chars)",
+                                            text.len()
+                                        );
+                                        match paste_text_into_session(
+                                            session,
+                                            text,
+                                            self.config.paste_confirm,
+                                            PasteOrigin::Clipboard,
+                                            false,
+                                            app::input::semantic_paste_direct_input_blocked(
+                                                crate::session_manager::user_input_flush_block(
+                                                    &session.metadata.session_id,
+                                                    mouse_input_barrier_session_id.as_deref(),
+                                                    &self.osc_paste_input_barriers,
+                                                    &active_protocol_responses,
+                                                )
+                                                .is_some(),
+                                                &events_copy,
+                                            ),
+                                            &mut self.pending_paste_confirm,
+                                        ) {
+                                            Ok(true) => {
+                                                accepted_paste_input =
+                                                    self.pending_paste_confirm.is_none();
+                                                consumed_keys.insert("PasteEvent".to_string());
+                                            }
+                                            Ok(false) => {
+                                                crate::debug_log!(
+                                                    "[PASTE] fallback: text is empty"
+                                                );
+                                            }
+                                            Err(error) => {
+                                                self.status_message =
+                                                    format!("Paste failed: {error}");
+                                                self.status_expires_at = Some(
+                                                    std::time::Instant::now()
+                                                        + Duration::from_secs(4),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    ClipboardContent::Binary(_bytes) => {
+                                        crate::debug_log!(
+                                            "[PASTE] fallback: BINARY content ({} bytes)",
+                                            _bytes.len()
+                                        );
+                                        crate::debug_log!(
+                                        "[PASTE] refusing to send {} binary bytes as PTY input; app did not negotiate OSC 5522",
+                                        _bytes.len()
+                                    );
+                                        self.status_message =
+                                        "Image paste requires the application to support OSC 5522"
+                                            .to_string();
+                                        self.status_expires_at = Some(
+                                            std::time::Instant::now() + Duration::from_secs(4),
+                                        );
+                                        consumed_keys.insert("PasteEvent".to_string());
+                                    }
+                                }
+                            } else {
+                                crate::debug_log!(
+                                    "[PASTE] fallback: failed to get clipboard content"
+                                );
+                            }
+                        } else {
+                            crate::debug_log!("[PASTE] fallback: clipboard not available");
+                        }
                     }
                 }
+                crate::debug_log!("[PASTE] ===== Semantic Paste finished =====");
             }
-            crate::debug_log!("[PASTE] ===== Semantic Paste finished =====");
-        }
 
-        if !paste_confirmation_was_open && self.pending_paste_confirm.is_some() {
-            // Confirmation owns every event after the Paste that opened it,
-            // including Enter and IME lifecycle/commit events.
-            semantic_paste_claims_rest = true;
-        }
-        let semantic_paste_blocks_pointer = accepted_paste_input
-            || (!paste_confirmation_was_open && self.pending_paste_confirm.is_some());
-        let terminal_keyboard_events = app::input::terminal_events_before_semantic_paste_claim(
-            &events_copy,
-            semantic_paste_claims_rest,
-        );
-        if semantic_paste_claims_rest {
-            terminal_input_blocked = true;
-            app::input::clear_terminal_preedit_for_ui_owner(&mut session.terminal.lock(), true);
-        }
-        let mut terminal_pointer_input_blocked = app::input::semantic_paste_pointer_input_blocked(
-            terminal_input_blocked,
-            rejected_mouse_prefix_allows_pointer,
-            semantic_paste_blocks_pointer,
-        );
-        // An exited task terminal is read-only at the PTY boundary, but its
-        // local buffer must remain selectable and scrollable for review.
-        terminal_pointer_input_blocked = app::input::retained_terminal_pointer_input_blocked(
-            terminal_pointer_input_blocked,
-            session.purpose == crate::session::SessionPurpose::RetainedCommand,
-            ui_input_blocked,
-            semantic_paste_blocks_pointer,
-        );
+            if !paste_confirmation_was_open && self.pending_paste_confirm.is_some() {
+                // Confirmation owns every event after the Paste that opened it,
+                // including Enter and IME lifecycle/commit events.
+                semantic_paste_claims_rest = true;
+            }
+            let semantic_paste_blocks_pointer = accepted_paste_input
+                || (!paste_confirmation_was_open && self.pending_paste_confirm.is_some());
+            let terminal_keyboard_events = app::input::terminal_events_before_semantic_paste_claim(
+                &events_copy,
+                semantic_paste_claims_rest,
+            );
+            if semantic_paste_claims_rest {
+                terminal_input_blocked = true;
+                app::input::clear_terminal_preedit_for_ui_owner(&mut session.terminal.lock(), true);
+            }
+            let mut terminal_pointer_input_blocked =
+                app::input::semantic_paste_pointer_input_blocked(
+                    terminal_input_blocked,
+                    rejected_mouse_prefix_allows_pointer,
+                    semantic_paste_blocks_pointer,
+                );
+            // An exited task terminal is read-only at the PTY boundary, but its
+            // local buffer must remain selectable and scrollable for review.
+            terminal_pointer_input_blocked = app::input::retained_terminal_pointer_input_blocked(
+                terminal_pointer_input_blocked,
+                session.purpose == crate::session::SessionPurpose::RetainedCommand,
+                ui_input_blocked,
+                semantic_paste_blocks_pointer,
+            );
 
-        terminal_pointer_input_blocked |= native_vim9_pointer_claimed
-            || sidebar_resize_pointer_claimed
-            || inspector_drawer_owns_pointer;
-        // An admitted organism control is GUI chrome, so its pointer gesture
-        // must not become terminal selection/input or trigger typing retreat.
-        let organism_pointer_claimed = !terminal_pointer_input_blocked
-            && self
-                .organism
-                .native_control_owns_pointer(ctx, &active_session_id);
-        terminal_pointer_input_blocked |= organism_pointer_claimed;
-        let frame_selection_input_blocked = terminal_pointer_input_blocked;
+            terminal_pointer_input_blocked |= native_vim9_pointer_claimed
+                || sidebar_resize_pointer_claimed
+                || inspector_drawer_owns_pointer;
+            // An admitted organism control is GUI chrome, so its pointer gesture
+            // must not become terminal selection/input or trigger typing retreat.
+            let organism_pointer_claimed = !terminal_pointer_input_blocked
+                && self
+                    .organism
+                    .native_control_owns_pointer(ctx, &active_session_id);
+            terminal_pointer_input_blocked |= organism_pointer_claimed;
+            let frame_selection_input_blocked = terminal_pointer_input_blocked;
 
-        // Step 4: 处理普通键盘输入
-        // 当搜索面板或配置面板打开时，不处理普通键盘输入（面板会处理输入）
-        // 复用缓冲区减少内存分配
-        self.keyboard_input_buffer.clear();
-        let mut held_keys = ui::HeldKittyKeys::default();
-        if !terminal_input_blocked || semantic_paste_claims_rest {
-            let (
-                keyboard_enhancement_flags,
-                report_all_keys_mode,
-                xterm_modify_other_keys,
-                xterm_format_other_keys,
-                application_cursor_keys,
-                application_keypad,
-                backarrow_mode,
-                alt_screen,
-                meta_sends_escape,
-            ) = {
-                let terminal = session.terminal.lock();
-                (
-                    terminal.keyboard_enhancement_flags(),
-                    terminal.is_report_all_keys_enabled(),
-                    terminal.xterm_modify_other_keys(),
-                    terminal.xterm_format_other_keys(),
-                    terminal.is_application_cursor_keys(),
-                    terminal.is_application_keypad(),
-                    terminal.backarrow_mode(),
-                    terminal.is_alt_buffer_active(),
-                    terminal.is_meta_sends_escape(),
-                )
-            };
-            // 转换 consumed_keys 为需要的格式（HashSet<&str>）
-            let consumed_keys_refs: std::collections::HashSet<&str> =
-                consumed_keys.iter().map(|s| s.as_str()).collect();
-            let input_renderer = active_pane_renderer_idx
+            // Step 4: 处理普通键盘输入
+            // 当搜索面板或配置面板打开时，不处理普通键盘输入（面板会处理输入）
+            // 复用缓冲区减少内存分配
+            self.keyboard_input_buffer.clear();
+            let mut held_keys = ui::HeldKittyKeys::default();
+            if !terminal_input_blocked || semantic_paste_claims_rest {
+                let (
+                    keyboard_enhancement_flags,
+                    report_all_keys_mode,
+                    xterm_modify_other_keys,
+                    xterm_format_other_keys,
+                    application_cursor_keys,
+                    application_keypad,
+                    backarrow_mode,
+                    alt_screen,
+                    meta_sends_escape,
+                ) = {
+                    let terminal = session.terminal.lock();
+                    (
+                        terminal.keyboard_enhancement_flags(),
+                        terminal.is_report_all_keys_enabled(),
+                        terminal.xterm_modify_other_keys(),
+                        terminal.xterm_format_other_keys(),
+                        terminal.is_application_cursor_keys(),
+                        terminal.is_application_keypad(),
+                        terminal.backarrow_mode(),
+                        terminal.is_alt_buffer_active(),
+                        terminal.is_meta_sends_escape(),
+                    )
+                };
+                // 转换 consumed_keys 为需要的格式（HashSet<&str>）
+                let consumed_keys_refs: std::collections::HashSet<&str> =
+                    consumed_keys.iter().map(|s| s.as_str()).collect();
+                let input_renderer = active_pane_renderer_idx
+                    .and_then(|index| self.pane_renderers.get(index))
+                    .unwrap_or(&self.renderer);
+                let native_keys = if has_preedit {
+                    Default::default()
+                } else {
+                    frame_keyboard.route(
+                        &terminal_keyboard_events,
+                        application_keypad,
+                        keyboard_enhancement_flags,
+                    )
+                };
+                held_keys = self.kitty_keyboard.begin_batch(
+                    &active_session_id,
+                    keyboard_enhancement_flags,
+                    alt_screen,
+                    window_focused && !has_preedit,
+                );
+                input_renderer.encode_native_keyboard_input(
+                    &native_keys,
+                    &mut held_keys,
+                    &mut self.keyboard_input_buffer,
+                    &consumed_keys_refs,
+                    has_preedit,
+                    keyboard_enhancement_flags,
+                    report_all_keys_mode,
+                    xterm_modify_other_keys,
+                    xterm_format_other_keys,
+                    application_cursor_keys,
+                    backarrow_mode,
+                    alt_screen,
+                    meta_sends_escape,
+                    meta_sends_escape && ctx.input(|input| input.modifiers.alt),
+                    &terminal_keyboard_events,
+                );
+            } else {
+                self.kitty_keyboard.clear();
+            }
+
+            // Disarm on every ineligible frame, not only while keyboard input is
+            // enabled. Pointer/modifier/UI gaps must not lend a fraction to later input.
+            let wheel_renderer = active_pane_renderer_idx
                 .and_then(|index| self.pane_renderers.get(index))
                 .unwrap_or(&self.renderer);
-            let native_keys = if has_preedit {
-                Default::default()
-            } else {
-                frame_keyboard.route(
-                    &terminal_keyboard_events,
-                    application_keypad,
-                    keyboard_enhancement_flags,
-                )
-            };
-            held_keys = self.kitty_keyboard.begin_batch(
-                &active_session_id,
-                keyboard_enhancement_flags,
-                alt_screen,
-                window_focused && !has_preedit,
-            );
-            input_renderer.encode_native_keyboard_input(
-                &native_keys,
-                &mut held_keys,
-                &mut self.keyboard_input_buffer,
-                &consumed_keys_refs,
-                has_preedit,
-                keyboard_enhancement_flags,
-                report_all_keys_mode,
-                xterm_modify_other_keys,
-                xterm_format_other_keys,
-                application_cursor_keys,
-                backarrow_mode,
-                alt_screen,
-                meta_sends_escape,
-                meta_sends_escape && ctx.input(|input| input.modifiers.alt),
-                &terminal_keyboard_events,
-            );
-
-        } else {
-            self.kitty_keyboard.clear();
-        }
-
-        // Disarm on every ineligible frame, not only while keyboard input is
-        // enabled. Pointer/modifier/UI gaps must not lend a fraction to later input.
-        let wheel_renderer = active_pane_renderer_idx
-            .and_then(|index| self.pane_renderers.get(index))
-            .unwrap_or(&self.renderer);
-        let line_height = wheel_renderer.line_height.max(1.0);
-        let wheel_ui_allowed =
-            !terminal_input_blocked && !terminal_pointer_input_blocked;
-        let wheel_snapshot = if wheel_ui_allowed {
-            let terminal = session.terminal.lock();
-            let eligible = should_send_alternate_scroll(
-                terminal.is_alt_buffer_active(),
-                terminal.is_alternate_scroll(),
-                terminal.is_mouse_enabled(),
-                false,
-                true,
-            ) && session.purpose != crate::session::SessionPurpose::RetainedCommand;
-            eligible
-                .then(|| {
-                    terminal.alternate_scroll_generation().map(|generation| {
-                        (
-                            generation,
-                            terminal.get_dimensions().1,
-                            terminal.keyboard_enhancement_flags(),
-                            terminal.is_report_all_keys_enabled(),
-                            terminal.is_application_cursor_keys(),
-                        )
+            let line_height = wheel_renderer.line_height.max(1.0);
+            let wheel_ui_allowed = !terminal_input_blocked && !terminal_pointer_input_blocked;
+            let wheel_snapshot = if wheel_ui_allowed {
+                let terminal = session.terminal.lock();
+                let eligible = should_send_alternate_scroll(
+                    terminal.is_alt_buffer_active(),
+                    terminal.is_alternate_scroll(),
+                    terminal.is_mouse_enabled(),
+                    false,
+                    true,
+                ) && session.purpose
+                    != crate::session::SessionPurpose::RetainedCommand;
+                eligible
+                    .then(|| {
+                        terminal.alternate_scroll_generation().map(|generation| {
+                            (
+                                generation,
+                                terminal.get_dimensions().1,
+                                terminal.keyboard_enhancement_flags(),
+                                terminal.is_report_all_keys_enabled(),
+                                terminal.is_application_cursor_keys(),
+                            )
+                        })
                     })
-                })
-                .flatten()
-        } else {
-            None
-        };
-        let route = wheel_snapshot.map(|(generation, ..)| {
-            (
-                active_session_id.as_str(),
-                generation,
-                line_height.to_bits(),
-            )
-        });
-        let mouse_rows = wheel_snapshot.map_or(1, |(_, rows, ..)| rows);
-        let frame_override = ctx.input(|i| i.modifiers.shift || i.modifiers.ctrl);
-        let steps = self.alternate_scroll_wheel.collect_frame(
-            route,
-            active_terminal_content_rect,
-            pointer_over_active_terminal,
-            frame_override,
-            |acc, steps, unit, delta| match unit {
-                egui::MouseWheelUnit::Line => bounded_line_wheel_accumulate(acc, steps, delta.y),
-                egui::MouseWheelUnit::Point => {
-                    bounded_point_wheel_accumulate(acc, steps, delta.y, line_height)
-                }
-                egui::MouseWheelUnit::Page => {
-                    acc.reset();
-                    bounded_wheel_step_accumulate(steps, delta.y, mouse_rows.max(1))
-                }
-            },
-        );
-        let alternate_scroll_owns_wheel =
-            steps != 0 || (route.is_some() && pointer_over_active_terminal && !frame_override);
-        if steps != 0 {
-            // Revalidate only when a whole pulse exists. Idle frames do not
-            // allocate arrow sequences or borrow an encoder unnecessarily.
-            if let Some((generation, _, flags, report_all, app_cursor)) = wheel_snapshot {
-                if session.terminal.lock().alternate_scroll_generation() == Some(generation) {
-                    if let Some(bytes) = crate::ui::alternate_scroll_arrow_bytes(
-                        steps > 0,
-                        flags,
-                        report_all,
-                        app_cursor,
-                    ) {
-                        self.keyboard_input_buffer.extend(
-                            bytes.repeat(
-                                steps
-                                    .unsigned_abs()
-                                    .min(MAX_MOUSE_WHEEL_REPORTS_PER_FRAME as usize),
-                            ),
-                        );
-                    }
-                } else {
-                    self.alternate_scroll_wheel.sync(None);
-                }
-            }
-        }
-
-        let has_keyboard_input = !self.keyboard_input_buffer.is_empty();
-
-        // The retry buffer is per-session and sent as one FIFO message. Do not
-        // split arbitrary bytes into frame-sized chunks: terminal replies could
-        // otherwise interleave inside a UTF-8/key escape/paste sequence.
-        let mut terminal_write_error = None;
-        let mut input_retry_overflow = cursor_move_retry_overflow;
-        let mut keyboard_input_accepted = false;
-        {
-            if has_keyboard_input {
-                keyboard_input_accepted = session.queue_input(&self.keyboard_input_buffer);
-                input_retry_overflow |= !keyboard_input_accepted;
-            }
-            let user_input_flush_blocked = crate::session_manager::user_input_flush_block(
-                &session.metadata.session_id,
-                mouse_input_barrier_session_id.as_deref(),
-                &self.osc_paste_input_barriers,
-                &active_protocol_responses,
-            )
-            .is_some();
-            if !user_input_flush_blocked && !session.pending_input.is_empty() {
-                session.scroll_after_input();
-                match session.shell.write(&session.pending_input) {
-                    Ok(()) => session.pending_input.clear(),
-                    Err(error) => {
-                        if !error.is_backpressure() {
-                            session.pending_input.clear();
-                        }
-                        terminal_write_error = Some(error);
-                    }
-                }
-            }
-        }
-        let accepted_terminal_input =
-            keyboard_input_accepted || accepted_ime_input || accepted_paste_input;
-        if (!has_keyboard_input || keyboard_input_accepted)
-            && !terminal_write_error.as_ref().is_some_and(|error| !error.is_backpressure())
-        {
-            self.kitty_keyboard.admit_batch(held_keys);
-        } else {
-            self.kitty_keyboard.clear();
-        }
-        if accepted_terminal_input || has_cursor_move_input {
-            self.organism.accepted_input(&active_session_id);
-        }
-
-        // 本帧真正接受的终端输入（键盘、IME 或 paste）都遵循同一时序：
-        // 只有输入之后又显式建立的新选区才能保留。Retry-buffer cap 拒绝
-        // 是全-or-nothing，不得因为仅生成了 bytes 就误清 selection。
-        if app::input::accepted_terminal_input_clears_block_selection(
-            accepted_terminal_input,
-            selection_postdates_terminal_input,
-        ) {
-            app::commands::clear_block_selection_state(
-                &mut self.block_selection,
-                &mut self.command_sidebar.selected,
-            );
-        }
-
-        // 有输入活动时更新最后活动时间
-        if accepted_terminal_input || has_cursor_move_input {
-            self.last_activity_time = std::time::Instant::now();
-        }
-        if let Some(error) = terminal_write_error {
-            if error.is_backpressure() {
-                self.status_message = "Terminal input is busy; retrying…".to_string();
-                ctx.request_repaint_after(Duration::from_millis(10));
+                    .flatten()
             } else {
-                self.status_message = format!("Terminal input failed: {error}");
-            }
-            self.status_expires_at = Some(std::time::Instant::now() + Duration::from_secs(3));
-        }
-        if input_retry_overflow {
-            self.status_message =
-                "Terminal input retry buffer is full; new input was not sent".to_string();
-            self.status_expires_at = Some(std::time::Instant::now() + Duration::from_secs(4));
-        }
-        if !session.pending_input.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(10));
-        }
-
-        // Force repaint if we have any keyboard/cursor input - ensures input renders immediately
-        if accepted_terminal_input || has_cursor_move_input {
-            ctx.request_repaint();
-        }
-
-        // The shared output owner keeps any unparsed bytes with this PTY.
-        // A paste confirmation opened during this batch also owns focus before
-        // any following output can re-enable mode 1004.
-        session.terminal.lock().set_host_window_focused(
-            active_terminal_focus_allowed && !terminal_input_blocked,
-        );
-        let progress = if session.purpose == crate::session::SessionPurpose::RetainedCommand {
-            OutputProgress::default()
-        } else {
-            session.shell.poll_output(
-                active_output_budget,
-                || !active_protocol_responses.has_pending(),
-                |data, backlogged| {
-                    let mut terminal = session.terminal.lock();
-                    let active_parse_started = std::time::Instant::now();
-                    terminal.process_output_buffer(data, |update| {
-                        self.organism
-                            .watch_parsed(&active_session_id, update, backlogged);
-                    });
-                    session
-                        .terminal_presentation
-                        .note_output(std::time::Instant::now());
-                    terminal.check_sync_output_timeout();
-                    terminal_parse_time += active_parse_started.elapsed();
-                    let completed_outputs = terminal.take_completed_command_events();
-                    self.organism.batch(
-                        &active_session_id,
-                        terminal.command_records(),
-                        &completed_outputs,
-                        terminal.is_alt_buffer_active(),
-                        backlogged,
-                    );
-                    let rang_bell = terminal.take_pending_bell();
-                    // 不再每帧清空 status_message:它由 set_status*/current_status_for_display
-                    // 按时长自动过期,否则任何快速输出都会把瞬时反馈瞬间吞掉。
-                    // 有输出时更新最后活动时间
-                    self.last_activity_time = std::time::Instant::now();
-                    drop(terminal);
-                    if rang_bell {
-                        if crate::session_manager::bell_sets_unseen(window_focused, true) {
-                            session.metadata.unseen_output = true;
-                        }
-                        maybe_notify_bell(
-                            window_focused,
-                            &mut session.last_bell_toast,
-                            &session.metadata.name,
-                        );
+                None
+            };
+            let route = wheel_snapshot.map(|(generation, ..)| {
+                (
+                    active_session_id.as_str(),
+                    generation,
+                    line_height.to_bits(),
+                )
+            });
+            let mouse_rows = wheel_snapshot.map_or(1, |(_, rows, ..)| rows);
+            let frame_override = ctx.input(|i| i.modifiers.shift || i.modifiers.ctrl);
+            let steps = self.alternate_scroll_wheel.collect_frame(
+                route,
+                active_terminal_content_rect,
+                pointer_over_active_terminal,
+                frame_override,
+                |acc, steps, unit, delta| match unit {
+                    egui::MouseWheelUnit::Line => {
+                        bounded_line_wheel_accumulate(acc, steps, delta.y)
                     }
-                    for completed in completed_outputs {
-                        self.agent_panel
-                            .handle_completed(&session.metadata.session_id, &completed);
-                        self.command_correction.handle_completed(
-                            &self.config,
-                            self.agent_panel.session_active(),
-                            &session.metadata.session_id,
-                            &completed,
-                        );
-                        self.git_strip_cache
-                            .mark_command_finished(&session.metadata.session_id);
-                        // The active pane is on screen, so its completion was
-                        // watched whenever the window itself had focus.
-                        maybe_notify_long_command(
-                            &self.config,
-                            &mut self.notification_window_started,
-                            &mut self.notifications_in_window,
-                            &completed,
-                            window_focused,
-                        );
-                        record_command_history(&self.config, &completed);
-                        if let Err(error) = execution_journal::submit(completed) {
-                            log::warn!(
-                                "jsh execution output journal queue rejected an event: {error:?}"
-                            );
-                        }
+                    egui::MouseWheelUnit::Point => {
+                        bounded_point_wheel_accumulate(acc, steps, delta.y, line_height)
+                    }
+                    egui::MouseWheelUnit::Page => {
+                        acc.reset();
+                        bounded_wheel_step_accumulate(steps, delta.y, mouse_rows.max(1))
                     }
                 },
-            )
-        };
-        let mut has_more_data = progress.has_more;
-        let active_processed_bytes = progress.bytes_applied;
-        let mut output_followup_needed = progress.parked;
-        if progress.parked {
-            self.organism.watch_parked(&active_session_id);
-        }
-        match progress.notice {
-            Some(OutputNotice::Exited {
-                code,
-                observed_at,
-                tail,
-            }) => {
-                session.exit_tail = tail;
-                if let Some(editor) = self.vim9_editors.remove(&session.metadata.session_id) {
-                    editor.session.revoke();
-                }
-                shell_exit_observed = true;
-                shell_exit_code = code;
-                retain_exited_terminal = active_task_terminal.is_some();
-                output_followup_needed |= code.is_some();
-                shell_exited = true;
-                if let Some(code) = code {
-                    crate::debug_log!("[SHELL EXIT] shell exited with code: {}", code);
-                    let uptime = session.shell.uptime_at(observed_at);
-                    if active_task_terminal.is_some() {
-                        // Task feedback is composed after applying the authoritative exit below.
-                    } else if code != 0 && uptime < SHELL_STARTUP_GRACE {
-                        shell_startup_failed = true;
-                        self.status_message = format!(
-                            "Shell failed to start (exit code {code}). Check the `shell` setting in the config panel."
-                        );
-                        self.status_expires_at = None;
+            );
+            let alternate_scroll_owns_wheel =
+                steps != 0 || (route.is_some() && pointer_over_active_terminal && !frame_override);
+            if steps != 0 {
+                // Revalidate only when a whole pulse exists. Idle frames do not
+                // allocate arrow sequences or borrow an encoder unnecessarily.
+                if let Some((generation, _, flags, report_all, app_cursor)) = wheel_snapshot {
+                    if session.terminal.lock().alternate_scroll_generation() == Some(generation) {
+                        if let Some(bytes) = crate::ui::alternate_scroll_arrow_bytes(
+                            steps > 0,
+                            flags,
+                            report_all,
+                            app_cursor,
+                        ) {
+                            self.keyboard_input_buffer.extend(
+                                bytes.repeat(
+                                    steps
+                                        .unsigned_abs()
+                                        .min(MAX_MOUSE_WHEEL_REPORTS_PER_FRAME as usize),
+                                ),
+                            );
+                        }
                     } else {
-                        self.status_message = format!("Shell exited with code: {code}");
-                        self.status_expires_at = Some(Instant::now() + Duration::from_secs(6));
+                        self.alternate_scroll_wheel.sync(None);
                     }
                 }
             }
-            Some(OutputNotice::Error(error)) => {
-                self.status_message = format!("Error: {error}");
-                self.status_expires_at = Some(Instant::now() + Duration::from_secs(6));
-                output_followup_needed = true;
-            }
-            None => {}
-        }
 
-        let processed_bytes = background_processed_bytes.saturating_add(active_processed_bytes);
-        let output_backlogged = background_has_more
-            || has_more_data
-            || processed_bytes >= self.adaptive_frame_budget.saturating_mul(3) / 4;
-        self.adaptive_frame_budget = app::rendering::adapt_frame_budget(
-            self.adaptive_frame_budget,
-            processed_bytes,
-            terminal_parse_time,
-            output_backlogged,
-        );
+            let has_keyboard_input = !self.keyboard_input_buffer.is_empty();
 
-        // Step 7: 发送终端输出回 shell（DSR 响应等）
-        {
-            let mut terminal = session.terminal.lock();
-            terminal.check_sync_output_timeout();
-            let output = terminal.get_output();
-            if let Err((error, mut output)) = active_protocol_responses.try_enqueue(output) {
-                if error == ProtocolResponseQueueError::Full {
-                    output.append(&mut terminal.output_buffer);
-                    terminal.output_buffer = output;
-                    has_more_data = true;
-                } else {
-                    log::warn!("terminal protocol response queue rejected output: {error}");
+            // The retry buffer is per-session and sent as one FIFO message. Do not
+            // split arbitrary bytes into frame-sized chunks: terminal replies could
+            // otherwise interleave inside a UTF-8/key escape/paste sequence.
+            let mut terminal_write_error = None;
+            let mut input_retry_overflow = cursor_move_retry_overflow;
+            let mut keyboard_input_accepted = false;
+            {
+                if has_keyboard_input {
+                    keyboard_input_accepted = session.queue_input(&self.keyboard_input_buffer);
+                    input_retry_overflow |= !keyboard_input_accepted;
+                }
+                let user_input_flush_blocked = crate::session_manager::user_input_flush_block(
+                    &session.metadata.session_id,
+                    mouse_input_barrier_session_id.as_deref(),
+                    &self.osc_paste_input_barriers,
+                    &active_protocol_responses,
+                )
+                .is_some();
+                if !user_input_flush_blocked && !session.pending_input.is_empty() {
+                    session.scroll_after_input();
+                    match session.shell.write(&session.pending_input) {
+                        Ok(()) => session.pending_input.clear(),
+                        Err(error) => {
+                            if !error.is_backpressure() {
+                                session.pending_input.clear();
+                            }
+                            terminal_write_error = Some(error);
+                        }
+                    }
                 }
             }
-            let clipboard_requests = terminal.take_clipboard_read_requests();
-            drop(terminal);
-            if let Err(error) = active_protocol_responses.flush(&session.shell) {
-                if !error.is_backpressure() {
-                    log::warn!("terminal protocol response queue stopped: {error}");
-                }
+            let accepted_terminal_input =
+                keyboard_input_accepted || accepted_ime_input || accepted_paste_input;
+            if (!has_keyboard_input || keyboard_input_accepted)
+                && !terminal_write_error
+                    .as_ref()
+                    .is_some_and(|error| !error.is_backpressure())
+            {
+                self.kitty_keyboard.admit_batch(held_keys);
+            } else {
+                self.kitty_keyboard.clear();
             }
-            if self.config.osc52_clipboard_read {
-                service_osc5522_clipboard_requests(
-                    self.clipboard.is_some(),
-                    &self.osc52_read_allowed,
-                    &self.clipboard_request_in_flight,
-                    Arc::clone(&session.terminal),
-                    active_protocol_responses.clone(),
-                    clipboard_requests,
+            if accepted_terminal_input || has_cursor_move_input {
+                self.organism.accepted_input(&active_session_id);
+            }
+
+            // 本帧真正接受的终端输入（键盘、IME 或 paste）都遵循同一时序：
+            // 只有输入之后又显式建立的新选区才能保留。Retry-buffer cap 拒绝
+            // 是全-or-nothing，不得因为仅生成了 bytes 就误清 selection。
+            if app::input::accepted_terminal_input_clears_block_selection(
+                accepted_terminal_input,
+                selection_postdates_terminal_input,
+            ) {
+                app::commands::clear_block_selection_state(
+                    &mut self.block_selection,
+                    &mut self.command_sidebar.selected,
                 );
-            } else if !clipboard_requests.is_empty() {
-                for _ in &clipboard_requests {
-                    enqueue_terminal_protocol_response(
-                        &active_protocol_responses,
-                        &session.terminal,
-                        osc_5522_packet("type=read:status=EPERM", None),
-                        "OSC 5522 read-disabled response",
-                    );
-                }
             }
-        }
 
-        // OSC 52 clipboard handling
-        {
-            let mut terminal = session.terminal.lock();
-            if let Some(text) = terminal.take_osc52_clipboard_set() {
-                if self.config.osc52_clipboard_write {
-                    enqueue_osc52_clipboard_write(
-                        self.osc52_clipboard_write_tx.as_ref(),
-                        &mut self.osc52_write_window_started,
-                        &mut self.osc52_writes_in_window,
-                        text,
-                    );
-                }
+            // 有输入活动时更新最后活动时间
+            if accepted_terminal_input || has_cursor_move_input {
+                self.last_activity_time = std::time::Instant::now();
             }
-            let osc52_queries: Vec<_> =
-                std::iter::from_fn(|| terminal.take_osc52_clipboard_query()).collect();
-            drop(terminal);
-            // Reading the clipboard exposes user data to a terminal program,
-            // so it remains opt-in. Even when enabled, the external helper
-            // and base64 encoding run only on the bounded background path.
-            for terminator in osc52_queries {
+            if let Some(error) = terminal_write_error {
+                if error.is_backpressure() {
+                    self.status_message = "Terminal input is busy; retrying…".to_string();
+                    ctx.request_repaint_after(Duration::from_millis(10));
+                } else {
+                    self.status_message = format!("Terminal input failed: {error}");
+                }
+                self.status_expires_at = Some(std::time::Instant::now() + Duration::from_secs(3));
+            }
+            if input_retry_overflow {
+                self.status_message =
+                    "Terminal input retry buffer is full; new input was not sent".to_string();
+                self.status_expires_at = Some(std::time::Instant::now() + Duration::from_secs(4));
+            }
+            if !session.pending_input.is_empty() {
+                ctx.request_repaint_after(Duration::from_millis(10));
+            }
+
+            // Force repaint if we have any keyboard/cursor input - ensures input renders immediately
+            if accepted_terminal_input || has_cursor_move_input {
+                ctx.request_repaint();
+            }
+
+            // The shared output owner keeps any unparsed bytes with this PTY.
+            // A paste confirmation opened during this batch also owns focus before
+            // any following output can re-enable mode 1004.
+            session
+                .terminal
+                .lock()
+                .set_host_window_focused(active_terminal_focus_allowed && !terminal_input_blocked);
+            let progress = if session.purpose == crate::session::SessionPurpose::RetainedCommand {
+                OutputProgress::default()
+            } else {
+                session.shell.poll_output(
+                    active_output_budget,
+                    || !active_protocol_responses.has_pending(),
+                    |data, backlogged| {
+                        let mut terminal = session.terminal.lock();
+                        let active_parse_started = std::time::Instant::now();
+                        terminal.process_output_buffer(data, |update| {
+                            self.organism
+                                .watch_parsed(&active_session_id, update, backlogged);
+                        });
+                        session
+                            .terminal_presentation
+                            .note_output(std::time::Instant::now());
+                        terminal.check_sync_output_timeout();
+                        terminal_parse_time += active_parse_started.elapsed();
+                        let completed_outputs = terminal.take_completed_command_events();
+                        self.organism.batch(
+                            &active_session_id,
+                            terminal.command_records(),
+                            &completed_outputs,
+                            terminal.is_alt_buffer_active(),
+                            backlogged,
+                        );
+                        let rang_bell = terminal.take_pending_bell();
+                        // 不再每帧清空 status_message:它由 set_status*/current_status_for_display
+                        // 按时长自动过期,否则任何快速输出都会把瞬时反馈瞬间吞掉。
+                        // 有输出时更新最后活动时间
+                        self.last_activity_time = std::time::Instant::now();
+                        drop(terminal);
+                        if rang_bell {
+                            if crate::session_manager::bell_sets_unseen(window_focused, true) {
+                                session.metadata.unseen_output = true;
+                            }
+                            maybe_notify_bell(
+                                window_focused,
+                                &mut session.last_bell_toast,
+                                &session.metadata.name,
+                            );
+                        }
+                        for completed in completed_outputs {
+                            self.agent_panel
+                                .handle_completed(&session.metadata.session_id, &completed);
+                            self.command_correction.handle_completed(
+                                &self.config,
+                                self.agent_panel.session_active(),
+                                &session.metadata.session_id,
+                                &completed,
+                            );
+                            self.git_strip_cache
+                                .mark_command_finished(&session.metadata.session_id);
+                            // The active pane is on screen, so its completion was
+                            // watched whenever the window itself had focus.
+                            maybe_notify_long_command(
+                                &self.config,
+                                &mut self.notification_window_started,
+                                &mut self.notifications_in_window,
+                                &completed,
+                                window_focused,
+                            );
+                            record_command_history(&self.config, &completed);
+                            if let Err(error) = execution_journal::submit(completed) {
+                                log::warn!(
+                                "jsh execution output journal queue rejected an event: {error:?}"
+                            );
+                            }
+                        }
+                    },
+                )
+            };
+            let mut has_more_data = progress.has_more;
+            let active_processed_bytes = progress.bytes_applied;
+            let mut output_followup_needed = progress.parked;
+            if progress.parked {
+                self.organism.watch_parked(&active_session_id);
+            }
+            match progress.notice {
+                Some(OutputNotice::Exited {
+                    code,
+                    observed_at,
+                    tail,
+                }) => {
+                    session.exit_tail = tail;
+                    if let Some(editor) = self.vim9_editors.remove(&session.metadata.session_id) {
+                        editor.session.revoke();
+                    }
+                    shell_exit_observed = true;
+                    shell_exit_code = code;
+                    retain_exited_terminal = active_task_terminal.is_some();
+                    output_followup_needed |= code.is_some();
+                    shell_exited = true;
+                    if let Some(code) = code {
+                        crate::debug_log!("[SHELL EXIT] shell exited with code: {}", code);
+                        let uptime = session.shell.uptime_at(observed_at);
+                        if active_task_terminal.is_some() {
+                            // Task feedback is composed after applying the authoritative exit below.
+                        } else if code != 0 && uptime < SHELL_STARTUP_GRACE {
+                            shell_startup_failed = true;
+                            self.status_message = format!(
+                            "Shell failed to start (exit code {code}). Check the `shell` setting in the config panel."
+                        );
+                            self.status_expires_at = None;
+                        } else {
+                            self.status_message = format!("Shell exited with code: {code}");
+                            self.status_expires_at = Some(Instant::now() + Duration::from_secs(6));
+                        }
+                    }
+                }
+                Some(OutputNotice::Error(error)) => {
+                    self.status_message = format!("Error: {error}");
+                    self.status_expires_at = Some(Instant::now() + Duration::from_secs(6));
+                    output_followup_needed = true;
+                }
+                None => {}
+            }
+
+            let processed_bytes = background_processed_bytes.saturating_add(active_processed_bytes);
+            let output_backlogged = background_has_more
+                || has_more_data
+                || processed_bytes >= self.adaptive_frame_budget.saturating_mul(3) / 4;
+            self.adaptive_frame_budget = app::rendering::adapt_frame_budget(
+                self.adaptive_frame_budget,
+                processed_bytes,
+                terminal_parse_time,
+                output_backlogged,
+            );
+
+            // Step 7: 发送终端输出回 shell（DSR 响应等）
+            {
+                let mut terminal = session.terminal.lock();
+                terminal.check_sync_output_timeout();
+                let output = terminal.get_output();
+                if let Err((error, mut output)) = active_protocol_responses.try_enqueue(output) {
+                    if error == ProtocolResponseQueueError::Full {
+                        output.append(&mut terminal.output_buffer);
+                        terminal.output_buffer = output;
+                        has_more_data = true;
+                    } else {
+                        log::warn!("terminal protocol response queue rejected output: {error}");
+                    }
+                }
+                let clipboard_requests = terminal.take_clipboard_read_requests();
+                drop(terminal);
+                if let Err(error) = active_protocol_responses.flush(&session.shell) {
+                    if !error.is_backpressure() {
+                        log::warn!("terminal protocol response queue stopped: {error}");
+                    }
+                }
                 if self.config.osc52_clipboard_read {
-                    service_osc52_clipboard_query(
+                    service_osc5522_clipboard_requests(
                         self.clipboard.is_some(),
                         &self.osc52_read_allowed,
                         &self.clipboard_request_in_flight,
                         Arc::clone(&session.terminal),
                         active_protocol_responses.clone(),
-                        terminator,
-                        &mut self.osc52_read_rate_limit,
+                        clipboard_requests,
                     );
-                } else {
-                    enqueue_terminal_protocol_response(
-                        &active_protocol_responses,
-                        &session.terminal,
-                        osc52_clipboard_response_with_limit(
-                            "",
-                            MAX_OSC52_CLIPBOARD_RESPONSE_BYTES,
+                } else if !clipboard_requests.is_empty() {
+                    for _ in &clipboard_requests {
+                        enqueue_terminal_protocol_response(
+                            &active_protocol_responses,
+                            &session.terminal,
+                            osc_5522_packet("type=read:status=EPERM", None),
+                            "OSC 5522 read-disabled response",
+                        );
+                    }
+                }
+            }
+
+            // OSC 52 clipboard handling
+            {
+                let mut terminal = session.terminal.lock();
+                if let Some(text) = terminal.take_osc52_clipboard_set() {
+                    if self.config.osc52_clipboard_write {
+                        enqueue_osc52_clipboard_write(
+                            self.osc52_clipboard_write_tx.as_ref(),
+                            &mut self.osc52_write_window_started,
+                            &mut self.osc52_writes_in_window,
+                            text,
+                        );
+                    }
+                }
+                let osc52_queries: Vec<_> =
+                    std::iter::from_fn(|| terminal.take_osc52_clipboard_query()).collect();
+                drop(terminal);
+                // Reading the clipboard exposes user data to a terminal program,
+                // so it remains opt-in. Even when enabled, the external helper
+                // and base64 encoding run only on the bounded background path.
+                for terminator in osc52_queries {
+                    if self.config.osc52_clipboard_read {
+                        service_osc52_clipboard_query(
+                            self.clipboard.is_some(),
+                            &self.osc52_read_allowed,
+                            &self.clipboard_request_in_flight,
+                            Arc::clone(&session.terminal),
+                            active_protocol_responses.clone(),
                             terminator,
-                        ),
-                        "OSC 52 read-disabled response",
+                            &mut self.osc52_read_rate_limit,
+                        );
+                    } else {
+                        enqueue_terminal_protocol_response(
+                            &active_protocol_responses,
+                            &session.terminal,
+                            osc52_clipboard_response_with_limit(
+                                "",
+                                MAX_OSC52_CLIPBOARD_RESPONSE_BYTES,
+                                terminator,
+                            ),
+                            "OSC 52 read-disabled response",
+                        );
+                    }
+                }
+            }
+
+            // OSC 9/777 desktop notifications
+            {
+                let mut terminal = session.terminal.lock();
+                let notifications = std::mem::take(&mut terminal.pending_notifications);
+                let rang_bell = terminal.take_pending_bell();
+                drop(terminal);
+                for (title, body) in notifications {
+                    show_desktop_notification(
+                        self.notification_tx.as_ref(),
+                        &mut self.notification_window_started,
+                        &mut self.notifications_in_window,
+                        title,
+                        body,
+                    );
+                }
+                if rang_bell {
+                    if crate::session_manager::bell_sets_unseen(window_focused, true) {
+                        session.metadata.unseen_output = true;
+                    }
+                    maybe_notify_bell(
+                        window_focused,
+                        &mut session.last_bell_toast,
+                        &session.metadata.name,
                     );
                 }
             }
-        }
 
-        // OSC 9/777 desktop notifications
-        {
-            let mut terminal = session.terminal.lock();
-            let notifications = std::mem::take(&mut terminal.pending_notifications);
-            let rang_bell = terminal.take_pending_bell();
-            drop(terminal);
-            for (title, body) in notifications {
-                show_desktop_notification(
-                    self.notification_tx.as_ref(),
-                    &mut self.notification_window_started,
-                    &mut self.notifications_in_window,
-                    title,
-                    body,
-                );
-            }
-            if rang_bell {
-                if crate::session_manager::bell_sets_unseen(window_focused, true) {
-                    session.metadata.unseen_output = true;
-                }
-                maybe_notify_bell(
-                    window_focused,
-                    &mut session.last_bell_toast,
-                    &session.metadata.name,
-                );
-            }
-        }
-
-        // Step 8: 光标闪烁
-        // 优化逻辑：只有在完全空闲时才闪烁，有活动时保持常显
-        {
-            let renderer = active_pane_renderer_idx
-                .and_then(|index| self.pane_renderers.get(index))
-                .unwrap_or(&self.renderer);
-            let app_wants_cursor_visible = projected_cursor_visible_for_session(session, renderer);
-
-            if app_wants_cursor_visible {
-                let now = std::time::Instant::now();
-                let idle_duration = now.duration_since(self.last_activity_time);
-                const IDLE_THRESHOLD: Duration = Duration::from_millis(1500); // 1.5秒空闲后才开始闪烁
-
-                if idle_duration < IDLE_THRESHOLD {
-                    // 有活动或刚有活动，光标保持常显
-                    self.cursor_visible = true;
-                    // 重置下次闪烁时间为空闲阈值后
-                    self.next_cursor_blink_time = self.last_activity_time + IDLE_THRESHOLD;
-                } else if now >= self.next_cursor_blink_time {
-                    // 完全空闲，开始闪烁
-                    self.cursor_visible = !self.cursor_visible;
-
-                    debug_log!(
-                        "[CURSOR] idle blink toggle: {}, next in 1000ms",
-                        self.cursor_visible
-                    );
-
-                    // 计算下一次改变的时间
-                    self.next_cursor_blink_time = now + Duration::from_millis(1000);
-                }
-            } else {
-                self.cursor_visible = false;
-            }
-        }
-
-        // Step 9: 滚动处理
-        // 优化：批量处理键盘滚动，只获取一次锁
-        if !ui_input_blocked {
-            for event in &terminal_keyboard_events {
-                let egui::Event::Key {
-                    key,
-                    modifiers,
-                    pressed: true,
-                    ..
-                } = event
-                else {
-                    continue;
-                };
-                let (rows, alt_screen, inline_reading) = {
-                    let terminal = session.terminal.lock();
-                    (
-                        terminal.get_dimensions().1,
-                        terminal.is_alt_buffer_active(),
-                        terminal.inline_cli_scope_floor().is_some(),
-                    )
-                };
-                if !crate::ui::viewport_owns_page_key(*key, *modifiers, alt_screen) {
-                    continue;
-                }
-                let Some(amount) = app::input::viewport_scroll_delta(*key, *modifiers, rows) else {
-                    continue;
-                };
+            // Step 8: 光标闪烁
+            // 优化逻辑：只有在完全空闲时才闪烁，有活动时保持常显
+            {
                 let renderer = active_pane_renderer_idx
                     .and_then(|index| self.pane_renderers.get(index))
                     .unwrap_or(&self.renderer);
-                let viewport = projected_viewport_for_session(session, renderer);
-                if viewport.is_transformed() {
-                    if inline_reading
-                        && session.terminal.lock().kitty_graphics.get_placements().is_empty()
-                        && renderer.native_vim9_identity.is_none()
-                    {
-                        session.transcript_canvas.page_on_present(amount);
-                    } else if !session.transcript_canvas.page(amount, renderer.line_height) {
-                        session.projection_view_state.scroll(amount, &viewport);
+                let app_wants_cursor_visible =
+                    projected_cursor_visible_for_session(session, renderer);
+
+                if app_wants_cursor_visible {
+                    let now = std::time::Instant::now();
+                    let idle_duration = now.duration_since(self.last_activity_time);
+                    const IDLE_THRESHOLD: Duration = Duration::from_millis(1500); // 1.5秒空闲后才开始闪烁
+
+                    if idle_duration < IDLE_THRESHOLD {
+                        // 有活动或刚有活动，光标保持常显
+                        self.cursor_visible = true;
+                        // 重置下次闪烁时间为空闲阈值后
+                        self.next_cursor_blink_time = self.last_activity_time + IDLE_THRESHOLD;
+                    } else if now >= self.next_cursor_blink_time {
+                        // 完全空闲，开始闪烁
+                        self.cursor_visible = !self.cursor_visible;
+
+                        debug_log!(
+                            "[CURSOR] idle blink toggle: {}, next in 1000ms",
+                            self.cursor_visible
+                        );
+
+                        // 计算下一次改变的时间
+                        self.next_cursor_blink_time = now + Duration::from_millis(1000);
                     }
                 } else {
-                    session.terminal.lock().scroll(amount);
+                    self.cursor_visible = false;
                 }
-                ctx.request_repaint();
             }
-        }
 
-        let scroll_delta = ctx.input(|i| i.smooth_scroll_delta.y);
-        let ctrl_scroll_this_frame = self.frame_events.iter().any(
+            // Step 9: 滚动处理
+            // 优化：批量处理键盘滚动，只获取一次锁
+            if !ui_input_blocked {
+                for event in &terminal_keyboard_events {
+                    let egui::Event::Key {
+                        key,
+                        modifiers,
+                        pressed: true,
+                        ..
+                    } = event
+                    else {
+                        continue;
+                    };
+                    let (rows, alt_screen, inline_reading) = {
+                        let terminal = session.terminal.lock();
+                        (
+                            terminal.get_dimensions().1,
+                            terminal.is_alt_buffer_active(),
+                            terminal.inline_cli_scope_floor().is_some(),
+                        )
+                    };
+                    if !crate::ui::viewport_owns_page_key(*key, *modifiers, alt_screen) {
+                        continue;
+                    }
+                    let Some(amount) = app::input::viewport_scroll_delta(*key, *modifiers, rows)
+                    else {
+                        continue;
+                    };
+                    let renderer = active_pane_renderer_idx
+                        .and_then(|index| self.pane_renderers.get(index))
+                        .unwrap_or(&self.renderer);
+                    let viewport = projected_viewport_for_session(session, renderer);
+                    if viewport.is_transformed() {
+                        if inline_reading
+                            && session
+                                .terminal
+                                .lock()
+                                .kitty_graphics
+                                .get_placements()
+                                .is_empty()
+                            && renderer.native_vim9_identity.is_none()
+                        {
+                            session.transcript_canvas.page_on_present(amount);
+                        } else if !session.transcript_canvas.page(amount, renderer.line_height) {
+                            session.projection_view_state.scroll(amount, &viewport);
+                        }
+                    } else {
+                        session.terminal.lock().scroll(amount);
+                    }
+                    ctx.request_repaint();
+                }
+            }
+
+            let scroll_delta = ctx.input(|i| i.smooth_scroll_delta.y);
+            let ctrl_scroll_this_frame = self.frame_events.iter().any(
             |event| matches!(event, egui::Event::MouseWheel { modifiers, .. } if modifiers.ctrl),
         );
 
-        // 检查是否启用鼠标报告
-        let mouse_enabled = {
-            let terminal = session.terminal.lock();
-            session.purpose != crate::session::SessionPurpose::RetainedCommand
-                && terminal.application_owns_pointer()
-        };
-        let shift_mouse_bypass = ctx.input(|input| input.modifiers.shift);
-        let pointer_pos =
-            ctx.input(|input| input.pointer.interact_pos().or(input.pointer.hover_pos()));
-        let mut mouse_projection_viewport = {
-            let renderer = active_pane_renderer_idx
-                .and_then(|index| self.pane_renderers.get(index))
-                .unwrap_or(&self.renderer);
-            projected_viewport_for_session(session, renderer)
-        };
-
-        let pointer_coordinates_held = {
-            let terminal = session.terminal.lock();
-            session
-                .terminal_presentation
-                .holding_frame(&terminal, std::time::Instant::now())
-                || terminal.inline_drag_holds_frame()
-        };
-        if !mouse_projection_viewport.is_available() || pointer_coordinates_held {
-            terminal_pointer_input_blocked = true;
-            self.terminal_mouse_capture = None;
-            self.last_terminal_mouse_motion = None;
-            self.pending_link_activation = None;
-            self.hovered_link = None;
-            self.smooth_scroll_velocity = 0.0;
-            self.smooth_scroll_pixel_offset = 0.0;
-        }
-
-        // Apply velocity already admitted by an earlier frame before taking
-        // ownership decisions for this frame. A wheel event admitted below is
-        // intentionally applied on the next frame, so no viewport mutation can
-        // split one pointer batch across two projection snapshots.
-        let inline_cli_reading = session.terminal.lock().inline_cli_scope_floor().is_some();
-        let canvas_scroll = (self.config.command_cards_enabled() || inline_cli_reading)
-            && mouse_projection_viewport.is_transformed()
-            && session
-                .terminal
-                .lock()
-                .kitty_graphics
-                .get_placements()
-                .is_empty()
-            && active_pane_renderer_idx
-                .and_then(|index| self.pane_renderers.get(index))
-                .unwrap_or(&self.renderer)
-                .native_vim9_identity
-                .is_none();
-        let inline_cli_host_wheel = inline_cli_reading && canvas_scroll;
-        if canvas_scroll {
-            if !terminal_pointer_input_blocked
-                && pointer_over_active_terminal
-                && ctx.input(|input| input.pointer.any_pressed())
-            {
-                session.transcript_canvas.stop();
+            // 检查是否启用鼠标报告
+            let mouse_enabled = {
+                let terminal = session.terminal.lock();
+                session.purpose != crate::session::SessionPurpose::RetainedCommand
+                    && terminal.application_owns_pointer()
+            };
+            let shift_mouse_bypass = ctx.input(|input| input.modifiers.shift);
+            let pointer_pos =
+                ctx.input(|input| input.pointer.interact_pos().or(input.pointer.hover_pos()));
+            let mut mouse_projection_viewport = {
                 let renderer = active_pane_renderer_idx
                     .and_then(|index| self.pane_renderers.get(index))
                     .unwrap_or(&self.renderer);
-                let local_history_press = ctx
-                    .input(|input| input.pointer.button_pressed(egui::PointerButton::Primary))
-                    && pointer_pos.is_some_and(|point| {
-                        renderer.canvas_history_contains(point)
-                            && (!mouse_enabled
-                                || shift_mouse_bypass
-                                || !renderer.pointer_app_mouse_eligible_projected(
-                                    &session.terminal.lock(),
-                                    &mouse_projection_viewport,
-                                    point,
-                                ))
-                    });
-                if local_history_press {
-                    session.transcript_canvas.pause_follow();
-                    session.projection_view_state.pause_canvas_follow();
-                }
-            }
-            self.smooth_scroll_velocity = 0.0;
-            self.smooth_scroll_pixel_offset = 0.0;
-        }
-        let mut viewport_changed_by_smooth_scroll = false;
-        if !canvas_scroll && self.smooth_scroll_velocity.abs() > 0.1 {
-            self.smooth_scroll_velocity *= 0.88;
-
-            let line_h = active_pane_renderer_idx
-                .and_then(|index| self.pane_renderers.get(index))
-                .unwrap_or(&self.renderer)
-                .line_height
-                .max(1.0);
-
-            // 抵达边界检测：在累积偏移前先看当前是否已到顶/到底(或处于备用屏幕)。
-            // 若惯性继续往边界外推，会出现"跨行 → scroll 被钳制 → 偏移回弹"的逐帧抖动。
-            let transformed_scroll = mouse_projection_viewport.is_transformed();
-            let mut hit_boundary = if transformed_scroll {
-                let offset = session.projection_view_state.offset_from_bottom();
-                let at_top = offset >= mouse_projection_viewport.max_scroll_offset();
-                let at_bottom = offset == 0;
-                (self.smooth_scroll_velocity > 0.0 && at_top)
-                    || (self.smooth_scroll_velocity < 0.0 && at_bottom)
-            } else {
-                let terminal = session.terminal.lock();
-                let at_top = terminal.scroll_offset >= terminal.scrollback_len();
-                let at_bottom = terminal.scroll_offset == 0;
-                let alt = terminal.is_alt_buffer();
-                alt || (self.smooth_scroll_velocity > 0.0 && at_top)
-                    || (self.smooth_scroll_velocity < 0.0 && at_bottom)
+                projected_viewport_for_session(session, renderer)
             };
 
-            if !hit_boundary {
-                self.smooth_scroll_pixel_offset += self.smooth_scroll_velocity;
-                let lines = (self.smooth_scroll_pixel_offset / line_h) as isize;
-                if lines != 0 {
-                    self.smooth_scroll_pixel_offset -= lines as f32 * line_h;
-                    if transformed_scroll {
-                        let before = session.projection_view_state.offset_from_bottom();
-                        session
-                            .projection_view_state
-                            .scroll(lines, &mouse_projection_viewport);
-                        let after = session.projection_view_state.offset_from_bottom();
-                        viewport_changed_by_smooth_scroll = after != before;
-                        let moved_fully = if lines > 0 {
-                            after.saturating_sub(before) == lines as usize
-                        } else {
-                            before.saturating_sub(after) == lines.unsigned_abs()
-                        };
-                        if !moved_fully {
-                            hit_boundary = true;
-                        }
-                    } else {
-                        let mut terminal = session.terminal.lock();
-                        let before = terminal.scroll_offset as isize;
-                        terminal.scroll(lines);
-                        viewport_changed_by_smooth_scroll =
-                            terminal.scroll_offset as isize != before;
-                        // 实际移动行数不等于请求行数 => 在本帧触及边界，立即停下惯性。
-                        if terminal.scroll_offset as isize - before != lines {
-                            hit_boundary = true;
-                        }
-                    }
-                }
-            }
-
-            if hit_boundary {
-                self.smooth_scroll_velocity = 0.0;
-                self.smooth_scroll_pixel_offset = 0.0;
-            }
-
-            // 渲染偏移取负：shader 中 +offset 使内容上移，而 terminal.scroll(+lines)
-            // 是向历史滚动(内容下移)。两者方向必须一致，否则每跨一行就会出现约
-            // 2*行高的回跳——滚轮停下后的低速惯性阶段表现为上下抖动。
-            if let Some(index) = active_pane_renderer_idx {
-                if let Some(renderer) = self.pane_renderers.get_mut(index) {
-                    renderer.scroll_pixel_offset = -self.smooth_scroll_pixel_offset;
-                }
-            } else {
-                self.renderer.scroll_pixel_offset = -self.smooth_scroll_pixel_offset;
-            }
-            if !hit_boundary {
-                ctx.request_repaint();
-            }
-        } else if self.smooth_scroll_velocity.abs() > 0.0 {
-            self.smooth_scroll_velocity = 0.0;
-            self.smooth_scroll_pixel_offset = 0.0;
-            if let Some(index) = active_pane_renderer_idx {
-                if let Some(renderer) = self.pane_renderers.get_mut(index) {
-                    renderer.scroll_pixel_offset = 0.0;
-                }
-            } else {
-                self.renderer.scroll_pixel_offset = 0.0;
-            }
-        }
-
-        if viewport_changed_by_smooth_scroll {
-            let renderer = active_pane_renderer_idx
-                .and_then(|index| self.pane_renderers.get(index))
-                .unwrap_or(&self.renderer);
-            mouse_projection_viewport = projected_viewport_for_session(session, renderer);
-            if !mouse_projection_viewport.is_available() {
+            let pointer_coordinates_held = {
+                let terminal = session.terminal.lock();
+                session
+                    .terminal_presentation
+                    .holding_frame(&terminal, std::time::Instant::now())
+                    || terminal.inline_drag_holds_frame()
+            };
+            if !mouse_projection_viewport.is_available() || pointer_coordinates_held {
                 terminal_pointer_input_blocked = true;
                 self.terminal_mouse_capture = None;
                 self.last_terminal_mouse_motion = None;
@@ -8008,1030 +7945,1220 @@ impl eframe::App for TerminalApp {
                 self.smooth_scroll_velocity = 0.0;
                 self.smooth_scroll_pixel_offset = 0.0;
             }
-        }
 
-        // Mouse ownership, coordinate mapping and link hit-testing below all
-        // consume this one post-scroll snapshot. Nothing below may mutate the
-        // raw or projected viewport until the pointer batch has been routed.
-        let pointer_app_mouse_eligible = pointer_over_active_terminal
-            && pointer_pos.is_some_and(|pos| {
-                let renderer = active_pane_renderer_idx
+            // Apply velocity already admitted by an earlier frame before taking
+            // ownership decisions for this frame. A wheel event admitted below is
+            // intentionally applied on the next frame, so no viewport mutation can
+            // split one pointer batch across two projection snapshots.
+            let inline_cli_reading = session.terminal.lock().inline_cli_scope_floor().is_some();
+            let canvas_scroll = (self.config.command_cards_enabled() || inline_cli_reading)
+                && mouse_projection_viewport.is_transformed()
+                && session
+                    .terminal
+                    .lock()
+                    .kitty_graphics
+                    .get_placements()
+                    .is_empty()
+                && active_pane_renderer_idx
                     .and_then(|index| self.pane_renderers.get(index))
-                    .unwrap_or(&self.renderer);
-                let terminal = session.terminal.lock();
-                renderer.pointer_app_mouse_eligible_projected(
-                    &terminal,
-                    &mouse_projection_viewport,
-                    pos,
-                )
-            });
-
-        // Resolve the link at press time. Explicit Ctrl links can claim the
-        // gesture. Plain local previews leave selection and click counting
-        // on their normal host route until a completed single click.
-        let link_press = ctx.input(link_activation_press);
-        let mut link_press_override = false;
-        if let Some((intent, multiple_click, origin)) = link_press {
-            self.pending_link_activation = None;
-            if let Some(intent) =
-                intent.filter(|_| !terminal_pointer_input_blocked && !multiple_click)
-            {
-                let renderer = active_pane_renderer_idx
-                    .and_then(|index| self.pane_renderers.get(index))
-                    .unwrap_or(&self.renderer);
-                let link = {
-                    let terminal_ptr = Arc::as_ptr(&session.terminal) as usize;
-                    let terminal = session.terminal.lock();
-                    let app_pointer = terminal.application_owns_pointer();
-                    let alternate_screen = terminal.is_alt_buffer_active();
-                    let preview_allowed = intent.accepts(
-                        link::LinkType::FilePath,
-                        app_pointer,
-                        alternate_screen,
-                    );
-                    if (intent == LinkPressIntent::Control || preview_allowed)
-                        && renderer.pointer_link_eligible_projected(
-                            &terminal,
-                            &mouse_projection_viewport,
-                            origin,
-                        )
-                    {
-                        let (cached, cached_key, cached_terminal) =
-                            if active_pane_renderer_idx.is_some() {
-                                (
-                                    renderer.cached_links.as_slice(),
-                                    renderer.cached_links_projection_key,
-                                    renderer.cached_links_terminal_ptr,
-                                )
-                            } else {
-                                (
-                                    self.cached_links.as_slice(),
-                                    self.cached_links_projection_key,
-                                    self.cached_links_terminal_ptr,
-                                )
-                            };
-                        let links = if cached_key == Some(mouse_projection_viewport.key())
-                            && cached_terminal == terminal_ptr
-                        {
-                            std::borrow::Cow::Borrowed(cached)
-                        } else {
-                            std::borrow::Cow::Owned(
-                                self.link_detector
-                                    .detect_links_in_projected_viewport(
-                                        &mouse_projection_viewport,
-                                        |id| terminal.hyperlink_uri(id).map(str::to_owned),
-                                    ),
-                            )
-                        };
-                        link_at_renderer_pointer(&links, renderer, origin, &mouse_projection_viewport)
-                            .filter(|link| intent.accepts(link.link_type, app_pointer, alternate_screen))
-                    } else {
-                        None
-                    }
-                };
-                if let Some(link) = link {
-                    let local_cwd = (link.link_type == link::LinkType::FilePath
-                        && session.purpose == crate::session::SessionPurpose::Interactive
-                        && matches!(
-                            ssh_files_follow::observe_session(session),
-                            ssh_files_follow::Observation::None
-                        ))
-                    .then(|| {
-                        session
-                            .shell
-                            .foreground_pgid()
-                            .and_then(jterm_core::process::process_cwd)
-                            .map(std::path::PathBuf::from)
-                    })
-                    .flatten();
-                    let plain_preview = intent == LinkPressIntent::LocalPreview;
-                    if !plain_preview || local_cwd.is_some() {
-                        self.pending_link_activation =
-                            Some(crate::app::state::PendingLinkActivation {
-                                session_id: active_session_id.clone(),
-                                local_cwd,
-                                plain_preview,
-                                hold_block_workspace_geometry: plain_preview
-                                    && session_before_pointer_focus != active_session_idx,
-                                link,
-                                origin,
-                                cancelled: false,
-                                released_at: None,
-                            });
-                        link_press_override = !plain_preview;
-                    }
-                }
-            }
-        }
-
-        // Host-owned wheel input is admitted only after the post-scroll
-        // snapshot has decided surface ownership. Its velocity starts next
-        // frame; applying it now could invalidate this same pointer batch.
-        if !terminal_pointer_input_blocked
-            && pointer_over_active_terminal
-            && scroll_delta != 0.0
-            && !ctrl_scroll_this_frame
-            && (inline_cli_host_wheel
-                || !mouse_enabled
-                || shift_mouse_bypass
-                || !pointer_app_mouse_eligible)
-            && !alternate_scroll_owns_wheel
-        {
+                    .unwrap_or(&self.renderer)
+                    .native_vim9_identity
+                    .is_none();
+            let inline_cli_host_wheel = inline_cli_reading && canvas_scroll;
             if canvas_scroll {
+                if !terminal_pointer_input_blocked
+                    && pointer_over_active_terminal
+                    && ctx.input(|input| input.pointer.any_pressed())
+                {
+                    session.transcript_canvas.stop();
+                    let renderer = active_pane_renderer_idx
+                        .and_then(|index| self.pane_renderers.get(index))
+                        .unwrap_or(&self.renderer);
+                    let local_history_press = ctx
+                        .input(|input| input.pointer.button_pressed(egui::PointerButton::Primary))
+                        && pointer_pos.is_some_and(|point| {
+                            renderer.canvas_history_contains(point)
+                                && (!mouse_enabled
+                                    || shift_mouse_bypass
+                                    || !renderer.pointer_app_mouse_eligible_projected(
+                                        &session.terminal.lock(),
+                                        &mouse_projection_viewport,
+                                        point,
+                                    ))
+                        });
+                    if local_history_press {
+                        session.transcript_canvas.pause_follow();
+                        session.projection_view_state.pause_canvas_follow();
+                    }
+                }
+                self.smooth_scroll_velocity = 0.0;
+                self.smooth_scroll_pixel_offset = 0.0;
+            }
+            let mut viewport_changed_by_smooth_scroll = false;
+            if !canvas_scroll && self.smooth_scroll_velocity.abs() > 0.1 {
+                self.smooth_scroll_velocity *= 0.88;
+
+                let line_h = active_pane_renderer_idx
+                    .and_then(|index| self.pane_renderers.get(index))
+                    .unwrap_or(&self.renderer)
+                    .line_height
+                    .max(1.0);
+
+                // 抵达边界检测：在累积偏移前先看当前是否已到顶/到底(或处于备用屏幕)。
+                // 若惯性继续往边界外推，会出现"跨行 → scroll 被钳制 → 偏移回弹"的逐帧抖动。
+                let transformed_scroll = mouse_projection_viewport.is_transformed();
+                let mut hit_boundary = if transformed_scroll {
+                    let offset = session.projection_view_state.offset_from_bottom();
+                    let at_top = offset >= mouse_projection_viewport.max_scroll_offset();
+                    let at_bottom = offset == 0;
+                    (self.smooth_scroll_velocity > 0.0 && at_top)
+                        || (self.smooth_scroll_velocity < 0.0 && at_bottom)
+                } else {
+                    let terminal = session.terminal.lock();
+                    let at_top = terminal.scroll_offset >= terminal.scrollback_len();
+                    let at_bottom = terminal.scroll_offset == 0;
+                    let alt = terminal.is_alt_buffer();
+                    alt || (self.smooth_scroll_velocity > 0.0 && at_top)
+                        || (self.smooth_scroll_velocity < 0.0 && at_bottom)
+                };
+
+                if !hit_boundary {
+                    self.smooth_scroll_pixel_offset += self.smooth_scroll_velocity;
+                    let lines = (self.smooth_scroll_pixel_offset / line_h) as isize;
+                    if lines != 0 {
+                        self.smooth_scroll_pixel_offset -= lines as f32 * line_h;
+                        if transformed_scroll {
+                            let before = session.projection_view_state.offset_from_bottom();
+                            session
+                                .projection_view_state
+                                .scroll(lines, &mouse_projection_viewport);
+                            let after = session.projection_view_state.offset_from_bottom();
+                            viewport_changed_by_smooth_scroll = after != before;
+                            let moved_fully = if lines > 0 {
+                                after.saturating_sub(before) == lines as usize
+                            } else {
+                                before.saturating_sub(after) == lines.unsigned_abs()
+                            };
+                            if !moved_fully {
+                                hit_boundary = true;
+                            }
+                        } else {
+                            let mut terminal = session.terminal.lock();
+                            let before = terminal.scroll_offset as isize;
+                            terminal.scroll(lines);
+                            viewport_changed_by_smooth_scroll =
+                                terminal.scroll_offset as isize != before;
+                            // 实际移动行数不等于请求行数 => 在本帧触及边界，立即停下惯性。
+                            if terminal.scroll_offset as isize - before != lines {
+                                hit_boundary = true;
+                            }
+                        }
+                    }
+                }
+
+                if hit_boundary {
+                    self.smooth_scroll_velocity = 0.0;
+                    self.smooth_scroll_pixel_offset = 0.0;
+                }
+
+                // 渲染偏移取负：shader 中 +offset 使内容上移，而 terminal.scroll(+lines)
+                // 是向历史滚动(内容下移)。两者方向必须一致，否则每跨一行就会出现约
+                // 2*行高的回跳——滚轮停下后的低速惯性阶段表现为上下抖动。
+                if let Some(index) = active_pane_renderer_idx {
+                    if let Some(renderer) = self.pane_renderers.get_mut(index) {
+                        renderer.scroll_pixel_offset = -self.smooth_scroll_pixel_offset;
+                    }
+                } else {
+                    self.renderer.scroll_pixel_offset = -self.smooth_scroll_pixel_offset;
+                }
+                if !hit_boundary {
+                    ctx.request_repaint();
+                }
+            } else if self.smooth_scroll_velocity.abs() > 0.0 {
+                self.smooth_scroll_velocity = 0.0;
+                self.smooth_scroll_pixel_offset = 0.0;
+                if let Some(index) = active_pane_renderer_idx {
+                    if let Some(renderer) = self.pane_renderers.get_mut(index) {
+                        renderer.scroll_pixel_offset = 0.0;
+                    }
+                } else {
+                    self.renderer.scroll_pixel_offset = 0.0;
+                }
+            }
+
+            if viewport_changed_by_smooth_scroll {
                 let renderer = active_pane_renderer_idx
                     .and_then(|index| self.pane_renderers.get(index))
                     .unwrap_or(&self.renderer);
-                for event in &self.frame_events {
-                    if let egui::Event::MouseWheel {
-                        unit,
-                        delta,
-                        modifiers,
-                        ..
-                    } = event
-                    {
-                        if modifiers.ctrl {
-                            continue;
-                        }
-                        let (pixels, precision) = match unit {
-                            egui::MouseWheelUnit::Point => (delta.y, true),
-                            egui::MouseWheelUnit::Line => (
-                                delta.y * renderer.line_height * self.config.scroll_speed as f32,
-                                false,
-                            ),
-                            egui::MouseWheelUnit::Page => (
-                                delta.y
-                                    * renderer.line_height
-                                    * mouse_projection_viewport.visible_rows() as f32,
-                                false,
-                            ),
-                        };
-                        session
-                            .transcript_canvas
-                            .scroll(f64::from(pixels), precision);
-                    }
+                mouse_projection_viewport = projected_viewport_for_session(session, renderer);
+                if !mouse_projection_viewport.is_available() {
+                    terminal_pointer_input_blocked = true;
+                    self.terminal_mouse_capture = None;
+                    self.last_terminal_mouse_motion = None;
+                    self.pending_link_activation = None;
+                    self.hovered_link = None;
+                    self.smooth_scroll_velocity = 0.0;
+                    self.smooth_scroll_pixel_offset = 0.0;
                 }
-            } else {
-                const SCROLL_VELOCITY_DAMPING: f32 = 0.35;
-                self.smooth_scroll_velocity +=
-                    scroll_delta * self.config.scroll_speed as f32 * SCROLL_VELOCITY_DAMPING;
             }
-            ctx.request_repaint();
-        }
 
-        let middle_host_allowed = session.purpose
-            != crate::session::SessionPurpose::RetainedCommand
-            && !terminal_pointer_input_blocked
-            && pointer_over_active_terminal;
-        let middle_gesture_id = egui::Id::new("terminal-host-middle-paste-gesture");
-        let mut middle_press =
-            ctx.data(|data| data.get_temp::<MiddlePastePress>(middle_gesture_id));
-        let renderer = active_pane_renderer_idx
-            .and_then(|index| self.pane_renderers.get(index))
-            .unwrap_or(&self.renderer);
-        let middle_paste_requested = if let Some(content_rect) =
-            renderer.last_content_rect.filter(|rect| {
-                rect.is_finite()
-                    && renderer.char_width.is_finite()
-                    && renderer.char_width > 0.0
-                    && renderer.line_height.is_finite()
-                    && renderer.line_height > 0.0
-            }) {
-            let current = MiddlePastePress {
-                session_id: active_session_id.clone(),
-                terminal: Arc::as_ptr(&session.terminal) as usize,
-                projection: mouse_projection_viewport.key(),
-                content_rect,
-                metrics: [
-                    renderer.char_width.to_bits(),
-                    renderer.line_height.to_bits(),
-                ],
-            };
-            let (clicked, down) = ctx.input(|input| {
-                (
-                    input.pointer.button_clicked(egui::PointerButton::Middle),
-                    input.pointer.button_down(egui::PointerButton::Middle),
-                )
-            });
-            let terminal = session.terminal.lock();
-            track_middle_paste_gesture(
-                &mut middle_press,
-                &current,
-                middle_host_allowed,
-                |pos, modifiers| {
-                    middle_paste_event_eligible(
-                        renderer,
+            // Mouse ownership, coordinate mapping and link hit-testing below all
+            // consume this one post-scroll snapshot. Nothing below may mutate the
+            // raw or projected viewport until the pointer batch has been routed.
+            let pointer_app_mouse_eligible = pointer_over_active_terminal
+                && pointer_pos.is_some_and(|pos| {
+                    let renderer = active_pane_renderer_idx
+                        .and_then(|index| self.pane_renderers.get(index))
+                        .unwrap_or(&self.renderer);
+                    let terminal = session.terminal.lock();
+                    renderer.pointer_app_mouse_eligible_projected(
                         &terminal,
                         &mouse_projection_viewport,
                         pos,
-                        modifiers,
                     )
-                },
-                &self.frame_events,
-                clicked,
-                down,
-            )
-        } else {
-            middle_press = None;
-            false
-        };
-        ctx.data_mut(|data| {
-            if let Some(press) = middle_press {
-                data.insert_temp(middle_gesture_id, press);
-            } else {
-                data.remove::<MiddlePastePress>(middle_gesture_id);
-            }
-        });
+                });
 
-        if !terminal_pointer_input_blocked
-            && pointer_over_active_terminal
-            && ctx.input(|input| {
-                input.pointer.any_pressed()
-                    || input.pointer.any_down()
-                    || input
-                        .events
-                        .iter()
-                        .any(|event| matches!(event, egui::Event::MouseWheel { .. }))
-            })
-        {
-            self.organism.accepted_input(&active_session_id);
-        }
+            // Resolve the link at press time. Explicit Ctrl links can claim the
+            // gesture. Plain local previews leave selection and click counting
+            // on their normal host route until a completed single click.
+            let link_press = ctx.input(link_activation_press);
+            let mut link_press_override = false;
+            if let Some((intent, multiple_click, origin)) = link_press {
+                self.pending_link_activation = None;
+                if let Some(intent) =
+                    intent.filter(|_| !terminal_pointer_input_blocked && !multiple_click)
+                {
+                    let renderer = active_pane_renderer_idx
+                        .and_then(|index| self.pane_renderers.get(index))
+                        .unwrap_or(&self.renderer);
+                    let link = {
+                        let terminal_ptr = Arc::as_ptr(&session.terminal) as usize;
+                        let terminal = session.terminal.lock();
+                        let app_pointer = terminal.application_owns_pointer();
+                        let alternate_screen = terminal.is_alt_buffer_active();
+                        let preview_allowed =
+                            intent.accepts(link::LinkType::FilePath, app_pointer, alternate_screen);
+                        if (intent == LinkPressIntent::Control || preview_allowed)
+                            && renderer.pointer_link_eligible_projected(
+                                &terminal,
+                                &mouse_projection_viewport,
+                                origin,
+                            )
+                        {
+                            let (cached, cached_key, cached_terminal) =
+                                if active_pane_renderer_idx.is_some() {
+                                    (
+                                        renderer.cached_links.as_slice(),
+                                        renderer.cached_links_projection_key,
+                                        renderer.cached_links_terminal_ptr,
+                                    )
+                                } else {
+                                    (
+                                        self.cached_links.as_slice(),
+                                        self.cached_links_projection_key,
+                                        self.cached_links_terminal_ptr,
+                                    )
+                                };
+                            let links = if cached_key == Some(mouse_projection_viewport.key())
+                                && cached_terminal == terminal_ptr
+                            {
+                                std::borrow::Cow::Borrowed(cached)
+                            } else {
+                                std::borrow::Cow::Owned(
+                                    self.link_detector.detect_links_in_projected_viewport(
+                                        &mouse_projection_viewport,
+                                        |id| terminal.hyperlink_uri(id).map(str::to_owned),
+                                    ),
+                                )
+                            };
+                            link_at_renderer_pointer(
+                                &links,
+                                renderer,
+                                origin,
+                                &mouse_projection_viewport,
+                            )
+                            .filter(|link| {
+                                intent.accepts(link.link_type, app_pointer, alternate_screen)
+                            })
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(link) = link {
+                        let local_cwd = (link.link_type == link::LinkType::FilePath
+                            && session.purpose == crate::session::SessionPurpose::Interactive
+                            && matches!(
+                                ssh_files_follow::observe_session(session),
+                                ssh_files_follow::Observation::None
+                            ))
+                        .then(|| {
+                            session
+                                .shell
+                                .foreground_pgid()
+                                .and_then(jterm_core::process::process_cwd)
+                                .map(std::path::PathBuf::from)
+                        })
+                        .flatten();
+                        let plain_preview = intent == LinkPressIntent::LocalPreview;
+                        if !plain_preview || local_cwd.is_some() {
+                            self.pending_link_activation =
+                                Some(crate::app::state::PendingLinkActivation {
+                                    session_id: active_session_id.clone(),
+                                    local_cwd,
+                                    plain_preview,
+                                    hold_block_workspace_geometry: plain_preview
+                                        && session_before_pointer_focus != active_session_idx,
+                                    link,
+                                    origin,
+                                    cancelled: false,
+                                    released_at: None,
+                                });
+                            link_press_override = !plain_preview;
+                        }
+                    }
+                }
+            }
 
-        // Step 11: 鼠标处理（包括滚轮）
-        let terminal_button_pressed = ctx.input(|input| {
-            if input.pointer.button_pressed(egui::PointerButton::Primary) {
-                Some(0)
-            } else if input.pointer.button_pressed(egui::PointerButton::Secondary) {
-                Some(2)
-            } else if input.pointer.button_pressed(egui::PointerButton::Middle) {
-                Some(1)
-            } else {
-                None
-            }
-        });
-        let terminal_buttons_released = ctx.input(|input| {
-            let mut buttons: SmallVec<[u8; 3]> = SmallVec::new();
-            if input.pointer.button_released(egui::PointerButton::Primary) {
-                buttons.push(0);
-            }
-            if input
-                .pointer
-                .button_released(egui::PointerButton::Secondary)
-            {
-                buttons.push(2);
-            }
-            if input.pointer.button_released(egui::PointerButton::Middle) {
-                buttons.push(1);
-            }
-            buttons
-        });
-        let mouse_cancelled = ctx.input(|input| {
-            input.events.iter().any(|event| {
-                matches!(
-                    event,
-                    egui::Event::PointerGone | egui::Event::WindowFocused(false)
-                )
-            })
-        });
-        let mut mouse_capture_started = false;
-        if let Some(button) = terminal_button_pressed.filter(|button| {
-            !mouse_cancelled
-                && mouse_capture_accepts_new_press(self.terminal_mouse_capture.is_some())
-                && (mouse_enabled || *button == 0)
-                && !terminal_pointer_input_blocked
+            // Host-owned wheel input is admitted only after the post-scroll
+            // snapshot has decided surface ownership. Its velocity starts next
+            // frame; applying it now could invalidate this same pointer batch.
+            if !terminal_pointer_input_blocked
                 && pointer_over_active_terminal
-        }) {
-            let pointer_renderer = active_pane_renderer_idx
+                && scroll_delta != 0.0
+                && !ctrl_scroll_this_frame
+                && (inline_cli_host_wheel
+                    || !mouse_enabled
+                    || shift_mouse_bypass
+                    || !pointer_app_mouse_eligible)
+                && !alternate_scroll_owns_wheel
+            {
+                if canvas_scroll {
+                    let renderer = active_pane_renderer_idx
+                        .and_then(|index| self.pane_renderers.get(index))
+                        .unwrap_or(&self.renderer);
+                    for event in &self.frame_events {
+                        if let egui::Event::MouseWheel {
+                            unit,
+                            delta,
+                            modifiers,
+                            ..
+                        } = event
+                        {
+                            if modifiers.ctrl {
+                                continue;
+                            }
+                            let (pixels, precision) = match unit {
+                                egui::MouseWheelUnit::Point => (delta.y, true),
+                                egui::MouseWheelUnit::Line => (
+                                    delta.y
+                                        * renderer.line_height
+                                        * self.config.scroll_speed as f32,
+                                    false,
+                                ),
+                                egui::MouseWheelUnit::Page => (
+                                    delta.y
+                                        * renderer.line_height
+                                        * mouse_projection_viewport.visible_rows() as f32,
+                                    false,
+                                ),
+                            };
+                            session
+                                .transcript_canvas
+                                .scroll(f64::from(pixels), precision);
+                        }
+                    }
+                } else {
+                    const SCROLL_VELOCITY_DAMPING: f32 = 0.35;
+                    self.smooth_scroll_velocity +=
+                        scroll_delta * self.config.scroll_speed as f32 * SCROLL_VELOCITY_DAMPING;
+                }
+                ctx.request_repaint();
+            }
+
+            let middle_host_allowed = session.purpose
+                != crate::session::SessionPurpose::RetainedCommand
+                && !terminal_pointer_input_blocked
+                && pointer_over_active_terminal;
+            let middle_gesture_id = egui::Id::new("terminal-host-middle-paste-gesture");
+            let mut middle_press =
+                ctx.data(|data| data.get_temp::<MiddlePastePress>(middle_gesture_id));
+            let renderer = active_pane_renderer_idx
                 .and_then(|index| self.pane_renderers.get(index))
                 .unwrap_or(&self.renderer);
-            let content_rect = pointer_renderer
-                .last_content_rect
-                .unwrap_or_else(|| ctx.viewport_rect());
-            let (press_pointer, modifiers) = ctx.input(|input| {
-                app_mouse_button_edge(&input.events, button, true)
-                    .map_or((pointer_pos, input.modifiers), |(pos, modifiers)| {
-                        (Some(pos), modifiers)
-                    })
-            });
-            let route_requested = mouse_press_reports_to_app(
-                mouse_enabled,
-                modifiers.shift,
-                pointer_app_mouse_eligible,
-                link_press_override,
-            );
-            let space = MouseReportSpace::for_terminal(&session.terminal.lock());
-            let press_pointer = if space == MouseReportSpace::Cells {
-                pointer_pos
-            } else {
-                press_pointer
-            };
-            let last_position = press_pointer.filter(|_| route_requested).and_then(|pointer| {
-                application_mouse_position(
-                    space,
-                    pointer,
-                    pointer_renderer,
+            let middle_paste_requested = if let Some(content_rect) =
+                renderer.last_content_rect.filter(|rect| {
+                    rect.is_finite()
+                        && renderer.char_width.is_finite()
+                        && renderer.char_width > 0.0
+                        && renderer.line_height.is_finite()
+                        && renderer.line_height > 0.0
+                }) {
+                let current = MiddlePastePress {
+                    session_id: active_session_id.clone(),
+                    terminal: Arc::as_ptr(&session.terminal) as usize,
+                    projection: mouse_projection_viewport.key(),
                     content_rect,
+                    metrics: [
+                        renderer.char_width.to_bits(),
+                        renderer.line_height.to_bits(),
+                    ],
+                };
+                let (clicked, down) = ctx.input(|input| {
+                    (
+                        input.pointer.button_clicked(egui::PointerButton::Middle),
+                        input.pointer.button_down(egui::PointerButton::Middle),
+                    )
+                });
+                let terminal = session.terminal.lock();
+                track_middle_paste_gesture(
+                    &mut middle_press,
+                    &current,
+                    middle_host_allowed,
+                    |pos, modifiers| {
+                        middle_paste_event_eligible(
+                            renderer,
+                            &terminal,
+                            &mouse_projection_viewport,
+                            pos,
+                            modifiers,
+                        )
+                    },
+                    &self.frame_events,
+                    clicked,
+                    down,
+                )
+            } else {
+                middle_press = None;
+                false
+            };
+            ctx.data_mut(|data| {
+                if let Some(press) = middle_press {
+                    data.insert_temp(middle_gesture_id, press);
+                } else {
+                    data.remove::<MiddlePastePress>(middle_gesture_id);
+                }
+            });
+
+            if !terminal_pointer_input_blocked
+                && pointer_over_active_terminal
+                && ctx.input(|input| {
+                    input.pointer.any_pressed()
+                        || input.pointer.any_down()
+                        || input
+                            .events
+                            .iter()
+                            .any(|event| matches!(event, egui::Event::MouseWheel { .. }))
+                })
+            {
+                self.organism.accepted_input(&active_session_id);
+            }
+
+            // Step 11: 鼠标处理（包括滚轮）
+            let terminal_button_pressed = ctx.input(|input| {
+                if input.pointer.button_pressed(egui::PointerButton::Primary) {
+                    Some(0)
+                } else if input.pointer.button_pressed(egui::PointerButton::Secondary) {
+                    Some(2)
+                } else if input.pointer.button_pressed(egui::PointerButton::Middle) {
+                    Some(1)
+                } else {
+                    None
+                }
+            });
+            let terminal_buttons_released = ctx.input(|input| {
+                let mut buttons: SmallVec<[u8; 3]> = SmallVec::new();
+                if input.pointer.button_released(egui::PointerButton::Primary) {
+                    buttons.push(0);
+                }
+                if input
+                    .pointer
+                    .button_released(egui::PointerButton::Secondary)
+                {
+                    buttons.push(2);
+                }
+                if input.pointer.button_released(egui::PointerButton::Middle) {
+                    buttons.push(1);
+                }
+                buttons
+            });
+            let mouse_cancelled = ctx.input(|input| {
+                input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::PointerGone | egui::Event::WindowFocused(false)
+                    )
+                })
+            });
+            let mut mouse_capture_started = false;
+            if let Some(button) = terminal_button_pressed.filter(|button| {
+                !mouse_cancelled
+                    && mouse_capture_accepts_new_press(self.terminal_mouse_capture.is_some())
+                    && (mouse_enabled || *button == 0)
+                    && !terminal_pointer_input_blocked
+                    && pointer_over_active_terminal
+            }) {
+                let pointer_renderer = active_pane_renderer_idx
+                    .and_then(|index| self.pane_renderers.get(index))
+                    .unwrap_or(&self.renderer);
+                let content_rect = pointer_renderer
+                    .last_content_rect
+                    .unwrap_or_else(|| ctx.viewport_rect());
+                let (press_pointer, modifiers) = ctx.input(|input| {
+                    app_mouse_button_edge(&input.events, button, true)
+                        .map_or((pointer_pos, input.modifiers), |(pos, modifiers)| {
+                            (Some(pos), modifiers)
+                        })
+                });
+                let route_requested = mouse_press_reports_to_app(
+                    mouse_enabled,
+                    modifiers.shift,
+                    pointer_app_mouse_eligible,
+                    link_press_override,
+                );
+                let space = MouseReportSpace::for_terminal(&session.terminal.lock());
+                let press_pointer = if space == MouseReportSpace::Cells {
+                    pointer_pos
+                } else {
+                    press_pointer
+                };
+                let last_position = press_pointer
+                    .filter(|_| route_requested)
+                    .and_then(|pointer| {
+                        application_mouse_position(
+                            space,
+                            pointer,
+                            pointer_renderer,
+                            content_rect,
+                            pointer_renderer.char_width,
+                            pointer_renderer.line_height,
+                            &mouse_projection_viewport,
+                        )
+                    });
+                let reported_to_app =
+                    app_mouse_press_reports_from_snapshot(route_requested, last_position)
+                        || (route_requested && space != MouseReportSpace::Cells);
+                self.terminal_mouse_capture = Some(crate::app::state::TerminalMouseCapture {
+                    session_id: active_session_id.clone(),
+                    reported_to_app,
+                    button,
+                    last_modifiers: modifiers,
+                    terminal: Arc::clone(&session.terminal),
+                    write_tx: session.shell.write_sender(),
+                    protocol_responses: active_protocol_responses.clone(),
+                    content_rect,
+                    char_width: pointer_renderer.char_width,
+                    line_height: pointer_renderer.line_height,
+                    report_space: last_position.map(|_| space),
+                    last_position,
+                    pending_controls: std::collections::VecDeque::new(),
+                    press_accepted: false,
+                    release_observed: false,
+                    // A host Ctrl-link owns the complete primary-button gesture.
+                    // Suppress the local-selection release path as well as PTY
+                    // reporting so an older terminal selection cannot overwrite
+                    // PRIMARY when the link opens.
+                    local_selection_cancelled: link_press_override,
+                });
+                mouse_capture_started = true;
+            }
+
+            // Captures can belong to an inactive pane. Never drain queued coordinates
+            // from that pane after its projection has become unavailable.
+            if self
+                .terminal_mouse_capture
+                .as_ref()
+                .is_some_and(|capture| capture.terminal.lock().projection_unavailable().is_some())
+            {
+                self.terminal_mouse_capture = None;
+                self.last_terminal_mouse_motion = None;
+            }
+
+            let pointer_any_down = !mouse_cancelled && ctx.input(|input| input.pointer.any_down());
+            if let Some(capture) = self.terminal_mouse_capture.as_mut() {
+                capture.last_modifiers = ctx.input(|input| {
+                    app_mouse_edge_modifiers(
+                        &input.events,
+                        capture.button,
+                        false,
+                        if mouse_cancelled {
+                            capture.last_modifiers
+                        } else {
+                            input.modifiers
+                        },
+                    )
+                });
+                if mouse_cancelled {
+                    capture.local_selection_cancelled = true;
+                }
+            }
+            let capture_button_explicitly_released = self
+                .terminal_mouse_capture
+                .as_ref()
+                .is_some_and(|capture| terminal_buttons_released.contains(&capture.button));
+            let capture_finished = self.terminal_mouse_capture.is_some()
+                && (capture_button_explicitly_released || !pointer_any_down);
+            if capture_finished {
+                if let Some(capture) = self.terminal_mouse_capture.as_mut() {
+                    capture.release_observed = true;
+                }
+            }
+            let primary_copy_route = primary_copy_route(
+                self.terminal_mouse_capture.as_ref().map(|capture| {
+                    (
+                        capture.reported_to_app,
+                        capture.local_selection_cancelled,
+                        capture.button,
+                    )
+                }),
+                capture_finished,
+                terminal_buttons_released.contains(&0),
+            );
+            let local_primary_selection_terminal =
+                if primary_copy_route == PrimaryCopyRoute::CapturedLocal {
+                    self.terminal_mouse_capture
+                        .as_ref()
+                        .map(|capture| Arc::clone(&capture.terminal))
+                } else {
+                    None
+                };
+            let capture_for_route = self.terminal_mouse_capture.as_ref();
+            let capture_route_state =
+                capture_for_route.map(|capture| (capture.reported_to_app, capture.button));
+            let pointer_routes_to_terminal =
+                pointer_over_active_terminal || capture_for_route.is_some();
+            let sequence_reports_to_app = capture_route_state
+                .map(|(reported_to_app, _)| reported_to_app)
+                .unwrap_or(!shift_mouse_bypass && pointer_app_mouse_eligible);
+            let reported_capture_release = captured_release_button(
+                capture_route_state,
+                &terminal_buttons_released,
+                pointer_any_down,
+            );
+            let only_release = terminal_pointer_input_blocked || mouse_cancelled;
+
+            let (
+                mouse_terminal,
+                mouse_write_tx,
+                mouse_protocol_responses,
+                mouse_session_id,
+                content_rect,
+                char_width,
+                line_height,
+                fallback_position,
+            ) = if let Some(capture) = capture_for_route {
+                (
+                    Arc::clone(&capture.terminal),
+                    capture.write_tx.clone(),
+                    capture.protocol_responses.clone(),
+                    capture.session_id.clone(),
+                    capture.content_rect,
+                    capture.char_width,
+                    capture.line_height,
+                    capture.last_position,
+                )
+            } else {
+                let pointer_renderer = active_pane_renderer_idx
+                    .and_then(|index| self.pane_renderers.get(index))
+                    .unwrap_or(&self.renderer);
+                (
+                    Arc::clone(&session.terminal),
+                    session.shell.write_sender(),
+                    active_protocol_responses.clone(),
+                    active_session_id.clone(),
+                    pointer_renderer
+                        .last_content_rect
+                        .unwrap_or_else(|| ctx.viewport_rect()),
                     pointer_renderer.char_width,
                     pointer_renderer.line_height,
-                    &mouse_projection_viewport,
+                    None,
                 )
-            });
-            let reported_to_app = app_mouse_press_reports_from_snapshot(route_requested, last_position)
-                || (route_requested && space != MouseReportSpace::Cells);
-            self.terminal_mouse_capture = Some(crate::app::state::TerminalMouseCapture {
-                session_id: active_session_id.clone(),
-                reported_to_app,
-                button,
-                last_modifiers: modifiers,
-                terminal: Arc::clone(&session.terminal),
-                write_tx: session.shell.write_sender(),
-                protocol_responses: active_protocol_responses.clone(),
-                content_rect,
-                char_width: pointer_renderer.char_width,
-                line_height: pointer_renderer.line_height,
-                report_space: last_position.map(|_| space),
-                last_position,
-                pending_controls: std::collections::VecDeque::new(),
-                press_accepted: false,
-                release_observed: false,
-                // A host Ctrl-link owns the complete primary-button gesture.
-                // Suppress the local-selection release path as well as PTY
-                // reporting so an older terminal selection cannot overwrite
-                // PRIMARY when the link opens.
-                local_selection_cancelled: link_press_override,
-            });
-            mouse_capture_started = true;
-        }
-
-        // Captures can belong to an inactive pane. Never drain queued coordinates
-        // from that pane after its projection has become unavailable.
-        if self
-            .terminal_mouse_capture
-            .as_ref()
-            .is_some_and(|capture| capture.terminal.lock().projection_unavailable().is_some())
-        {
-            self.terminal_mouse_capture = None;
-            self.last_terminal_mouse_motion = None;
-        }
-
-        let pointer_any_down = !mouse_cancelled && ctx.input(|input| input.pointer.any_down());
-        if let Some(capture) = self.terminal_mouse_capture.as_mut() {
-            capture.last_modifiers = ctx.input(|input| {
-                app_mouse_edge_modifiers(
-                    &input.events,
-                    capture.button,
-                    false,
-                    if mouse_cancelled {
-                        capture.last_modifiers
-                    } else {
-                        input.modifiers
-                    },
-                )
-            });
-            if mouse_cancelled {
-                capture.local_selection_cancelled = true;
-            }
-        }
-        let capture_button_explicitly_released = self
-            .terminal_mouse_capture
-            .as_ref()
-            .is_some_and(|capture| terminal_buttons_released.contains(&capture.button));
-        let capture_finished = self.terminal_mouse_capture.is_some()
-            && (capture_button_explicitly_released || !pointer_any_down);
-        if capture_finished {
-            if let Some(capture) = self.terminal_mouse_capture.as_mut() {
-                capture.release_observed = true;
-            }
-        }
-        let primary_copy_route = primary_copy_route(
-            self.terminal_mouse_capture.as_ref().map(|capture| {
-                (
-                    capture.reported_to_app,
-                    capture.local_selection_cancelled,
-                    capture.button,
-                )
-            }),
-            capture_finished,
-            terminal_buttons_released.contains(&0),
-        );
-        let local_primary_selection_terminal =
-            if primary_copy_route == PrimaryCopyRoute::CapturedLocal {
-                self.terminal_mouse_capture
-                    .as_ref()
-                    .map(|capture| Arc::clone(&capture.terminal))
-            } else {
-                None
             };
-        let capture_for_route = self.terminal_mouse_capture.as_ref();
-        let capture_route_state =
-            capture_for_route.map(|capture| (capture.reported_to_app, capture.button));
-        let pointer_routes_to_terminal =
-            pointer_over_active_terminal || capture_for_route.is_some();
-        let sequence_reports_to_app = capture_route_state
-            .map(|(reported_to_app, _)| reported_to_app)
-            .unwrap_or(!shift_mouse_bypass && pointer_app_mouse_eligible);
-        let reported_capture_release = captured_release_button(
-            capture_route_state,
-            &terminal_buttons_released,
-            pointer_any_down,
-        );
-        let only_release = terminal_pointer_input_blocked || mouse_cancelled;
-
-        let (
-            mouse_terminal,
-            mouse_write_tx,
-            mouse_protocol_responses,
-            mouse_session_id,
-            content_rect,
-            char_width,
-            line_height,
-            fallback_position,
-        ) = if let Some(capture) = capture_for_route {
-            (
-                Arc::clone(&capture.terminal),
-                capture.write_tx.clone(),
-                capture.protocol_responses.clone(),
-                capture.session_id.clone(),
-                capture.content_rect,
-                capture.char_width,
-                capture.line_height,
-                capture.last_position,
-            )
-        } else {
-            let pointer_renderer = active_pane_renderer_idx
-                .and_then(|index| self.pane_renderers.get(index))
-                .unwrap_or(&self.renderer);
-            (
-                Arc::clone(&session.terminal),
-                session.shell.write_sender(),
-                active_protocol_responses.clone(),
-                active_session_id.clone(),
-                pointer_renderer
-                    .last_content_rect
-                    .unwrap_or_else(|| ctx.viewport_rect()),
-                pointer_renderer.char_width,
-                pointer_renderer.line_height,
-                None,
-            )
-        };
-        let mouse_uses_active_projection = mouse_session_id == active_session_id
-            && Arc::ptr_eq(&mouse_terminal, &session.terminal);
-        let mut mouse_route_closed = false;
-        let mut lossy_mouse_space = None;
-        let mut pending_motion = None;
-        let raw_wheel_frame = self.alternate_scroll_wheel.take_tracking_events();
-        let lossy_mouse_reports: Vec<Vec<u8>> = if (!sequence_reports_to_app
-            || !pointer_routes_to_terminal
-            || (terminal_pointer_input_blocked && reported_capture_release.is_none()))
-            || (pointer_pos.is_none() && fallback_position.is_none())
-        {
-            self.mouse_line_wheel.reset();
-            self.mouse_point_wheel.reset();
-            self.mouse_wheel_alt_screen = None;
-            self.mouse_wheel_alt_modifier = None;
-            self.mouse_wheel_session_id = None;
-            Vec::new()
-        } else {
-            let terminal = mouse_terminal.lock();
-            let space = MouseReportSpace::for_terminal(&terminal);
-            let capture_reports = self.terminal_mouse_capture.as_mut().is_none_or(|capture| {
-                if capture.report_space != Some(space) {
-                    capture.retire_reporting();
-                }
-                capture.report_space.is_some()
-            });
-            if !capture_reports || !terminal.is_mouse_enabled() {
+            let mouse_uses_active_projection = mouse_session_id == active_session_id
+                && Arc::ptr_eq(&mouse_terminal, &session.terminal);
+            let mut mouse_route_closed = false;
+            let mut lossy_mouse_space = None;
+            let mut pending_motion = None;
+            let raw_wheel_frame = self.alternate_scroll_wheel.take_tracking_events();
+            let lossy_mouse_reports: Vec<Vec<u8>> = if (!sequence_reports_to_app
+                || !pointer_routes_to_terminal
+                || (terminal_pointer_input_blocked && reported_capture_release.is_none()))
+                || (pointer_pos.is_none() && fallback_position.is_none())
+            {
                 self.mouse_line_wheel.reset();
                 self.mouse_point_wheel.reset();
                 self.mouse_wheel_alt_screen = None;
                 self.mouse_wheel_alt_modifier = None;
                 self.mouse_wheel_session_id = None;
-                // A legacy release already encoded behind backpressure still
-                // follows its press. A retired pixel gesture only absorbs button-up.
-                if capture_reports {
-                    mouse_route_closed = self.terminal_mouse_capture.as_ref().is_some_and(|capture| {
-                        !capture.pending_controls.iter().any(|pending| {
-                            pending.kind == crate::app::state::PendingMouseControlKind::Release
-                        })
-                    });
-                }
                 Vec::new()
             } else {
-                let mut reports = Vec::new();
-                let modes = terminal.vt.protocol.modes();
-                lossy_mouse_space = Some(space);
-                let alt_screen = terminal.is_alt_buffer();
-                if self.mouse_wheel_session_id.as_deref() != Some(mouse_session_id.as_str()) {
-                    self.mouse_line_wheel.reset();
-                    self.mouse_point_wheel.reset();
-                    self.mouse_wheel_alt_modifier = None;
-                    self.mouse_wheel_session_id = Some(mouse_session_id.clone());
-                }
-                if self.mouse_wheel_alt_screen != Some(alt_screen) {
-                    if self.mouse_wheel_alt_screen.is_some() {
-                        self.mouse_line_wheel.reset();
-                        self.mouse_point_wheel.reset();
-                        self.mouse_wheel_alt_modifier = None;
+                let terminal = mouse_terminal.lock();
+                let space = MouseReportSpace::for_terminal(&terminal);
+                let capture_reports = self.terminal_mouse_capture.as_mut().is_none_or(|capture| {
+                    if capture.report_space != Some(space) {
+                        capture.retire_reporting();
                     }
-                    self.mouse_wheel_alt_screen = Some(alt_screen);
-                }
-                let (_, mouse_rows) = terminal.get_dimensions();
-                let renderer = active_pane_renderer_idx
-                    .and_then(|index| self.pane_renderers.get(index))
-                    .unwrap_or(&self.renderer);
-                let position_at = |point| {
-                    application_mouse_position(
-                        space,
-                        point,
-                        renderer,
-                        content_rect,
-                        char_width,
-                        line_height,
-                        &mouse_projection_viewport,
-                    )
-                };
-                let pixel_mode = space != MouseReportSpace::Cells;
-                let frame_route = app_mouse_frame_route(
-                    mouse_uses_active_projection,
-                    (mouse_uses_active_projection && !inspector_drawer_owns_pointer).then(|| {
-                        pointer_pos
-                            .filter(|_| !pixel_mode || pointer_app_mouse_eligible)
-                            .and_then(position_at)
-                    }),
-                    fallback_position,
-                );
-
-                if !only_release {
-                    if let Some(capture) = self.terminal_mouse_capture.as_mut() {
-                        if mouse_capture_started {
-                            let press = if pixel_mode {
-                                capture.last_position
-                            } else {
-                                frame_route.current
-                            };
-                            if let Some(report) = press.and_then(|position| {
-                                let modifiers = ctx.input(|input| {
-                                    app_mouse_edge_modifiers(
-                                        &input.events,
-                                        capture.button,
-                                        true,
-                                        input.modifiers,
-                                    )
-                                });
-                                modes.get_mouse_report_at(
-                                    app_mouse_button(capture.button, modifiers),
-                                    position,
-                                )
-                            }) {
-                                queue_mouse_control(
-                                    &mut capture.pending_controls,
-                                    crate::app::state::PendingMouseControlKind::Press,
-                                    report,
-                                );
-                            }
-                        } else if !capture.release_observed {
-                            if let Some(position) = frame_route.current {
-                                capture.last_position = Some(position);
-                            }
-                        }
-                    }
-                }
-
-                if let Some(position) = (!only_release).then_some(frame_route.current).flatten() {
-                    let wheel_rect = if pixel_mode {
-                        renderer.last_content_rect.unwrap_or(content_rect)
-                    } else {
-                        content_rect
-                    };
-                    let runs = raw_wheel_frame
-                        .as_ref()
-                        .map(|(_, events)| {
-                            mouse_wheel_runs(
-                                &mut self.mouse_line_wheel,
-                                &mut self.mouse_point_wheel,
-                                &mut self.mouse_wheel_alt_modifier,
-                                events,
-                                wheel_rect,
-                                line_height.max(1.0),
-                                mouse_rows,
-                                inline_cli_host_wheel,
-                                ctx.input(|input| input.modifiers.alt),
-                            )
-                        })
-                        .unwrap_or_default();
-                    for (alt, steps) in runs {
-                        let button = (if steps > 0 { 64 } else { 65 }) | if alt { 8 } else { 0 };
-                        if let Some(report) = modes.get_mouse_report_at(button, position) {
-                            reports.extend(std::iter::repeat_n(report, steps.unsigned_abs()));
-                        }
-                    }
-
-                    let pointer_moved =
-                        ctx.input(|input| input.pointer.delta() != egui::Vec2::ZERO);
-                    let motion_button = reported_capture_button(capture_route_state);
-                    if pointer_moved && terminal.should_report_mouse_motion(motion_button.is_some()) {
-                        let button = app_mouse_button(
-                            motion_button.unwrap_or(3) | 32,
-                            ctx.input(|input| input.modifiers),
-                        );
-                        let motion = MouseMotion::new(space, position, button);
-                        let duplicate = self.last_terminal_mouse_motion.as_ref().is_some_and(
-                            |(session_id, last)| session_id == &mouse_session_id && *last == motion,
-                        );
-                        if !duplicate {
-                            if let Some(report) = modes.get_mouse_report_at(button, position) {
-                                reports.push(report);
-                                pending_motion = Some(motion);
-                            }
-                        }
-                    }
-                } else {
-                    // Summary/padding rows and inactive panes have no app
-                    // surface. Discard wheel fractions so they cannot fire on re-entry.
+                    capture.report_space.is_some()
+                });
+                if !capture_reports || !terminal.is_mouse_enabled() {
                     self.mouse_line_wheel.reset();
                     self.mouse_point_wheel.reset();
                     self.mouse_wheel_alt_screen = None;
                     self.mouse_wheel_alt_modifier = None;
                     self.mouse_wheel_session_id = None;
-                }
-
-                if let (Some(button), Some(capture)) = (
-                    reported_capture_release,
-                    self.terminal_mouse_capture.as_mut(),
-                ) {
-                    let release = if pixel_mode {
-                        let has_press = capture.press_accepted
-                            || capture.pending_controls.iter().any(|pending| {
-                                pending.kind == crate::app::state::PendingMouseControlKind::Press
-                            });
-                        if !has_press {
-                            capture.retire_reporting();
-                            None
-                        } else {
-                            let edge = (mouse_uses_active_projection && !only_release)
-                                .then(|| {
-                                    ctx.input(|input| {
-                                        app_mouse_button_edge(&input.events, button, false)
-                                    })
+                    // A legacy release already encoded behind backpressure still
+                    // follows its press. A retired pixel gesture only absorbs button-up.
+                    if capture_reports {
+                        mouse_route_closed =
+                            self.terminal_mouse_capture.as_ref().is_some_and(|capture| {
+                                !capture.pending_controls.iter().any(|pending| {
+                                    pending.kind
+                                        == crate::app::state::PendingMouseControlKind::Release
                                 })
-                                .flatten();
-                            edge.and_then(|(pos, _)| position_at(pos))
-                                .or(fallback_position)
+                            });
+                    }
+                    Vec::new()
+                } else {
+                    let mut reports = Vec::new();
+                    let modes = terminal.vt.protocol.modes();
+                    lossy_mouse_space = Some(space);
+                    let alt_screen = terminal.is_alt_buffer();
+                    if self.mouse_wheel_session_id.as_deref() != Some(mouse_session_id.as_str()) {
+                        self.mouse_line_wheel.reset();
+                        self.mouse_point_wheel.reset();
+                        self.mouse_wheel_alt_modifier = None;
+                        self.mouse_wheel_session_id = Some(mouse_session_id.clone());
+                    }
+                    if self.mouse_wheel_alt_screen != Some(alt_screen) {
+                        if self.mouse_wheel_alt_screen.is_some() {
+                            self.mouse_line_wheel.reset();
+                            self.mouse_point_wheel.reset();
+                            self.mouse_wheel_alt_modifier = None;
+                        }
+                        self.mouse_wheel_alt_screen = Some(alt_screen);
+                    }
+                    let (_, mouse_rows) = terminal.get_dimensions();
+                    let renderer = active_pane_renderer_idx
+                        .and_then(|index| self.pane_renderers.get(index))
+                        .unwrap_or(&self.renderer);
+                    let position_at = |point| {
+                        application_mouse_position(
+                            space,
+                            point,
+                            renderer,
+                            content_rect,
+                            char_width,
+                            line_height,
+                            &mouse_projection_viewport,
+                        )
+                    };
+                    let pixel_mode = space != MouseReportSpace::Cells;
+                    let frame_route = app_mouse_frame_route(
+                        mouse_uses_active_projection,
+                        (mouse_uses_active_projection && !inspector_drawer_owns_pointer).then(
+                            || {
+                                pointer_pos
+                                    .filter(|_| !pixel_mode || pointer_app_mouse_eligible)
+                                    .and_then(position_at)
+                            },
+                        ),
+                        fallback_position,
+                    );
+
+                    if !only_release {
+                        if let Some(capture) = self.terminal_mouse_capture.as_mut() {
+                            if mouse_capture_started {
+                                let press = if pixel_mode {
+                                    capture.last_position
+                                } else {
+                                    frame_route.current
+                                };
+                                if let Some(report) = press.and_then(|position| {
+                                    let modifiers = ctx.input(|input| {
+                                        app_mouse_edge_modifiers(
+                                            &input.events,
+                                            capture.button,
+                                            true,
+                                            input.modifiers,
+                                        )
+                                    });
+                                    modes.get_mouse_report_at(
+                                        app_mouse_button(capture.button, modifiers),
+                                        position,
+                                    )
+                                }) {
+                                    queue_mouse_control(
+                                        &mut capture.pending_controls,
+                                        crate::app::state::PendingMouseControlKind::Press,
+                                        report,
+                                    );
+                                }
+                            } else if !capture.release_observed {
+                                if let Some(position) = frame_route.current {
+                                    capture.last_position = Some(position);
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(position) = (!only_release).then_some(frame_route.current).flatten()
+                    {
+                        let wheel_rect = if pixel_mode {
+                            renderer.last_content_rect.unwrap_or(content_rect)
+                        } else {
+                            content_rect
+                        };
+                        let runs = raw_wheel_frame
+                            .as_ref()
+                            .map(|(_, events)| {
+                                mouse_wheel_runs(
+                                    &mut self.mouse_line_wheel,
+                                    &mut self.mouse_point_wheel,
+                                    &mut self.mouse_wheel_alt_modifier,
+                                    events,
+                                    wheel_rect,
+                                    line_height.max(1.0),
+                                    mouse_rows,
+                                    inline_cli_host_wheel,
+                                    ctx.input(|input| input.modifiers.alt),
+                                )
+                            })
+                            .unwrap_or_default();
+                        for (alt, steps) in runs {
+                            let button =
+                                (if steps > 0 { 64 } else { 65 }) | if alt { 8 } else { 0 };
+                            if let Some(report) = modes.get_mouse_report_at(button, position) {
+                                reports.extend(std::iter::repeat_n(report, steps.unsigned_abs()));
+                            }
+                        }
+
+                        let pointer_moved =
+                            ctx.input(|input| input.pointer.delta() != egui::Vec2::ZERO);
+                        let motion_button = reported_capture_button(capture_route_state);
+                        if pointer_moved
+                            && terminal.should_report_mouse_motion(motion_button.is_some())
+                        {
+                            let button = app_mouse_button(
+                                motion_button.unwrap_or(3) | 32,
+                                ctx.input(|input| input.modifiers),
+                            );
+                            let motion = MouseMotion::new(space, position, button);
+                            let duplicate = self.last_terminal_mouse_motion.as_ref().is_some_and(
+                                |(session_id, last)| {
+                                    session_id == &mouse_session_id && *last == motion
+                                },
+                            );
+                            if !duplicate {
+                                if let Some(report) = modes.get_mouse_report_at(button, position) {
+                                    reports.push(report);
+                                    pending_motion = Some(motion);
+                                }
+                            }
                         }
                     } else {
-                        frame_route.release
-                    };
-                    if let Some(report) = release.and_then(|position| {
-                        modes.get_mouse_release_report_at(
-                            app_mouse_button(button, capture.last_modifiers),
-                            position,
-                        )
-                    }) {
-                        queue_mouse_control(
-                            &mut capture.pending_controls,
-                            crate::app::state::PendingMouseControlKind::Release,
-                            report,
-                        );
+                        // Summary/padding rows and inactive panes have no app
+                        // surface. Discard wheel fractions so they cannot fire on re-entry.
+                        self.mouse_line_wheel.reset();
+                        self.mouse_point_wheel.reset();
+                        self.mouse_wheel_alt_screen = None;
+                        self.mouse_wheel_alt_modifier = None;
+                        self.mouse_wheel_session_id = None;
+                    }
+
+                    if let (Some(button), Some(capture)) = (
+                        reported_capture_release,
+                        self.terminal_mouse_capture.as_mut(),
+                    ) {
+                        let release = if pixel_mode {
+                            let has_press = capture.press_accepted
+                                || capture.pending_controls.iter().any(|pending| {
+                                    pending.kind
+                                        == crate::app::state::PendingMouseControlKind::Press
+                                });
+                            if !has_press {
+                                capture.retire_reporting();
+                                None
+                            } else {
+                                let edge = (mouse_uses_active_projection && !only_release)
+                                    .then(|| {
+                                        ctx.input(|input| {
+                                            app_mouse_button_edge(&input.events, button, false)
+                                        })
+                                    })
+                                    .flatten();
+                                edge.and_then(|(pos, _)| position_at(pos))
+                                    .or(fallback_position)
+                            }
+                        } else {
+                            frame_route.release
+                        };
+                        if let Some(report) = release.and_then(|position| {
+                            modes.get_mouse_release_report_at(
+                                app_mouse_button(button, capture.last_modifiers),
+                                position,
+                            )
+                        }) {
+                            queue_mouse_control(
+                                &mut capture.pending_controls,
+                                crate::app::state::PendingMouseControlKind::Release,
+                                report,
+                            );
+                        }
+                    }
+
+                    reports
+                }
+            };
+
+            if let Some((_, events)) = raw_wheel_frame {
+                self.alternate_scroll_wheel.recycle_tracking_events(events);
+            }
+            let has_mouse_input = !lossy_mouse_reports.is_empty()
+                || self
+                    .terminal_mouse_capture
+                    .as_ref()
+                    .is_some_and(|capture| !capture.pending_controls.is_empty());
+            let mouse_protocol_input_blocked = mouse_protocol_input_is_blocked(
+                &mouse_session_id,
+                &self.osc_paste_input_barriers,
+                &mouse_protocol_responses,
+            );
+            let mut mouse_write_error = None;
+            if !mouse_route_closed {
+                if let Some(capture) = self.terminal_mouse_capture.as_mut() {
+                    if capture.reported_to_app {
+                        if let Err(error) =
+                            flush_mouse_controls(capture, &self.osc_paste_input_barriers)
+                        {
+                            if !error.is_backpressure() {
+                                mouse_route_closed = true;
+                            }
+                            mouse_write_error = Some(error);
+                        }
                     }
                 }
-
-                reports
             }
-        };
 
-        if let Some((_,events)) = raw_wheel_frame { self.alternate_scroll_wheel.recycle_tracking_events(events); }
-        let has_mouse_input = !lossy_mouse_reports.is_empty()
-            || self
+            if !mouse_route_closed
+                && mouse_write_error.is_none()
+                && !lossy_mouse_reports.is_empty()
+                && mouse_lossy_reports_allowed(
+                    mouse_protocol_input_blocked,
+                    mouse_capture_allows_lossy(self.terminal_mouse_capture.as_ref()),
+                )
+            {
+                let terminal = mouse_terminal.lock();
+                if lossy_mouse_space == Some(MouseReportSpace::for_terminal(&terminal)) {
+                    for report in lossy_mouse_reports {
+                        if let Err(error) = mouse_write_tx.try_send(report) {
+                            if !error.is_backpressure() && self.terminal_mouse_capture.is_some() {
+                                mouse_route_closed = true;
+                            }
+                            mouse_write_error = Some(error);
+                            break;
+                        }
+                    }
+                    if mouse_write_error.is_none() {
+                        if let Some(motion) = pending_motion {
+                            self.last_terminal_mouse_motion = Some((mouse_session_id, motion));
+                        }
+                    }
+                }
+            }
+            if let Some(error) = mouse_write_error {
+                // Motion/wheel are deliberately lossy. Press/release remain queued
+                // on the capture and are retried in order on the next frame.
+                self.status_message = format!("Mouse report failed: {error}");
+                self.status_expires_at = Some(std::time::Instant::now() + Duration::from_secs(3));
+                if error.is_backpressure() && self.terminal_mouse_capture.is_some() {
+                    ctx.request_repaint_after(Duration::from_millis(10));
+                }
+            }
+            let capture_complete = self
                 .terminal_mouse_capture
                 .as_ref()
-                .is_some_and(|capture| !capture.pending_controls.is_empty());
-        let mouse_protocol_input_blocked = mouse_protocol_input_is_blocked(
-            &mouse_session_id,
-            &self.osc_paste_input_barriers,
-            &mouse_protocol_responses,
-        );
-        let mut mouse_write_error = None;
-        if !mouse_route_closed {
-            if let Some(capture) = self.terminal_mouse_capture.as_mut() {
-                if capture.reported_to_app {
-                    if let Err(error) =
-                        flush_mouse_controls(capture, &self.osc_paste_input_barriers)
-                    {
-                        if !error.is_backpressure() {
-                            mouse_route_closed = true;
-                        }
-                        mouse_write_error = Some(error);
-                    }
-                }
+                .is_some_and(mouse_capture_is_complete);
+            if mouse_route_closed || capture_complete {
+                self.terminal_mouse_capture = None;
+                self.last_terminal_mouse_motion = None;
             }
-        }
 
-        if !mouse_route_closed
-            && mouse_write_error.is_none()
-            && !lossy_mouse_reports.is_empty()
-            && mouse_lossy_reports_allowed(
-                mouse_protocol_input_blocked,
-                mouse_capture_allows_lossy(self.terminal_mouse_capture.as_ref()),
-            )
-        {
-            let terminal = mouse_terminal.lock();
-            if lossy_mouse_space == Some(MouseReportSpace::for_terminal(&terminal)) {
-                for report in lossy_mouse_reports {
-                    if let Err(error) = mouse_write_tx.try_send(report) {
-                        if !error.is_backpressure() && self.terminal_mouse_capture.is_some() {
-                            mouse_route_closed = true;
-                        }
-                        mouse_write_error = Some(error);
-                        break;
-                    }
-                }
-                if mouse_write_error.is_none() {
-                    if let Some(motion) = pending_motion {
-                        self.last_terminal_mouse_motion = Some((mouse_session_id, motion));
-                    }
-                }
-            }
-        }
-        if let Some(error) = mouse_write_error {
-            // Motion/wheel are deliberately lossy. Press/release remain queued
-            // on the capture and are retried in order on the next frame.
-            self.status_message = format!("Mouse report failed: {error}");
-            self.status_expires_at = Some(std::time::Instant::now() + Duration::from_secs(3));
-            if error.is_backpressure() && self.terminal_mouse_capture.is_some() {
-                ctx.request_repaint_after(Duration::from_millis(10));
-            }
-        }
-        let capture_complete = self
-            .terminal_mouse_capture
-            .as_ref()
-            .is_some_and(mouse_capture_is_complete);
-        if mouse_route_closed || capture_complete {
-            self.terminal_mouse_capture = None;
-            self.last_terminal_mouse_motion = None;
-        }
-
-        // Step 12: 链接检测和交互
-        if terminal_pointer_input_blocked {
-            self.hovered_link = None;
-            self.pending_link_activation = None;
-        } else {
-            let terminal_ptr = Arc::as_ptr(&session.terminal) as usize;
-            let terminal = session.terminal.lock();
-            let pointer = ctx.input(|input| input.pointer.hover_pos());
-
-            self.hovered_link = if let Some(renderer_idx) = active_pane_renderer_idx {
-                let projection_key = mouse_projection_viewport.key();
-                let needs_refresh = self
-                    .pane_renderers
-                    .get(renderer_idx)
-                    .is_some_and(|renderer| {
-                        renderer.cached_links_projection_key != Some(projection_key)
-                            || terminal_ptr != renderer.cached_links_terminal_ptr
-                    });
-                if needs_refresh {
-                    let links = self
-                        .link_detector
-                        .detect_links_in_projected_viewport(
-                            &mouse_projection_viewport,
-                            |id| terminal.hyperlink_uri(id).map(str::to_owned),
-                        );
-                    if let Some(renderer) = self.pane_renderers.get_mut(renderer_idx) {
-                        renderer.cached_links = Arc::new(links);
-                        renderer.cached_links_projection_key = Some(projection_key);
-                        renderer.cached_links_terminal_ptr = terminal_ptr;
-                    }
-                }
-                self.pane_renderers
-                    .get(renderer_idx)
-                    .and_then(|renderer| Some((renderer, pointer?, renderer.last_content_rect?)))
-                    .and_then(|(renderer, pointer, rect)| {
-                        link_at_pointer(
-                            &renderer.cached_links,
-                            renderer.canvas_pointer_position(pointer),
-                            renderer.canvas_mapping_rect(rect),
-                            renderer.char_width,
-                            renderer.line_height,
-                            &mouse_projection_viewport,
-                        )
-                    })
+            // Step 12: 链接检测和交互
+            if terminal_pointer_input_blocked {
+                self.hovered_link = None;
+                self.pending_link_activation = None;
             } else {
-                let projection_key = mouse_projection_viewport.key();
-                if self.cached_links_projection_key != Some(projection_key)
-                    || terminal_ptr != self.cached_links_terminal_ptr
-                {
-                    self.cached_links = self
-                        .link_detector
-                        .detect_links_in_projected_viewport(
-                            &mouse_projection_viewport,
-                            |id| terminal.hyperlink_uri(id).map(str::to_owned),
-                        );
-                    self.cached_links_projection_key = Some(projection_key);
-                    self.cached_links_terminal_ptr = terminal_ptr;
-                }
-                pointer
-                    .zip(self.renderer.last_content_rect)
-                    .and_then(|(pointer, rect)| {
-                        link_at_pointer(
-                            &self.cached_links,
-                            self.renderer.canvas_pointer_position(pointer),
-                            self.renderer.canvas_mapping_rect(rect),
-                            self.renderer.char_width,
-                            self.renderer.line_height,
-                            &mouse_projection_viewport,
-                        )
-                    })
-            };
-            self.hovered_link = self.hovered_link.take().filter(|link| {
-                link::host_activation_allowed(link.link_type, terminal.application_owns_pointer())
-            });
-            let plain_preview_available = LinkPressIntent::LocalPreview.accepts(
-                link::LinkType::FilePath,
-                terminal.application_owns_pointer(),
-                terminal.is_alt_buffer_active(),
-            );
-            let plain_release_target = self
-                .pending_link_activation
-                .as_ref()
-                .filter(|pending| {
-                    pending.plain_preview && pending.released_at.is_none() && plain_preview_available
-                })
-                .and_then(|_| {
-                    let (position, modifiers) =
-                        ctx.input(|input| app_mouse_button_edge(&input.events, 0, false))?;
-                    let pane_renderer =
-                        active_pane_renderer_idx.and_then(|index| self.pane_renderers.get(index));
-                    let renderer = pane_renderer.unwrap_or(&self.renderer);
-                    if modifiers != egui::Modifiers::NONE
-                        || !renderer.pointer_link_eligible_projected(
-                            &terminal,
-                            &mouse_projection_viewport,
-                            position,
-                        )
-                    {
-                        return None;
-                    }
-                    let links = pane_renderer
-                        .map_or(self.cached_links.as_slice(), |pane| pane.cached_links.as_slice());
-                    link_at_renderer_pointer(links, renderer, position, &mouse_projection_viewport)
-                });
-            let hovered_link_eligible = pointer.is_some_and(|pos| {
-                let renderer = active_pane_renderer_idx
-                    .and_then(|index| self.pane_renderers.get(index))
-                    .unwrap_or(&self.renderer);
-                renderer.pointer_link_eligible_projected(&terminal, &mouse_projection_viewport, pos)
-            });
-            // Sample the rendered session after any same-frame pane focus
-            // change, rather than reusing the frame-start keyboard owner.
-            let link_has_preedit = !terminal.preedit_text.is_empty();
-            drop(terminal);
-            if self.hovered_link.is_some() && hovered_link_eligible {
-                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
+                let terminal_ptr = Arc::as_ptr(&session.terminal) as usize;
+                let terminal = session.terminal.lock();
+                let pointer = ctx.input(|input| input.pointer.hover_pos());
 
-            // 链接悬停提示:在指针右下方画一个浮层显示完整 URL 和 Ctrl+Click 操作提示。
-            // OSC8 等链接显示的"文本"可能与真实目标不同(例如 "click here"),
-            // 鼠标悬停透出真实跳转目标,避免用户被诱导点击未知链接。
-            if let Some(link) = self
-                .hovered_link
-                .as_ref()
-                .filter(|_| link_tooltip_visible(hovered_link_eligible, link_has_preedit))
-            {
-                if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
-                    egui::Area::new(egui::Id::new("link_hover_tooltip"))
-                        .order(egui::Order::Tooltip)
-                        .fixed_pos(pos + egui::vec2(14.0, 18.0))
-                        .interactable(false)
-                        .show(ctx, |ui| {
-                            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                                ui.set_max_width(520.0);
-                                ui.label(egui::RichText::new(&link.text).monospace());
-                                let hint = if link.link_type == link::LinkType::FilePath
-                                    && plain_preview_available
-                                {
-                                    "Click to preview local file"
-                                } else {
-                                    "Ctrl+Click to open"
-                                };
-                                ui.label(egui::RichText::new(hint).small().weak());
+                self.hovered_link = if let Some(renderer_idx) = active_pane_renderer_idx {
+                    let projection_key = mouse_projection_viewport.key();
+                    let needs_refresh =
+                        self.pane_renderers
+                            .get(renderer_idx)
+                            .is_some_and(|renderer| {
+                                renderer.cached_links_projection_key != Some(projection_key)
+                                    || terminal_ptr != renderer.cached_links_terminal_ptr
                             });
+                    if needs_refresh {
+                        let links = self
+                            .link_detector
+                            .detect_links_in_projected_viewport(&mouse_projection_viewport, |id| {
+                                terminal.hyperlink_uri(id).map(str::to_owned)
+                            });
+                        if let Some(renderer) = self.pane_renderers.get_mut(renderer_idx) {
+                            renderer.cached_links = Arc::new(links);
+                            renderer.cached_links_projection_key = Some(projection_key);
+                            renderer.cached_links_terminal_ptr = terminal_ptr;
+                        }
+                    }
+                    self.pane_renderers
+                        .get(renderer_idx)
+                        .and_then(|renderer| {
+                            Some((renderer, pointer?, renderer.last_content_rect?))
+                        })
+                        .and_then(|(renderer, pointer, rect)| {
+                            link_at_pointer(
+                                &renderer.cached_links,
+                                renderer.canvas_pointer_position(pointer),
+                                renderer.canvas_mapping_rect(rect),
+                                renderer.char_width,
+                                renderer.line_height,
+                                &mouse_projection_viewport,
+                            )
+                        })
+                } else {
+                    let projection_key = mouse_projection_viewport.key();
+                    if self.cached_links_projection_key != Some(projection_key)
+                        || terminal_ptr != self.cached_links_terminal_ptr
+                    {
+                        self.cached_links = self
+                            .link_detector
+                            .detect_links_in_projected_viewport(&mouse_projection_viewport, |id| {
+                                terminal.hyperlink_uri(id).map(str::to_owned)
+                            });
+                        self.cached_links_projection_key = Some(projection_key);
+                        self.cached_links_terminal_ptr = terminal_ptr;
+                    }
+                    pointer
+                        .zip(self.renderer.last_content_rect)
+                        .and_then(|(pointer, rect)| {
+                            link_at_pointer(
+                                &self.cached_links,
+                                self.renderer.canvas_pointer_position(pointer),
+                                self.renderer.canvas_mapping_rect(rect),
+                                self.renderer.char_width,
+                                self.renderer.line_height,
+                                &mouse_projection_viewport,
+                            )
+                        })
+                };
+                self.hovered_link = self.hovered_link.take().filter(|link| {
+                    link::host_activation_allowed(
+                        link.link_type,
+                        terminal.application_owns_pointer(),
+                    )
+                });
+                let plain_preview_available = LinkPressIntent::LocalPreview.accepts(
+                    link::LinkType::FilePath,
+                    terminal.application_owns_pointer(),
+                    terminal.is_alt_buffer_active(),
+                );
+                let plain_release_target = self
+                    .pending_link_activation
+                    .as_ref()
+                    .filter(|pending| {
+                        pending.plain_preview
+                            && pending.released_at.is_none()
+                            && plain_preview_available
+                    })
+                    .and_then(|_| {
+                        let (position, modifiers) =
+                            ctx.input(|input| app_mouse_button_edge(&input.events, 0, false))?;
+                        let pane_renderer = active_pane_renderer_idx
+                            .and_then(|index| self.pane_renderers.get(index));
+                        let renderer = pane_renderer.unwrap_or(&self.renderer);
+                        if modifiers != egui::Modifiers::NONE
+                            || !renderer.pointer_link_eligible_projected(
+                                &terminal,
+                                &mouse_projection_viewport,
+                                position,
+                            )
+                        {
+                            return None;
+                        }
+                        let links = pane_renderer.map_or(self.cached_links.as_slice(), |pane| {
+                            pane.cached_links.as_slice()
                         });
+                        link_at_renderer_pointer(
+                            links,
+                            renderer,
+                            position,
+                            &mouse_projection_viewport,
+                        )
+                    });
+                let hovered_link_eligible = pointer.is_some_and(|pos| {
+                    let renderer = active_pane_renderer_idx
+                        .and_then(|index| self.pane_renderers.get(index))
+                        .unwrap_or(&self.renderer);
+                    renderer.pointer_link_eligible_projected(
+                        &terminal,
+                        &mouse_projection_viewport,
+                        pos,
+                    )
+                });
+                // Sample the rendered session after any same-frame pane focus
+                // change, rather than reusing the frame-start keyboard owner.
+                let link_has_preedit = !terminal.preedit_text.is_empty();
+                drop(terminal);
+                if self.hovered_link.is_some() && hovered_link_eligible {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-            }
 
-            // Retain the press target across modifier changes. A plain preview
-            // also requires a matching release while the host owns the pointer.
-            if let Some(pending) = self.pending_link_activation.as_mut() {
-                if pending.session_id != active_session_id
-                    || (pending.plain_preview && !plain_preview_available)
-                    || (pending.released_at.is_none()
-                        && ctx.input(|input| {
-                            let start = input
-                                .events
-                                .iter()
-                                .rposition(|event| {
-                                    matches!(event, egui::Event::PointerButton {
+                // 链接悬停提示:在指针右下方画一个浮层显示完整 URL 和 Ctrl+Click 操作提示。
+                // OSC8 等链接显示的"文本"可能与真实目标不同(例如 "click here"),
+                // 鼠标悬停透出真实跳转目标,避免用户被诱导点击未知链接。
+                if let Some(link) = self
+                    .hovered_link
+                    .as_ref()
+                    .filter(|_| link_tooltip_visible(hovered_link_eligible, link_has_preedit))
+                {
+                    if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
+                        egui::Area::new(egui::Id::new("link_hover_tooltip"))
+                            .order(egui::Order::Tooltip)
+                            .fixed_pos(pos + egui::vec2(14.0, 18.0))
+                            .interactable(false)
+                            .show(ctx, |ui| {
+                                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                    ui.set_max_width(520.0);
+                                    ui.label(egui::RichText::new(&link.text).monospace());
+                                    let hint = if link.link_type == link::LinkType::FilePath
+                                        && plain_preview_available
+                                    {
+                                        "Click to preview local file"
+                                    } else {
+                                        "Ctrl+Click to open"
+                                    };
+                                    ui.label(egui::RichText::new(hint).small().weak());
+                                });
+                            });
+                    }
+                }
+
+                // Retain the press target across modifier changes. A plain preview
+                // also requires a matching release while the host owns the pointer.
+                if let Some(pending) = self.pending_link_activation.as_mut() {
+                    if pending.session_id != active_session_id
+                        || (pending.plain_preview && !plain_preview_available)
+                        || (pending.released_at.is_none()
+                            && ctx.input(|input| {
+                                let start = input
+                                    .events
+                                    .iter()
+                                    .rposition(|event| {
+                                        matches!(event, egui::Event::PointerButton {
                                     button: egui::PointerButton::Primary,
                                     pressed: true,
                                     pos,
                                     ..
                                 } if *pos == pending.origin)
+                                    })
+                                    .map_or(0, |index| index + 1);
+                                input.events[start..].iter().any(|event| match event {
+                                    egui::Event::PointerMoved(pos)
+                                    | egui::Event::PointerButton {
+                                        button: egui::PointerButton::Primary,
+                                        pressed: false,
+                                        pos,
+                                        ..
+                                    } => link_activation_dragged(pending.origin, *pos),
+                                    egui::Event::PointerGone
+                                    | egui::Event::WindowFocused(false) => true,
+                                    _ => false,
                                 })
-                                .map_or(0, |index| index + 1);
-                            input.events[start..].iter().any(|event| match event {
-                                egui::Event::PointerMoved(pos)
-                                | egui::Event::PointerButton {
-                                    button: egui::PointerButton::Primary,
-                                    pressed: false,
-                                    pos,
-                                    ..
-                                } => link_activation_dragged(pending.origin, *pos),
-                                egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
-                                    true
-                                }
-                                _ => false,
-                            })
-                        }))
-                {
-                    pending.cancelled = true;
-                }
-            }
-            let link_release = ctx.input(|input| {
-                let awaiting_release = self
-                    .pending_link_activation
-                    .as_ref()
-                    .is_some_and(|pending| pending.released_at.is_none());
-                let released = input.pointer.button_released(egui::PointerButton::Primary)
-                    || (!input.pointer.any_down() && awaiting_release);
-                (
-                    released,
-                    input
-                        .pointer
-                        .button_double_clicked(egui::PointerButton::Primary)
-                        || input
-                            .pointer
-                            .button_triple_clicked(egui::PointerButton::Primary),
-                )
-            });
-            if link_release.0 {
-                let releasable = self
-                    .pending_link_activation
-                    .as_ref()
-                    .is_some_and(|pending| {
-                        link_activation_release_allowed(
-                            &pending.session_id,
-                            &active_session_id,
-                            pending.cancelled,
-                            link_release.1,
-                        ) && (!pending.plain_preview
-                            || plain_release_target
-                                .as_ref()
-                                .is_some_and(|target| pending.link.same_reference(target)))
-                    });
-                if releasable {
-                    let released_at = ctx.input(|input| input.time);
-                    if let Some(pending) = self.pending_link_activation.as_mut() {
-                        pending.released_at = Some(released_at);
+                            }))
+                    {
+                        pending.cancelled = true;
                     }
-                    let raw_delay =
-                        ctx.options(|options| options.input_options.max_double_click_delay);
-                    let delay = if raw_delay.is_finite() {
-                        raw_delay.max(0.0)
+                }
+                let link_release = ctx.input(|input| {
+                    let awaiting_release = self
+                        .pending_link_activation
+                        .as_ref()
+                        .is_some_and(|pending| pending.released_at.is_none());
+                    let released = input.pointer.button_released(egui::PointerButton::Primary)
+                        || (!input.pointer.any_down() && awaiting_release);
+                    (
+                        released,
+                        input
+                            .pointer
+                            .button_double_clicked(egui::PointerButton::Primary)
+                            || input
+                                .pointer
+                                .button_triple_clicked(egui::PointerButton::Primary),
+                    )
+                });
+                if link_release.0 {
+                    let releasable = self
+                        .pending_link_activation
+                        .as_ref()
+                        .is_some_and(|pending| {
+                            link_activation_release_allowed(
+                                &pending.session_id,
+                                &active_session_id,
+                                pending.cancelled,
+                                link_release.1,
+                            ) && (!pending.plain_preview
+                                || plain_release_target
+                                    .as_ref()
+                                    .is_some_and(|target| pending.link.same_reference(target)))
+                        });
+                    if releasable {
+                        let released_at = ctx.input(|input| input.time);
+                        if let Some(pending) = self.pending_link_activation.as_mut() {
+                            pending.released_at = Some(released_at);
+                        }
+                        let raw_delay =
+                            ctx.options(|options| options.input_options.max_double_click_delay);
+                        let delay = if raw_delay.is_finite() {
+                            raw_delay.max(0.0)
+                        } else {
+                            0.3
+                        };
+                        ctx.request_repaint_after(Duration::from_secs_f64(delay));
                     } else {
-                        0.3
-                    };
-                    ctx.request_repaint_after(Duration::from_secs_f64(delay));
+                        self.pending_link_activation = None;
+                    }
+                }
+                let raw_delay = ctx.options(|options| options.input_options.max_double_click_delay);
+                let double_click_delay = if raw_delay.is_finite() {
+                    raw_delay.max(0.0)
                 } else {
+                    0.3
+                };
+                let now = ctx.input(|input| input.time);
+                if self
+                    .pending_link_activation
+                    .as_ref()
+                    .is_some_and(|pending| pending.cancelled)
+                {
                     self.pending_link_activation = None;
                 }
-            }
-            let raw_delay = ctx.options(|options| options.input_options.max_double_click_delay);
-            let double_click_delay = if raw_delay.is_finite() {
-                raw_delay.max(0.0)
-            } else {
-                0.3
-            };
-            let now = ctx.input(|input| input.time);
-            if self
-                .pending_link_activation
-                .as_ref()
-                .is_some_and(|pending| pending.cancelled)
-            {
-                self.pending_link_activation = None;
-            }
-            let link = self
-                .pending_link_activation
-                .as_ref()
-                .filter(|pending| {
-                    link_activation_ready(pending.released_at, now, double_click_delay)
-                })
-                .is_some()
-                .then(|| self.pending_link_activation.take())
-                .flatten();
-            if let Some(pending) = link {
-                let link = pending.link;
-                let result: Result<(), Box<dyn std::error::Error>> = if link.link_type
-                    == link::LinkType::FilePath
-                {
-                    pending.local_cwd.as_deref()
+                let link = self
+                    .pending_link_activation
+                    .as_ref()
+                    .filter(|pending| {
+                        link_activation_ready(pending.released_at, now, double_click_delay)
+                    })
+                    .is_some()
+                    .then(|| self.pending_link_activation.take())
+                    .flatten();
+                if let Some(pending) = link {
+                    let link = pending.link;
+                    let result: Result<(), Box<dyn std::error::Error>> = if link.link_type
+                        == link::LinkType::FilePath
+                    {
+                        pending.local_cwd.as_deref()
                         .ok_or_else(|| "Local session working directory is unavailable; remote preview is not supported".to_string())
                         .and_then(|cwd| {
                             self.local_preview_panel.open_reference(
@@ -9042,276 +9169,283 @@ impl eframe::App for TerminalApp {
                             )
                         })
                         .map_err(|error| std::io::Error::other(error).into())
-                } else if link.text.to_ascii_lowercase().starts_with("file:") {
-                    Err(std::io::Error::other(
-                        "file URI preview is not supported; use a local path",
-                    )
-                    .into())
-                } else {
-                    link::open_link(&link)
-                };
-                let (msg, dur) = match result {
-                    Ok(_) => (
-                        if link.link_type == link::LinkType::FilePath {
-                            ctx.request_repaint();
-                            "Review the local file in the inspector".to_string()
-                        } else {
-                            format!("Opened: {}", link.text)
-                        },
-                        Duration::from_millis(2500),
-                    ),
-                    Err(e) => (
-                        format!("Failed to open link: {}", e),
-                        Duration::from_secs(4),
-                    ),
-                };
-                self.status_message = msg;
-                self.status_expires_at = Some(std::time::Instant::now() + dur);
-            }
-        }
-
-        // A host-owned middle click may scroll both raw and projected views to
-        // the bottom. Run it only after every consumer of the immutable mouse
-        // snapshot above has finished, so it cannot retarget this pointer batch.
-        if middle_paste_requested {
-            if let Some(clipboard) = &self.clipboard {
-                let primary_text = clipboard.paste_primary().unwrap_or_default();
-                let text = if primary_text.is_empty() {
-                    clipboard.paste().unwrap_or_default()
-                } else {
-                    primary_text
-                };
-                let paste_result = paste_text_into_session(
-                    session,
-                    text,
-                    self.config.paste_confirm,
-                    PasteOrigin::Clipboard,
-                    false,
-                    crate::session_manager::user_input_flush_block(
-                        &session.metadata.session_id,
-                        mouse_input_barrier_session_id.as_deref(),
-                        &self.osc_paste_input_barriers,
-                        &active_protocol_responses,
-                    )
-                    .is_some(),
-                    &mut self.pending_paste_confirm,
-                );
-                match paste_result {
-                    Ok(true) if self.pending_paste_confirm.is_none() => {
-                        app::commands::clear_block_selection_state_for_session(
-                            &mut self.block_selection,
-                            &mut self.command_sidebar.selected,
-                            &active_session_id,
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        self.status_message = format!("Paste failed: {error}");
-                        self.status_expires_at =
-                            Some(std::time::Instant::now() + Duration::from_secs(4));
-                    }
-                }
-            }
-        }
-
-        // 检查光标闪烁是否需要进行（在render_ui之前完成）
-        let app_wants_cursor_visible = {
-            let renderer = active_pane_renderer_idx
-                .and_then(|index| self.pane_renderers.get(index))
-                .unwrap_or(&self.renderer);
-            projected_cursor_visible_for_session(session, renderer)
-        };
-
-        let exit_output_notice = if shell_exit_observed && shell_startup_failed {
-            session
-                .exit_tail
-                .notice()
-                .map(|notice| format!("{} {notice}", self.status_message))
-        } else if shell_exit_observed {
-            session.exit_output_notice(shell_exit_code)
-        } else {
-            None
-        };
-
-        // 结束 session 的可变借用，render_ui 需要 &mut self
-        #[allow(dropping_references)]
-        drop(session);
-
-        if shell_exit_observed {
-            if self.finish_shell_vim_exit(&active_session_id, shell_exit_code, ctx) {
-                if let Some(notice) = exit_output_notice {
-                    self.set_status_for(notice, Duration::from_secs(8));
-                    ctx.request_repaint();
-                }
-                return;
-            }
-            self.handle_task_terminal_exit(&active_session_id, shell_exit_code);
-            if retain_exited_terminal {
-                self.session_manager
-                    .retain_exited_command(&active_session_id);
-            }
-            if let Some(notice) = exit_output_notice {
-                if session_count_before == 1 && !retain_exited_terminal {
-                    retain_exited_terminal = self
-                        .session_manager
-                        .retain_incomplete_exit(&active_session_id);
-                }
-                if shell_startup_failed {
-                    self.status_message = notice;
-                } else {
-                    self.set_status_for(notice, Duration::from_secs(8));
-                }
-            }
-        }
-
-        self.sync_organism_window_activity();
-
-        // Bookmark truth follows retained semantic records, not scrollback or
-        // captured-output availability. The version-gated pass is O(1) on
-        // static frames and scans only bookmarked sessions after a real deque
-        // insertion/rotation.
-        self.prune_block_bookmarks_to_retained_records();
-
-        // 渲染 UI
-        // A host-owned Ctrl-link press must not start renderer-local text
-        // selection in the same frame. The mouse capture already suppresses
-        // PTY reporting and PRIMARY-copy release for this gesture.
-        self.render_ui(
-            root_ui,
-            // Keep recomputing the creature's same-frame blank-region proof
-            // during its own pointer-only control. Every other barrier stays
-            // active; the main PTY pointer route above remains blocked.
-            (terminal_pointer_input_blocked && !organism_pointer_claimed) || link_press_override,
-            frame_selection_input_blocked || link_press_override,
-        );
-
-        if !terminal_pointer_input_blocked && !self.terminal_input_blocked(ctx) {
-            let selection_for_primary = match primary_copy_route {
-                PrimaryCopyRoute::CapturedLocal => local_primary_selection_terminal
-                    .and_then(|terminal| terminal.lock().copy_selection()),
-                PrimaryCopyRoute::Generic => {
-                    let session = self.session_manager.get_active_session_mut();
-                    let terminal = session.terminal.lock();
-                    if terminal.application_owns_pointer() {
-                        None
+                    } else if link.text.to_ascii_lowercase().starts_with("file:") {
+                        Err(std::io::Error::other(
+                            "file URI preview is not supported; use a local path",
+                        )
+                        .into())
                     } else {
-                        terminal.copy_selection()
+                        link::open_link(&link)
+                    };
+                    let (msg, dur) = match result {
+                        Ok(_) => (
+                            if link.link_type == link::LinkType::FilePath {
+                                ctx.request_repaint();
+                                "Review the local file in the inspector".to_string()
+                            } else {
+                                format!("Opened: {}", link.text)
+                            },
+                            Duration::from_millis(2500),
+                        ),
+                        Err(e) => (
+                            format!("Failed to open link: {}", e),
+                            Duration::from_secs(4),
+                        ),
+                    };
+                    self.status_message = msg;
+                    self.status_expires_at = Some(std::time::Instant::now() + dur);
+                }
+            }
+
+            // A host-owned middle click may scroll both raw and projected views to
+            // the bottom. Run it only after every consumer of the immutable mouse
+            // snapshot above has finished, so it cannot retarget this pointer batch.
+            if middle_paste_requested {
+                if let Some(clipboard) = &self.clipboard {
+                    let primary_text = clipboard.paste_primary().unwrap_or_default();
+                    let text = if primary_text.is_empty() {
+                        clipboard.paste().unwrap_or_default()
+                    } else {
+                        primary_text
+                    };
+                    let paste_result = paste_text_into_session(
+                        session,
+                        text,
+                        self.config.paste_confirm,
+                        PasteOrigin::Clipboard,
+                        false,
+                        crate::session_manager::user_input_flush_block(
+                            &session.metadata.session_id,
+                            mouse_input_barrier_session_id.as_deref(),
+                            &self.osc_paste_input_barriers,
+                            &active_protocol_responses,
+                        )
+                        .is_some(),
+                        &mut self.pending_paste_confirm,
+                    );
+                    match paste_result {
+                        Ok(true) if self.pending_paste_confirm.is_none() => {
+                            app::commands::clear_block_selection_state_for_session(
+                                &mut self.block_selection,
+                                &mut self.command_sidebar.selected,
+                                &active_session_id,
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            self.status_message = format!("Paste failed: {error}");
+                            self.status_expires_at =
+                                Some(std::time::Instant::now() + Duration::from_secs(4));
+                        }
                     }
                 }
-                PrimaryCopyRoute::None | PrimaryCopyRoute::SuppressCaptured => None,
-            };
-            if let (Some(clipboard), Some(text)) = (&self.clipboard, selection_for_primary) {
-                if !text.is_empty() {
-                    let _ = clipboard.copy_primary(&text);
-                }
             }
-        }
 
-        // channel 中还有未处理的数据时，立即请求下一帧继续处理
-        if has_more_data || background_has_more {
-            ctx.request_repaint();
-        } else {
-            // Both pumps ran before rendering. Recheck for bytes that arrived
-            // during rendering, separate from output already drawn this pass.
-            let has_pending_data = {
-                let session = self.session_manager.get_active_session_mut();
-                session.purpose != crate::session::SessionPurpose::RetainedCommand
-                    && session.shell.has_pending_output()
+            // 检查光标闪烁是否需要进行（在render_ui之前完成）
+            let app_wants_cursor_visible = {
+                let renderer = active_pane_renderer_idx
+                    .and_then(|index| self.pane_renderers.get(index))
+                    .unwrap_or(&self.renderer);
+                projected_cursor_visible_for_session(session, renderer)
             };
 
-            // The current frame has already drawn the updated cursor. Wait
-            // for its next deadline unless another input or output is pending.
-            let should_repaint = output_followup_needed
-                || has_pending_data
-                || has_keyboard_input
-                || has_cursor_move_input
-                || has_mouse_input
-                || self.debug_panel.is_open;
-
-            if should_repaint {
-                ctx.request_repaint();
-            } else if app_wants_cursor_visible {
-                let now = std::time::Instant::now();
-                let time_until_next = self.next_cursor_blink_time.saturating_duration_since(now);
-                if time_until_next.as_millis() == 0 {
-                    ctx.request_repaint();
-                } else {
-                    ctx.request_repaint_after(time_until_next);
-                }
+            let exit_output_notice = if shell_exit_observed && shell_startup_failed {
+                session
+                    .exit_tail
+                    .notice()
+                    .map(|notice| format!("{} {notice}", self.status_message))
+            } else if shell_exit_observed {
+                session.exit_output_notice(shell_exit_code)
             } else {
-                // 安全网：1000ms 超时防止极端竞态
-                self.request_idle_repaint(ctx);
-            }
-        }
+                None
+            };
 
-        // Debounce 保存配置和会话
-        self.flush_config_save();
-        self.flush_session_save();
-        if self.config.restore_session && !self.session_persistence_blocked
-            && jterm_core::execution_journal::output_capture_enabled()
-        {
-            if let Some(owner) = self._lock_file.as_ref() {
-                self.pane_history.tick(self.session_manager.sessions(), owner, ctx);
-            }
-        }
-        self.check_config_hot_reload(ctx);
+            // 结束 session 的可变借用，render_ui 需要 &mut self
+            #[allow(dropping_references)]
+            drop(session);
 
-        // Handle shell exit: close current session
-        if shell_exited {
-            crate::debug_log!(
-                "[SHELL EXIT] handling shell exit, session_count: {}",
-                session_count_before
+            if shell_exit_observed {
+                if self.finish_shell_vim_exit(&active_session_id, shell_exit_code, ctx) {
+                    if let Some(notice) = exit_output_notice {
+                        self.set_status_for(notice, Duration::from_secs(8));
+                        ctx.request_repaint();
+                    }
+                    return;
+                }
+                self.handle_task_terminal_exit(&active_session_id, shell_exit_code);
+                if retain_exited_terminal {
+                    self.session_manager
+                        .retain_exited_command(&active_session_id);
+                }
+                if let Some(notice) = exit_output_notice {
+                    if session_count_before == 1 && !retain_exited_terminal {
+                        retain_exited_terminal = self
+                            .session_manager
+                            .retain_incomplete_exit(&active_session_id);
+                    }
+                    if shell_startup_failed {
+                        self.status_message = notice;
+                    } else {
+                        self.set_status_for(notice, Duration::from_secs(8));
+                    }
+                }
+            }
+
+            self.sync_organism_window_activity();
+
+            // Bookmark truth follows retained semantic records, not scrollback or
+            // captured-output availability. The version-gated pass is O(1) on
+            // static frames and scans only bookmarked sessions after a real deque
+            // insertion/rotation.
+            self.prune_block_bookmarks_to_retained_records();
+
+            // 渲染 UI
+            // A host-owned Ctrl-link press must not start renderer-local text
+            // selection in the same frame. The mouse capture already suppresses
+            // PTY reporting and PRIMARY-copy release for this gesture.
+            self.render_ui(
+                root_ui,
+                // Keep recomputing the creature's same-frame blank-region proof
+                // during its own pointer-only control. Every other barrier stays
+                // active; the main PTY pointer route above remains blocked.
+                (terminal_pointer_input_blocked && !organism_pointer_claimed)
+                    || link_press_override,
+                frame_selection_input_blocked || link_press_override,
             );
-            if retain_exited_terminal {
-                crate::debug_log!("[SHELL EXIT] retaining terminal for review");
-            } else if session_count_before > 1 {
-                // Close the current session if there are multiple sessions.
-                // If it was its tab's only pane, the tab goes with it.
-                self.close_session_or_owning_tab(active_session_idx);
-                self.schedule_session_save();
-                crate::debug_log!(
-                    "[SHELL EXIT] closed session, remaining: {}",
-                    self.session_manager.len()
-                );
-            } else if shell_startup_failed {
-                // The last shell never reached a prompt. Closing here would
-                // make the window vanish before the user can read why, so keep
-                // it open with the failure message on screen instead.
-                crate::debug_log!("[SHELL EXIT] startup failure, keeping window open");
-            } else {
-                // Close the window if this is the only session
-                crate::debug_log!("[SHELL EXIT] closing window");
-                if self.organism.eva.can_close_now() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                } else {
-                    ctx.request_repaint();
+
+            if !terminal_pointer_input_blocked && !self.terminal_input_blocked(ctx) {
+                let selection_for_primary = match primary_copy_route {
+                    PrimaryCopyRoute::CapturedLocal => local_primary_selection_terminal
+                        .and_then(|terminal| terminal.lock().copy_selection()),
+                    PrimaryCopyRoute::Generic => {
+                        let session = self.session_manager.get_active_session_mut();
+                        let terminal = session.terminal.lock();
+                        if terminal.application_owns_pointer() {
+                            None
+                        } else {
+                            terminal.copy_selection()
+                        }
+                    }
+                    PrimaryCopyRoute::None | PrimaryCopyRoute::SuppressCaptured => None,
+                };
+                if let (Some(clipboard), Some(text)) = (&self.clipboard, selection_for_primary) {
+                    if !text.is_empty() {
+                        let _ = clipboard.copy_primary(&text);
+                    }
                 }
             }
-        }
 
-        // Drain/stage only after every frame interaction *and* scheduled shell
-        // exit/active-session transition. Publishing next frame is harmless;
-        // observing the closing session before close_session_synced bumps its
-        // focus epoch would let a dead A commit immediately before B becomes
-        // active. A retained/only exited session is never a follow authority.
-        let active_session_id_after_close = self
-            .session_manager
-            .sessions()
-            .get(self.session_manager.active_index())
-            .map(|session| session.metadata.session_id.as_str());
-        let active_session_is_live_for_follow = ssh_files_follow::poll_allowed_after_shell_exit(
-            shell_exited,
-            &active_session_id,
-            active_session_id_after_close,
-        );
-        if active_session_is_live_for_follow {
-            self.update_ssh_files_follow(ctx, frame_start_files_user_intent);
-        }
-        self.render_read_only_observers(ctx);
-        self.retire_terminal_view_focus(ctx);
-        self.finish_terminal_ime_reset(ctx);
+            // channel 中还有未处理的数据时，立即请求下一帧继续处理
+            if has_more_data || background_has_more {
+                ctx.request_repaint();
+            } else {
+                // Both pumps ran before rendering. Recheck for bytes that arrived
+                // during rendering, separate from output already drawn this pass.
+                let has_pending_data = {
+                    let session = self.session_manager.get_active_session_mut();
+                    session.purpose != crate::session::SessionPurpose::RetainedCommand
+                        && session.shell.has_pending_output()
+                };
+
+                // The current frame has already drawn the updated cursor. Wait
+                // for its next deadline unless another input or output is pending.
+                let should_repaint = output_followup_needed
+                    || has_pending_data
+                    || has_keyboard_input
+                    || has_cursor_move_input
+                    || has_mouse_input
+                    || self.debug_panel.is_open;
+
+                if should_repaint {
+                    ctx.request_repaint();
+                } else if app_wants_cursor_visible {
+                    let now = std::time::Instant::now();
+                    let time_until_next =
+                        self.next_cursor_blink_time.saturating_duration_since(now);
+                    if time_until_next.as_millis() == 0 {
+                        ctx.request_repaint();
+                    } else {
+                        ctx.request_repaint_after(time_until_next);
+                    }
+                } else {
+                    // 安全网：1000ms 超时防止极端竞态
+                    self.request_idle_repaint(ctx);
+                }
+            }
+
+            // Debounce 保存配置和会话
+            self.flush_config_save();
+            self.flush_session_save();
+            if self.config.restore_session
+                && !self.session_persistence_blocked
+                && jterm_core::execution_journal::output_capture_enabled()
+            {
+                if let Some(owner) = self._lock_file.as_ref() {
+                    self.pane_history
+                        .tick(self.session_manager.sessions(), owner, ctx);
+                }
+            }
+            self.check_config_hot_reload(ctx);
+
+            // Handle shell exit: close current session
+            if shell_exited {
+                crate::debug_log!(
+                    "[SHELL EXIT] handling shell exit, session_count: {}",
+                    session_count_before
+                );
+                if retain_exited_terminal {
+                    crate::debug_log!("[SHELL EXIT] retaining terminal for review");
+                } else if session_count_before > 1 {
+                    // Close the current session if there are multiple sessions.
+                    // If it was its tab's only pane, the tab goes with it.
+                    self.close_session_or_owning_tab(active_session_idx);
+                    self.schedule_session_save();
+                    crate::debug_log!(
+                        "[SHELL EXIT] closed session, remaining: {}",
+                        self.session_manager.len()
+                    );
+                } else if shell_startup_failed {
+                    // The last shell never reached a prompt. Closing here would
+                    // make the window vanish before the user can read why, so keep
+                    // it open with the failure message on screen instead.
+                    crate::debug_log!("[SHELL EXIT] startup failure, keeping window open");
+                } else {
+                    // Close the window if this is the only session
+                    crate::debug_log!("[SHELL EXIT] closing window");
+                    if self.organism.eva.can_close_now() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    } else {
+                        ctx.request_repaint();
+                    }
+                }
+            }
+
+            // Drain/stage only after every frame interaction *and* scheduled shell
+            // exit/active-session transition. Publishing next frame is harmless;
+            // observing the closing session before close_session_synced bumps its
+            // focus epoch would let a dead A commit immediately before B becomes
+            // active. A retained/only exited session is never a follow authority.
+            let active_session_id_after_close = self
+                .session_manager
+                .sessions()
+                .get(self.session_manager.active_index())
+                .map(|session| session.metadata.session_id.as_str());
+            let active_session_is_live_for_follow = ssh_files_follow::poll_allowed_after_shell_exit(
+                shell_exited,
+                &active_session_id,
+                active_session_id_after_close,
+            );
+            if active_session_is_live_for_follow {
+                self.update_ssh_files_follow(ctx, frame_start_files_user_intent);
+            }
+            self.render_read_only_observers(ctx);
+            self.retire_terminal_view_focus(ctx);
+            self.finish_terminal_ime_reset(ctx);
         })();
-        self.sync_terminal_focus(ctx, ctx.input(|input| input.viewport().focused.unwrap_or(true)));
+        self.sync_terminal_focus(
+            ctx,
+            ctx.input(|input| input.viewport().focused.unwrap_or(true)),
+        );
     }
 }
 
@@ -9334,16 +9468,27 @@ impl Drop for TerminalApp {
 
         // 保存当前会话到持久化存储（包含每个 session 的 cwd）。只有持有实例锁
         // 的主实例能更新共享快照，避免后开的临时窗口在退出时覆盖完整状态。
-        if let Some(owner) = self._lock_file.as_ref().filter(|_| !self.session_persistence_blocked) {
+        if let Some(owner) = self
+            ._lock_file
+            .as_ref()
+            .filter(|_| !self.session_persistence_blocked)
+        {
             if let Ok(session_history_path) = self.config.resolved_session_history_path() {
                 let _ = session_persistence::ensure_session_history_dir(&session_history_path);
 
                 let snapshot = self.current_sessions_snapshot();
                 if let Err(e) = snapshot.save(&session_history_path) {
                     eprintln!("[SessionPersistence] Failed to save sessions: {}", e);
-                } else if self.config.restore_session && jterm_core::execution_journal::output_capture_enabled() {
-                    self.pane_history.bind_layout(&session_history_path, &snapshot);
-                    self.pane_history.flush(self.session_manager.sessions(), owner, Duration::from_secs(2));
+                } else if self.config.restore_session
+                    && jterm_core::execution_journal::output_capture_enabled()
+                {
+                    self.pane_history
+                        .bind_layout(&session_history_path, &snapshot);
+                    self.pane_history.flush(
+                        self.session_manager.sessions(),
+                        owner,
+                        Duration::from_secs(2),
+                    );
                 }
             }
         }
@@ -9397,9 +9542,8 @@ mod tests {
         snapshot_age_label, take_tagged_cursor_move, track_middle_paste_gesture,
         workspace_drag_pointer_cancelled, ClipboardRequestGuard, DesktopNotification,
         LinkPressIntent, MiddlePastePress, Osc52ReadRateLimit, PasteOrigin, PasteWriteError,
-        PrimaryCopyRoute,
-        DESKTOP_NOTIFICATION_QUEUE_CAPACITY, KITTY_BASE64_CHUNK_BYTES, MAX_OSC52_READS_PER_WINDOW,
-        OSC52_READ_RATE_WINDOW, OSC_5522_DATA_CHUNK_BYTES,
+        PrimaryCopyRoute, DESKTOP_NOTIFICATION_QUEUE_CAPACITY, KITTY_BASE64_CHUNK_BYTES,
+        MAX_OSC52_READS_PER_WINDOW, OSC52_READ_RATE_WINDOW, OSC_5522_DATA_CHUNK_BYTES,
     };
     use crate::app::events::{
         normalize_terminal_shortcut_events, restore_missing_image_paste_key_event,
@@ -11313,10 +11457,13 @@ mod tests {
         let _protocol = barriers.acquire(capture.session_id.clone());
         assert!(!flush_mouse_controls(&mut capture, &barriers).unwrap());
         assert_eq!(capture.pending_controls.len(), 1);
-        capture.terminal.lock().install_pty_window_pixels(Some(PtyWindowPixels {
-            pixels: (240, 288),
-            ..geometry
-        }));
+        capture
+            .terminal
+            .lock()
+            .install_pty_window_pixels(Some(PtyWindowPixels {
+                pixels: (240, 288),
+                ..geometry
+            }));
         assert!(flush_mouse_controls(&mut capture, &barriers).unwrap());
         assert!(capture.pending_controls.is_empty());
         assert!(!capture.press_accepted);

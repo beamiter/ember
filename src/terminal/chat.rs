@@ -493,7 +493,8 @@ impl super::TerminalState {
                 .then(|| {
                     DisplayPoint::new(
                         span.display_start.row,
-                        span.display_start.column + self.vt.screen.cursor_col - span.raw_start.column,
+                        span.display_start.column + self.vt.screen.cursor_col
+                            - span.raw_start.column,
                     )
                 })
             })

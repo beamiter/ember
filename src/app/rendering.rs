@@ -193,7 +193,8 @@ fn history_picker_row(
     } else {
         format!("✗ {}", record.exit_code)
     };
-    let badge_font = egui::FontId::monospace((crate::theme::workspace_font_size(ui) - 1.0).max(9.0));
+    let badge_font =
+        egui::FontId::monospace((crate::theme::workspace_font_size(ui) - 1.0).max(9.0));
     let (badge_bg, badge_fg) = if record.exit_code == 0 {
         (
             egui::Color32::from_rgba_unmultiplied(46, 160, 96, 36),
@@ -553,8 +554,7 @@ fn draw_workflow_picker(
                         ui.vertical_centered(|ui| {
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(hint)
-                                        .color(ui.visuals().weak_text_color()),
+                                    egui::RichText::new(hint).color(ui.visuals().weak_text_color()),
                                 )
                                 .wrap(),
                             );
@@ -565,9 +565,11 @@ fn draw_workflow_picker(
             ui.horizontal(|ui| {
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new("↑↓ Navigate · PgUp/PgDn Jump · Enter Select · Esc Cancel")
-                            .size(crate::theme::workspace_font_size(ui))
-                            .color(ui.visuals().weak_text_color()),
+                        egui::RichText::new(
+                            "↑↓ Navigate · PgUp/PgDn Jump · Enter Select · Esc Cancel",
+                        )
+                        .size(crate::theme::workspace_font_size(ui))
+                        .color(ui.visuals().weak_text_color()),
                     )
                     .truncate(),
                 );
@@ -1810,10 +1812,10 @@ fn prepare_terminal_projection(
     retained_selection_enabled: bool,
     focused: bool,
 ) -> crate::terminal::ProjectedViewport {
-    let attached=session.shell.view_attached();
-    let interaction_enabled=interaction_enabled && attached;
-    let retained_selection_enabled=retained_selection_enabled && attached;
-    let focused=focused && attached;
+    let attached = session.shell.view_attached();
+    let interaction_enabled = interaction_enabled && attached;
+    let retained_selection_enabled = retained_selection_enabled && attached;
+    let focused = focused && attached;
     let held = session.terminal_presentation.settle(terminal, ctx);
     let scope = terminal.inline_text_scope();
     let terminal_size = terminal.get_dimensions();
@@ -3055,7 +3057,7 @@ impl TerminalApp {
         let mut pending_block_menu: Option<(String, crate::block_mode::BlockMenuRequest)> = None;
 
         // 多窗格支持：如果有多于一个窗格，则进行分屏渲染
-        let mut reattach_views=Vec::new();
+        let mut reattach_views = Vec::new();
         if self.layout().panes().len() > 1 {
             // 获取所有窗格信息
             let panes = self.layout().panes().to_vec();
@@ -3177,8 +3179,15 @@ impl TerminalApp {
                         terminal_interaction_enabled && pane.focused,
                     );
                     if !session.shell.view_attached() {
-                        let ticket=session.shell.view_ticket();
-                        if crate::terminal_views::placeholder(ui,pane_outer_rect,session.get_shell_pid(),&ticket){reattach_views.push(ticket);}
+                        let ticket = session.shell.view_ticket();
+                        if crate::terminal_views::placeholder(
+                            ui,
+                            pane_outer_rect,
+                            session.get_shell_pid(),
+                            &ticket,
+                        ) {
+                            reattach_views.push(ticket);
+                        }
                         continue;
                     }
                     let projection_view_state = &mut session.projection_view_state;
@@ -3187,10 +3196,10 @@ impl TerminalApp {
                         || terminal_ptr != renderer.cached_links_terminal_ptr
                     {
                         renderer.cached_links = std::sync::Arc::new(
-                            self.link_detector.detect_links_in_projected_viewport(
-                                &viewport,
-                                |id| terminal_guard.hyperlink_uri(id).map(str::to_owned),
-                            ),
+                            self.link_detector
+                                .detect_links_in_projected_viewport(&viewport, |id| {
+                                    terminal_guard.hyperlink_uri(id).map(str::to_owned)
+                                }),
                         );
                         renderer.cached_links_projection_key = Some(projection_key);
                         renderer.cached_links_terminal_ptr = terminal_ptr;
@@ -3478,8 +3487,12 @@ impl TerminalApp {
                     terminal_interaction_enabled,
                 );
                 if !session.shell.view_attached() {
-                    let ticket=session.shell.view_ticket();let pid=session.get_shell_pid();drop(terminal_guard);
-                    if crate::terminal_views::placeholder(ui,available_rect,pid,&ticket){self.change_terminal_view(ctx,ticket,true);}
+                    let ticket = session.shell.view_ticket();
+                    let pid = session.get_shell_pid();
+                    drop(terminal_guard);
+                    if crate::terminal_views::placeholder(ui, available_rect, pid, &ticket) {
+                        self.change_terminal_view(ctx, ticket, true);
+                    }
                     return;
                 }
                 let projection_view_state = &mut session.projection_view_state;
@@ -3490,10 +3503,9 @@ impl TerminalApp {
                 {
                     self.cached_links = self
                         .link_detector
-                        .detect_links_in_projected_viewport(
-                            &viewport,
-                            |id| terminal_guard.hyperlink_uri(id).map(str::to_owned),
-                        );
+                        .detect_links_in_projected_viewport(&viewport, |id| {
+                            terminal_guard.hyperlink_uri(id).map(str::to_owned)
+                        });
                     self.cached_links_projection_key = Some(projection_key);
                     self.cached_links_terminal_ptr = terminal_ptr;
                 }
@@ -3619,7 +3631,9 @@ impl TerminalApp {
             }
         }
 
-        for ticket in reattach_views {self.change_terminal_view(ctx,ticket,true);}
+        for ticket in reattach_views {
+            self.change_terminal_view(ctx, ticket, true);
+        }
         if let Some((session_id, click)) = pending_block_click {
             match click {
                 crate::block_mode::BlockClick::Select { record_id, gesture } => {
@@ -3767,7 +3781,8 @@ impl TerminalApp {
                         }
 
                         // 显示匹配计数（带语义胶囊反馈）
-                        let accent = crate::glass_shell::paint_color(crate::glass_shell::color::ACCENT);
+                        let accent =
+                            crate::glass_shell::paint_color(crate::glass_shell::color::ACCENT);
                         if !self.search_state.matches.is_empty() {
                             let count_str = format!(
                                 "{}/{}{}",
@@ -3788,7 +3803,10 @@ impl TerminalApp {
                                     ui.label(
                                         egui::RichText::new(count_str)
                                             .monospace()
-                                            .size((crate::theme::workspace_font_size(ui) - 0.5).max(9.0))
+                                            .size(
+                                                (crate::theme::workspace_font_size(ui) - 0.5)
+                                                    .max(9.0),
+                                            )
                                             .color(egui::Color32::from_rgb(192, 214, 255)),
                                     );
                                 });
@@ -3804,7 +3822,10 @@ impl TerminalApp {
                                 .show(ui, |ui| {
                                     ui.label(
                                         egui::RichText::new("No matches")
-                                            .size((crate::theme::workspace_font_size(ui) - 0.5).max(9.0))
+                                            .size(
+                                                (crate::theme::workspace_font_size(ui) - 0.5)
+                                                    .max(9.0),
+                                            )
                                             .color(egui::Color32::from_rgb(245, 198, 118)),
                                     );
                                 });

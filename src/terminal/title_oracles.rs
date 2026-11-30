@@ -41,7 +41,10 @@ fn snapshot(t: &TerminalState, previous_epoch: Option<u64>) -> Snapshot {
         "pending_osc52_clipboard_queries".into(),
         format!("{:?}", t.osc52.pending_queries),
     );
-    out.insert("sync_output_active".into(), format!("{:?}", t.vt.sync_output.active));
+    out.insert(
+        "sync_output_active".into(),
+        format!("{:?}", t.vt.sync_output.active),
+    );
     host!(
         current_working_dir,
         ime_enabled,
@@ -300,8 +303,9 @@ fn for_each_case(mut visit: impl FnMut(String, Snapshot, Option<usize>)) {
                                 let epoch = t.search_scrollback_epoch;
                                 t.process_input(&data[start..end]);
                                 start = end;
-                                let reversed_row =
-                                    reversal.filter(|(offset, _)| end >= *offset).map(|(_, row)| row);
+                                let reversed_row = reversal
+                                    .filter(|(offset, _)| end >= *offset)
+                                    .map(|(_, row)| row);
                                 visit(
                                     format!("seed_{seed}_{}_partition_{schedule}_step_{step}_feed_{feed}", input.id),
                                     snapshot(&t, Some(epoch)),

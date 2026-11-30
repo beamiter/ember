@@ -646,7 +646,11 @@ pub(crate) fn pty_text_payload(text: &str) -> Option<Cow<'_, str>> {
         return Some(Cow::Borrowed(text));
     };
     let mut filtered = String::from(&text[..first_filtered]);
-    filtered.extend(text[first_filtered..].chars().filter(|&character| allowed(character)));
+    filtered.extend(
+        text[first_filtered..]
+            .chars()
+            .filter(|&character| allowed(character)),
+    );
     (!filtered.is_empty()).then_some(Cow::Owned(filtered))
 }
 
@@ -680,7 +684,9 @@ pub struct KittyRoutedEvent {
 }
 
 #[derive(Default)]
-pub(crate) struct HeldKittyKeys(smallvec::SmallVec<[(winit::keyboard::PhysicalKey, KittyKeyReport); 8]>);
+pub(crate) struct HeldKittyKeys(
+    smallvec::SmallVec<[(winit::keyboard::PhysicalKey, KittyKeyReport); 8]>,
+);
 
 impl HeldKittyKeys {
     pub fn is_empty(&self) -> bool {
@@ -700,10 +706,15 @@ impl KittyRoutedEvent {
         flags: u16,
         text: Option<&str>,
     ) -> bool {
-        let held_index = held.0.iter().position(|(physical, _)| *physical == self.physical_key);
+        let held_index = held
+            .0
+            .iter()
+            .position(|(physical, _)| *physical == self.physical_key);
         let report = match self.event {
             KittyEventType::Press => {
-                let Some(report) = self.report else { return false };
+                let Some(report) = self.report else {
+                    return false;
+                };
                 if let Some(index) = held_index {
                     held.0[index].1 = report;
                 } else if matches!(self.physical_key, winit::keyboard::PhysicalKey::Code(_)) {
@@ -712,7 +723,9 @@ impl KittyRoutedEvent {
                 report
             }
             KittyEventType::Repeat => {
-                let Some(repeat) = self.report else { return false };
+                let Some(repeat) = self.report else {
+                    return false;
+                };
                 let Some(index) = held_index else {
                     // A shortcut, focus change or old mode can own the press.
                     return true;
@@ -2894,8 +2907,12 @@ impl TerminalRenderer {
         // Native grid admission follows the saved mode, not the current
         // prompt's transient dock/fallback presentation. The painter may omit
         // its stripe, but that must not add a PTY column on restore.
-        let reserved_block_gutter = if self.block_mode { BLOCK_GUTTER_WIDTH } else { 0.0 }
-            .min((outer_width - reserved_scrollbar_width - self.char_width).max(0.0));
+        let reserved_block_gutter = if self.block_mode {
+            BLOCK_GUTTER_WIDTH
+        } else {
+            0.0
+        }
+        .min((outer_width - reserved_scrollbar_width - self.char_width).max(0.0));
 
         Vec2::new(
             (outer_width - reserved_scrollbar_width - reserved_block_gutter).max(self.char_width),
@@ -3727,7 +3744,12 @@ impl TerminalRenderer {
         if terminal.projection_unavailable().is_some() {
             return false;
         }
-        self.pointer_app_mouse_eligible_for_rows(terminal, None, pos, terminal.vt.screen.grid.rows())
+        self.pointer_app_mouse_eligible_for_rows(
+            terminal,
+            None,
+            pos,
+            terminal.vt.screen.grid.rows(),
+        )
     }
 
     pub fn pointer_app_mouse_eligible_projected(
@@ -4968,7 +4990,10 @@ impl TerminalRenderer {
             }
             Some(pixels.round().clamp(1.0, f64::from(u16::MAX)) as u16)
         };
-        Some((extent(cols, self.char_width)?, extent(rows, self.line_height)?))
+        Some((
+            extent(cols, self.char_width)?,
+            extent(rows, self.line_height)?,
+        ))
     }
 
     /// 在指定矩形内渲染（用于多窗格模式）
@@ -6556,10 +6581,18 @@ impl TerminalRenderer {
                 // copy. Check program rendition before that retint, but emit
                 // the text from the cells actually submitted below.
                 let rendition_cells = if self.chat_mode {
-                    let Some(source) = viewport.cells().get(row_index) else { continue; };
+                    let Some(source) = viewport.cells().get(row_index) else {
+                        continue;
+                    };
                     source
-                } else { cells };
-                if rendition_cells.iter().take(cols).any(|cell| !plain_body_cell(cell)) {
+                } else {
+                    cells
+                };
+                if rendition_cells
+                    .iter()
+                    .take(cols)
+                    .any(|cell| !plain_body_cell(cell))
+                {
                     continue;
                 }
                 let text: String = cells.iter().take(cols).map(|cell| cell.character).collect();
@@ -7302,14 +7335,13 @@ impl TerminalRenderer {
                 flags |= gpu::instance::CellInstance::FLAG_WIDE;
             }
             // Encode underline style in bits 2-4
-            let underline_style =
-                if concealed {
-                    crate::terminal::UnderlineStyle::None
-                } else if is_link && cell.flags.underline() == crate::terminal::UnderlineStyle::None {
-                    crate::terminal::UnderlineStyle::Single
-                } else {
-                    cell.flags.underline()
-                };
+            let underline_style = if concealed {
+                crate::terminal::UnderlineStyle::None
+            } else if is_link && cell.flags.underline() == crate::terminal::UnderlineStyle::None {
+                crate::terminal::UnderlineStyle::Single
+            } else {
+                cell.flags.underline()
+            };
             match underline_style {
                 crate::terminal::UnderlineStyle::None => {}
                 crate::terminal::UnderlineStyle::Single => {
@@ -7771,7 +7803,11 @@ impl TerminalRenderer {
         } else {
             keyboard_enhancement_flags
         };
-        let native_keys = if suppress_text_events { &[] } else { native_keys };
+        let native_keys = if suppress_text_events {
+            &[]
+        } else {
+            native_keys
+        };
         let kitty_active = effective_keyboard_flags
             & (KITTY_REPORT_ALL_KEYS | KITTY_REPORT_EVENT_TYPES | u16::from(KITTY_DISAMBIGUATE))
             != 0;
@@ -7791,7 +7827,10 @@ impl TerminalRenderer {
             {
                 press.append(input, held, effective_keyboard_flags, events);
             }
-            let native_press = if native_keys.peek().is_some_and(|press| press.event == event_index) {
+            let native_press = if native_keys
+                .peek()
+                .is_some_and(|press| press.event == event_index)
+            {
                 native_keys.next()
             } else {
                 None
@@ -7801,7 +7840,9 @@ impl TerminalRenderer {
                     if suppress_text_events || encoded_text_index == Some(event_index) {
                         continue;
                     }
-                    if native_press.is_some_and(|press| press.append(input, held, effective_keyboard_flags, events)) {
+                    if native_press.is_some_and(|press| {
+                        press.append(input, held, effective_keyboard_flags, events)
+                    }) {
                         continue;
                     }
                     if let Some(filtered) = pty_text_payload(text) {
@@ -7841,9 +7882,12 @@ impl TerminalRenderer {
                     }
                     let consumed_name = consumed_key_name(*key, *modifiers);
                     if !consumed_name.is_empty() && consumed_keys.contains(consumed_name.as_str()) {
-                        if let Some(press) = native_press
-                            .filter(|press| matches!(press.encoding, NativeKeyEncoding::Kitty(_) | NativeKeyEncoding::Lifecycle(_)))
-                        {
+                        if let Some(press) = native_press.filter(|press| {
+                            matches!(
+                                press.encoding,
+                                NativeKeyEncoding::Kitty(_) | NativeKeyEncoding::Lifecycle(_)
+                            )
+                        }) {
                             encoded_text_index = press.text;
                         }
                         continue;
@@ -7859,11 +7903,9 @@ impl TerminalRenderer {
                     }
 
                     if kitty_active {
-                        if let Some(report) = kitty_named_key_press(
-                            *key,
-                            *modifiers,
-                            effective_keyboard_flags,
-                        ) {
+                        if let Some(report) =
+                            kitty_named_key_press(*key, *modifiers, effective_keyboard_flags)
+                        {
                             input.extend_from_slice(&report);
                             continue;
                         }
@@ -9989,20 +10031,38 @@ mod tests {
             egui::Event::Ime(egui::ImeEvent::Commit("你".into())),
         ];
         let keypad = [
-            RoutedKeyPress { event: 2, text: None, encoding: NativeKeyEncoding::Application(*b"\x1bOM"), before_event: false },
-            RoutedKeyPress { event: 3, text: Some(4), encoding: NativeKeyEncoding::Application(*b"\x1bOk"), before_event: false },
-            RoutedKeyPress { event: 6, text: None, encoding: NativeKeyEncoding::Application(*b"\x1bOj"), before_event: false },
+            RoutedKeyPress {
+                event: 2,
+                text: None,
+                encoding: NativeKeyEncoding::Application(*b"\x1bOM"),
+                before_event: false,
+            },
+            RoutedKeyPress {
+                event: 3,
+                text: Some(4),
+                encoding: NativeKeyEncoding::Application(*b"\x1bOk"),
+                before_event: false,
+            },
+            RoutedKeyPress {
+                event: 6,
+                text: None,
+                encoding: NativeKeyEncoding::Application(*b"\x1bOj"),
+                before_event: false,
+            },
         ];
         let encode = |events: &[egui::Event], keypad: &[RoutedKeyPress], composing, consumed| {
             let mut bytes = Vec::new();
             renderer.handle_keyboard_input_with_native_keys(
-                keypad, &mut bytes, consumed, composing, 0, false, 0, 0, false, false,
-                false, true, false, events,
+                keypad, &mut bytes, consumed, composing, 0, false, 0, 0, false, false, false, true,
+                false, events,
             );
             bytes
         };
         let empty = std::collections::HashSet::new();
-        assert_eq!(encode(&events, &keypad, false, &empty), "before\r\x1bOM\x1bOk+\x1bOj你".as_bytes());
+        assert_eq!(
+            encode(&events, &keypad, false, &empty),
+            "before\r\x1bOM\x1bOk+\x1bOj你".as_bytes()
+        );
         assert_eq!(encode(&events, &keypad, true, &empty), "\r\r你".as_bytes());
         let plus = consumed_key_name(egui::Key::Plus, egui::Modifiers::NONE);
         let consumed = std::collections::HashSet::from([plus.as_str()]);
@@ -11249,7 +11309,8 @@ mod tests {
             "background",
             "concealed",
             "overline",
-            "wide-space", "native-buffer",
+            "wide-space",
+            "native-buffer",
         ] {
             let ctx = egui::Context::default();
             ctx.enable_accesskit();
@@ -11282,11 +11343,23 @@ mod tests {
                 "protected-space" => terminal.process_batch(b"\x1b[1;12H\x1b[1\"q \x1b[0\"q"),
                 "foreground" => terminal.process_batch(b"\x1b[1;12H\x1b[31m \x1b[0m"),
                 "background" => terminal.process_batch(b"\x1b[1;12H\x1b[44m \x1b[0m"),
-                "concealed" => { terminal.vt.screen.grid[0][11].flags.set_concealed(true); terminal.process_batch(b""); terminal.row_versions[0] = terminal.grid_version; terminal.dirty_region.mark_row(0); },
-                "overline" => { terminal.vt.screen.grid[0][11].flags.set_overline(true); terminal.process_batch(b""); terminal.row_versions[0] = terminal.grid_version; terminal.dirty_region.mark_row(0); },
+                "concealed" => {
+                    terminal.vt.screen.grid[0][11].flags.set_concealed(true);
+                    terminal.process_batch(b"");
+                    terminal.row_versions[0] = terminal.grid_version;
+                    terminal.dirty_region.mark_row(0);
+                }
+                "overline" => {
+                    terminal.vt.screen.grid[0][11].flags.set_overline(true);
+                    terminal.process_batch(b"");
+                    terminal.row_versions[0] = terminal.grid_version;
+                    terminal.dirty_region.mark_row(0);
+                }
                 "wide-space" => {
                     terminal.vt.screen.grid[0][11].flags.set_wide(true);
-                    terminal.process_batch(b""); terminal.row_versions[0] = terminal.grid_version; terminal.dirty_region.mark_row(0);
+                    terminal.process_batch(b"");
+                    terminal.row_versions[0] = terminal.grid_version;
+                    terminal.dirty_region.mark_row(0);
                 }
                 "linked" => terminal.process_batch(
                     format!("\x1b[H\x1b]8;;https://example.com/plain\x1b\\{TARGET}\x1b]8;;\x1b\\")
@@ -11294,8 +11367,15 @@ mod tests {
                 ),
                 "native-buffer" => {
                     let frame = jterm_core::vim9::Vim9RenderFrame {
-                        supported: true, rows: 8, columns: 64,
-                        view: jterm_core::vim9::Vim9RenderRect { row: 0, column: 0, rows: 8, columns: 64 },
+                        supported: true,
+                        rows: 8,
+                        columns: 64,
+                        view: jterm_core::vim9::Vim9RenderRect {
+                            row: 0,
+                            column: 0,
+                            rows: 8,
+                            columns: 64,
+                        },
                         ..Default::default()
                     };
                     assert!(crate::vim9_buffer::usable(&frame, 8, 64));
@@ -11343,7 +11423,11 @@ mod tests {
                 .any(|cell| cell.character == ' '
                     && cell.flags != crate::terminal::StyleFlags::new()));
             renderer.configure_glass_presentation(false, &terminal, 200.0);
-            assert!(renderer.chat_mode && !renderer.glass_chat_requested && !renderer.chat_command_bubbles);
+            assert!(
+                renderer.chat_mode
+                    && !renderer.glass_chat_requested
+                    && !renderer.chat_command_bubbles
+            );
             let mut out = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -11385,30 +11469,79 @@ mod tests {
     #[test]
     fn visible_body_uses_logical_role_not_shared_prompt_docking_flag() {
         const TARGET: &str = "DOCKED BLOCK ORDINARY SPACES";
-        for (chat, fallback, explicit_rgb, expose) in [(false,false,false,true),(false,true,false,true),(true,false,false,false),(true,true,false,false),(false,false,true,false),(false,true,true,false)] {
-            let ctx=egui::Context::default();ctx.enable_accesskit();
-            let mut renderer=TerminalRenderer::new(14.0,2.0,1.0,crate::config::ScrollbarVisibility::Auto,crate::theme::Theme::default());
-            renderer.gpu_rendering=false;
-            let mut terminal=TerminalState::new(64,40);
+        for (chat, fallback, explicit_rgb, expose) in [
+            (false, false, false, true),
+            (false, true, false, true),
+            (true, false, false, false),
+            (true, true, false, false),
+            (false, false, true, false),
+            (false, true, true, false),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut renderer = TerminalRenderer::new(
+                14.0,
+                2.0,
+                1.0,
+                crate::config::ScrollbarVisibility::Auto,
+                crate::theme::Theme::default(),
+            );
+            renderer.gpu_rendering = false;
+            let mut terminal = TerminalState::new(64, 40);
             terminal.process_batch(format!("{TARGET}\r\n").as_bytes());
             if fallback {
                 terminal.process_batch(b"\x1b]133;A\x07$ \x1b]133;B\x07");
-                for _ in 0..20 { terminal.process_batch(b"input\r\n"); }
+                for _ in 0..20 {
+                    terminal.process_batch(b"input\r\n");
+                }
             }
             if explicit_rgb {
-                let [r,g,b] = jterm_core::reference_shell::color::CHROME_TEXT;
-                terminal.process_batch(format!("\x1b[1;7H\x1b[38;2;{r};{g};{b}m \x1b[0m").as_bytes());
+                let [r, g, b] = jterm_core::reference_shell::color::CHROME_TEXT;
+                terminal
+                    .process_batch(format!("\x1b[1;7H\x1b[38;2;{r};{g};{b}m \x1b[0m").as_bytes());
             }
-            renderer.configure_glass_presentation(chat,&terminal,200.0);
-            assert_eq!(renderer.glass_chat_requested,chat);
-            assert_eq!(renderer.chat_command_bubbles,chat);
-            assert_eq!(renderer.chat_mode,!fallback,"fixturefallback");
-            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(640.0,200.0))),..Default::default()},|ui|{
-                renderer.render(ui,&mut terminal,true,false,&crate::search::SearchState::default(),&[],&None);
-            });
+            renderer.configure_glass_presentation(chat, &terminal, 200.0);
+            assert_eq!(renderer.glass_chat_requested, chat);
+            assert_eq!(renderer.chat_command_bubbles, chat);
+            assert_eq!(renderer.chat_mode, !fallback, "fixturefallback");
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640.0, 200.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    renderer.render(
+                        ui,
+                        &mut terminal,
+                        true,
+                        false,
+                        &crate::search::SearchState::default(),
+                        &[],
+                        &None,
+                    );
+                },
+            );
             out.textures_delta.clear();
-            let found=out.platform_output.accesskit_update.as_ref().unwrap().nodes.iter().any(|(_,node)|node.value()==Some(TARGET)&&node.description().is_some_and(|d|d.starts_with("Terminal submitted raw row;")));
-            assert_eq!(found,expose,"chat={chat} fallback={fallback} explicit_rgb={explicit_rgb}");
+            let found = out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, node)| {
+                    node.value() == Some(TARGET)
+                        && node
+                            .description()
+                            .is_some_and(|d| d.starts_with("Terminal submitted raw row;"))
+                });
+            assert_eq!(
+                found, expose,
+                "chat={chat} fallback={fallback} explicit_rgb={explicit_rgb}"
+            );
         }
     }
 
@@ -11579,8 +11712,13 @@ mod tests {
 
     #[test]
     fn native_columns_do_not_follow_prompt_presentation_fallback() {
-        let mut renderer = TerminalRenderer::new(14.0, 2.0, 1.0,
-            crate::config::ScrollbarVisibility::Auto, crate::theme::Theme::default());
+        let mut renderer = TerminalRenderer::new(
+            14.0,
+            2.0,
+            1.0,
+            crate::config::ScrollbarVisibility::Auto,
+            crate::theme::Theme::default(),
+        );
         renderer.char_width = 8.0;
         renderer.line_height = 20.0;
         renderer.block_mode = true;
@@ -11591,8 +11729,11 @@ mod tests {
             renderer.glass_chat_requested = chat;
             for fallback in [false, true] {
                 renderer.continuous_block = fallback;
-                assert_eq!(renderer.grid_dimensions(available), native,
-                    "same saved mode/font/bounds must keep native columns");
+                assert_eq!(
+                    renderer.grid_dimensions(available),
+                    native,
+                    "same saved mode/font/bounds must keep native columns"
+                );
             }
         }
         renderer.glass_chat_requested = false;
@@ -11600,9 +11741,15 @@ mod tests {
         let docked = renderer.layout_rects(pane).0;
         renderer.continuous_block = true;
         let fallback = renderer.layout_rects(pane).0;
-        assert!(fallback.left() < docked.left(), "paint-only fallback remains unchanged");
-        assert_eq!(renderer.grid_dimensions(egui::vec2(118.0, 104.0)).0, native.0 + 2,
-            "an explicit owner resize still changes native columns");
+        assert!(
+            fallback.left() < docked.left(),
+            "paint-only fallback remains unchanged"
+        );
+        assert_eq!(
+            renderer.grid_dimensions(egui::vec2(118.0, 104.0)).0,
+            native.0 + 2,
+            "an explicit owner resize still changes native columns"
+        );
     }
 
     #[test]
@@ -12766,7 +12913,10 @@ mod block_spacing_tests {
                 );
             }
             assert_eq!(
-                (terminal.vt.screen.grid.row_len(), terminal.vt.screen.grid.rows()),
+                (
+                    terminal.vt.screen.grid.row_len(),
+                    terminal.vt.screen.grid.rows()
+                ),
                 (40, 24)
             );
         }
@@ -13176,7 +13326,8 @@ mod transcript_canvas_tests {
         let ctx = egui::Context::default();
         let mut state = ProjectionViewState::new();
         let mut canvas = TranscriptCanvas::default();
-        let before = renderer.canvas_viewport(&mut terminal, &policy, &mut state, &mut canvas, &ctx);
+        let before =
+            renderer.canvas_viewport(&mut terminal, &policy, &mut state, &mut canvas, &ctx);
         assert_eq!(before.max_scroll_offset(), 0);
 
         // Codex's standard inline history inserts CR/LF at the end of its
@@ -13431,7 +13582,10 @@ mod transcript_canvas_tests {
         assert_eq!(renderer.canvas_geometry.translation, translation);
         assert!(!state.follows_bottom());
         assert_eq!(
-            (terminal.vt.screen.grid.row_len(), terminal.vt.screen.grid.rows()),
+            (
+                terminal.vt.screen.grid.row_len(),
+                terminal.vt.screen.grid.rows()
+            ),
             (40, 16)
         );
         terminal.process_input(b"\x1b[?1049h");
@@ -13543,7 +13697,10 @@ mod transcript_canvas_tests {
         }
         assert_eq!(after.max_scroll_offset(), 0);
         assert_eq!(
-            (terminal.vt.screen.grid.row_len(), terminal.vt.screen.grid.rows()),
+            (
+                terminal.vt.screen.grid.row_len(),
+                terminal.vt.screen.grid.rows()
+            ),
             (40, 24)
         );
     }
@@ -13747,7 +13904,10 @@ mod transcript_canvas_tests {
             );
             assert_eq!(renderer.canvas_geometry.translation, 16.75);
             assert_eq!(
-                (terminal.vt.screen.grid.row_len(), terminal.vt.screen.grid.rows()),
+                (
+                    terminal.vt.screen.grid.row_len(),
+                    terminal.vt.screen.grid.rows()
+                ),
                 (40, 16)
             );
             let content =
@@ -14112,7 +14272,10 @@ mod transcript_canvas_tests {
         assert_eq!(renderer.canvas_geometry.translation, translation);
         assert!(!state.follows_bottom());
         assert_eq!(
-            (terminal.vt.screen.grid.row_len(), terminal.vt.screen.grid.rows()),
+            (
+                terminal.vt.screen.grid.row_len(),
+                terminal.vt.screen.grid.rows()
+            ),
             (40, 16)
         );
         terminal.process_input(b"\x1b[?1049h");
@@ -14180,7 +14343,10 @@ mod transcript_canvas_tests {
                 before_anchor
             );
             assert_eq!(
-                (terminal.vt.screen.grid.row_len(), terminal.vt.screen.grid.rows()),
+                (
+                    terminal.vt.screen.grid.row_len(),
+                    terminal.vt.screen.grid.rows()
+                ),
                 (40, 16)
             );
         }

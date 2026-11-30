@@ -41,7 +41,10 @@ fn snapshot(t: &TerminalState, previous_epoch: Option<u64>) -> Snapshot {
         "pending_osc52_clipboard_queries".into(),
         format!("{:?}", t.osc52.pending_queries),
     );
-    out.insert("sync_output_active".into(), format!("{:?}", t.vt.sync_output.active));
+    out.insert(
+        "sync_output_active".into(),
+        format!("{:?}", t.vt.sync_output.active),
+    );
     host!(
         current_working_dir,
         ime_enabled,
@@ -367,7 +370,12 @@ fn ascii_seed_geometry_invariants() {
             // Published ScreenState::resize_geometry resizes both stores and
             // clamps alternate cursors; the6x5 no-op seed already has both6x5.
             assert_eq!(t.vt.screen.alt_grid.rows(), p.rows, "hidden rows {}", p.id);
-            assert_eq!(t.vt.screen.alt_grid.row_len(), p.cols, "hidden cols {}", p.id);
+            assert_eq!(
+                t.vt.screen.alt_grid.row_len(),
+                p.cols,
+                "hidden cols {}",
+                p.id
+            );
             assert!(t.vt.screen.alt_cursor_row < t.vt.screen.alt_grid.rows());
             assert!(t.vt.screen.alt_cursor_col < t.vt.screen.alt_grid.row_len());
             if !t.vt.screen.use_alt_buffer {

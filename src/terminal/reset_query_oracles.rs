@@ -85,8 +85,14 @@ impl TerminalState {
         if self.vt.screen.current_flags.strikethrough() {
             params.push("9".into());
         }
-        params.extend(Self::frozen_sgr_color_params(self.vt.screen.current_fg, true));
-        params.extend(Self::frozen_sgr_color_params(self.vt.screen.current_bg, false));
+        params.extend(Self::frozen_sgr_color_params(
+            self.vt.screen.current_fg,
+            true,
+        ));
+        params.extend(Self::frozen_sgr_color_params(
+            self.vt.screen.current_bg,
+            false,
+        ));
         if params.is_empty() {
             "0m".into()
         } else {
@@ -162,7 +168,10 @@ fn snapshot(t: &TerminalState) -> Snapshot {
         "pending_osc52_clipboard_queries".into(),
         format!("{:?}", t.osc52.pending_queries),
     );
-    out.insert("sync_output_active".into(), format!("{:?}", t.vt.sync_output.active));
+    out.insert(
+        "sync_output_active".into(),
+        format!("{:?}", t.vt.sync_output.active),
+    );
     host!(
         current_working_dir,
         ime_enabled,
@@ -212,7 +221,9 @@ fn seeded(seed: usize) -> TerminalState {
     t.vt.screen.current_fg = Color::Rgb(1, 2, 3);
     t.vt.screen.current_bg = Color::Indexed(201);
     t.global_bg = Color::Blue;
-    t.vt.screen.current_flags.set_underline(UnderlineStyle::Curly);
+    t.vt.screen
+        .current_flags
+        .set_underline(UnderlineStyle::Curly);
     t.vt.screen.pending_wrap = true;
     t.output_buffer = b"existing-reply".to_vec();
     super::super::structural_parity_tests::prime(&mut t);
@@ -303,7 +314,10 @@ fn for_each_partition(mut check: impl FnMut(usize, usize, usize, &TerminalState)
                         start = end;
                     }
                 }
-                assert_eq!(t.vt.sync_output.started, start_time, "watchdog must not restart");
+                assert_eq!(
+                    t.vt.sync_output.started, start_time,
+                    "watchdog must not restart"
+                );
                 check(seed, cmd, mask, &t);
             }
         }

@@ -53,7 +53,9 @@ impl TerminalState {
                 let selective = private_prefix == Some(b'?');
                 match params.first().copied().unwrap_or(0) {
                     0 => {
-                        if !selective && self.vt.screen.cursor_row == 0 && self.vt.screen.cursor_col == 0
+                        if !selective
+                            && self.vt.screen.cursor_row == 0
+                            && self.vt.screen.cursor_col == 0
                         {
                             self.inline_cli_screen_erased();
                         }

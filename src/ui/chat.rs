@@ -1455,7 +1455,10 @@ mod tests {
         terminal.process_input(b"\x1b[<u\x1b[>8u");
         assert_eq!(terminal.keyboard_enhancement_flags(), 8);
         // Report-all encodes Enter as CSI 13 u. Run requires a single byte.
-        assert_eq!(renderer.chat_action_bytes(&ctx, &terminal, submit), b"\x1b[13u");
+        assert_eq!(
+            renderer.chat_action_bytes(&ctx, &terminal, submit),
+            b"\x1b[13u"
+        );
         terminal.process_input(b"\r\n\x1b]133;C\x07");
         assert!(renderer
             .chat_action_bytes(&ctx, &terminal, submit)

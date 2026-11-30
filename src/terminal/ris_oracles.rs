@@ -36,14 +36,19 @@ impl TerminalState {
 
         TerminalState {
             replay_legacy_alternate: true,
-            vt: jterm_engine::native_terminal::NativeTerminal::adopt(jterm_engine::native_terminal::NativeProfile::Ember, ScreenState::with_grids(grid, alt_grid), ProtocolState::with_modes(modes), jterm_engine::parser::Parser::with_bounded_profile(
-                jterm_engine::parser::ParserLimits {
-                    pending_bytes: MAX_PENDING_ESCAPE,
-                    kitty_recovery_bytes: jterm_core::kitty_graphics::MAX_CONTROL_BYTES + 1,
-                },
-                jterm_engine::parser::ParserProfile::EmberV1,
-            )
-            .expect("fixed Ember parser limits are valid")),
+            vt: jterm_engine::native_terminal::NativeTerminal::adopt(
+                jterm_engine::native_terminal::NativeProfile::Ember,
+                ScreenState::with_grids(grid, alt_grid),
+                ProtocolState::with_modes(modes),
+                jterm_engine::parser::Parser::with_bounded_profile(
+                    jterm_engine::parser::ParserLimits {
+                        pending_bytes: MAX_PENDING_ESCAPE,
+                        kitty_recovery_bytes: jterm_core::kitty_graphics::MAX_CONTROL_BYTES + 1,
+                    },
+                    jterm_engine::parser::ParserProfile::EmberV1,
+                )
+                .expect("fixed Ember parser limits are valid"),
+            ),
 
             pty_window_pixels: None,
             host_context,
@@ -188,7 +193,11 @@ impl TerminalState {
         }
         self.set_inline_cli_launch(direct_inline_cli);
         self.vt.screen.grid.row_ids_mut().fill(RawRowId::UNTRACKED);
-        self.vt.screen.alt_grid.row_ids_mut().fill(RawRowId::UNTRACKED);
+        self.vt
+            .screen
+            .alt_grid
+            .row_ids_mut()
+            .fill(RawRowId::UNTRACKED);
         self.fill_untracked_grid_row_ids();
         self.mark_row_identity_changed();
         self.set_max_scrollback(max_scrollback);

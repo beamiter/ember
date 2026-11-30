@@ -578,25 +578,22 @@ impl ConfigPanel {
                         (ConfigTab::Remote, "Remote"),
                     ] {
                         let selected = self.active_tab == tab;
-                        let btn = egui::Button::new(
-                            RichText::new(label)
-                                .size(12.0)
-                                .color(if selected {
-                                    egui::Color32::WHITE
-                                } else {
-                                    egui::Color32::from_rgb(176, 192, 218)
-                                }),
-                        )
-                        .fill(if selected {
-                            accent
-                        } else {
-                            egui::Color32::from_rgb(24, 37, 57)
-                        })
-                        .stroke(egui::Stroke::new(
-                            1.0,
-                            if selected { accent } else { border_col },
-                        ))
-                        .corner_radius(egui::CornerRadius::same(7));
+                        let btn =
+                            egui::Button::new(RichText::new(label).size(12.0).color(if selected {
+                                egui::Color32::WHITE
+                            } else {
+                                egui::Color32::from_rgb(176, 192, 218)
+                            }))
+                            .fill(if selected {
+                                accent
+                            } else {
+                                egui::Color32::from_rgb(24, 37, 57)
+                            })
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                if selected { accent } else { border_col },
+                            ))
+                            .corner_radius(egui::CornerRadius::same(7));
                         if ui.add(btn).clicked() {
                             self.active_tab = tab;
                         }

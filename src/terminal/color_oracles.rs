@@ -41,7 +41,10 @@ fn snapshot(t: &TerminalState, previous_epoch: Option<u64>) -> Snapshot {
         "pending_osc52_clipboard_queries".into(),
         format!("{:?}", t.osc52.pending_queries),
     );
-    out.insert("sync_output_active".into(), format!("{:?}", t.vt.sync_output.active));
+    out.insert(
+        "sync_output_active".into(),
+        format!("{:?}", t.vt.sync_output.active),
+    );
     host!(
         current_working_dir,
         ime_enabled,

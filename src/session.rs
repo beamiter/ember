@@ -300,9 +300,15 @@ impl Session {
         force: bool,
         ctx: &eframe::egui::Context,
     ) {
-        let previous = (terminal.vt.screen.grid.row_len(), terminal.vt.screen.grid.rows());
+        let previous = (
+            terminal.vt.screen.grid.row_len(),
+            terminal.vt.screen.grid.rows(),
+        );
         let changed = target != previous;
-        let window_pixels = pixels.map(|pixels| PtyWindowPixels { grid: target, pixels });
+        let window_pixels = pixels.map(|pixels| PtyWindowPixels {
+            grid: target,
+            pixels,
+        });
         if !changed
             && !force
             && (window_pixels == terminal.pty_window_pixels || self.shell.output_finished())
@@ -321,7 +327,9 @@ impl Session {
                     .is_some_and(crate::immersive_command::reading_agent_command));
         if inline_agent
             && !force
-            && self.terminal_presentation.defer_resize(target, Instant::now(), ctx)
+            && self
+                .terminal_presentation
+                .defer_resize(target, Instant::now(), ctx)
         {
             return;
         }
@@ -329,7 +337,11 @@ impl Session {
         if changed || force {
             terminal.on_resize(target.0, target.1);
         }
-        if self.shell.resize_with_pixels(target.0, target.1, pixels.unwrap_or((0, 0))).is_ok() {
+        if self
+            .shell
+            .resize_with_pixels(target.0, target.1, pixels.unwrap_or((0, 0)))
+            .is_ok()
+        {
             terminal.install_pty_window_pixels(window_pixels);
             if inline_agent {
                 self.terminal_presentation.repaint = Some(ResizeRepaint::new(Instant::now()));
@@ -337,10 +349,18 @@ impl Session {
         }
     }
 
-    pub(crate) fn change_view(&mut self,ticket:&jterm_protocol::terminal::Attachment,attach:bool)->bool {
-        if !self.pending_input.is_empty() || !self.shell.change_view(ticket,attach){return false;}
-        self.terminal_presentation.resize_target=None;
-        let mut terminal=self.terminal.lock();terminal.preedit_text.clear();terminal.preedit_cursor=0;
+    pub(crate) fn change_view(
+        &mut self,
+        ticket: &jterm_protocol::terminal::Attachment,
+        attach: bool,
+    ) -> bool {
+        if !self.pending_input.is_empty() || !self.shell.change_view(ticket, attach) {
+            return false;
+        }
+        self.terminal_presentation.resize_target = None;
+        let mut terminal = self.terminal.lock();
+        terminal.preedit_text.clear();
+        terminal.preedit_cursor = 0;
         true
     }
 

@@ -5937,17 +5937,26 @@ fn annotated_output(
         };
         let format = egui::TextFormat {
             font_id: if flags.bold() {
-                egui::FontId::new(size, egui::FontFamily::Name("terminal-monospace-bold".into()))
+                egui::FontId::new(
+                    size,
+                    egui::FontFamily::Name("terminal-monospace-bold".into()),
+                )
             } else {
                 normal.font_id.clone()
             },
             color: foreground,
             background,
             italics: flags.italic(),
-            underline: if flags.underline() == UnderlineStyle::None { egui::Stroke::NONE }
-                       else { egui::Stroke::new(1.0, line_color) },
-            strikethrough: if flags.strikethrough() { egui::Stroke::new(1.0, foreground) }
-                           else { egui::Stroke::NONE },
+            underline: if flags.underline() == UnderlineStyle::None {
+                egui::Stroke::NONE
+            } else {
+                egui::Stroke::new(1.0, line_color)
+            },
+            strikethrough: if flags.strikethrough() {
+                egui::Stroke::new(1.0, foreground)
+            } else {
+                egui::Stroke::NONE
+            },
             ..Default::default()
         };
         job.append(&text[span.bytes.clone()], 0.0, format);

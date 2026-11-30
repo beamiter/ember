@@ -2840,16 +2840,40 @@ fn execution_host_for_location(
 
 /// Immutable checked endpoint for an explicitly selected remote preview.
 #[allow(dead_code)] // Consumed by the native binary workspace.
-pub(crate) fn preview_host(loc: &FsLocation, hosts: &[RemoteHostConfig], overlay: &SshExecutionOverlay) -> io::Result<RemoteHostConfig> {
-    execution_host_for_location(loc, hosts, overlay)?.ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"Remote preview requires a remote Files source"))
+pub(crate) fn preview_host(
+    loc: &FsLocation,
+    hosts: &[RemoteHostConfig],
+    overlay: &SshExecutionOverlay,
+) -> io::Result<RemoteHostConfig> {
+    execution_host_for_location(loc, hosts, overlay)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Remote preview requires a remote Files source",
+        )
+    })
 }
 
 /// No local fallback: descriptor-pinned regular file read on the selected host.
 #[allow(dead_code)] // Consumed by the native binary workspace.
-pub(crate) fn read_preview(host: &RemoteHostConfig, path: &Path, limit: u64) -> io::Result<Vec<u8>> {
-    if limit==0 || limit>crate::local_preview::MAX_IMAGE_BYTES { return Err(io::Error::new(io::ErrorKind::InvalidInput,"Invalid preview byte limit")); }
+pub(crate) fn read_preview(
+    host: &RemoteHostConfig,
+    path: &Path,
+    limit: u64,
+) -> io::Result<Vec<u8>> {
+    if limit == 0 || limit > crate::local_preview::MAX_IMAGE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid preview byte limit",
+        ));
+    }
     require_absolute(path)?;
-    let capture=run_probe(host,"preview",&[path_str(path)?,&limit.to_string()],PROBE_LIST_TIMEOUT,limit)?;
+    let capture = run_probe(
+        host,
+        "preview",
+        &[path_str(path)?, &limit.to_string()],
+        PROBE_LIST_TIMEOUT,
+        limit,
+    )?;
     probe_output(capture)
 }
 
@@ -6362,21 +6386,48 @@ docker = true
     }
 
     #[test]
-    #[cfg(target_os="linux")]
+    #[cfg(target_os = "linux")]
     fn probe_script_preview_is_bounded_and_descriptor_pinned() {
-        let dir=TestDir::new();let file=dir.join("preview text.txt");
-        std::fs::write(&file,b"remote bytes").unwrap();let name=file.to_str().unwrap();
-        let result=run_probe_locally(&["preview",name,"12"]);
-        assert_eq!(result.status,Some(0),"{:?}",result.stderr);assert_eq!(result.stdout,b"remote bytes");
-        assert_ne!(run_probe_locally(&["preview",name,"4"]).status,Some(0));
-        let link=dir.join("link");std::os::unix::fs::symlink(&file,&link).unwrap();
-        assert_ne!(run_probe_locally(&["preview",link.to_str().unwrap(),"12"]).status,Some(0));
-        let parent=dir.join("parent-link");std::os::unix::fs::symlink(dir.path(),&parent).unwrap();
-        assert_ne!(run_probe_locally(&["preview",parent.join("preview text.txt").to_str().unwrap(),"12"]).status,Some(0));
-        let fifo=dir.join("fifo");assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
-        let start=std::time::Instant::now();
-        assert_ne!(run_probe_locally(&["preview",fifo.to_str().unwrap(),"12"]).status,Some(0));
-        assert!(start.elapsed()<std::time::Duration::from_secs(2),"FIFO must never wait for a writer");
+        let dir = TestDir::new();
+        let file = dir.join("preview text.txt");
+        std::fs::write(&file, b"remote bytes").unwrap();
+        let name = file.to_str().unwrap();
+        let result = run_probe_locally(&["preview", name, "12"]);
+        assert_eq!(result.status, Some(0), "{:?}", result.stderr);
+        assert_eq!(result.stdout, b"remote bytes");
+        assert_ne!(run_probe_locally(&["preview", name, "4"]).status, Some(0));
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert_ne!(
+            run_probe_locally(&["preview", link.to_str().unwrap(), "12"]).status,
+            Some(0)
+        );
+        let parent = dir.join("parent-link");
+        std::os::unix::fs::symlink(dir.path(), &parent).unwrap();
+        assert_ne!(
+            run_probe_locally(&[
+                "preview",
+                parent.join("preview text.txt").to_str().unwrap(),
+                "12"
+            ])
+            .status,
+            Some(0)
+        );
+        let fifo = dir.join("fifo");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let start = std::time::Instant::now();
+        assert_ne!(
+            run_probe_locally(&["preview", fifo.to_str().unwrap(), "12"]).status,
+            Some(0)
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "FIFO must never wait for a writer"
+        );
     }
 
     #[test]

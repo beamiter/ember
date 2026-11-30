@@ -50,7 +50,15 @@ fn process_history_pressure_expires_ember_selection_and_raw_projection_anchor() 
     use std::sync::Arc;
 
     let mut terminal = TerminalState::new(8, 4);
-    let make_row = |character| ScrollbackLine::compress(&[TerminalCell { character, ..Default::default() }; 8], false);
+    let make_row = |character| {
+        ScrollbackLine::compress(
+            &[TerminalCell {
+                character,
+                ..Default::default()
+            }; 8],
+            false,
+        )
+    };
     let initial = make_row('a');
     let charge = initial.retained_bytes();
     let budget = Arc::new(HistoryBudget::new(charge * 2));
@@ -67,7 +75,15 @@ fn process_history_pressure_expires_ember_selection_and_raw_projection_anchor() 
     terminal.push_scrollback_compressed(make_row('b'));
     assert!(terminal.selection.is_none());
     assert_ne!(terminal.raw_row_id_at_absolute(0), Some(old));
-    assert_eq!(terminal.identity_projection_plan(8).raw_cell_document_row(RawCellAnchor { row_id: old, column: 0 }), None);
+    assert_eq!(
+        terminal
+            .identity_projection_plan(8)
+            .raw_cell_document_row(RawCellAnchor {
+                row_id: old,
+                column: 0
+            }),
+        None
+    );
     assert_eq!(terminal.scrollback[0].decompress()[0].character, 'b');
     assert_eq!(peer[0].decompress()[0].character, 'p');
     assert_eq!(budget.usage().retained_bytes, charge * 2);
@@ -92,7 +108,8 @@ fn collapsed_projection_changes_document_without_mutating_raw_terminal() {
     let zone_id = record.sequence;
     let range = terminal.finished_output_range(zone_id).unwrap();
     let raw_grid: Vec<_> = terminal
-        .vt.screen
+        .vt
+        .screen
         .grid
         .iter()
         .map(|row| row.to_vec())
@@ -138,7 +155,8 @@ fn collapsed_projection_changes_document_without_mutating_raw_terminal() {
         None
     );
     let current_grid: Vec<_> = terminal
-        .vt.screen
+        .vt
+        .screen
         .grid
         .iter()
         .map(|row| row.to_vec())
@@ -1621,7 +1639,8 @@ fn fragmented_kitty_apc_advances_its_scan_cursor_and_stays_bounded() {
     assert_eq!(
         terminal.vt.parser.snapshot().pending_apc_scan_from,
         terminal
-            .vt.parser
+            .vt
+            .parser
             .snapshot()
             .pending_apc
             .len()
@@ -1643,7 +1662,8 @@ fn fragmented_kitty_apc_advances_its_scan_cursor_and_stays_bounded() {
         assert_eq!(
             terminal.vt.parser.snapshot().pending_apc_scan_from,
             terminal
-                .vt.parser
+                .vt
+                .parser
                 .snapshot()
                 .pending_apc
                 .len()
@@ -1734,7 +1754,8 @@ fn fragmented_osc_advances_its_scan_cursor_and_stays_bounded() {
     assert_eq!(
         terminal.vt.parser.snapshot().pending_osc_scan_from,
         terminal
-            .vt.parser
+            .vt
+            .parser
             .snapshot()
             .pending_osc
             .len()
@@ -1751,7 +1772,8 @@ fn fragmented_osc_advances_its_scan_cursor_and_stays_bounded() {
         assert_eq!(
             terminal.vt.parser.snapshot().pending_osc_scan_from,
             terminal
-                .vt.parser
+                .vt
+                .parser
                 .snapshot()
                 .pending_osc
                 .len()
@@ -1837,7 +1859,8 @@ fn fragmented_dcs_advances_its_scan_cursor_and_stays_bounded() {
     assert_eq!(
         terminal.vt.parser.snapshot().pending_string_scan_from,
         terminal
-            .vt.parser
+            .vt
+            .parser
             .snapshot()
             .pending_string
             .len()
@@ -1854,7 +1877,8 @@ fn fragmented_dcs_advances_its_scan_cursor_and_stays_bounded() {
         assert_eq!(
             terminal.vt.parser.snapshot().pending_string_scan_from,
             terminal
-                .vt.parser
+                .vt
+                .parser
                 .snapshot()
                 .pending_string
                 .len()
@@ -2771,7 +2795,9 @@ fn projected_legacy_metrics_preserve_mouse_scrollbar_cursor_and_kitty_coordinate
 #[test]
 fn raw_row_identity_follows_local_scroll_moves_and_drops_removed_rows() {
     let mut terminal = TerminalState::new(4, 4);
-    let original: Vec<_> = (0..4).map(|row| terminal.vt.screen.grid.row_id(row)).collect();
+    let original: Vec<_> = (0..4)
+        .map(|row| terminal.vt.screen.grid.row_id(row))
+        .collect();
 
     terminal.scroll_region_up(1, 3);
     assert_eq!(terminal.vt.screen.grid.row_id(0), original[0]);
@@ -2821,22 +2847,32 @@ fn raw_row_identity_follows_local_scroll_moves_and_drops_removed_rows() {
 #[test]
 fn raw_row_identity_tracks_csi_insert_and_delete_lines() {
     let mut insert = TerminalState::new(4, 4);
-    let original: Vec<_> = (0..4).map(|row| insert.vt.screen.grid.row_id(row)).collect();
+    let original: Vec<_> = (0..4)
+        .map(|row| insert.vt.screen.grid.row_id(row))
+        .collect();
     insert.process_input(b"\x1b[2;1H\x1b[2L");
     assert_eq!(insert.vt.screen.grid.row_id(0), original[0]);
     assert_eq!(insert.vt.screen.grid.row_id(3), original[1]);
     assert!(!original.contains(&insert.vt.screen.grid.row_id(1)));
     assert!(!original.contains(&insert.vt.screen.grid.row_id(2)));
-    assert_ne!(insert.vt.screen.grid.row_id(1), insert.vt.screen.grid.row_id(2));
+    assert_ne!(
+        insert.vt.screen.grid.row_id(1),
+        insert.vt.screen.grid.row_id(2)
+    );
 
     let mut delete = TerminalState::new(4, 4);
-    let original: Vec<_> = (0..4).map(|row| delete.vt.screen.grid.row_id(row)).collect();
+    let original: Vec<_> = (0..4)
+        .map(|row| delete.vt.screen.grid.row_id(row))
+        .collect();
     delete.process_input(b"\x1b[2;1H\x1b[2M");
     assert_eq!(delete.vt.screen.grid.row_id(0), original[0]);
     assert_eq!(delete.vt.screen.grid.row_id(1), original[3]);
     assert!(!original.contains(&delete.vt.screen.grid.row_id(2)));
     assert!(!original.contains(&delete.vt.screen.grid.row_id(3)));
-    assert_ne!(delete.vt.screen.grid.row_id(2), delete.vt.screen.grid.row_id(3));
+    assert_ne!(
+        delete.vt.screen.grid.row_id(2),
+        delete.vt.screen.grid.row_id(3)
+    );
 }
 
 #[test]
@@ -2852,7 +2888,8 @@ fn full_scroll_transfers_identity_but_archive_snapshot_duplicates_it() {
     assert_eq!(terminal.scrollback.back().unwrap().raw_row_id(), first);
     assert_eq!(terminal.vt.screen.grid.row_id(0), second);
     assert!(
-        !terminal.vt.screen.grid.row_id(2).is_tracked() || terminal.vt.screen.grid.row_id(2) != first
+        !terminal.vt.screen.grid.row_id(2).is_tracked()
+            || terminal.vt.screen.grid.row_id(2) != first
     );
 
     let live_source = terminal.vt.screen.grid.row_id(0);
@@ -2866,7 +2903,9 @@ fn full_scroll_transfers_identity_but_archive_snapshot_duplicates_it() {
 #[test]
 fn resize_retains_surviving_row_ids_and_allocates_only_new_rows() {
     let mut terminal = TerminalState::new(4, 2);
-    let retained: Vec<_> = (0..2).map(|row| terminal.vt.screen.grid.row_id(row)).collect();
+    let retained: Vec<_> = (0..2)
+        .map(|row| terminal.vt.screen.grid.row_id(row))
+        .collect();
     terminal.on_resize(7, 4);
 
     assert_eq!(terminal.vt.screen.grid.row_id(0), retained[0]);
@@ -2894,7 +2933,9 @@ fn resize_retains_surviving_row_ids_and_allocates_only_new_rows() {
 #[test]
 fn alternate_screen_swap_preserves_each_grids_row_identity() {
     let mut terminal = TerminalState::new(4, 2);
-    let primary: Vec<_> = (0..2).map(|row| terminal.vt.screen.grid.row_id(row)).collect();
+    let primary: Vec<_> = (0..2)
+        .map(|row| terminal.vt.screen.grid.row_id(row))
+        .collect();
     let hidden_alt: Vec<_> = (0..2)
         .map(|row| terminal.vt.screen.alt_grid.row_id(row))
         .collect();
@@ -3675,7 +3716,10 @@ fn selective_erase_keeps_protected_wide_pairs_at_both_boundaries() {
         terminal.process_input("\x1b[1\"q界\x1b[0\"q文Z".as_bytes());
         assert!(terminal.vt.screen.grid[0][1].flags.protected());
         terminal.process_input(sequence.as_bytes());
-        assert_eq!(terminal.vt.screen.grid[0][0].character, '界', "{sequence:?}");
+        assert_eq!(
+            terminal.vt.screen.grid[0][0].character, '界',
+            "{sequence:?}"
+        );
         assert!(terminal.vt.screen.grid[0][0].flags.wide());
         assert!(terminal.vt.screen.grid[0][1].flags.wide_continuation());
         if sequence != "\x1b[1;1H\x1b[?1K" {
@@ -3761,9 +3805,15 @@ fn selective_erase_is_invariant_under_pty_fragmentation() {
             &whole.vt.screen.grid.to_vec(),
             &format!("PTY split at {boundary}"),
         );
-        assert_eq!(fragmented.vt.screen.current_flags, whole.vt.screen.current_flags);
         assert_eq!(
-            (fragmented.vt.screen.cursor_row, fragmented.vt.screen.cursor_col),
+            fragmented.vt.screen.current_flags,
+            whole.vt.screen.current_flags
+        );
+        assert_eq!(
+            (
+                fragmented.vt.screen.cursor_row,
+                fragmented.vt.screen.cursor_col
+            ),
             (whole.vt.screen.cursor_row, whole.vt.screen.cursor_col)
         );
         assert!(fragmented.scrollback.is_empty());
@@ -4405,8 +4455,12 @@ fn osc_5522_paste_grant_expires_and_is_revoked_with_mode() {
     terminal.process_input(b"\x1b[?5522h");
     let event = terminal.build_paste_event(&["text/plain".to_string()]);
     let token = paste_token_from_event(&event);
-    terminal.osc5522.pending_paste_grant.as_mut().unwrap().expires_at =
-        std::time::Instant::now() - std::time::Duration::from_millis(1);
+    terminal
+        .osc5522
+        .pending_paste_grant
+        .as_mut()
+        .unwrap()
+        .expires_at = std::time::Instant::now() - std::time::Duration::from_millis(1);
 
     terminal.process_input(&osc_5522_mime_read("text/plain", &token, "Paste event"));
     assert!(terminal.take_clipboard_read_requests().is_empty());
@@ -4539,7 +4593,10 @@ fn right_margin_edits_cancel_pending_wrap_without_moving_the_cursor() {
                 assert!(terminal.vt.screen.pending_wrap);
                 let cursor = (terminal.vt.screen.cursor_row, terminal.vt.screen.cursor_col);
                 terminal.process_input(sequence.as_bytes());
-                assert!(!terminal.vt.screen.pending_wrap, "{sequence:?} after {text:?}");
+                assert!(
+                    !terminal.vt.screen.pending_wrap,
+                    "{sequence:?} after {text:?}"
+                );
                 assert_eq!(
                     (terminal.vt.screen.cursor_row, terminal.vt.screen.cursor_col),
                     cursor
@@ -4676,7 +4733,10 @@ fn pending_wrap_edits_are_invariant_under_pty_fragmentation() {
             &whole.vt.screen.grid.to_vec(),
             &format!("PTY split at {boundary}"),
         );
-        assert_eq!(fragmented.vt.screen.pending_wrap, whole.vt.screen.pending_wrap);
+        assert_eq!(
+            fragmented.vt.screen.pending_wrap,
+            whole.vt.screen.pending_wrap
+        );
         assert_eq!(fragmented.total_lines_scrolled, whole.total_lines_scrolled);
         assert_eq!(fragmented.get_output(), reply);
     }
@@ -6619,13 +6679,18 @@ fn rendered_row(terminal: &TerminalState, row: usize) -> String {
 /// neighbouring one — and the next write there blanks a good cell while
 /// repairing the pair.
 fn wide_pairing_violation(terminal: &TerminalState) -> Option<String> {
-    let (rows, cols) = (terminal.vt.screen.grid.rows(), terminal.vt.screen.grid.row_len());
+    let (rows, cols) = (
+        terminal.vt.screen.grid.rows(),
+        terminal.vt.screen.grid.row_len(),
+    );
     for row in 0..rows {
         for col in 0..cols {
             let cell = terminal.vt.screen.grid[row][col];
             if cell.flags.wide()
                 && (col + 1 >= cols
-                    || !terminal.vt.screen.grid[row][col + 1].flags.wide_continuation())
+                    || !terminal.vt.screen.grid[row][col + 1]
+                        .flags
+                        .wide_continuation())
             {
                 return Some(format!(
                     "row {row} col {col}: wide {:?} alone",
@@ -8083,7 +8148,8 @@ fn block_spacing_inserts_real_origin_free_rows_and_preserves_terminal_and_cursor
     emit_completed_block(&mut terminal, 0);
     terminal.process_input(b"\x1b]133;A\x07$ \x1b]133;B\x07");
     let raw: Vec<_> = terminal
-        .vt.screen
+        .vt
+        .screen
         .grid
         .iter()
         .map(|row| row.to_vec())
@@ -8123,7 +8189,8 @@ fn block_spacing_inserts_real_origin_free_rows_and_preserves_terminal_and_cursor
     assert_cell_grids_equal(
         &raw,
         &terminal
-            .vt.screen
+            .vt
+            .screen
             .grid
             .iter()
             .map(|row| row.to_vec())
@@ -8497,7 +8564,10 @@ fn native_block_chrome_first_prompt_keeps_status_and_six_row_input_visible() {
         .application_cell(DisplayPoint::new(row, 0))
         .is_some()));
     assert_eq!(
-        (terminal.vt.screen.grid.row_len(), terminal.vt.screen.grid.rows()),
+        (
+            terminal.vt.screen.grid.row_len(),
+            terminal.vt.screen.grid.rows()
+        ),
         (40, 20)
     );
     assert_cell_grids_equal(
@@ -8931,7 +9001,8 @@ fn chat_history_redraw_and_mode_switch_preserve_draft_and_command_identity() {
         terminal.process_input(format!("\r\x1b[2K$ {input}").as_bytes());
         let raw_cursor = terminal.get_cursor_pos();
         let raw_rows: Vec<String> = terminal
-            .vt.screen
+            .vt
+            .screen
             .grid
             .iter()
             .map(|row| row.iter().map(|cell| cell.character).collect())
@@ -10212,12 +10283,22 @@ fn sync_watchdog_clock_cannot_control_clipboard_capability_expiration() {
     *now.lock().unwrap() += std::time::Duration::from_secs(3600);
     let event = terminal.build_paste_event(&["text/plain".to_string()]);
     let token = paste_token_from_event(&event);
-    let expiry = terminal.osc5522.pending_paste_grant.as_ref().unwrap().expires_at;
+    let expiry = terminal
+        .osc5522
+        .pending_paste_grant
+        .as_ref()
+        .unwrap()
+        .expires_at;
     assert!(expiry >= real_before + super::OSC_5522_PASTE_GRANT_TTL);
     assert!(expiry <= std::time::Instant::now() + super::OSC_5522_PASTE_GRANT_TTL);
     // An expired grant stays expired even when the VT clock is frozen in the past.
     *now.lock().unwrap() = real_before - std::time::Duration::from_secs(3600);
-    terminal.osc5522.pending_paste_grant.as_mut().unwrap().expires_at = real_before;
+    terminal
+        .osc5522
+        .pending_paste_grant
+        .as_mut()
+        .unwrap()
+        .expires_at = real_before;
     terminal.process_input(&osc_5522_mime_read("text/plain", &token, "Paste event"));
     assert!(terminal.take_clipboard_read_requests().is_empty());
     assert!(terminal.osc5522.pending_paste_grant.is_none());
@@ -10249,7 +10330,10 @@ fn engine_protocol_parser_transitions_preserve_screen_stacks_and_global_xterm() 
     terminal.process_input(b"\x1b]133;A\x1b\\");
     assert_eq!(terminal.keyboard_enhancement_flags(), 0);
     assert!(terminal.vt.protocol.keyboard_enhancement_stack().is_empty());
-    assert_eq!(terminal.vt.protocol.inactive_keyboard_enhancement_flags(), 16);
+    assert_eq!(
+        terminal.vt.protocol.inactive_keyboard_enhancement_flags(),
+        16
+    );
     assert_eq!(terminal.xterm_modify_other_keys(), 2);
     assert_eq!(terminal.xterm_format_other_keys(), 1);
     terminal.process_input(b"\x1b[?1049h\x1b[<0u\x1b[?u");
@@ -10286,10 +10370,14 @@ fn engine_protocol_parser_stack_bound_reset_and_input_getters() {
     assert_eq!(terminal.xterm_format_other_keys(), 1);
     terminal.process_input(b"\x1bc");
     assert_eq!(terminal.keyboard_enhancement_flags(), 0);
-    assert_eq!(terminal.vt.protocol.inactive_keyboard_enhancement_flags(), 0);
+    assert_eq!(
+        terminal.vt.protocol.inactive_keyboard_enhancement_flags(),
+        0
+    );
     assert!(terminal.vt.protocol.keyboard_enhancement_stack().is_empty());
     assert!(terminal
-        .vt.protocol
+        .vt
+        .protocol
         .inactive_keyboard_enhancement_stack()
         .is_empty());
     assert_eq!(terminal.xterm_modify_other_keys(), 0);
@@ -10594,15 +10682,28 @@ fn alternate_scroll_generation_tracks_eligible_aba_and_lifecycle_without_output_
     let before = terminal.alternate_scroll_generation();
     terminal.process_input(b"paint\x1b[?1$p\x1b[?1007h");
     assert_eq!(terminal.alternate_scroll_generation(), before);
-    for sequence in [b"\x1b[?1h\x1b[?1l".as_slice(), b"\x1b[=8u\x1b[=0u", b"\x1b[?1007l\x1b[?1007h", b"\x1b[?1049l\x1b[?1049h"] {
+    for sequence in [
+        b"\x1b[?1h\x1b[?1l".as_slice(),
+        b"\x1b[=8u\x1b[=0u",
+        b"\x1b[?1007l\x1b[?1007h",
+        b"\x1b[?1049l\x1b[?1049h",
+    ] {
         let before = terminal.alternate_scroll_generation();
         terminal.process_input(sequence);
-        assert_ne!(terminal.alternate_scroll_generation(), before, "{sequence:?}");
+        assert_ne!(
+            terminal.alternate_scroll_generation(),
+            before,
+            "{sequence:?}"
+        );
     }
     terminal.process_input(b"\x1b[?1000h");
     let before = terminal.alternate_scroll_generation();
     terminal.process_input(b"\x1b[?1000;1007l");
-    assert_ne!(terminal.alternate_scroll_generation(), before, "same-CSI inactive→eligible→inactive retires");
+    assert_ne!(
+        terminal.alternate_scroll_generation(),
+        before,
+        "same-CSI inactive→eligible→inactive retires"
+    );
     let before = terminal.alternate_scroll_generation();
     terminal.hard_reset();
     assert_ne!(terminal.alternate_scroll_generation(), before);

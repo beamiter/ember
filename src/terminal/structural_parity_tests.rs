@@ -86,9 +86,18 @@ pub(super) fn snapshot(t: &TerminalState) -> Snapshot {
         scroll_region_bottom
     );
     out.insert("grid".into(), format!("{:?}", t.vt.screen.grid.to_vec()));
-    out.insert("grid_ids".into(), format!("{:?}", t.vt.screen.grid.row_ids()));
-    out.insert("wraps".into(), format!("{:?}", t.vt.screen.grid.row_wrapped));
-    out.insert("hidden".into(), format!("{:?}", t.vt.screen.alt_grid.to_vec()));
+    out.insert(
+        "grid_ids".into(),
+        format!("{:?}", t.vt.screen.grid.row_ids()),
+    );
+    out.insert(
+        "wraps".into(),
+        format!("{:?}", t.vt.screen.grid.row_wrapped),
+    );
+    out.insert(
+        "hidden".into(),
+        format!("{:?}", t.vt.screen.alt_grid.to_vec()),
+    );
     out.insert(
         "hidden_ids".into(),
         format!("{:?}", t.vt.screen.alt_grid.row_ids()),

@@ -54,7 +54,8 @@ impl TerminalState {
                     self.scrollback[abs_row].is_wrapped
                 } else {
                     let grid_row = abs_row - scrollback_len;
-                    self.vt.screen
+                    self.vt
+                        .screen
                         .grid
                         .row_wrapped
                         .get(grid_row)

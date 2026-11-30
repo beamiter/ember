@@ -287,7 +287,10 @@ impl TerminalState {
             b.view_rows,
             ProjectionUnavailable::ViewRows,
         )?;
-        let slices = add(add(rows, self.scrollback.len())?, self.vt.screen.grid.rows())?;
+        let slices = add(
+            add(rows, self.scrollback.len())?,
+            self.vt.screen.grid.rows(),
+        )?;
         limited(
             add(
                 slices,

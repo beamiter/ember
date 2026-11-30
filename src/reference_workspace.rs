@@ -111,14 +111,12 @@ fn inspector_copy_button(
             .request_repaint_after(std::time::Duration::from_millis(200));
         ui.add_enabled(
             enabled,
-            egui::Button::new(
-                RichText::new("Copied ✓").color(Color32::from_rgb(132, 232, 168)),
-            )
-            .fill(Color32::from_rgba_unmultiplied(46, 160, 96, 42))
-            .stroke(Stroke::new(
-                1.0,
-                Color32::from_rgba_unmultiplied(88, 210, 134, 120),
-            )),
+            egui::Button::new(RichText::new("Copied ✓").color(Color32::from_rgb(132, 232, 168)))
+                .fill(Color32::from_rgba_unmultiplied(46, 160, 96, 42))
+                .stroke(Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(88, 210, 134, 120),
+                )),
         )
     } else {
         ui.add_enabled(enabled, egui::Button::new(idle_label))
@@ -1251,7 +1249,8 @@ impl TerminalApp {
                     };
                     let selected = match key {
                         "workspace" => {
-                            self.sidebar.visible && self.sidebar.view == sidebar::SidebarView::Sessions
+                            self.sidebar.visible
+                                && self.sidebar.view == sidebar::SidebarView::Sessions
                         }
                         "folder" => {
                             self.sidebar.visible && self.sidebar.view == sidebar::SidebarView::Files
@@ -1283,8 +1282,7 @@ impl TerminalApp {
                             egui::pos2(response.rect.left() + 1.0, response.rect.top() + 5.0),
                             egui::pos2(response.rect.left() + 3.5, response.rect.bottom() - 5.0),
                         );
-                        ui.painter()
-                            .rect_filled(bar, 2.0, rgb(color::ACCENT));
+                        ui.painter().rect_filled(bar, 2.0, rgb(color::ACCENT));
                     }
                     icon(
                         ui,

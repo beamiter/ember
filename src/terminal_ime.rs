@@ -164,17 +164,29 @@ mod tests {
         let mut state = Ownership::default();
         state.sync(owner(1, 10));
         state.sync(owner(2, 20));
-        assert!(!state.take_native_reset(), "idle pane changes do not reset native input");
+        assert!(
+            !state.take_native_reset(),
+            "idle pane changes do not reset native input"
+        );
         assert!(state.admit(PREEDIT));
         state.sync(owner(3, 30));
         assert!(state.take_native_reset());
-        assert!(!state.take_native_reset(), "only one native request per cancellation");
+        assert!(
+            !state.take_native_reset(),
+            "only one native request per cancellation"
+        );
         state.sync(owner(4, 40));
         assert!(!state.take_native_reset());
-        assert!(!state.admit(Event::Commit), "taking reset cannot expose the old owner's text");
+        assert!(
+            !state.admit(Event::Commit),
+            "taking reset cannot expose the old owner's text"
+        );
         assert!(state.admit(Event::Opened));
         assert!(state.admit(PREEDIT));
-        assert!(state.admit(Event::Commit), "a genuinely new native cycle remains usable");
+        assert!(
+            state.admit(Event::Commit),
+            "a genuinely new native cycle remains usable"
+        );
     }
 
     #[test]

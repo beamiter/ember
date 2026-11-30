@@ -57,6 +57,6 @@ pub mod windows_compat;
 pub mod workflows;
 
 #[allow(dead_code)] // Publication is consumed by the native binary workspace.
-pub(crate) mod terminal_attachment;
-#[allow(dead_code)] // Publication is consumed by the native binary workspace.
 pub(crate) mod observer;
+#[allow(dead_code)] // Publication is consumed by the native binary workspace.
+pub(crate) mod terminal_attachment;

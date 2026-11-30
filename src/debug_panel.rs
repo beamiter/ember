@@ -146,7 +146,12 @@ impl DebugPanel {
 
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("●").size(9.0).color(accent));
-                    ui.label(RichText::new("Diagnostics").size(11.0).strong().color(text_color));
+                    ui.label(
+                        RichText::new("Diagnostics")
+                            .size(11.0)
+                            .strong()
+                            .color(text_color),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let copy_btn = if copied {
                             egui::Button::new(
@@ -200,12 +205,7 @@ impl DebugPanel {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(*label).size(10.5).color(dim_color));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(value)
-                                    .size(10.5)
-                                    .monospace()
-                                    .color(val_color),
-                            );
+                            ui.label(RichText::new(value).size(10.5).monospace().color(val_color));
                         });
                     });
                 }

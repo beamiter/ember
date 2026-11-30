@@ -67,8 +67,14 @@ fn snapshot(t: &TerminalState) -> BTreeMap<&'static str, String> {
         "pending_osc52_clipboard_queries",
         format!("{:?}", t.osc52.pending_queries),
     );
-    result.insert("pending_clipboard_requests", format!("{:?}", t.osc5522.pending_clipboard_requests));
-    result.insert("sync_output_active", format!("{:?}", t.vt.sync_output.active));
+    result.insert(
+        "pending_clipboard_requests",
+        format!("{:?}", t.osc5522.pending_clipboard_requests),
+    );
+    result.insert(
+        "sync_output_active",
+        format!("{:?}", t.vt.sync_output.active),
+    );
     fields!(
         announced_jsh_session_id,
         current_working_dir,
@@ -172,7 +178,10 @@ fn snapshot(t: &TerminalState) -> BTreeMap<&'static str, String> {
         "wraps",
         format!(
             "{:?}",
-            (&t.vt.screen.grid.row_wrapped, &t.vt.screen.alt_grid.row_wrapped)
+            (
+                &t.vt.screen.grid.row_wrapped,
+                &t.vt.screen.alt_grid.row_wrapped
+            )
         ),
     );
     result.insert(
@@ -800,7 +809,9 @@ fn semantic_csi_expectation(command: u8, prefix: &str, params: &str) -> Semantic
         ("?", b'm', params) if params != "4" => Inert,
         // XTFMTKEYS claims this namespace independently from HVP.
         (">", b'f', _) => Captured,
-        (prefix, command, _) if !prefix.is_empty() && b"ABCDEFGHIZadefjk\x60".contains(&command) => {
+        (prefix, command, _)
+            if !prefix.is_empty() && b"ABCDEFGHIZadefjk\x60".contains(&command) =>
+        {
             Inert
         }
         _ => Captured,

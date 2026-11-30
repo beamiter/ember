@@ -21,7 +21,9 @@ fn crosses_reference_boundary(
     end: (usize, usize),
 ) -> bool {
     let first = boundaries.partition_point(|boundary| *boundary <= start);
-    boundaries.get(first).is_some_and(|boundary| *boundary < end)
+    boundaries
+        .get(first)
+        .is_some_and(|boundary| *boundary < end)
 }
 
 /// Preserve balanced URL parentheses while dropping only excess trailing closers.
@@ -554,17 +556,19 @@ impl LinkDetector {
             covered_until = (*last, end.end);
             let first_cell = columns[*first].partition_point(|&(byte, _, _)| byte < start.start);
             let display_start = (*first, columns[*first][first_cell].1);
-            let crosses_uncertain_boundary = !reference.web && !reference_boundaries.is_empty() && {
-                let last_cell = columns[*last].partition_point(|&(byte, _, _)| byte < end.end);
-                let display_end = (*last, columns[*last][last_cell - 1].2);
-                crosses_reference_boundary(reference_boundaries, display_start, display_end)
-            };
+            let crosses_uncertain_boundary =
+                !reference.web && !reference_boundaries.is_empty() && {
+                    let last_cell = columns[*last].partition_point(|&(byte, _, _)| byte < end.end);
+                    let display_end = (*last, columns[*last][last_cell - 1].2);
+                    crosses_reference_boundary(reference_boundaries, display_start, display_end)
+                };
             // Identify the full explicit region even across ambiguous padding
             // so declining it cannot reveal a shorter ordinary file link.
             let blocked_reference = reference.blocked
                 || crosses_uncertain_boundary
                 || (!reference.web
-                    && (*first..*last).any(|row| wrap_margins.get(row) == Some(&WrapMargin::Resized)))
+                    && (*first..*last)
+                        .any(|row| wrap_margins.get(row) == Some(&WrapMargin::Resized)))
                 || (*first != *last
                     && safe_wraps
                         .get(*first..*last)
@@ -967,7 +971,13 @@ mod tests {
         assert_eq!(links.len(), 3, "{links:?}");
         for (link, (row, start, end)) in links.iter().zip([(0, 1, 14), (1, 0, 8), (1, 9, 13)]) {
             assert_eq!(link.text, target);
-            assert_eq!(link.location, Some(SourceLocation { line: 3, column: Some(2) }));
+            assert_eq!(
+                link.location,
+                Some(SourceLocation {
+                    line: 3,
+                    column: Some(2)
+                })
+            );
             assert_eq!((link.line, link.col_start, link.col_end), (row, start, end));
             assert!(links[0].same_reference(link));
         }
@@ -1120,7 +1130,9 @@ mod tests {
                 assert!(!links.is_empty(), "{path:?} at width {width}");
                 assert!(links.iter().all(|link| link.text == path), "{links:?}");
                 if width == 29 && margin == WrapMargin::WrittenSpace {
-                    assert!(resized.link_wrap_margins().contains(&WrapMargin::SyntheticGap));
+                    assert!(resized
+                        .link_wrap_margins()
+                        .contains(&WrapMargin::SyntheticGap));
                 }
             }
         }
@@ -1228,7 +1240,10 @@ mod tests {
         let links = detector.detect_links_in_visible_cells_with_wrapping(&cells, &wraps);
         assert_eq!(links.len(), 1, "{links:?}");
         assert_eq!(links[0].text, target);
-        assert_eq!((links[0].col_start, links[0].col_end), (1, 1 + target.len()));
+        assert_eq!(
+            (links[0].col_start, links[0].col_end),
+            (1, 1 + target.len())
+        );
     }
 
     #[test]
@@ -1298,7 +1313,10 @@ mod tests {
     #[test]
     fn wide_wrap_padding_cannot_become_a_different_filename() {
         let detector = LinkDetector::new(LinkDetectionConfig::default());
-        for (text, cols) in [("(reports/a界.md)", 11), ("\"./report draft/界.md\":3:2", 17)] {
+        for (text, cols) in [
+            ("(reports/a界.md)", 11),
+            ("\"./report draft/界.md\":3:2", 17),
+        ] {
             // A two-cell glyph cannot fit in the one remaining cell.
             let (cells, wraps) = parsed_link_cells(text, cols);
             assert!(wraps[0]);

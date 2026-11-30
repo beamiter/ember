@@ -58,7 +58,10 @@ thread_local! { static TRACE: RefCell<Option<Vec<(SyncEndEffect,Snapshot)>>> = c
 fn snapshot(t: &TerminalState) -> Snapshot {
     let mut s = super::super::alternate_parity_tests::snapshot(t);
     s.insert("sync-active".into(), t.vt.sync_output.active.to_string());
-    s.insert("sync-start".into(), format!("{:?}", t.vt.sync_output.started));
+    s.insert(
+        "sync-start".into(),
+        format!("{:?}", t.vt.sync_output.started),
+    );
     s
 }
 pub(super) fn observe(t: &TerminalState, effect: SyncEndEffect) {

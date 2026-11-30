@@ -53,7 +53,8 @@ impl TerminalState {
         let allow_alt_scrollback = self.vt.screen.use_alt_buffer
             && self.vt.sync_output.active
             && !self.inline_cli_owner_active();
-        let transfer_outgoing = top == 0 && (!self.vt.screen.use_alt_buffer || allow_alt_scrollback);
+        let transfer_outgoing =
+            top == 0 && (!self.vt.screen.use_alt_buffer || allow_alt_scrollback);
         let next = &mut self.next_raw_row_id;
         let Some(effect) = self.vt.screen.scroll_region_one(
             RegionDirection::Up,
@@ -95,7 +96,8 @@ impl TerminalState {
     ) {
         let next = &mut self.next_raw_row_id;
         let Some(effect) =
-            self.vt.screen
+            self.vt
+                .screen
                 .scroll_region_one(RegionDirection::Down, top, bottom, false, || {
                     allocate_raw_row_id_from(next)
                 })

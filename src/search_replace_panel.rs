@@ -111,7 +111,11 @@ impl SearchReplacePanel {
                 }
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("⇄").color(accent));
-                    ui.label(egui::RichText::new("Find & Replace").strong().color(text_color));
+                    ui.label(
+                        egui::RichText::new("Find & Replace")
+                            .strong()
+                            .color(text_color),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .button("✕")
@@ -193,7 +197,9 @@ impl SearchReplacePanel {
                     };
                     if ui
                         .add_enabled(can_apply, clip_btn)
-                        .on_hover_text("Replace within the current selection and copy the result to clipboard")
+                        .on_hover_text(
+                            "Replace within the current selection and copy the result to clipboard",
+                        )
                         .clicked()
                     {
                         action = Some(SearchReplaceAction::ReplaceToClipboard);

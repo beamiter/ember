@@ -97,7 +97,11 @@ impl RemotePicker {
             .collect()
     }
 
-    fn valid_filtered_positions(&self, hosts: &[RemoteHostConfig], visible: &[usize]) -> Vec<usize> {
+    fn valid_filtered_positions(
+        &self,
+        hosts: &[RemoteHostConfig],
+        visible: &[usize],
+    ) -> Vec<usize> {
         visible
             .iter()
             .enumerate()
@@ -221,8 +225,11 @@ impl RemotePicker {
             .show(ctx, |ui| {
                 ui.set_min_size(screen.size());
                 ui.set_max_size(screen.size());
-                ui.painter()
-                    .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(4, 9, 18, 108));
+                ui.painter().rect_filled(
+                    screen,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(4, 9, 18, 108),
+                );
                 ui.allocate_rect(screen, egui::Sense::click())
             });
         if scrim.inner.clicked() {

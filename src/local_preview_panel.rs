@@ -785,10 +785,7 @@ fn location_label(location: &SourceLocation) -> String {
 mod tests {
     use super::*;
 
-    fn resolve(
-        target: &str,
-        cwd: &Path,
-    ) -> Result<(PathBuf, Option<SourceLocation>), String> {
+    fn resolve(target: &str, cwd: &Path) -> Result<(PathBuf, Option<SourceLocation>), String> {
         ReadTarget::reference(target, cwd, None)?.resolve()
     }
     #[test]
@@ -853,10 +850,12 @@ mod tests {
             (dir.join("Read Me.md:3:2"), None),
         );
         std::fs::remove_file(dir.join("Read Me.md:3:2")).unwrap();
-        assert!(ReadTarget::reference("Read Me.md:3:2", &dir, Some(location))
-            .unwrap()
-            .resolve()
-            .is_err());
+        assert!(
+            ReadTarget::reference("Read Me.md:3:2", &dir, Some(location))
+                .unwrap()
+                .resolve()
+                .is_err()
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]

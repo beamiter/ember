@@ -695,7 +695,8 @@ impl super::TerminalState {
             self.vertical_archive_admission(self.vt.screen.scroll_region_top);
         let next = &mut self.next_raw_row_id;
         let effect = self
-            .vt.screen
+            .vt
+            .screen
             .vertical_motion(motion, transfer_outgoing, || allocate_raw_row_id_from(next));
         if let Some(region) = effect.region {
             self.apply_vertical_region_effects(region, transfer_outgoing, allow_alt_scrollback);
@@ -816,8 +817,10 @@ impl super::TerminalState {
         // while live-grid endpoints follow the final grid base only.
         let selection = self.selection.take();
         for row in first..=last {
-            let line =
-                ScrollbackLine::compress(&self.vt.screen.grid[row], self.vt.screen.grid.row_wrapped[row]);
+            let line = ScrollbackLine::compress(
+                &self.vt.screen.grid[row],
+                self.vt.screen.grid.row_wrapped[row],
+            );
             self.push_scrollback_compressed_with_options(line, allow_alt_buffer);
         }
         self.selection = selection;
@@ -992,7 +995,8 @@ impl super::TerminalState {
         // clamp only bites when the reader is already at the very top, where
         // the line they were looking at has genuinely been evicted.
         if self.scroll_offset > 0 {
-            self.scroll_offset = (self.scroll_offset + usize::from(retained)).min(self.scrollback.len());
+            self.scroll_offset =
+                (self.scroll_offset + usize::from(retained)).min(self.scrollback.len());
         }
         self.mark_row_identity_changed_preserving_scroll_journal();
         self.invalidate_scrollback_view_cache();
@@ -1004,7 +1008,8 @@ impl super::TerminalState {
     pub(super) fn scroll_region_down(&mut self, top: usize, bottom: usize) {
         let next = &mut self.next_raw_row_id;
         let Some(effect) =
-            self.vt.screen
+            self.vt
+                .screen
                 .scroll_region_one(RegionDirection::Down, top, bottom, false, || {
                     allocate_raw_row_id_from(next)
                 })
@@ -1021,7 +1026,8 @@ impl super::TerminalState {
         let allow_alt_scrollback = self.vt.screen.use_alt_buffer
             && self.vt.sync_output.active
             && !self.inline_cli_owner_active();
-        let transfer_outgoing = top == 0 && (!self.vt.screen.use_alt_buffer || allow_alt_scrollback);
+        let transfer_outgoing =
+            top == 0 && (!self.vt.screen.use_alt_buffer || allow_alt_scrollback);
         (transfer_outgoing, allow_alt_scrollback)
     }
 
@@ -1146,9 +1152,13 @@ impl super::TerminalState {
             return;
         }
         let next = &mut self.next_raw_row_id;
-        let Some(effect) = self.vt.screen.edit_lines(direction, top, bottom, count, || {
-            allocate_raw_row_id_from(next)
-        }) else {
+        let Some(effect) = self
+            .vt
+            .screen
+            .edit_lines(direction, top, bottom, count, || {
+                allocate_raw_row_id_from(next)
+            })
+        else {
             return;
         };
         self.apply_region_identity_effects(&effect);
@@ -1276,8 +1286,11 @@ impl super::TerminalState {
         let sync = &self.vt.sync_output;
         sync.started.filter(|_| sync.active).map(|started| {
             // The Ember profile releases synchronized output after one second.
-            std::time::Duration::from_secs(1)
-                .saturating_sub(self.sync_output_clock.now().saturating_duration_since(started))
+            std::time::Duration::from_secs(1).saturating_sub(
+                self.sync_output_clock
+                    .now()
+                    .saturating_duration_since(started),
+            )
         })
     }
 
@@ -1337,7 +1350,9 @@ impl super::TerminalState {
         let direct_inline_cli = self.inline_cli_launch_floor.is_some();
         self.watch.prompt();
         let watch = std::mem::take(&mut self.watch);
-        let wheel_generation = self.alternate_scroll_generation.and_then(|value| value.checked_add(1));
+        let wheel_generation = self
+            .alternate_scroll_generation
+            .and_then(|value| value.checked_add(1));
         let host_window_focused = self.host_window_focused;
         let mut previous_protocol = std::mem::take(&mut self.vt.protocol);
         #[cfg(test)]
@@ -1355,7 +1370,9 @@ impl super::TerminalState {
         if previous_protocol.modes().supports_pixel_mouse() {
             self.enable_pixel_mouse();
         }
-        self.vt.protocol.take_rendition_stack_from(&mut previous_protocol);
+        self.vt
+            .protocol
+            .take_rendition_stack_from(&mut previous_protocol);
         self.pty_window_pixels = pty_window_pixels;
         self.host_window_focused = host_window_focused;
         self.watch = watch;
@@ -1376,7 +1393,11 @@ impl super::TerminalState {
         }
         self.set_inline_cli_launch(direct_inline_cli);
         self.vt.screen.grid.row_ids_mut().fill(RawRowId::UNTRACKED);
-        self.vt.screen.alt_grid.row_ids_mut().fill(RawRowId::UNTRACKED);
+        self.vt
+            .screen
+            .alt_grid
+            .row_ids_mut()
+            .fill(RawRowId::UNTRACKED);
         self.fill_untracked_grid_row_ids();
         self.mark_row_identity_changed();
         self.set_max_scrollback(max_scrollback);
@@ -1635,7 +1656,8 @@ impl super::TerminalState {
         if !viewport.is_transformed() {
             return self.is_cursor_visible();
         }
-        self.vt.protocol.modes().contains(&25) && viewport.raw_anchor_at(viewport.cursor()).is_some()
+        self.vt.protocol.modes().contains(&25)
+            && viewport.raw_anchor_at(viewport.cursor()).is_some()
     }
 
     pub fn scroll_to_bottom(&mut self) {
@@ -1709,7 +1731,8 @@ impl super::TerminalState {
                 }
             }
         }
-        self.vt.screen
+        self.vt
+            .screen
             .grid
             .row_ids()
             .iter()
@@ -1726,7 +1749,8 @@ impl super::TerminalState {
         }
         let grid_row = absolute_row.checked_sub(self.scrollback.len())?;
         (grid_row < self.vt.screen.grid.rows() && col < self.vt.screen.grid.row_len()).then(|| {
-            self.vt.screen
+            self.vt
+                .screen
                 .grid
                 .get(grid_row, col)
                 .flags
@@ -3808,7 +3832,9 @@ impl super::TerminalState {
         else {
             return ProjectedBufferAnchorLocation::Unmapped;
         };
-        let max_start = plan.document_rows().saturating_sub(self.vt.screen.grid.rows());
+        let max_start = plan
+            .document_rows()
+            .saturating_sub(self.vt.screen.grid.rows());
         view_state.offset_from_bottom = max_start.saturating_sub(document_row.min(max_start));
         view_state.follow_bottom = false;
         view_state.top_anchor = Some(ProjectedTopAnchor::RawCell(raw));
@@ -3855,7 +3881,9 @@ impl super::TerminalState {
         else {
             return false;
         };
-        let max_start = plan.document_rows().saturating_sub(self.vt.screen.grid.rows());
+        let max_start = plan
+            .document_rows()
+            .saturating_sub(self.vt.screen.grid.rows());
         view_state.offset_from_bottom = max_start.saturating_sub(document_row.min(max_start));
         view_state.follow_bottom = false;
         view_state.top_anchor = Some(ProjectedTopAnchor::Summary {
@@ -4386,7 +4414,8 @@ impl super::TerminalState {
 
     #[allow(dead_code)] // Public library API; the app supplies typed coordinates.
     pub fn get_mouse_release_report(&self, button: u8, col: usize, row: usize) -> Option<Vec<u8>> {
-        self.vt.protocol
+        self.vt
+            .protocol
             .modes()
             .get_mouse_release_report(button, col, row)
     }
@@ -4402,7 +4431,8 @@ impl super::TerminalState {
     }
 
     pub fn should_report_mouse_motion(&self, button_down: bool) -> bool {
-        self.vt.protocol
+        self.vt
+            .protocol
             .modes()
             .should_report_mouse_motion(button_down)
     }
@@ -4427,9 +4457,13 @@ impl super::TerminalState {
         self.vt.protocol.modes().contains(&67)
     }
 
-    pub fn alternate_scroll_generation(&self) -> Option<u64> { self.alternate_scroll_generation }
+    pub fn alternate_scroll_generation(&self) -> Option<u64> {
+        self.alternate_scroll_generation
+    }
     pub(super) fn retire_alternate_scroll(&mut self) {
-        self.alternate_scroll_generation = self.alternate_scroll_generation.and_then(|value| value.checked_add(1));
+        self.alternate_scroll_generation = self
+            .alternate_scroll_generation
+            .and_then(|value| value.checked_add(1));
     }
 
     /// DECSET 1007: wheel on the alternate screen becomes cursor keys while
@@ -5333,7 +5367,8 @@ impl super::TerminalState {
             .iter()
             .position(|line| line.raw_row_id() == row)
             .or_else(|| {
-                self.vt.screen
+                self.vt
+                    .screen
                     .grid
                     .row_ids()
                     .iter()
@@ -5512,10 +5547,12 @@ impl super::TerminalState {
             view_state.active_transformed = false;
             return self.unavailable_viewport(projection);
         }
-        let cursor_row_id = self
-            .vt.screen
-            .grid
-            .row_id(self.vt.screen.cursor_row.min(self.vt.screen.grid.rows() - 1));
+        let cursor_row_id = self.vt.screen.grid.row_id(
+            self.vt
+                .screen
+                .cursor_row
+                .min(self.vt.screen.grid.rows() - 1),
+        );
         let viewport_key = TransformedViewportCacheKey {
             plan: plan_key.clone(),
             projection_revision: plan.plan_revision,
@@ -5528,14 +5565,15 @@ impl super::TerminalState {
         let viewport = match &self.transformed_viewport_cache {
             Some((cached_key, viewport)) if *cached_key == viewport_key => viewport.clone(),
             _ => {
-                let viewport = self.materialize_chat_or_block_viewport(
-                    &plan,
-                    document_start,
-                    viewport_rows,
-                    cursor_row_id,
-                    view_state.offset_from_bottom,
-                )
-                .with_canvas_margin(margin);
+                let viewport = self
+                    .materialize_chat_or_block_viewport(
+                        &plan,
+                        document_start,
+                        viewport_rows,
+                        cursor_row_id,
+                        view_state.offset_from_bottom,
+                    )
+                    .with_canvas_margin(margin);
                 let margins = self.projected_link_wrap_margins(&viewport, Some(&plan));
                 let boundaries = self.projected_reference_boundaries(&viewport, &plan);
                 viewport.with_link_provenance(margins, boundaries)
@@ -6077,7 +6115,10 @@ impl super::TerminalState {
         if let Some(line) = self.scrollback.get(previous) {
             return line.has_uncertain_reference_boundary();
         }
-        self.vt.screen.grid.wrap_margin(previous - self.scrollback.len())
+        self.vt
+            .screen
+            .grid
+            .wrap_margin(previous - self.scrollback.len())
             == jterm_engine::WrapMargin::Resized
     }
 
@@ -6140,10 +6181,11 @@ impl super::TerminalState {
             let next = viewport.row_source_at(row + 1);
             let previous = next.and_then(|next| next.raw_absolute_row.checked_sub(1));
             let next_origin_is_raw = next.is_some_and(|next| {
-                viewport.raw_anchor_at(DisplayPoint::new(row + 1, 0)) == Some(RawCellAnchor {
-                    row_id: next.raw_row,
-                    column: 0,
-                })
+                viewport.raw_anchor_at(DisplayPoint::new(row + 1, 0))
+                    == Some(RawCellAnchor {
+                        row_id: next.raw_row,
+                        column: 0,
+                    })
             });
             if let Some(previous) = previous {
                 if raw_wrapped && next_origin_is_raw && previous >= self.scrollback.len() {
@@ -6221,7 +6263,9 @@ impl super::TerminalState {
                     // left an unmapped cell when placing the next wide glyph.
                     let projected_gap = edge > 0
                         && column > 0
-                        && viewport.raw_anchor_at(DisplayPoint::new(row, edge)).is_none()
+                        && viewport
+                            .raw_anchor_at(DisplayPoint::new(row, edge))
+                            .is_none()
                         && at_display_edge(edge - 1, column - 1);
                     if backed || projected_gap {
                         WrapMargin::SyntheticGap
@@ -6234,7 +6278,10 @@ impl super::TerminalState {
                     WrapMargin::Unknown
                 }
             } else if raw_wrapped && backed {
-                self.vt.screen.grid.wrap_margin(absolute - self.scrollback.len())
+                self.vt
+                    .screen
+                    .grid
+                    .wrap_margin(absolute - self.scrollback.len())
             } else {
                 WrapMargin::Unknown
             };
@@ -6488,8 +6535,10 @@ impl super::TerminalState {
         }
 
         let columns = self.vt.screen.grid.cols() as i64;
-        let cursor =
-            click_cursor::Cell::new(self.vt.screen.cursor_row as i64, self.vt.screen.cursor_col as i64);
+        let cursor = click_cursor::Cell::new(
+            self.vt.screen.cursor_row as i64,
+            self.vt.screen.cursor_col as i64,
+        );
         let click = click_cursor::Cell::new(click_row as i64, click_col as i64);
         let Some(span) = self.editable_span() else {
             return Vec::new();
@@ -6512,7 +6561,8 @@ impl super::TerminalState {
                 && (row as usize) < self.vt.screen.grid.rows()
                 && (col as usize) < self.vt.screen.grid.cols()
                 && self
-                    .vt.screen
+                    .vt
+                    .screen
                     .grid
                     .get(row as usize, col as usize)
                     .flags
@@ -7519,7 +7569,8 @@ impl super::TerminalState {
                 } else {
                     let grid_row = row - scrollback_len;
                     let wrapped = self
-                        .vt.screen
+                        .vt
+                        .screen
                         .grid
                         .row_wrapped
                         .get(grid_row)
@@ -7674,7 +7725,8 @@ impl super::TerminalState {
         };
         let next = &mut self.next_raw_row_id;
         let effect = self
-            .vt.screen
+            .vt
+            .screen
             .resize_geometry(rows, cols, transfer_top, || allocate_raw_row_id_from(next))
             .expect("validated resize dimensions and top transfer count");
 

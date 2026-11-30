@@ -156,8 +156,14 @@ fn snapshot(t: &mut TerminalState) -> Snapshot {
         last_printed_char
     );
     out.insert("grid".into(), exact_rows(t.vt.screen.grid.iter()));
-    out.insert("grid_ids".into(), format!("{:?}", t.vt.screen.grid.row_ids()));
-    out.insert("wraps".into(), format!("{:?}", t.vt.screen.grid.row_wrapped));
+    out.insert(
+        "grid_ids".into(),
+        format!("{:?}", t.vt.screen.grid.row_ids()),
+    );
+    out.insert(
+        "wraps".into(),
+        format!("{:?}", t.vt.screen.grid.row_wrapped),
+    );
     out.insert("hidden".into(), exact_rows(t.vt.screen.alt_grid.iter()));
     out.insert(
         "hidden_ids".into(),

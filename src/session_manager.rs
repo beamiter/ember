@@ -1743,27 +1743,46 @@ mod tests {
         let repaint = egui::Context::default();
         let argv = vec!["/usr/bin/python3".into(), "-c".into(),
             "import os,tty; tty.setraw(0); os.write(1,b'\x1b[5n'); reply=os.read(0,4); os.write(1,b'REPLY='+reply.hex().encode()); raise SystemExit(0 if reply==b'\x1b[0n' else 9)".into()];
-        let shell = ShellSession::new_with_cwd(80,24,Some("/tmp"),None,None,Some(&argv),
-            crate::runtime_wake::egui_wake(repaint.clone())).unwrap();
-        let session = Session::new("logic-only".into(),Vec::new(),
-            Arc::new(ParkingMutex::new(TerminalState::new(80,24))),shell);
+        let shell = ShellSession::new_with_cwd(
+            80,
+            24,
+            Some("/tmp"),
+            None,
+            None,
+            Some(&argv),
+            crate::runtime_wake::egui_wake(repaint.clone()),
+        )
+        .unwrap();
+        let session = Session::new(
+            "logic-only".into(),
+            Vec::new(),
+            Arc::new(ParkingMutex::new(TerminalState::new(80, 24))),
+            shell,
+        );
         let id = session.metadata.session_id.clone();
-        let mut manager = SessionManager::new(session,repaint,None);
-        let deadline = std::time::Instant::now()+Duration::from_secs(5);
+        let mut manager = SessionManager::new(session, repaint, None);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let barriers = SessionInputBarriers::default();
         let mut bytes = 0;
         loop {
-            let pump = manager.pump_all_sessions(7,None,&barriers);
+            let pump = manager.pump_all_sessions(7, None, &barriers);
             assert!(pump.bytes_processed <= 7);
-            assert!(pump.errors.is_empty(), "{:?}",pump.errors);
+            assert!(pump.errors.is_empty(), "{:?}", pump.errors);
             bytes += pump.bytes_processed;
             if let Some(exit) = pump.exited_sessions.first() {
-                assert_eq!(exit.session_id,id);
-                assert_eq!(exit.exit_code,Some(0));
-                assert!(exit.exit_output_notice.is_none(), "{:?}", exit.exit_output_notice);
+                assert_eq!(exit.session_id, id);
+                assert_eq!(exit.exit_code, Some(0));
+                assert!(
+                    exit.exit_output_notice.is_none(),
+                    "{:?}",
+                    exit.exit_output_notice
+                );
                 break;
             }
-            assert!(std::time::Instant::now()<deadline,"active PTY protocol stalled");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "active PTY protocol stalled"
+            );
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(bytes, 18, "query and full exit tail must both be parsed");
@@ -1771,7 +1790,10 @@ mod tests {
 
     #[test]
     fn logic_only_pump_includes_single_owner_and_rotates_all_owners() {
-        assert_eq!(background_pump_order(usize::MAX, 0, &[], 0), Vec::<usize>::new());
+        assert_eq!(
+            background_pump_order(usize::MAX, 0, &[], 0),
+            Vec::<usize>::new()
+        );
         assert_eq!(background_pump_order(usize::MAX, 1, &[], 0), vec![0]);
         assert_eq!(background_pump_order(usize::MAX, 3, &[], 1), vec![1, 2, 0]);
         assert_eq!(background_pump_order(usize::MAX, 3, &[], 2), vec![2, 0, 1]);
@@ -1923,7 +1945,10 @@ mod tests {
             .shell
             .has_pending_output()
         {
-            assert!(std::time::Instant::now() < deadline, "PTY produced no output");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "PTY produced no output"
+            );
             std::thread::sleep(Duration::from_millis(2));
         }
 
@@ -1932,7 +1957,10 @@ mod tests {
         let result = manager.pump_all_sessions(64, None, &SessionInputBarriers::default());
         assert_eq!(result.bytes_processed, 64);
         assert!(result.has_more);
-        assert_eq!(wait_for_exit(&mut manager, &running.session_id).exit_code, Some(0));
+        assert_eq!(
+            wait_for_exit(&mut manager, &running.session_id).exit_code,
+            Some(0)
+        );
     }
 
     #[cfg(unix)]
@@ -1963,7 +1991,11 @@ mod tests {
         let running = manager
             .new_command_session_in_cwd(
                 "Output fixture".into(),
-                vec!["/bin/sh".into(), "-c".into(), "printf '%0256d' 0; read line".into()],
+                vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf '%0256d' 0; read line".into(),
+                ],
                 Path::new("/tmp"),
                 80,
                 24,
@@ -1971,8 +2003,14 @@ mod tests {
             )
             .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while !manager.sessions()[running.session_index].shell.has_pending_output() {
-            assert!(std::time::Instant::now() < deadline, "PTY produced no output");
+        while !manager.sessions()[running.session_index]
+            .shell
+            .has_pending_output()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "PTY produced no output"
+            );
             std::thread::sleep(Duration::from_millis(2));
         }
         let idle_index = manager.index_of(&idle.session_id).unwrap();

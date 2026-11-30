@@ -276,9 +276,9 @@ impl super::TerminalState {
             };
             self.process_batch(fragment.bytes);
             let pending = self.watch_pending_control();
-            let mut update = self
-                .watch
-                .end_fragment(pending, self.vt.screen.use_alt_buffer, accepted);
+            let mut update =
+                self.watch
+                    .end_fragment(pending, self.vt.screen.use_alt_buffer, accepted);
             if self.watch_command().is_none() {
                 update.command = None;
                 update.trusted_start = false;

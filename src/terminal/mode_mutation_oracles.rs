@@ -206,7 +206,10 @@ fn snapshot(t: &TerminalState) -> Snapshot {
         "pending_osc52_clipboard_queries".into(),
         format!("{:?}", t.osc52.pending_queries),
     );
-    out.insert("sync_output_active".into(), format!("{:?}", t.vt.sync_output.active));
+    out.insert(
+        "sync_output_active".into(),
+        format!("{:?}", t.vt.sync_output.active),
+    );
     host!(
         current_working_dir,
         ime_enabled,
@@ -289,7 +292,9 @@ fn seeded(seed: usize) -> TerminalState {
     t.vt.screen.current_fg = Color::Rgb(1, 2, 3);
     t.vt.screen.current_bg = Color::Indexed(201);
     t.global_bg = Color::Blue;
-    t.vt.screen.current_flags.set_underline(UnderlineStyle::Curly);
+    t.vt.screen
+        .current_flags
+        .set_underline(UnderlineStyle::Curly);
     t.vt.screen.pending_wrap = true;
     t.output_buffer = b"existing-reply".to_vec();
     // Modes 4/6/1016 have no TerminalModes storage slots. Use the real

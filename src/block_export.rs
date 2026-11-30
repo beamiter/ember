@@ -300,7 +300,11 @@ pub fn snapshot_session(
         let output_annotations = export_annotations(record, &output);
         let record_bytes = output
             .len()
-            .saturating_add(output_annotations.as_ref().map_or(0, OutputAnnotations::retained_bytes))
+            .saturating_add(
+                output_annotations
+                    .as_ref()
+                    .map_or(0, OutputAnnotations::retained_bytes),
+            )
             .saturating_add(record.command.as_ref().map_or(0, String::len))
             .saturating_add(record.cwd.as_ref().map_or(0, String::len))
             .saturating_add(128);
@@ -421,7 +425,11 @@ fn snapshot_selected_records<'a>(
         let output_annotations = export_annotations(record, output);
         let record_bytes = output
             .len()
-            .saturating_add(output_annotations.as_ref().map_or(0, OutputAnnotations::retained_bytes))
+            .saturating_add(
+                output_annotations
+                    .as_ref()
+                    .map_or(0, OutputAnnotations::retained_bytes),
+            )
             .saturating_add(record.command.as_ref().map_or(0, String::len))
             .saturating_add(record.cwd.as_ref().map_or(0, String::len))
             .saturating_add(128);
@@ -901,7 +909,9 @@ mod tests {
         let snapshot = snapshot_session(&terminal, "pane").unwrap();
         let block = &snapshot.blocks[0];
         assert!(block.output_source.as_ref().unwrap().execution.head_dropped);
-        assert!(block.markdown().contains("The beginning of the captured output was lost."));
+        assert!(block
+            .markdown()
+            .contains("The beginning of the captured output was lost."));
     }
 
     #[test]

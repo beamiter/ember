@@ -26,7 +26,8 @@ impl super::TerminalState {
             self.vt.screen.pending_wrap = false;
             let last_col = self.vt.screen.grid.row_len().saturating_sub(1);
             self.vt.screen.cursor_col = self
-                .vt.screen
+                .vt
+                .screen
                 .cursor_col
                 .saturating_add(columns as usize)
                 .min(last_col);
@@ -38,7 +39,8 @@ impl super::TerminalState {
                 self.vt.screen.grid.rows().saturating_sub(1)
             };
             self.vt.screen.cursor_row = self
-                .vt.screen
+                .vt
+                .screen
                 .cursor_row
                 .saturating_add(rows as usize)
                 .min(last_row);
@@ -162,8 +164,6 @@ impl super::TerminalState {
         jterm_engine::native_terminal::NativeTerminal::feed_ember(self, input, stream_start);
     }
 
-
-
     #[cfg(test)]
     pub(super) fn handle_escape_sequence(
         &mut self,
@@ -195,14 +195,18 @@ impl super::TerminalState {
     pub(super) fn enter_alt_screen(&mut self, save_cursor: bool, clear: bool) {
         let before = self.vt.screen.use_alt_buffer;
         jterm_engine::native_alternate::enter_ember(self, save_cursor, clear);
-        if before != self.vt.screen.use_alt_buffer { self.retire_alternate_scroll(); }
+        if before != self.vt.screen.use_alt_buffer {
+            self.retire_alternate_scroll();
+        }
     }
 
     #[cfg(test)]
     pub(super) fn exit_alt_screen(&mut self, restore_cursor: bool) {
         let before = self.vt.screen.use_alt_buffer;
         jterm_engine::native_alternate::leave_ember(self, restore_cursor);
-        if before != self.vt.screen.use_alt_buffer { self.retire_alternate_scroll(); }
+        if before != self.vt.screen.use_alt_buffer {
+            self.retire_alternate_scroll();
+        }
     }
 
     /// Titles are rendered in trusted app chrome (tabs, window manager,
@@ -230,7 +234,10 @@ impl super::TerminalState {
         };
         let columns = self.vt.screen.grid.row_len();
         let rows = self.vt.screen.grid.rows();
-        let pixels = match self.pty_window_pixels.filter(|size| size.grid == (columns, rows)) {
+        let pixels = match self
+            .pty_window_pixels
+            .filter(|size| size.grid == (columns, rows))
+        {
             Some(size) => NativeWindowPixels::Viewport {
                 width: size.pixels.0.into(),
                 height: size.pixels.1.into(),
@@ -290,7 +297,8 @@ impl super::TerminalState {
             NativeModeEffect::SynchronizedOutput { enabled } => {
                 if enabled {
                     let clock = &self.sync_output_clock;
-                    self.vt.sync_output
+                    self.vt
+                        .sync_output
                         .begin_native(&mut self.vt.protocol, || clock.now());
                 } else {
                     self.apply_sync_end(self.vt.sync_output.explicit_end());
@@ -405,7 +413,9 @@ pub(super) mod display_erase_dispatch_oracles;
 mod mode_command_oracles;
 
 impl jterm_engine::ember_csi::EmberCsiHost for TerminalState {
-    fn track_alternate_scroll_changes(&self) -> bool { true }
+    fn track_alternate_scroll_changes(&self) -> bool {
+        true
+    }
 
     fn csi_state(&mut self) -> (&mut ScreenState, &mut ProtocolState, &mut u64) {
         (

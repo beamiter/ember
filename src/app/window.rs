@@ -311,10 +311,7 @@ impl TerminalApp {
                                 .color(egui::Color32::from_rgb(255, 224, 224)),
                         )
                         .fill(egui::Color32::from_rgb(176, 46, 56))
-                        .stroke(egui::Stroke::new(
-                            1.0,
-                            egui::Color32::from_rgb(220, 82, 92),
-                        ));
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(220, 82, 92)));
                         confirm = ui.add(danger_btn).clicked();
                         cancel = ui.button("Cancel").clicked();
                     });
@@ -452,7 +449,9 @@ impl TerminalApp {
                 |path| {
                     let snapshot = self.current_sessions_snapshot();
                     snapshot.save(path)?;
-                    if self.config.restore_session && jterm_core::execution_journal::output_capture_enabled() {
+                    if self.config.restore_session
+                        && jterm_core::execution_journal::output_capture_enabled()
+                    {
                         self.pane_history.bind_layout(path, &snapshot);
                     }
                     Ok(())

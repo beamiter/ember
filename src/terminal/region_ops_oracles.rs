@@ -45,18 +45,25 @@ impl TerminalState {
         match cmd {
             'L' => {
                 self.edit_grid_lines(RegionDirection::Down, count);
-                self.mark_rows_dirty(self.vt.screen.cursor_row, self.vt.screen.scroll_region_bottom);
+                self.mark_rows_dirty(
+                    self.vt.screen.cursor_row,
+                    self.vt.screen.scroll_region_bottom,
+                );
             }
             'M' => {
                 self.edit_grid_lines(RegionDirection::Up, count);
-                self.mark_rows_dirty(self.vt.screen.cursor_row, self.vt.screen.scroll_region_bottom);
+                self.mark_rows_dirty(
+                    self.vt.screen.cursor_row,
+                    self.vt.screen.scroll_region_bottom,
+                );
             }
             'S' => {
                 // SU — Scroll Up. Cap to region height: more would just blank
                 // an already-blank region while doing O(rows) work each step.
                 let n = count;
                 let region_height = self
-                    .vt.screen
+                    .vt
+                    .screen
                     .scroll_region_bottom
                     .saturating_sub(self.vt.screen.scroll_region_top)
                     + 1;
@@ -72,7 +79,8 @@ impl TerminalState {
                 // SD — Scroll Down. Same cap as SU.
                 let n = count;
                 let region_height = self
-                    .vt.screen
+                    .vt
+                    .screen
                     .scroll_region_bottom
                     .saturating_sub(self.vt.screen.scroll_region_top)
                     + 1;

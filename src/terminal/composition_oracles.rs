@@ -14,7 +14,8 @@ impl TerminalState {
             col
         };
         if self
-            .vt.screen
+            .vt
+            .screen
             .grid
             .get(self.vt.screen.cursor_row, base_col)
             .flags
@@ -26,7 +27,8 @@ impl TerminalState {
             base_col = col;
         }
         let base = self
-            .vt.screen
+            .vt
+            .screen
             .grid
             .get(self.vt.screen.cursor_row, base_col)
             .character;
