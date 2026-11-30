@@ -3896,8 +3896,9 @@ impl TerminalApp {
         let palette_pointer_moved = ctx.input(|input| input.pointer.delta() != egui::Vec2::ZERO);
         if self.command_palette.is_open {
             let screen_rect = ctx.viewport_rect();
-            let palette_width = (screen_rect.width() - 32.0).clamp(360.0, 720.0);
+            let palette_width = (screen_rect.width() - 32.0).clamp(1.0, 720.0);
             let palette_height = (screen_rect.height() - 96.0).clamp(300.0, 520.0);
+            let compact_palette = palette_width < 480.0;
             let palette_pos = egui::pos2(
                 screen_rect.center().x - palette_width / 2.0,
                 screen_rect.top() + (screen_rect.height() * 0.12).max(24.0),
@@ -4120,6 +4121,10 @@ impl TerminalApp {
                                                     );
                                                 });
 
+                                                if compact_palette {
+                                                    // Leave the row to the command's name and description.
+                                                    return;
+                                                }
                                                 // 快捷键显示 — 走 pretty_bindings_for 统一美化为键帽样式
                                                 let pretty = self
                                                     .keybindings
@@ -4250,8 +4255,8 @@ impl TerminalApp {
 
                     // 底部提示 + 实时计数
                     ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label(
+                    let draw_hints = |ui: &mut egui::Ui| {
+                        ui.add(egui::Label::new(
                             egui::RichText::new(if ask_ai_mode {
                                 "Enter Draft command · Esc Cancel"
                             } else {
@@ -4259,22 +4264,31 @@ impl TerminalApp {
                             })
                             .size(crate::theme::workspace_font_size(ui))
                             .color(ui.visuals().weak_text_color()),
+                        ).wrap());
+                    };
+                    let draw_count = |ui: &mut egui::Ui| {
+                        let count_text = if ask_ai_mode {
+                            "AI mode".to_owned()
+                        } else if result_count == 1 {
+                            "1 command".to_owned()
+                        } else {
+                            format!("{result_count} commands")
+                        };
+                        ui.label(
+                            egui::RichText::new(count_text)
+                                .size((crate::theme::workspace_font_size(ui) - 0.5).max(9.0))
+                                .color(ui.visuals().weak_text_color()),
                         );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let count_text = if ask_ai_mode {
-                                "AI mode".to_owned()
-                            } else if result_count == 1 {
-                                "1 command".to_owned()
-                            } else {
-                                format!("{result_count} commands")
-                            };
-                            ui.label(
-                                egui::RichText::new(count_text)
-                                    .size((crate::theme::workspace_font_size(ui) - 0.5).max(9.0))
-                                    .color(ui.visuals().weak_text_color()),
-                            );
+                    };
+                    if compact_palette {
+                        draw_hints(ui);
+                        draw_count(ui);
+                    } else {
+                        ui.horizontal(|ui| {
+                            draw_hints(ui);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), draw_count);
                         });
-                    });
+                    }
                 });
         }
 

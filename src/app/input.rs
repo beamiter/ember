@@ -1113,6 +1113,24 @@ fn block_selection_context_available(
     block_mode && block_canvas_visible && selection_targets_active_session
 }
 
+fn command_palette_owns_key(event: &egui::Event) -> bool {
+    let egui::Event::Key {
+        key,
+        pressed: true,
+        modifiers,
+        ..
+    } = event
+    else {
+        return false;
+    };
+    use egui::Key;
+    matches!(
+        key,
+        Key::Escape | Key::Enter | Key::ArrowUp | Key::ArrowDown | Key::PageUp | Key::PageDown
+    ) || (modifiers.ctrl && !modifiers.alt && !modifiers.shift
+        && matches!(key, Key::P | Key::N | Key::Home | Key::End))
+}
+
 impl TerminalApp {
     fn current_terminal_ime_owner(&self) -> Option<crate::terminal_ime::Owner> {
         self.session_manager
@@ -1407,6 +1425,10 @@ impl TerminalApp {
     }
 
     pub(crate) fn terminal_input_blocked(&self, ctx: &egui::Context) -> bool {
+        self.terminal_input_blocked_by_ui(ctx, false)
+    }
+
+    fn terminal_input_blocked_by_ui(&self, ctx: &egui::Context, ignore_eva_card: bool) -> bool {
         #[cfg(unix)]
         if self.notebook_panel.is_open() {
             return true;
@@ -1417,7 +1439,7 @@ impl TerminalApp {
             || self.remote_picker.is_open
             || self.help_panel.is_open
             || self.reference_navigation_drawer_rect(ctx).is_some()
-            || self.eva_card_owns_terminal_input(ctx)
+            || (!ignore_eva_card && self.eva_card_owns_terminal_input(ctx))
             || self.block_review.is_some()
             || self.agent_sessions.is_open
             || self.agent_sessions.remote.open
@@ -1447,7 +1469,8 @@ impl TerminalApp {
                 self.block_search.is_open,
                 self.history_picker.is_some(),
                 self.workflow_picker.is_some() || self.workflow_args.is_some(),
-                ctx.text_edit_focused(),
+                ctx.text_edit_focused()
+                    && (!ignore_eva_card || !self.eva_card_has_keyboard_focus(ctx)),
             )
     }
 
@@ -1901,7 +1924,7 @@ impl TerminalApp {
                     self.command_palette.close();
                     self.set_status("Command palette closed");
                 } else {
-                    self.open_command_palette();
+                    self.open_command_palette(ctx);
                     self.set_status("Command palette open — type to search commands");
                 }
             }
@@ -2127,8 +2150,9 @@ impl TerminalApp {
         self.dispatch_command(ctx, command)
     }
 
-    pub(crate) fn open_command_palette(&mut self) {
+    pub(crate) fn open_command_palette(&mut self, ctx: &egui::Context) {
         self.command_palette.open();
+        self.command_palette.previous_focus = ctx.memory(|memory| memory.focused());
         self.command_palette.organism_target = self.session_manager.sessions()
             .get(self.session_manager.active_index())
             .map(|session| session.metadata.session_id.clone());
@@ -2645,13 +2669,24 @@ impl TerminalApp {
     /// protocol replies and persistence must continue while the overlay stays
     /// open, otherwise a full event channel back-pressures the foreground job.
     /// Returns `(close_viewport, palette_owned_this_frame)`.
-    pub fn handle_command_palette_input(&mut self, _ctx: &egui::Context) -> (bool, bool) {
+    pub fn handle_command_palette_input(&mut self, ctx: &egui::Context) -> (bool, bool) {
         if !self.command_palette.is_open {
             return (false, false);
         }
 
-        let events_copy = self.frame_events.clone();
-        for evt in &events_copy {
+        // Once the palette owns these presses, neither the underlying skin
+        // settings nor a focused work-card composer may act on the same keys.
+        let mut palette_events = Vec::new();
+        self.frame_events.retain(|event| {
+            if command_palette_owns_key(event) {
+                palette_events.push(event.clone());
+                false
+            } else {
+                true
+            }
+        });
+        ctx.input_mut(|input| input.events.retain(|event| !command_palette_owns_key(event)));
+        for evt in &palette_events {
             let egui::Event::Key {
                 key,
                 modifiers,
@@ -2666,6 +2701,9 @@ impl TerminalApp {
             match key {
                 egui::Key::Escape => {
                     self.command_palette.close();
+                    if let Some(previous) = self.command_palette.previous_focus.take() {
+                        ctx.memory_mut(|memory| memory.request_focus(previous));
+                    }
                     // Cancellation owns the rest of this OS batch too. A
                     // later Enter must neither dispatch the old selection nor
                     // start an Ask-AI request after the palette has closed.
@@ -3018,6 +3056,7 @@ impl TerminalApp {
         ctx: &egui::Context,
         ui_input_blocked: bool,
         terminal_input_blocked: bool,
+        overlay_owned_input: bool,
         frame_keyboard: &crate::native_keypad::FrameKeyboard,
     ) -> (bool, bool, bool) {
         if self.window_close_confirmation.is_some() {
@@ -3207,6 +3246,19 @@ impl TerminalApp {
                 );
                 if ui_input_blocked
                     && !self.command_belongs_to_open_modal(&command, press.modifiers)
+                    // Allow only the configured, explicit launcher chord to
+                    // open over Eva. Other input owners remain modal.
+                    && !(command == keybindings::Command::CommandPaletteToggle
+                        && !overlay_owned_input
+                        && (press.modifiers.ctrl || press.modifiers.alt || press.modifiers.command)
+                        && !matches!(press.event, egui::Event::Key { repeat: true, .. })
+                        && self.eva_card_owns_terminal_input(ctx)
+                        && !self.organism.eva.card_has_preedit()
+                        && !egui::Popup::is_any_open(ctx)
+                        && !self.terminal_input_blocked_by_ui(ctx, true)
+                        && !ctx.input(|input| input.events.iter().any(|event| {
+                            matches!(event, egui::Event::Ime(_))
+                        })))
                 {
                     return OrderedPressOutcome::Ignored;
                 }
@@ -3606,6 +3658,27 @@ impl TerminalApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn palette_owns_action_presses_without_retaining_editor_text() {
+        let event = |key, pressed, modifiers| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        use egui::{Key, Modifiers};
+        for key in [Key::Escape, Key::Enter, Key::ArrowUp, Key::ArrowDown, Key::PageUp, Key::PageDown] {
+            assert!(command_palette_owns_key(&event(key, true, Modifiers::NONE)));
+            assert!(!command_palette_owns_key(&event(key, false, Modifiers::NONE)));
+        }
+        assert!(command_palette_owns_key(&event(Key::Enter, true, Modifiers::CTRL)));
+        assert!(command_palette_owns_key(&event(Key::P, true, Modifiers::CTRL)));
+        assert!(!command_palette_owns_key(&event(Key::P, true, Modifiers::NONE)));
+        assert!(!command_palette_owns_key(&egui::Event::Text("typed".into())));
+        assert!(!command_palette_owns_key(&egui::Event::Ime(egui::ImeEvent::Commit("字".into()))));
+    }
 
     #[test]
     fn palette_escape_retires_the_batch_before_later_acceptance() {

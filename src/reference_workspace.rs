@@ -457,18 +457,23 @@ impl TerminalApp {
             ctx.viewport_rect().min + egui::vec2(panel.x, panel.y),
             egui::vec2(panel.width, panel.height),
         );
-        let layer = egui::LayerId::new(
-            egui::Order::Middle, egui::Id::new(crate::eva_companion::CARD_LAYER_ID),
-        );
-        ctx.memory(|memory| memory.focused())
-            .and_then(|id| ctx.read_response(id))
-            .is_some_and(|response| response.layer_id == layer)
+        self.eva_card_has_keyboard_focus(ctx)
             || egui::Popup::is_any_open(ctx)
             || ctx.input(|input| {
                 input.events.iter().any(|event| matches!(
                     event, egui::Event::PointerButton { pos, pressed: true, .. } if rect.contains(*pos)
                 ))
             })
+    }
+
+    pub(crate) fn eva_card_has_keyboard_focus(&self, ctx: &egui::Context) -> bool {
+        let layer = egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new(crate::eva_companion::CARD_LAYER_ID),
+        );
+        ctx.memory(|memory| memory.focused())
+            .and_then(|id| ctx.read_response(id))
+            .is_some_and(|response| response.layer_id == layer)
     }
 
     fn reference_sidebar_widths(&self) -> shell::SidebarWidths {
@@ -1195,7 +1200,7 @@ impl TerminalApp {
                         ))
                         .clicked()
                     {
-                        self.open_command_palette();
+                        self.open_command_palette(ui.ctx());
                     }
                     icon(
                         ui,
@@ -1371,7 +1376,7 @@ impl TerminalApp {
                                 crate::keybindings::Command::SidebarToggle,
                             );
                         } else if key == "search" {
-                            self.open_command_palette();
+                            self.open_command_palette(ui.ctx());
                         } else {
                             self.reference_request_sidebar_view(view, ui.ctx());
                         }
@@ -2521,7 +2526,7 @@ impl TerminalApp {
                                         ui.close();
                                     }
                                     if ui.button("Command launcher").clicked() {
-                                        self.open_command_palette();
+                                        self.open_command_palette(ui.ctx());
                                         ui.close();
                                     }
                                     if ui

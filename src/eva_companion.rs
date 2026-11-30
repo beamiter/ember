@@ -245,6 +245,7 @@ impl EvaHost {
         ctx: &egui::Context,
         events: &mut Vec<egui::Event>,
         card_owns_keyboard: bool,
+        palette_owns_keyboard: bool,
     ) -> bool {
         if !self.enabled() {
             return false;
@@ -252,6 +253,7 @@ impl EvaHost {
         let open_before = self.card;
         let popup_open = egui::Popup::is_any_open(ctx);
         let focused = ctx.input(|input| input.focused);
+        let card_owns_keyboard = card_owns_keyboard && !palette_owns_keyboard;
         self.card_preedit &= card_owns_keyboard;
         let mut escape_claimed = false;
         events.retain(|event| {
@@ -272,7 +274,7 @@ impl EvaHost {
                     repeat,
                     modifiers,
                     ..
-                } => {
+                } if !palette_owns_keyboard => {
                     match self.card_cancel_key.press(
                         self.card && card_owns_keyboard && !popup_open && !self.card_preedit
                             && modifiers.is_none(),
@@ -296,7 +298,7 @@ impl EvaHost {
                     }
                 }
                 egui::Event::Key { key: egui::Key::Escape, pressed: false, .. } => {
-                    if self.card_cancel_key.release(focused) {
+                    if self.card_cancel_key.release(focused) && !palette_owns_keyboard {
                         escape_claimed = true;
                         return false;
                     }
@@ -310,7 +312,7 @@ impl EvaHost {
                 input.events.retain(|event| !matches!(event, egui::Event::Key { key: egui::Key::Escape, .. }));
             });
         }
-        let toggle = events.iter().any(|event| {
+        let toggle = !palette_owns_keyboard && events.iter().any(|event| {
             matches!(event,
             egui::Event::Key { key: egui::Key::E, pressed: true, repeat: false, modifiers, .. }
                 if modifiers.alt && modifiers.shift && !modifiers.ctrl && !modifiers.command)
@@ -331,6 +333,10 @@ impl EvaHost {
 
     pub(crate) fn card_owns_input(&self) -> bool {
         self.enabled() && self.card
+    }
+
+    pub(crate) fn card_has_preedit(&self) -> bool {
+        self.card_preedit
     }
 
     pub(crate) fn toggle_card(&mut self) {
@@ -2512,7 +2518,7 @@ mod tests {
             egui::Event::Text("E".into()),
             egui::Event::Text("unrelated".into()),
         ];
-        host.route_card_shortcut(&ctx, &mut events, false);
+        host.route_card_shortcut(&ctx, &mut events, false, false);
         assert!(host.card_owns_input());
         assert!(host.card_focus_chat);
         assert_eq!(events, vec![egui::Event::Text("unrelated".into())]);
@@ -2534,7 +2540,7 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         let mut terminal = vec![escape(true)];
-        assert!(!host.route_card_shortcut(&ctx, &mut terminal, false));
+        assert!(!host.route_card_shortcut(&ctx, &mut terminal, false, false));
         assert_eq!(terminal, vec![escape(true)]);
 
         let preedit = egui::Event::Ime(egui::ImeEvent::Preedit {
@@ -2542,10 +2548,10 @@ mod tests {
             active_range_chars: None,
         });
         let mut composition = vec![preedit.clone(), escape(true)];
-        assert!(!host.route_card_shortcut(&ctx, &mut composition, true));
+        assert!(!host.route_card_shortcut(&ctx, &mut composition, true, false));
         assert_eq!(composition, vec![preedit, escape(true)]);
         let mut commit = vec![egui::Event::Ime(egui::ImeEvent::Commit("字".into()))];
-        assert!(!host.route_card_shortcut(&ctx, &mut commit, true));
+        assert!(!host.route_card_shortcut(&ctx, &mut commit, true, false));
 
         host.dialogue_draft = "Preserved draft".into();
         host.earlier_replies.push_back("Read reply".into());
@@ -2555,16 +2561,42 @@ mod tests {
             *repeat = true;
         }
         let mut back = vec![escape(true), repeat, escape(false)];
-        assert!(!host.route_card_shortcut(&ctx, &mut back, true));
+        assert!(!host.route_card_shortcut(&ctx, &mut back, true, false));
         assert!(back.is_empty());
         assert!(host.card_owns_input() && !host.card_settings && host.card_focus_chat);
         assert_eq!(host.dialogue_draft, "Preserved draft");
         assert_eq!(host.earlier_replies.front().unwrap(), "Read reply");
 
         let mut close = vec![escape(true), escape(false)];
-        assert!(host.route_card_shortcut(&ctx, &mut close, true));
+        assert!(host.route_card_shortcut(&ctx, &mut close, true, false));
         assert!(close.is_empty());
         assert!(!host.card_owns_input());
+    }
+
+    #[test]
+    fn open_palette_keeps_compact_card_settings_and_their_draft() {
+        let ctx = egui::Context::default();
+        ctx.input_mut(|input| input.focused = true);
+        let mut host = EvaHost::default();
+        host.configure(true);
+        host.toggle_card();
+        host.show_card_settings(true);
+        host.dialogue_draft = "Preserved draft".into();
+        let escape = |pressed| egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut events = vec![escape(true), escape(false)];
+        assert!(!host.route_card_shortcut(&ctx, &mut events, true, true));
+        assert_eq!(events, vec![escape(true), escape(false)]);
+        assert!(host.card_owns_input() && host.card_settings);
+        assert_eq!(host.dialogue_draft, "Preserved draft");
+        assert!(!host.route_card_shortcut(&ctx, &mut events, true, false));
+        assert!(events.is_empty());
+        assert!(host.card_owns_input() && !host.card_settings);
     }
 
     #[test]

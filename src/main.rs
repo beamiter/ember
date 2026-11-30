@@ -6398,7 +6398,7 @@ impl TerminalApp {
                     self.sidebar.visible = true;
                     self.sidebar.view = sidebar::SidebarView::Files;
                 }
-                "launcher" => self.open_command_palette(),
+                "launcher" => self.open_command_palette(ctx),
                 "settings" => self.config_panel.open(&self.config),
                 _ => {}
             }
@@ -6827,11 +6827,26 @@ impl eframe::App for TerminalApp {
             self.frame_events.clear();
             ctx.input(|i| self.frame_events.extend(i.events.iter().cloned()));
             let eva_owns_keyboard = self.eva_card_owns_terminal_input(ctx);
+            let palette_owns_keyboard = self.command_palette.is_open;
             if self.organism
                 .eva
-                .route_card_shortcut(ctx, &mut self.frame_events, eva_owns_keyboard)
+                .route_card_shortcut(
+                    ctx,
+                    &mut self.frame_events,
+                    eva_owns_keyboard,
+                    palette_owns_keyboard,
+                )
             {
                 self.return_focus_to_terminal(ctx);
+            }
+            if palette_owns_keyboard {
+                let before = self.frame_events.len();
+                if self.command_palette.guard_ime_confirmation(&mut self.frame_events) {
+                    self.native_enter_ownership.claim_pressed();
+                }
+                if self.frame_events.len() != before {
+                    ctx.input_mut(|input| input.events.clone_from(&self.frame_events));
+                }
             }
             self.discard_stale_frame_ime();
             if self.advance_vim9_deferred_input(ctx) {
@@ -6930,6 +6945,7 @@ impl eframe::App for TerminalApp {
                 ctx,
                 ui_input_blocked || overlay_owned_input,
                 terminal_input_blocked || overlay_owned_input,
+                overlay_owned_input,
                 &frame_keyboard,
             );
             if keybinding_requested_close {

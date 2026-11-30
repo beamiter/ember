@@ -118,6 +118,7 @@ pub struct CommandPalette {
     all_commands: Vec<CommandInfo>,
     pub(crate) organism_target: Option<String>,
     pub(crate) query_widget_id: Option<egui::Id>,
+    pub(crate) previous_focus: Option<egui::Id>,
     /// 搜索结果（包含匹配分数）
     search_results: Vec<(CommandInfo, i64)>,
     /// 搜索输入
@@ -140,6 +141,7 @@ pub struct CommandPalette {
     scroll_to_selected: bool,
     /// Resolve Enter only after the query widget applies this frame's edits.
     confirm_requested: bool,
+    query_preedit: bool,
 }
 
 /// A confirmed palette action, resolved after the query widget has been edited.
@@ -159,6 +161,7 @@ impl CommandPalette {
             all_commands,
             organism_target: None,
             query_widget_id: None,
+            previous_focus: None,
             search_results: Vec::new(),
             search_query: String::new(),
             ask_ai_input_too_large: false,
@@ -170,6 +173,7 @@ impl CommandPalette {
             matcher,
             scroll_to_selected: true,
             confirm_requested: false,
+            query_preedit: false,
         }
     }
 
@@ -890,8 +894,10 @@ impl CommandPalette {
         self.opening = allocate_palette_opening(&NEXT_PALETTE_OPENING);
         self.organism_target = None;
         self.query_widget_id = None;
+        self.previous_focus = None;
         self.is_open = true;
         self.confirm_requested = false;
+        self.query_preedit = false;
         self.needs_focus = true;
         self.search_query.clear();
         self.ask_ai_input_too_large = false;
@@ -952,6 +958,52 @@ impl CommandPalette {
 
     pub fn request_confirm(&mut self) {
         self.confirm_requested = self.is_open;
+    }
+
+    /// Candidate Return belongs to the query editor, including a commit and
+    /// its Enter delivered together. Leave composition events and releases
+    /// intact and report only a candidate press still held at batch end.
+    pub(crate) fn guard_ime_confirmation(&mut self, events: &mut Vec<egui::Event>) -> bool {
+        let mut candidate_in_batch = self.query_preedit;
+        let mut candidate_held = false;
+        events.retain(|event| {
+            match event {
+                egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
+                    self.query_preedit = !text.is_empty();
+                    candidate_in_batch |= self.query_preedit;
+                }
+                egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
+                    self.query_preedit = false;
+                    candidate_in_batch |= !text.is_empty();
+                }
+                #[allow(deprecated)]
+                egui::Event::Ime(egui::ImeEvent::Disabled) => self.query_preedit = false,
+                egui::Event::WindowFocused(false) => {
+                    self.query_preedit = false;
+                    candidate_in_batch = false;
+                    candidate_held = false;
+                }
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    pressed: true,
+                    ..
+                } if candidate_in_batch => {
+                    candidate_held = true;
+                    return false;
+                }
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    pressed: false,
+                    ..
+                } => {
+                    candidate_in_batch = self.query_preedit;
+                    candidate_held = false;
+                }
+                _ => {}
+            }
+            true
+        });
+        candidate_held
     }
 
     pub fn take_confirm_action(&mut self) -> Option<PaletteAction> {
@@ -1164,6 +1216,35 @@ impl Default for CommandPalette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_ime_owns_candidate_return_but_releases_a_fresh_confirm() {
+        let mut palette = CommandPalette::new();
+        palette.open();
+        let enter = |pressed| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let preedit = egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "字".into(),
+            active_range_chars: None,
+        });
+        let commit = egui::Event::Ime(egui::ImeEvent::Commit("字".into()));
+        let mut starts = vec![preedit.clone()];
+        assert!(!palette.guard_ime_confirmation(&mut starts));
+        assert_eq!(starts, vec![preedit]);
+
+        let mut candidate_pressed = vec![enter(true)];
+        assert!(palette.guard_ime_confirmation(&mut candidate_pressed));
+        assert!(candidate_pressed.is_empty());
+
+        let mut commits = vec![commit.clone(), enter(true), enter(false), enter(true)];
+        assert!(!palette.guard_ime_confirmation(&mut commits));
+        assert_eq!(commits, vec![commit, enter(false), enter(true)]);
+    }
 
     fn query_frame(
         ctx: &egui::Context,
