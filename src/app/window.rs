@@ -282,13 +282,42 @@ impl TerminalApp {
             .frame(crate::theme::workspace_frame(14))
             .show(ctx, |ui| {
                 ui.set_max_width(420.0);
-                ui.heading("Close Ember window?");
-                ui.label(reason);
-                ui.label("Closing this window will terminate work in all tabs and panes.");
-                ui.add_space(8.0);
+                let dim = crate::glass_shell::rgba(crate::glass_shell::token::MUTED_TEXT);
                 ui.horizontal(|ui| {
-                    cancel = ui.button("Cancel").clicked();
-                    confirm = ui.button("Close window").clicked();
+                    ui.label(
+                        egui::RichText::new("⚠")
+                            .size(16.0)
+                            .color(egui::Color32::from_rgb(245, 188, 108)),
+                    );
+                    ui.heading("Close Ember window?");
+                });
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(reason).strong());
+                ui.label(
+                    egui::RichText::new(
+                        "Closing this window will terminate work in all tabs and panes.",
+                    )
+                    .color(dim),
+                );
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Esc Cancel").small().color(dim));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let danger_btn = egui::Button::new(
+                            egui::RichText::new("Close window")
+                                .strong()
+                                .color(egui::Color32::from_rgb(255, 224, 224)),
+                        )
+                        .fill(egui::Color32::from_rgb(176, 46, 56))
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgb(220, 82, 92),
+                        ));
+                        confirm = ui.add(danger_btn).clicked();
+                        cancel = ui.button("Cancel").clicked();
+                    });
                 });
             });
         // Closing the modal (including Escape) cancels; a repeated close

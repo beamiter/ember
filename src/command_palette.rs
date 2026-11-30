@@ -136,6 +136,8 @@ pub struct CommandPalette {
     max_recent: usize,
     /// 模糊匹配器
     matcher: SkimMatcherV2,
+    /// One-shot keyboard/query scroll intent; pointer and wheel retain control.
+    scroll_to_selected: bool,
     /// Resolve Enter only after the query widget applies this frame's edits.
     confirm_requested: bool,
 }
@@ -166,6 +168,7 @@ impl CommandPalette {
             recent_commands: VecDeque::new(),
             max_recent: 10,
             matcher,
+            scroll_to_selected: true,
             confirm_requested: false,
         }
     }
@@ -869,6 +872,7 @@ impl CommandPalette {
         self.search_query.clear();
         self.ask_ai_input_too_large = false;
         self.selected_index = 0;
+        self.scroll_to_selected = true;
         self.update_search_results();
     }
 
@@ -978,6 +982,7 @@ impl CommandPalette {
             bound_palette_query(query, MAX_PALETTE_QUERY_BYTES)
         };
         self.selected_index = 0;
+        self.scroll_to_selected = true;
         self.update_search_results();
     }
 
@@ -1040,6 +1045,7 @@ impl CommandPalette {
     pub fn select_next(&mut self) {
         if !self.search_results.is_empty() {
             self.selected_index = (self.selected_index + 1) % self.search_results.len();
+            self.scroll_to_selected = true;
         }
     }
 
@@ -1051,7 +1057,42 @@ impl CommandPalette {
             } else {
                 self.selected_index - 1
             };
+            self.scroll_to_selected = true;
         }
+    }
+
+    pub fn select_page(&mut self, delta: isize) {
+        let len = self.search_results.len();
+        if len == 0 {
+            self.selected_index = 0;
+            return;
+        }
+        self.selected_index = if delta >= 0 {
+            self.selected_index
+                .saturating_add(delta as usize)
+                .min(len - 1)
+        } else {
+            self.selected_index.saturating_sub(delta.unsigned_abs())
+        };
+        self.scroll_to_selected = true;
+    }
+
+    pub fn select_first(&mut self) {
+        if !self.search_results.is_empty() {
+            self.selected_index = 0;
+            self.scroll_to_selected = true;
+        }
+    }
+
+    pub fn select_last(&mut self) {
+        if !self.search_results.is_empty() {
+            self.selected_index = self.search_results.len() - 1;
+            self.scroll_to_selected = true;
+        }
+    }
+
+    pub fn take_scroll_to_selected(&mut self) -> bool {
+        std::mem::take(&mut self.scroll_to_selected)
     }
 
     /// 获取当前选中的命令

@@ -155,6 +155,17 @@ fn history_picker_row(
             },
         );
     }
+    if selected {
+        let bar = egui::Rect::from_min_max(
+            rect.min + egui::vec2(1.0, 4.0),
+            egui::pos2(rect.left() + 4.0, rect.bottom() - 4.0),
+        );
+        ui.painter().rect_filled(
+            bar,
+            2.0,
+            crate::glass_shell::paint_color(crate::glass_shell::color::ACCENT),
+        );
+    }
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect,
@@ -176,19 +187,63 @@ fn history_picker_row(
     } else {
         format!("Exit {}", record.exit_code)
     };
-    let inner = rect.shrink2(egui::vec2(6.0, 4.0));
-    let command_rect = egui::Rect::from_min_size(inner.min, egui::vec2(inner.width(), line_height));
+    let inner = rect.shrink2(egui::vec2(10.0, 4.0));
+    let badge_text = if record.exit_code == 0 {
+        "✓ 0".to_owned()
+    } else {
+        format!("✗ {}", record.exit_code)
+    };
+    let badge_font = egui::FontId::monospace((crate::theme::workspace_font_size(ui) - 1.0).max(9.0));
+    let (badge_bg, badge_fg) = if record.exit_code == 0 {
+        (
+            egui::Color32::from_rgba_unmultiplied(46, 160, 96, 36),
+            egui::Color32::from_rgb(132, 232, 168),
+        )
+    } else {
+        (
+            egui::Color32::from_rgba_unmultiplied(220, 82, 82, 42),
+            egui::Color32::from_rgb(252, 148, 148),
+        )
+    };
+    let badge_galley = ui
+        .painter()
+        .layout_no_wrap(badge_text, badge_font, badge_fg);
+    let badge_w = (badge_galley.size().x + 10.0).min(inner.width() * 0.35);
+    let command_rect = egui::Rect::from_min_size(
+        inner.min,
+        egui::vec2((inner.width() - badge_w - 6.0).max(1.0), line_height),
+    );
     let detail_rect = egui::Rect::from_min_size(
         inner.min + egui::vec2(0.0, line_height + 2.0),
         egui::vec2(inner.width(), line_height),
     );
     ui.place(
         command_rect,
-        egui::Label::new(&command)
+        egui::Label::new(egui::RichText::new(&command).monospace())
             .selectable(false)
             .truncate()
             .halign(egui::Align::Min),
     );
+    if badge_w >= 18.0 {
+        let badge_rect = egui::Rect::from_min_size(
+            egui::pos2(
+                inner.right() - badge_w,
+                command_rect.center().y - (badge_galley.size().y + 2.0) * 0.5,
+            ),
+            egui::vec2(badge_w, badge_galley.size().y + 2.0),
+        );
+        ui.painter().rect_filled(badge_rect, 4.0, badge_bg);
+        ui.painter()
+            .with_clip_rect(badge_rect.intersect(ui.clip_rect()))
+            .galley(
+                egui::pos2(
+                    badge_rect.center().x - badge_galley.size().x * 0.5,
+                    badge_rect.center().y - badge_galley.size().y * 0.5,
+                ),
+                badge_galley,
+                badge_fg,
+            );
+    }
     ui.place(
         detail_rect,
         egui::Label::new(
@@ -329,22 +384,42 @@ fn draw_history_picker(
                             } else {
                                 "No commands match"
                             };
-                            ui.label(
-                                egui::RichText::new(hint).color(ui.visuals().weak_text_color()),
-                            );
+                            ui.add_space(20.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new(hint).color(ui.visuals().weak_text_color()),
+                                );
+                            });
                         }
                     });
 
                 // 底部提示：Enter 只回填，不执行
                 ui.separator();
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new("↑↓ Navigate · Enter Fill at Prompt · Esc Cancel")
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "↑↓ Navigate · PgUp/PgDn Jump · Enter Fill at Prompt · Esc Cancel",
+                            )
                             .size(crate::theme::workspace_font_size(ui))
                             .color(ui.visuals().weak_text_color()),
-                    )
-                    .wrap(),
-                );
+                        )
+                        .truncate(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let count = results.len();
+                        let label = if count == 1 {
+                            "1 match".to_owned()
+                        } else {
+                            format!("{count} matches")
+                        };
+                        ui.label(
+                            egui::RichText::new(label)
+                                .size((crate::theme::workspace_font_size(ui) - 0.5).max(9.0))
+                                .color(ui.visuals().weak_text_color()),
+                        );
+                    });
+                });
             });
     }
 
@@ -432,6 +507,7 @@ fn draw_workflow_picker(
                 }
             }
             let reveal = state.take_scroll_to_selected();
+            let result_count = state.filtered().len();
             egui::ScrollArea::vertical()
                 .id_salt("workflow-results")
                 .max_height((rect.height() - 96.0).max(1.0))
@@ -473,18 +549,41 @@ fn draw_workflow_picker(
                         } else {
                             "No workflows match".into()
                         };
-                        ui.add(egui::Label::new(hint).wrap());
+                        ui.add_space(20.0);
+                        ui.vertical_centered(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(hint)
+                                        .color(ui.visuals().weak_text_color()),
+                                )
+                                .wrap(),
+                            );
+                        });
                     }
                 });
             ui.separator();
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new("↑↓ Navigate · Enter Select · Esc Cancel")
-                        .size(crate::theme::workspace_font_size(ui))
-                        .color(ui.visuals().weak_text_color()),
-                )
-                .wrap(),
-            );
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new("↑↓ Navigate · PgUp/PgDn Jump · Enter Select · Esc Cancel")
+                            .size(crate::theme::workspace_font_size(ui))
+                            .color(ui.visuals().weak_text_color()),
+                    )
+                    .truncate(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = if result_count == 1 {
+                        "1 workflow".to_owned()
+                    } else {
+                        format!("{result_count} workflows")
+                    };
+                    ui.label(
+                        egui::RichText::new(label)
+                            .size((crate::theme::workspace_font_size(ui) - 0.5).max(9.0))
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                });
+            });
         });
     if let Some(index) = selected {
         state.select(index);
@@ -531,6 +630,7 @@ fn workflow_picker_row(
     let line_height = ui.text_style_height(&egui::TextStyle::Body);
     let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), line_height * 2.0 + 10.0));
     let response = ui.interact(rect, id, egui::Sense::click());
+    let accent = crate::glass_shell::paint_color(crate::glass_shell::color::ACCENT);
     if selected || response.hovered() {
         ui.painter().rect_filled(
             rect,
@@ -541,6 +641,13 @@ fn workflow_picker_row(
                 ui.visuals().widgets.hovered.weak_bg_fill
             },
         );
+    }
+    if selected {
+        let bar = egui::Rect::from_min_max(
+            rect.min + egui::vec2(1.0, 4.0),
+            egui::pos2(rect.left() + 4.0, rect.bottom() - 4.0),
+        );
+        ui.painter().rect_filled(bar, 2.0, accent);
     }
     if response.has_focus() {
         ui.painter().rect_stroke(
@@ -557,11 +664,24 @@ fn workflow_picker_row(
         crate::workflow_picker::display_label(&workflow.description)
     };
     let tags = crate::workflow_picker::display_label(&workflow.tags.join(", "));
-    let inner = rect.shrink2(egui::vec2(6.0, 4.0));
-    let tag_width = if tags.is_empty() {
+    let arg_badge = if workflow.args.is_empty() {
+        None
+    } else if workflow.args.len() == 1 {
+        Some("1 arg".to_owned())
+    } else {
+        Some(format!("{} args", workflow.args.len()))
+    };
+    let inner = rect.shrink2(egui::vec2(10.0, 4.0));
+    let meta_text = match (arg_badge.as_deref(), tags.is_empty()) {
+        (Some(args), false) => format!("{args} · {tags}"),
+        (Some(args), true) => args.to_owned(),
+        (None, false) => tags.clone(),
+        (None, true) => String::new(),
+    };
+    let tag_width = if meta_text.is_empty() {
         0.0
     } else {
-        (inner.width() * 0.3).min(150.0)
+        (inner.width() * 0.36).min(176.0)
     };
     workflow_row_label(
         ui,
@@ -576,16 +696,21 @@ fn workflow_picker_row(
         egui::Align::Min,
     );
     if tag_width > 0.0 {
+        let meta_rect = egui::Rect::from_min_size(
+            egui::pos2(inner.right() - tag_width, inner.top()),
+            egui::vec2(tag_width, line_height),
+        );
         workflow_row_label(
             ui,
-            egui::Rect::from_min_size(
-                egui::pos2(inner.right() - tag_width, inner.top()),
-                egui::vec2(tag_width, line_height),
-            ),
+            meta_rect,
             egui::Label::new(
-                egui::RichText::new(&tags)
-                    .size(crate::theme::workspace_font_size(ui))
-                    .color(ui.visuals().weak_text_color()),
+                egui::RichText::new(&meta_text)
+                    .size((crate::theme::workspace_font_size(ui) - 0.5).max(9.0))
+                    .color(if arg_badge.is_some() {
+                        egui::Color32::from_rgb(168, 198, 255)
+                    } else {
+                        ui.visuals().weak_text_color()
+                    }),
             )
             .selectable(false)
             .truncate()
@@ -653,6 +778,8 @@ fn draw_workflow_args(
     ctx.memory_mut(|memory| {
         memory.set_modal_layer(egui::LayerId::new(egui::Order::Foreground, window_id))
     });
+    let border_color = crate::glass_shell::rgba(crate::glass_shell::token::BORDER);
+    let accent = crate::glass_shell::paint_color(crate::glass_shell::color::ACCENT);
     egui::Window::new("Workflow Parameters")
         .id(window_id)
         .order(egui::Order::Foreground)
@@ -662,10 +789,11 @@ fn draw_workflow_args(
         .fixed_rect(rect)
         .frame(workflow_frame(current_theme))
         .show(ctx, |ui| {
+            let mut reset_index = None;
             egui::ScrollArea::vertical()
                 .id_salt("workflow-arguments")
                 .min_scrolled_height(1.0)
-                .max_height((rect.height() - 88.0).max(1.0))
+                .max_height((rect.height() - 92.0).max(1.0))
                 .show(ui, |ui| {
                     ui.add(
                         egui::Label::new(
@@ -683,21 +811,48 @@ fn draw_workflow_args(
                                 egui::RichText::new(crate::workflow_picker::display_label(
                                     &state.workflow().description,
                                 ))
-                                .size(crate::theme::workspace_font_size(ui)),
+                                .size(crate::theme::workspace_font_size(ui))
+                                .color(ui.visuals().weak_text_color()),
                             )
                             .wrap(),
                         );
                     }
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(crate::workflow_picker::display_command_preview(
-                                &state.workflow().command,
-                            ))
-                            .monospace()
-                            .size(crate::theme::workspace_font_size(ui)),
-                        )
-                        .wrap(),
+                    ui.add_space(4.0);
+                    let live_preview = crate::workflow_picker::display_command_preview(
+                        &state.live_command_preview(),
                     );
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(10, 15, 26))
+                        .stroke(egui::Stroke::new(1.0, border_color))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(live_preview)
+                                        .monospace()
+                                        .size(crate::theme::workspace_font_size(ui))
+                                        .color(egui::Color32::from_rgb(220, 232, 255)),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    let missing_names = state.missing_names();
+                    if !missing_names.is_empty() {
+                        let summary = crate::workflow_picker::display_label(
+                            &missing_names.join(", "),
+                        );
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("Still needs a value: {summary}"))
+                                    .size((crate::theme::workspace_font_size(ui) - 0.5).max(9.0))
+                                    .color(egui::Color32::from_rgb(245, 188, 108)),
+                            )
+                            .wrap(),
+                        );
+                    }
                     ui.separator();
                     let mut focus_first = std::mem::take(&mut state.needs_focus);
                     for index in 0..state.arg_count() {
@@ -710,14 +865,15 @@ fn draw_workflow_args(
                             let labels = |ui: &mut egui::Ui| {
                                 let name = crate::workflow_picker::display_label(&arg.name);
                                 ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(if required {
-                                            format!("{name} *")
-                                        } else {
-                                            name
-                                        })
-                                        .size(crate::theme::workspace_font_size(ui)),
-                                    )
+                                    egui::Label::new(if required {
+                                        egui::RichText::new(format!("{name} *"))
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(245, 188, 108))
+                                            .size(crate::theme::workspace_font_size(ui))
+                                    } else {
+                                        egui::RichText::new(name)
+                                            .size(crate::theme::workspace_font_size(ui))
+                                    })
                                     .wrap(),
                                 );
                                 if !arg.description.is_empty() {
@@ -743,8 +899,10 @@ fn draw_workflow_args(
                                     labels(ui);
                                 });
                             }
+                            let reset_w = 50.0;
+                            let input_w = (ui.available_width() - reset_w - 6.0).max(80.0);
                             let response = ui.add_sized(
-                                [ui.available_width(), ui.spacing().interact_size.y],
+                                [input_w, ui.spacing().interact_size.y],
                                 egui::TextEdit::singleline(value)
                                     // The app owns confirmation; a refused Enter must
                                     // leave this field ready for keyboard correction.
@@ -760,6 +918,19 @@ fn draw_workflow_args(
                             } else if response.changed() {
                                 response.scroll_to_me(None);
                             }
+                            if ui
+                                .add_sized(
+                                    [reset_w, ui.spacing().interact_size.y],
+                                    egui::Button::new(
+                                        egui::RichText::new("Reset")
+                                            .size((crate::theme::workspace_font_size(ui) - 0.5).max(9.0)),
+                                    ),
+                                )
+                                .on_hover_text("Reset argument to default")
+                                .clicked()
+                            {
+                                reset_index = Some(index);
+                            }
                         };
                         if narrow {
                             ui.vertical(row);
@@ -769,10 +940,21 @@ fn draw_workflow_args(
                         ui.add_space(2.0);
                     }
                     state.sync();
+                    if let Some(index) = reset_index {
+                        state.reset_arg(index);
+                    }
                 });
             ui.separator();
             ui.horizontal(|ui| {
-                let insert = ui.button("Insert command");
+                let insert = ui.add(
+                    egui::Button::new(
+                        egui::RichText::new("Insert command")
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(accent)
+                    .stroke(egui::Stroke::new(1.0, accent)),
+                );
                 if block_search_result_render_activation(&insert) {
                     action = Some(WorkflowArgsAction::Submit);
                 }
@@ -797,7 +979,7 @@ fn draw_workflow_args(
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(
-                            "Enter Insert at Prompt · Esc Cancel · * needs a value",
+                            "Tab Next field · Enter Insert at Prompt · Esc Cancel · * needs a value",
                         )
                         .size(crate::theme::workspace_font_size(ui))
                         .color(ui.visuals().weak_text_color()),
@@ -3584,9 +3766,10 @@ impl TerminalApp {
                             self.refresh_search_matches();
                         }
 
-                        // 显示匹配计数
+                        // 显示匹配计数（带语义胶囊反馈）
+                        let accent = crate::glass_shell::paint_color(crate::glass_shell::color::ACCENT);
                         if !self.search_state.matches.is_empty() {
-                            ui.label(format!(
+                            let count_str = format!(
                                 "{}/{}{}",
                                 self.search_state.current_match_index + 1,
                                 self.search_state.matches.len(),
@@ -3595,9 +3778,36 @@ impl TerminalApp {
                                 } else {
                                     ""
                                 }
-                            ));
+                            );
+                            egui::Frame::NONE
+                                .fill(accent.gamma_multiply(0.18))
+                                .stroke(egui::Stroke::new(1.0, accent.gamma_multiply(0.45)))
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(6, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(count_str)
+                                            .monospace()
+                                            .size((crate::theme::workspace_font_size(ui) - 0.5).max(9.0))
+                                            .color(egui::Color32::from_rgb(192, 214, 255)),
+                                    );
+                                });
                         } else if !self.search_state.query.is_empty() {
-                            ui.label("No matches");
+                            egui::Frame::NONE
+                                .fill(egui::Color32::from_rgba_unmultiplied(245, 188, 108, 28))
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    egui::Color32::from_rgba_unmultiplied(245, 188, 108, 90),
+                                ))
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(6, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new("No matches")
+                                            .size((crate::theme::workspace_font_size(ui) - 0.5).max(9.0))
+                                            .color(egui::Color32::from_rgb(245, 198, 118)),
+                                    );
+                                });
                         }
 
                         // 上一个/下一个 按钮
@@ -3623,10 +3833,18 @@ impl TerminalApp {
 
                     // 显示错误信息（如正则表达式错误）
                     if let Some(error) = &self.search_state.error_message {
-                        ui.label(egui::RichText::new(error).color(egui::Color32::RED));
+                        ui.label(
+                            egui::RichText::new(error)
+                                .size(crate::theme::workspace_font_size(ui))
+                                .color(egui::Color32::from_rgb(252, 148, 148)),
+                        );
                     } else if let Some(message) = &self.search_state.projection_message {
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(message).color(egui::Color32::YELLOW));
+                            ui.label(
+                                egui::RichText::new(message)
+                                    .size(crate::theme::workspace_font_size(ui))
+                                    .color(egui::Color32::from_rgb(245, 198, 118)),
+                            );
                             if self.search_state.hidden_projection_zone.is_some()
                                 && ui.button("Reveal match").clicked()
                             {
@@ -3639,7 +3857,8 @@ impl TerminalApp {
                                 "Showing the first {} matches",
                                 crate::search::MAX_SEARCH_MATCHES
                             ))
-                            .color(egui::Color32::YELLOW),
+                            .size(crate::theme::workspace_font_size(ui))
+                            .color(egui::Color32::from_rgb(245, 198, 118)),
                         );
                     }
                 });
@@ -3685,30 +3904,63 @@ impl TerminalApp {
                     let ask_ai_mode = self.command_palette.ask_ai_mode();
                     let ask_ai_request = self.command_palette.ask_ai_request();
                     let ask_ai_too_large = self.command_palette.ask_ai_request_too_large();
+                    let accent = crate::glass_shell::paint_color(crate::glass_shell::color::ACCENT);
+                    let border_color = crate::glass_shell::rgba(crate::glass_shell::token::BORDER);
+                    let result_count = if ask_ai_mode {
+                        usize::from(ask_ai_request.is_some())
+                    } else {
+                        self.command_palette.get_results().len()
+                    };
                     if ask_ai_mode {
                         // anvil/forge 的 Ask-AI 模式：固定命令列表被替换为一条
                         // AI 行。Enter/点击只起草命令供审阅——绝不直接执行。
                         match ask_ai_request {
                             Some(request) => {
-                                let row = ui.horizontal(|ui| {
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(150, 150, 255),
-                                        "[Terminal]",
-                                    );
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!("Ask AI: {request}"))
-                                                .strong(),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(
-                                                "Draft a shell command with the configured AI provider; the result is inserted for review only and never runs automatically",
-                                            )
-                                            .size(crate::theme::workspace_font_size(ui))
-                                            .color(ui.visuals().weak_text_color()),
-                                        );
+                                let row = egui::Frame::NONE
+                                    .fill(egui::Color32::from_rgba_unmultiplied(92, 126, 240, 26))
+                                    .stroke(egui::Stroke::new(
+                                        1.0,
+                                        egui::Color32::from_rgba_unmultiplied(120, 152, 255, 110),
+                                    ))
+                                    .corner_radius(egui::CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            egui::Frame::NONE
+                                                .fill(egui::Color32::from_rgba_unmultiplied(
+                                                    130, 145, 255, 42,
+                                                ))
+                                                .corner_radius(egui::CornerRadius::same(8))
+                                                .inner_margin(egui::Margin::symmetric(6, 2))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new("Ask AI")
+                                                            .strong()
+                                                            .size(
+                                                                (crate::theme::workspace_font_size(ui) - 1.0)
+                                                                    .max(9.0),
+                                                            )
+                                                            .color(egui::Color32::from_rgb(
+                                                                178, 194, 255,
+                                                            )),
+                                                    );
+                                                });
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!("Ask AI: {request}"))
+                                                        .strong(),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        "Draft a shell command with the configured AI provider; the result is inserted for review only and never runs automatically",
+                                                    )
+                                                    .size(crate::theme::workspace_font_size(ui))
+                                                    .color(ui.visuals().weak_text_color()),
+                                                );
+                                            });
+                                        });
                                     });
-                                });
                                 let click_response = ui
                                     .interact(
                                         row.response.rect,
@@ -3733,149 +3985,274 @@ impl TerminalApp {
                                 );
                             }
                             None => {
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Describe the command you want after the ? — e.g. ? find large files",
-                                    )
-                                    .color(ui.visuals().weak_text_color()),
-                                );
+                                ui.add_space(18.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Describe the command you want after the ? — e.g. ? find large files",
+                                        )
+                                        .color(ui.visuals().weak_text_color()),
+                                    );
+                                });
                             }
                         }
                     } else {
                         // 命令列表
                         // Own a snapshot so pointer actions can be applied after the
                         // window closure without borrowing command_palette twice.
+                        let scroll_to_selected = self.command_palette.take_scroll_to_selected();
                         let results = self.command_palette.get_results().to_vec();
                         let selected_index = self.command_palette.selected_index;
 
-                    egui::ScrollArea::vertical()
-                        .max_height(palette_height - 100.0)
-                        .show(ui, |ui| {
-                            for (idx, (cmd_info, _score)) in results.iter().enumerate() {
-                                let is_selected = idx == selected_index;
+                        egui::ScrollArea::vertical()
+                            .max_height(palette_height - 104.0)
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                for (idx, (cmd_info, _score)) in results.iter().enumerate() {
+                                    let is_selected = idx == selected_index;
+                                    let row_id =
+                                        self.command_palette.command_row_id(&cmd_info.command);
 
-                                let bg_color = if is_selected {
-                                    ui.visuals().selection.bg_fill
-                                } else {
-                                    egui::Color32::TRANSPARENT
-                                };
+                                    let item_response = egui::Frame::NONE
+                                        .fill(if is_selected {
+                                            ui.visuals().selection.bg_fill
+                                        } else {
+                                            egui::Color32::TRANSPARENT
+                                        })
+                                        .corner_radius(egui::CornerRadius::same(6))
+                                        .inner_margin(egui::Margin {
+                                            left: 10,
+                                            right: 8,
+                                            top: 5,
+                                            bottom: 5,
+                                        })
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                // 分类徽章
+                                                let category_color = match cmd_info.category {
+                                                    command_palette::CommandCategory::Session => {
+                                                        egui::Color32::from_rgb(122, 168, 255)
+                                                    }
+                                                    command_palette::CommandCategory::Edit => {
+                                                        egui::Color32::from_rgb(120, 218, 148)
+                                                    }
+                                                    command_palette::CommandCategory::Search => {
+                                                        egui::Color32::from_rgb(248, 200, 114)
+                                                    }
+                                                    command_palette::CommandCategory::Terminal => {
+                                                        egui::Color32::from_rgb(166, 160, 255)
+                                                    }
+                                                    command_palette::CommandCategory::Window => {
+                                                        egui::Color32::from_rgb(218, 142, 232)
+                                                    }
+                                                    command_palette::CommandCategory::Config => {
+                                                        egui::Color32::from_rgb(220, 198, 122)
+                                                    }
+                                                };
+                                                egui::Frame::NONE
+                                                    .fill(category_color.gamma_multiply(0.16))
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0,
+                                                        category_color.gamma_multiply(0.36),
+                                                    ))
+                                                    .corner_radius(egui::CornerRadius::same(8))
+                                                    .inner_margin(egui::Margin::symmetric(6, 1))
+                                                    .show(ui, |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(
+                                                                    cmd_info.category.to_string(),
+                                                                )
+                                                                .size(
+                                                                    (crate::theme::workspace_font_size(ui)
+                                                                        - 1.0)
+                                                                        .max(9.0),
+                                                                )
+                                                                .color(category_color),
+                                                            )
+                                                            .selectable(false),
+                                                        );
+                                                    });
 
-                                let item_response = ui.horizontal(|ui| {
-                                    let item_rect = ui.available_rect_before_wrap();
-                                    ui.painter().rect_filled(item_rect, 2.0, bg_color);
+                                                ui.vertical(|ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&cmd_info.name)
+                                                                .strong(),
+                                                        )
+                                                        .selectable(false),
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(
+                                                                &cmd_info.description,
+                                                            )
+                                                            .size(
+                                                                crate::theme::workspace_font_size(
+                                                                    ui,
+                                                                ),
+                                                            )
+                                                            .color(ui.visuals().weak_text_color()),
+                                                        )
+                                                        .selectable(false),
+                                                    );
+                                                });
 
-                                    // 分类标签
-                                    let category_color = match cmd_info.category {
-                                        command_palette::CommandCategory::Session => {
-                                            egui::Color32::from_rgb(100, 150, 255)
-                                        }
-                                        command_palette::CommandCategory::Edit => {
-                                            egui::Color32::from_rgb(100, 200, 100)
-                                        }
-                                        command_palette::CommandCategory::Search => {
-                                            egui::Color32::from_rgb(255, 200, 100)
-                                        }
-                                        command_palette::CommandCategory::Terminal => {
-                                            egui::Color32::from_rgb(150, 150, 255)
-                                        }
-                                        command_palette::CommandCategory::Window => {
-                                            egui::Color32::from_rgb(200, 100, 200)
-                                        }
-                                        command_palette::CommandCategory::Config => {
-                                            egui::Color32::from_rgb(200, 180, 100)
-                                        }
-                                    };
+                                                // 快捷键显示 — 走 pretty_bindings_for 统一美化为键帽样式
+                                                let pretty = self
+                                                    .keybindings
+                                                    .pretty_bindings_for(
+                                                        &cmd_info.command.to_string(),
+                                                    );
+                                                let bound = !pretty.is_empty();
+                                                let keybinding_str = if bound {
+                                                    pretty.join(" / ")
+                                                } else {
+                                                    cmd_info.command.to_string()
+                                                };
 
-                                    ui.colored_label(
-                                        category_color,
-                                        format!("[{}]", cmd_info.category),
-                                    );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if bound {
+                                                            egui::Frame::NONE
+                                                                .fill(
+                                                                    egui::Color32::from_rgba_unmultiplied(
+                                                                        255, 255, 255, 16,
+                                                                    ),
+                                                                )
+                                                                .stroke(egui::Stroke::new(
+                                                                    1.0,
+                                                                    border_color,
+                                                                ))
+                                                                .corner_radius(
+                                                                    egui::CornerRadius::same(4),
+                                                                )
+                                                                .inner_margin(
+                                                                    egui::Margin::symmetric(6, 2),
+                                                                )
+                                                                .show(ui, |ui| {
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            egui::RichText::new(
+                                                                                keybinding_str,
+                                                                            )
+                                                                            .monospace()
+                                                                            .size(
+                                                                                (crate::theme::workspace_font_size(ui) - 0.5).max(9.0),
+                                                                            )
+                                                                            .color(
+                                                                                egui::Color32::from_rgb(
+                                                                                    172, 204, 255,
+                                                                                ),
+                                                                            ),
+                                                                        )
+                                                                        .selectable(false),
+                                                                    );
+                                                                });
+                                                        } else {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(
+                                                                        keybinding_str,
+                                                                    )
+                                                                    .monospace()
+                                                                    .size(
+                                                                        (crate::theme::workspace_font_size(ui) - 0.5).max(9.0),
+                                                                    )
+                                                                    .color(
+                                                                        ui.visuals()
+                                                                            .weak_text_color(),
+                                                                    ),
+                                                                )
+                                                                .selectable(false),
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
 
-                                    ui.vertical(|ui| {
-                                        ui.label(egui::RichText::new(&cmd_info.name).strong());
+                                    let row_rect = item_response.response.rect;
+                                    if is_selected {
+                                        let bar = egui::Rect::from_min_max(
+                                            row_rect.min + egui::vec2(1.0, 4.0),
+                                            egui::pos2(
+                                                row_rect.left() + 4.0,
+                                                row_rect.bottom() - 4.0,
+                                            ),
+                                        );
+                                        ui.painter().rect_filled(bar, 2.0, accent);
+                                    }
+
+                                    // Auto-scroll only when keyboard/query moved selection
+                                    if is_selected && scroll_to_selected {
+                                        item_response
+                                            .response
+                                            .scroll_to_me(Some(egui::Align::Center));
+                                    }
+
+                                    let click_response = ui
+                                        .interact(row_rect, row_id, egui::Sense::click())
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if !is_selected && click_response.hovered() {
+                                        ui.painter().rect_stroke(
+                                            row_rect,
+                                            egui::CornerRadius::same(6),
+                                            egui::Stroke::new(1.0, border_color),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                    if click_response.hovered() && palette_pointer_moved {
+                                        hovered_palette_index = Some(idx);
+                                    }
+                                    if click_response.clicked() {
+                                        clicked_palette_command = Some(cmd_info.command.clone());
+                                    }
+                                }
+
+                                // 如果没有结果
+                                if results.is_empty() {
+                                    ui.add_space(28.0);
+                                    ui.vertical_centered(|ui| {
                                         ui.label(
-                                            egui::RichText::new(&cmd_info.description)
-                                                .size(crate::theme::workspace_font_size(ui))
+                                            egui::RichText::new("No commands found")
                                                 .color(ui.visuals().weak_text_color()),
                                         );
                                     });
-
-                                    // 快捷键显示 — 走 pretty_bindings_for 统一美化:
-                                    // 之前直接展示原始小写 "ctrl+shift+f",这里改为 "Ctrl+Shift+F",
-                                    // 与帮助面板保持一致。
-                                    let pretty = self
-                                        .keybindings
-                                        .pretty_bindings_for(&cmd_info.command.to_string());
-                                    // 未绑定的命令显示它的 `id`,而不是无用的
-                                    // "No binding":这正是用户要写进
-                                    // keybindings.toml 的那个字符串。用等宽
-                                    // 弱色渲染,免得 id 被误读成一个键位。
-                                    let bound = !pretty.is_empty();
-                                    let keybinding_str = if bound {
-                                        pretty.join(" / ")
-                                    } else {
-                                        cmd_info.command.to_string()
-                                    };
-
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            let text =
-                                                egui::RichText::new(keybinding_str).size(crate::theme::workspace_font_size(ui));
-                                            ui.label(if bound {
-                                                text.color(egui::Color32::from_rgb(100, 150, 200))
-                                            } else {
-                                                text.monospace()
-                                                    .color(ui.visuals().weak_text_color())
-                                            });
-                                        },
-                                    );
-                                });
-
-                                // Auto-scroll to keep selected item visible
-                                if is_selected {
-                                    item_response
-                                        .response
-                                        .scroll_to_me(Some(egui::Align::Center));
                                 }
-
-                                let click_response = ui
-                                    .interact(
-                                        item_response.response.rect,
-                                        self.command_palette.command_row_id(&cmd_info.command),
-                                        egui::Sense::click(),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                if click_response.hovered() && palette_pointer_moved {
-                                    hovered_palette_index = Some(idx);
-                                }
-                                if click_response.clicked() {
-                                    clicked_palette_command = Some(cmd_info.command.clone());
-                                }
-                            }
-
-                            // 如果没有结果
-                            if results.is_empty() {
-                                ui.label(
-                                    egui::RichText::new("No commands found")
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                            }
-                        });
+                            });
                     }
 
-                    // 底部提示
+                    // 底部提示 + 实时计数
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(if ask_ai_mode {
-                                "Enter Draft command  Esc Cancel"
+                                "Enter Draft command · Esc Cancel"
                             } else {
-                                "↑↓ Navigate  Enter Execute  Esc Cancel  ·  ? Ask AI"
+                                "↑↓ Navigate · PgUp/PgDn Jump · Enter Execute · Esc Cancel · ? Ask AI"
                             })
                             .size(crate::theme::workspace_font_size(ui))
                             .color(ui.visuals().weak_text_color()),
                         );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let count_text = if ask_ai_mode {
+                                "AI mode".to_owned()
+                            } else if result_count == 1 {
+                                "1 command".to_owned()
+                            } else {
+                                format!("{result_count} commands")
+                            };
+                            ui.label(
+                                egui::RichText::new(count_text)
+                                    .size((crate::theme::workspace_font_size(ui) - 0.5).max(9.0))
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                        });
                     });
                 });
         }
@@ -4219,7 +4596,9 @@ impl TerminalApp {
                     let query_error = self.block_search.query_error.clone();
                     if let Some(error) = &query_error {
                         let label = egui::Label::new(
-                            egui::RichText::new(error).small().color(egui::Color32::RED),
+                            egui::RichText::new(error)
+                                .small()
+                                .color(egui::Color32::from_rgb(252, 148, 148)),
                         );
                         ui.add(if compact_controls { label.truncate() } else { label.wrap() })
                             .on_hover_text(error);
@@ -4316,15 +4695,29 @@ impl TerminalApp {
                                         )),
                                         egui::Sense::click(),
                                     );
+                                    let accent = crate::glass_shell::paint_color(
+                                        crate::glass_shell::color::ACCENT,
+                                    );
                                     if is_selected {
                                         ui.painter().rect_filled(
                                             rect,
-                                            2.0,
+                                            4.0,
                                             ui.visuals().selection.bg_fill,
+                                        );
+                                        let bar = egui::Rect::from_min_max(
+                                            rect.min + egui::vec2(1.0, 3.0),
+                                            egui::pos2(rect.left() + 4.0, rect.bottom() - 3.0),
+                                        );
+                                        ui.painter().rect_filled(bar, 2.0, accent);
+                                    } else if response.hovered() {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            4.0,
+                                            ui.visuals().widgets.hovered.weak_bg_fill,
                                         );
                                     }
 
-                                    let content_rect = row_rect.shrink2(egui::vec2(4.0, 2.0));
+                                    let content_rect = row_rect.shrink2(egui::vec2(8.0, 2.0));
                                     ui.scope_builder(
                                         egui::UiBuilder::new()
                                             .max_rect(content_rect)
@@ -4336,14 +4729,33 @@ impl TerminalApp {
                                             let (marker, marker_color) = match hit.line_no {
                                                 Some(line_no) => (
                                                     if self.block_search.raw.displayed { "RAW".to_owned() } else { format!("L{line_no}") },
-                                                    egui::Color32::from_rgb(255, 200, 100),
+                                                    egui::Color32::from_rgb(245, 198, 114),
                                                 ),
                                                 None => (
                                                     "cmd".to_string(),
-                                                    egui::Color32::from_rgb(150, 150, 255),
+                                                    egui::Color32::from_rgb(168, 196, 255),
                                                 ),
                                             };
-                                            ui.colored_label(marker_color, marker);
+                                            egui::Frame::NONE
+                                                .fill(marker_color.gamma_multiply(0.16))
+                                                .stroke(egui::Stroke::new(
+                                                    1.0,
+                                                    marker_color.gamma_multiply(0.36),
+                                                ))
+                                                .corner_radius(egui::CornerRadius::same(4))
+                                                .inner_margin(egui::Margin::symmetric(5, 1))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(marker)
+                                                            .monospace()
+                                                            .size(
+                                                                (crate::theme::workspace_font_size(ui)
+                                                                    - 1.0)
+                                                                    .max(9.0),
+                                                            )
+                                                            .color(marker_color),
+                                                    );
+                                                });
 
                                             let text_width = ui.available_width();
                                             ui.vertical(|ui| {
@@ -5149,16 +5561,47 @@ impl TerminalApp {
             && (message.contains("Click Retry") || message.contains("configure one and retry"));
         let mut retry_clicked = false;
 
+        let lower_msg = message.to_ascii_lowercase();
+        let stripe_color = if lower_msg.contains("error")
+            || lower_msg.contains("failed")
+            || lower_msg.contains("refused")
+            || lower_msg.contains("unable")
+            || lower_msg.contains("invalid")
+        {
+            egui::Color32::from_rgb(245, 118, 128)
+        } else if lower_msg.contains("warn")
+            || lower_msg.contains("limit")
+            || lower_msg.contains("retry")
+            || lower_msg.contains("paused")
+            || lower_msg.contains("unsafe")
+        {
+            egui::Color32::from_rgb(245, 194, 108)
+        } else if lower_msg.contains("copied")
+            || lower_msg.contains("saved")
+            || lower_msg.contains("restored")
+            || lower_msg.contains("reloaded")
+            || lower_msg.contains("inserted")
+        {
+            egui::Color32::from_rgb(88, 214, 152)
+        } else {
+            crate::glass_shell::paint_color(crate::glass_shell::color::ACCENT)
+        };
+
         egui::Area::new(egui::Id::new("status_toast"))
             .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
             .order(egui::Order::Tooltip)
             .interactable(ssh_retry)
             .show(ctx, |ui| {
-                egui::Frame {
+                let frame_resp = egui::Frame {
                     fill: bg,
-                    stroke: egui::Stroke::new(1.0, border),
+                    stroke: egui::Stroke::new(1.0, border.gamma_multiply(fade_alpha)),
                     corner_radius: crate::theme::workspace_visuals().window_corner_radius,
-                    inner_margin: egui::Margin::symmetric(12, 8),
+                    inner_margin: egui::Margin {
+                        left: 14,
+                        right: 12,
+                        top: 8,
+                        bottom: 8,
+                    },
                     ..Default::default()
                 }
                 .show(ui, |ui| {
@@ -5176,6 +5619,13 @@ impl TerminalApp {
                         retry_clicked = true;
                     }
                 });
+                let rect = frame_resp.response.rect;
+                let stripe = egui::Rect::from_min_max(
+                    rect.min + egui::vec2(2.0, 5.0),
+                    egui::pos2(rect.left() + 5.0, rect.bottom() - 5.0),
+                );
+                ui.painter()
+                    .rect_filled(stripe, 2.0, stripe_color.gamma_multiply(fade_alpha));
             });
 
         if retry_clicked {
@@ -5245,36 +5695,71 @@ impl TerminalApp {
             self.paste_dont_ask_again
         };
         // Some(true) = paste, Some(false) = cancel.
+        let accent = crate::glass_shell::paint_color(crate::glass_shell::color::ACCENT);
+        let dim_color = crate::glass_shell::rgba(crate::glass_shell::token::MUTED_TEXT);
+        let border_color = crate::glass_shell::rgba(crate::glass_shell::token::BORDER);
         let modal_response = egui::Modal::new(egui::Id::new("paste_confirmation_modal"))
             .frame(crate::theme::workspace_frame(14))
             .show(ctx, |ui| {
                 ui.set_max_width(640.0);
-                ui.heading("⚠ Confirm paste");
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("⚠")
+                            .size(16.0)
+                            .color(egui::Color32::from_rgb(245, 188, 108)),
+                    );
+                    ui.heading("Confirm paste");
+                });
                 ui.label(
                     egui::RichText::new(format!(
                         "Paste contains {line_count} lines / {byte_len} bytes. Review it before sending:"
                     ))
-                    .color(text_color),
+                    .color(dim_color),
                 );
                 if had_embedded_marker {
-                    ui.label(
-                        egui::RichText::new(
-                            "⚠ The clipboard contained an embedded bracketed-paste terminator (ESC[201~); it was removed. That usually means someone wanted the remaining text executed by the shell.",
-                        )
-                        .color(text_color),
-                    );
+                    ui.add_space(4.0);
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgba_unmultiplied(245, 188, 108, 22))
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgba_unmultiplied(245, 188, 108, 84),
+                        ))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(
+                                    "⚠ The clipboard contained an embedded bracketed-paste terminator (ESC[201~); it was removed. That usually means someone wanted the remaining text executed by the shell.",
+                                )
+                                .color(egui::Color32::from_rgb(248, 206, 132)),
+                            );
+                        });
                 }
                 if had_visual_spoofing {
-                    ui.label(
-                        egui::RichText::new(
-                            "⚠ The clipboard contains invisible, bidirectional, or nonstandard whitespace; the preview shows it escaped. This kind of paste always requires confirmation.",
-                        )
-                        .color(text_color),
-                    );
+                    ui.add_space(4.0);
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgba_unmultiplied(245, 188, 108, 22))
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgba_unmultiplied(245, 188, 108, 84),
+                        ))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(
+                                    "⚠ The clipboard contains invisible, bidirectional, or nonstandard whitespace; the preview shows it escaped. This kind of paste always requires confirmation.",
+                                )
+                                .color(egui::Color32::from_rgb(248, 206, 132)),
+                            );
+                        });
                 }
                 ui.add_space(6.0);
-                egui::Frame::group(ui.style())
-                    .stroke(crate::theme::workspace_visuals().window_stroke)
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(10, 15, 26))
+                    .stroke(egui::Stroke::new(1.0, border_color))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(10, 8))
                     .show(ui, |ui| {
                         ui.set_min_width(600.0);
                         egui::ScrollArea::vertical()
@@ -5282,13 +5767,16 @@ impl TerminalApp {
                             .show(ui, |ui| {
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(&preview).monospace().color(text_color),
+                                        egui::RichText::new(&preview)
+                                            .monospace()
+                                            .color(text_color),
                                     )
                                     .wrap(),
                                 );
                                 if truncated_preview {
                                     ui.label(
-                                        egui::RichText::new("… (preview truncated)").color(text_color),
+                                        egui::RichText::new("… (preview truncated)")
+                                            .color(dim_color),
                                     );
                                 }
                             });
@@ -5297,23 +5785,39 @@ impl TerminalApp {
                 if !had_visual_spoofing {
                     ui.add_enabled(
                         decision_armed,
-                        egui::Checkbox::new(&mut dont_ask_again, "Don't ask again (re-enable in Settings)"),
+                        egui::Checkbox::new(
+                            &mut dont_ask_again,
+                            "Don't ask again (re-enable in Settings)",
+                        ),
                     );
                 }
                 ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(decision_armed, egui::Button::new("Cancel"))
-                        .clicked()
-                    {
-                        decision = Some(false);
-                    }
-                    if ui
-                        .add_enabled(decision_armed, egui::Button::new("Paste"))
-                        .clicked()
-                    {
-                        decision = Some(true);
-                    }
+                    ui.label(
+                        egui::RichText::new("Enter Paste · Esc Cancel")
+                            .small()
+                            .color(dim_color),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let paste_btn = egui::Button::new(
+                            egui::RichText::new("Paste")
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(accent)
+                        .stroke(egui::Stroke::new(1.0, accent));
+                        if ui.add_enabled(decision_armed, paste_btn).clicked() {
+                            decision = Some(true);
+                        }
+                        if ui
+                            .add_enabled(decision_armed, egui::Button::new("Cancel"))
+                            .clicked()
+                        {
+                            decision = Some(false);
+                        }
+                    });
                 });
                 // Esc / Enter shortcuts.
                 if decision_armed && ui.input(|i| i.key_pressed(egui::Key::Escape)) {

@@ -6807,17 +6807,25 @@ impl eframe::App for TerminalApp {
             && !block_search_owned_input
             && !history_picker_owned_input
             && self.handle_workflow_picker_input();
+        let remote_picker_owned_input = !agent_sessions_owned_input
+            && !palette_owned_input
+            && !block_search_owned_input
+            && !history_picker_owned_input
+            && !workflow_picker_owned_input
+            && self.handle_remote_picker_input();
         let vim9_dialog_owned_input = !agent_sessions_owned_input
             && !palette_owned_input
             && !block_search_owned_input
             && !history_picker_owned_input
             && !workflow_picker_owned_input
+            && !remote_picker_owned_input
             && self.handle_vim9_dialog_input(ctx);
         let overlay_owned_input = agent_sessions_owned_input
             || palette_owned_input
             || block_search_owned_input
             || history_picker_owned_input
             || workflow_picker_owned_input
+            || remote_picker_owned_input
             || vim9_dialog_owned_input;
 
         if !frame_keyboard.is_empty() && self.block_chrome_owns_keyboard(ctx) {

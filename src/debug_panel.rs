@@ -93,22 +93,18 @@ impl DebugPanel {
             return;
         }
 
-        let label_color = Color32::from_rgb(100, 200, 255);
-        let value_color = Color32::from_rgb(220, 220, 220);
+        let text_color = crate::glass_shell::rgba(crate::glass_shell::token::TEXT);
+        let dim_color = crate::glass_shell::rgba(crate::glass_shell::token::MUTED_TEXT);
+        let accent = crate::glass_shell::paint_color(crate::glass_shell::color::ACCENT);
 
         egui::Window::new("debug_overlay")
             .title_bar(false)
             .resizable(false)
             .movable(false)
-            .anchor(egui::Align2::RIGHT_TOP, [-8.0, 38.0])
-            .frame(egui::Frame {
-                fill: Color32::from_rgba_unmultiplied(20, 20, 20, 200),
-                stroke: egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(80, 80, 80, 150)),
-                inner_margin: egui::Margin::same(8),
-                corner_radius: egui::CornerRadius::same(4),
-                ..Default::default()
-            })
+            .anchor(egui::Align2::RIGHT_TOP, [-10.0, 44.0])
+            .frame(crate::theme::workspace_frame(10))
             .show(ctx, |ui| {
+                ui.set_min_width(240.0);
                 let fps = self.fps();
                 let frame_ms = self.avg_frame_time_ms();
 
@@ -138,24 +134,88 @@ impl DebugPanel {
                     ("Kitty Memory", format!("{} MB", kitty_memory_mb)),
                 ];
 
+                let copy_id = egui::Id::new("debug_overlay_copied_until");
+                let now = Instant::now();
+                let copied = ctx.data(|d| {
+                    d.get_temp::<Instant>(copy_id)
+                        .is_some_and(|until| until > now)
+                });
+                if copied {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                }
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("●").size(9.0).color(accent));
+                    ui.label(RichText::new("Diagnostics").size(11.0).strong().color(text_color));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let copy_btn = if copied {
+                            egui::Button::new(
+                                RichText::new("Copied ✓")
+                                    .size(10.0)
+                                    .color(Color32::from_rgb(132, 232, 168)),
+                            )
+                            .fill(Color32::from_rgba_unmultiplied(46, 160, 96, 42))
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                Color32::from_rgba_unmultiplied(88, 210, 134, 120),
+                            ))
+                        } else {
+                            egui::Button::new(RichText::new("Copy").size(10.0).color(text_color))
+                        };
+                        if ui
+                            .add(copy_btn)
+                            .on_hover_text("Copy diagnostics snapshot as plain text")
+                            .clicked()
+                        {
+                            let summary = lines
+                                .iter()
+                                .map(|(k, v)| format!("{k}: {v}"))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            ctx.copy_text(summary);
+                            let expires = now + std::time::Duration::from_millis(1600);
+                            ctx.data_mut(|d| d.insert_temp(copy_id, expires));
+                            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                        }
+                    });
+                });
+                ui.separator();
+
+                let fps_color = if fps >= 55.0 {
+                    Color32::from_rgb(132, 232, 168)
+                } else if fps >= 30.0 {
+                    Color32::from_rgb(245, 198, 108)
+                } else if fps > 0.0 {
+                    Color32::from_rgb(252, 148, 148)
+                } else {
+                    text_color
+                };
+
                 for (label, value) in &lines {
+                    let val_color = if *label == "FPS" {
+                        fps_color
+                    } else {
+                        text_color
+                    };
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(*label)
-                                .size(10.0)
-                                .monospace()
-                                .color(label_color),
-                        );
+                        ui.label(RichText::new(*label).size(10.5).color(dim_color));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
                                 RichText::new(value)
-                                    .size(10.0)
+                                    .size(10.5)
                                     .monospace()
-                                    .color(value_color),
+                                    .color(val_color),
                             );
                         });
                     });
                 }
+
+                ui.separator();
+                ui.label(
+                    RichText::new("F12 toggle · Copy snapshot")
+                        .size(9.5)
+                        .color(dim_color),
+                );
             });
     }
 }

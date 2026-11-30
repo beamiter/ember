@@ -284,14 +284,28 @@ pub fn draw_pane_header(
     let fade = |color: Color32| color.gamma_multiply(opacity);
 
     painter.rect_filled(rect, egui::CornerRadius::ZERO, fade(bg));
+    if visual.focused || visual.drop_target {
+        let accent_bar = Rect::from_min_max(
+            rect.min,
+            egui::pos2((rect.left() + 2.5).min(rect.right()), rect.bottom()),
+        );
+        painter.rect_filled(accent_bar, egui::CornerRadius::ZERO, fade(accent));
+    }
     painter.hline(
         rect.left()..=rect.right(),
         rect.bottom() - 0.5,
-        Stroke::new(1.0, fade(Theme::rgb_to_color32(theme.ui.border))),
+        Stroke::new(
+            1.0,
+            fade(if visual.drop_target {
+                accent
+            } else {
+                Theme::rgb_to_color32(theme.ui.border)
+            }),
+        ),
     );
 
     let font = FontId::proportional(crate::config::Config::clamp_font_size(font_size));
-    let padding = 6.0;
+    let padding = 7.0;
     let mut cursor_x = rect.left() + padding;
     let center_y = rect.center().y;
     let text_right = rect.right() - padding;
@@ -299,15 +313,15 @@ pub fn draw_pane_header(
     // Pane number chip: the same index the "focus pane N" bindings use.
     let index_text = visual.index.to_string();
     let index_galley = painter.layout_no_wrap(index_text, font.clone(), fade(accent));
-    let chip_width = index_galley.size().x + 8.0;
+    let chip_width = index_galley.size().x + 9.0;
     let chip = Rect::from_min_size(
-        egui::pos2(cursor_x, center_y - rect.height() * 0.35),
-        Vec2::new(chip_width, rect.height() * 0.7),
+        egui::pos2(cursor_x, center_y - rect.height() * 0.34),
+        Vec2::new(chip_width, rect.height() * 0.68),
     );
     painter.rect_filled(
         chip,
-        egui::CornerRadius::same(2),
-        fade(accent.gamma_multiply(if visual.focused { 0.35 } else { 0.18 })),
+        egui::CornerRadius::same(4),
+        fade(accent.gamma_multiply(if visual.focused { 0.34 } else { 0.16 })),
     );
     painter.galley(
         egui::pos2(
@@ -343,12 +357,26 @@ pub fn draw_pane_header(
     let detail = detail_text(visual.status);
     if !detail.is_empty() && cursor_x < text_right {
         let detail_color = if visual.status.running_command.is_some() {
-            fade(mix(dim_color, accent, 0.5))
+            fade(mix(dim_color, accent, 0.58))
         } else {
             fade(dim_color)
         };
         let detail_galley =
             clipped_galley(painter, &detail, font, detail_color, text_right - cursor_x);
+        if visual.status.running_command.is_some() {
+            let pill = Rect::from_min_size(
+                egui::pos2(cursor_x - 4.0, center_y - rect.height() * 0.33),
+                Vec2::new(
+                    (detail_galley.size().x + 8.0).min(text_right - cursor_x + 4.0),
+                    rect.height() * 0.66,
+                ),
+            );
+            painter.rect_filled(
+                pill,
+                egui::CornerRadius::same(4),
+                fade(accent.gamma_multiply(0.14)),
+            );
+        }
         painter.galley(
             egui::pos2(cursor_x, center_y - detail_galley.size().y / 2.0),
             detail_galley,

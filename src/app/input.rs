@@ -182,9 +182,13 @@ pub(super) fn route_history_picker_events(
             PromptFillEnterKeyRoute::Pass => {}
         }
         if let egui::Event::Key {
-            key, pressed: true, ..
+            key,
+            modifiers,
+            pressed: true,
+            ..
         } = event
         {
+            let ctrl_only = modifiers.ctrl && !modifiers.alt && !modifiers.shift;
             match key {
                 egui::Key::Escape => *picker = None,
                 egui::Key::ArrowUp => {
@@ -196,6 +200,42 @@ pub(super) fn route_history_picker_events(
                     if let Some(state) = picker.as_mut() {
                         state.select_next();
                     }
+                }
+                egui::Key::PageUp => {
+                    if let Some(state) = picker.as_mut() {
+                        state.select_page(-6);
+                    }
+                    return false;
+                }
+                egui::Key::PageDown => {
+                    if let Some(state) = picker.as_mut() {
+                        state.select_page(6);
+                    }
+                    return false;
+                }
+                egui::Key::P if ctrl_only => {
+                    if let Some(state) = picker.as_mut() {
+                        state.select_prev();
+                    }
+                    return false;
+                }
+                egui::Key::N if ctrl_only => {
+                    if let Some(state) = picker.as_mut() {
+                        state.select_next();
+                    }
+                    return false;
+                }
+                egui::Key::Home if ctrl_only => {
+                    if let Some(state) = picker.as_mut() {
+                        state.select_first();
+                    }
+                    return false;
+                }
+                egui::Key::End if ctrl_only => {
+                    if let Some(state) = picker.as_mut() {
+                        state.select_last();
+                    }
+                    return false;
                 }
                 _ => {}
             }
@@ -234,7 +274,10 @@ pub(super) fn route_workflow_events(
             PromptFillEnterKeyRoute::Pass => {}
         }
         if let egui::Event::Key {
-            key, pressed: true, ..
+            key,
+            modifiers,
+            pressed: true,
+            ..
         } = event
         {
             if *key == egui::Key::Escape {
@@ -242,9 +285,34 @@ pub(super) fn route_workflow_events(
                 *picker = None;
             } else if args.is_none() {
                 if let Some(state) = picker.as_mut() {
+                    let ctrl_only = modifiers.ctrl && !modifiers.alt && !modifiers.shift;
                     match key {
                         egui::Key::ArrowUp => state.select_prev(),
                         egui::Key::ArrowDown => state.select_next(),
+                        egui::Key::PageUp => {
+                            state.select_page(-6);
+                            return false;
+                        }
+                        egui::Key::PageDown => {
+                            state.select_page(6);
+                            return false;
+                        }
+                        egui::Key::P if ctrl_only => {
+                            state.select_prev();
+                            return false;
+                        }
+                        egui::Key::N if ctrl_only => {
+                            state.select_next();
+                            return false;
+                        }
+                        egui::Key::Home if ctrl_only => {
+                            state.select_first();
+                            return false;
+                        }
+                        egui::Key::End if ctrl_only => {
+                            state.select_last();
+                            return false;
+                        }
                         _ => {}
                     }
                 }
@@ -1338,6 +1406,8 @@ impl TerminalApp {
         self.window_close_confirmation.is_some()
             || self.organism.eva.close_dialog_owns_input()
             || self.remote_desktop.is_some()
+            || self.remote_picker.is_open
+            || self.help_panel.is_open
             || self.reference_navigation_drawer_rect(ctx).is_some()
             || self.organism.eva.card_owns_input()
             || self.block_review.is_some()
@@ -2536,6 +2606,7 @@ impl TerminalApp {
         for evt in &events_copy {
             let egui::Event::Key {
                 key,
+                modifiers,
                 pressed: true,
                 repeat,
                 ..
@@ -2543,6 +2614,7 @@ impl TerminalApp {
             else {
                 continue;
             };
+            let ctrl_only = modifiers.ctrl && !modifiers.alt && !modifiers.shift;
             match key {
                 egui::Key::Escape => {
                     self.command_palette.close();
@@ -2553,6 +2625,12 @@ impl TerminalApp {
                 }
                 egui::Key::ArrowUp => self.command_palette.select_prev(),
                 egui::Key::ArrowDown => self.command_palette.select_next(),
+                egui::Key::PageUp => self.command_palette.select_page(-8),
+                egui::Key::PageDown => self.command_palette.select_page(8),
+                egui::Key::P if ctrl_only => self.command_palette.select_prev(),
+                egui::Key::N if ctrl_only => self.command_palette.select_next(),
+                egui::Key::Home if ctrl_only => self.command_palette.select_first(),
+                egui::Key::End if ctrl_only => self.command_palette.select_last(),
                 egui::Key::Enter if *repeat => {}
                 egui::Key::Enter => {
                     // Text/paste/IME in this batch has not reached TextEdit yet.
@@ -2607,6 +2685,61 @@ impl TerminalApp {
             self.native_enter_ownership.claim_pressed();
         }
         owned
+    }
+
+    /// Handle keys while the remote host picker is open so arrow/page/Enter/Esc
+    /// navigation works smoothly and never leaks into the underlying PTY.
+    pub fn handle_remote_picker_input(&mut self) -> bool {
+        if !self.remote_picker.is_open {
+            return false;
+        }
+        let events_copy = self.frame_events.clone();
+        for evt in &events_copy {
+            let egui::Event::Key {
+                key,
+                modifiers,
+                pressed: true,
+                repeat,
+                ..
+            } = evt
+            else {
+                continue;
+            };
+            let ctrl_only = modifiers.ctrl && !modifiers.alt && !modifiers.shift;
+            match key {
+                egui::Key::Escape => {
+                    self.remote_picker.close();
+                    return true;
+                }
+                egui::Key::ArrowUp => self.remote_picker.select_prev(&self.config.remote_hosts),
+                egui::Key::ArrowDown => self.remote_picker.select_next(&self.config.remote_hosts),
+                egui::Key::PageUp => self
+                    .remote_picker
+                    .select_page(&self.config.remote_hosts, -6),
+                egui::Key::PageDown => self
+                    .remote_picker
+                    .select_page(&self.config.remote_hosts, 6),
+                egui::Key::P if ctrl_only => {
+                    self.remote_picker.select_prev(&self.config.remote_hosts)
+                }
+                egui::Key::N if ctrl_only => {
+                    self.remote_picker.select_next(&self.config.remote_hosts)
+                }
+                egui::Key::Home if ctrl_only => {
+                    self.remote_picker.select_first(&self.config.remote_hosts)
+                }
+                egui::Key::End if ctrl_only => {
+                    self.remote_picker.select_last(&self.config.remote_hosts)
+                }
+                egui::Key::Enter if *repeat => {}
+                egui::Key::Enter => {
+                    self.remote_picker.request_confirm();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        true
     }
 
     /// Handle keys the block-search picker owns (same routing pattern as the
@@ -2780,6 +2913,7 @@ impl TerminalApp {
             keybindings::Command::WorkflowPickerToggle => {
                 self.workflow_picker.is_some() || self.workflow_args.is_some()
             }
+            keybindings::Command::RemotePicker => self.remote_picker.is_open,
             keybindings::Command::SessionNext
             | keybindings::Command::SessionPrev
             | keybindings::Command::PaneFocusNext

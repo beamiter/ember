@@ -452,6 +452,37 @@ impl HistoryPickerState {
         self.needs_focus = true;
     }
 
+    pub fn select_page(&mut self, delta: isize) {
+        let len = self.results.len();
+        if len == 0 {
+            self.selected = 0;
+            return;
+        }
+        self.selected = if delta >= 0 {
+            self.selected.saturating_add(delta as usize).min(len - 1)
+        } else {
+            self.selected.saturating_sub(delta.unsigned_abs())
+        };
+        self.scroll_to_selected = true;
+        self.needs_focus = true;
+    }
+
+    pub fn select_first(&mut self) {
+        if !self.results.is_empty() {
+            self.selected = 0;
+            self.scroll_to_selected = true;
+            self.needs_focus = true;
+        }
+    }
+
+    pub fn select_last(&mut self) {
+        if !self.results.is_empty() {
+            self.selected = self.results.len() - 1;
+            self.scroll_to_selected = true;
+            self.needs_focus = true;
+        }
+    }
+
     pub fn selected_command(&self) -> Option<String> {
         self.results
             .get(self.selected)

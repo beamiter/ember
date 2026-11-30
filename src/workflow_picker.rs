@@ -218,6 +218,41 @@ impl WorkflowPickerState {
         self.picker.select_prev();
     }
 
+    pub fn select_page(&mut self, delta: isize) {
+        let len = self.picker.filtered().len();
+        if len == 0 {
+            return;
+        }
+        let target = if delta >= 0 {
+            self.picker
+                .selected()
+                .saturating_add(delta as usize)
+                .min(len - 1)
+        } else {
+            self.picker.selected().saturating_sub(delta.unsigned_abs())
+        };
+        self.picker.select(target);
+        self.needs_focus = true;
+        self.scroll_to_selected = true;
+    }
+
+    pub fn select_first(&mut self) {
+        if !self.picker.filtered().is_empty() {
+            self.picker.select(0);
+            self.needs_focus = true;
+            self.scroll_to_selected = true;
+        }
+    }
+
+    pub fn select_last(&mut self) {
+        let len = self.picker.filtered().len();
+        if len > 0 {
+            self.picker.select(len - 1);
+            self.needs_focus = true;
+            self.scroll_to_selected = true;
+        }
+    }
+
     /// Reveal only after query or keyboard navigation, not on idle repaint.
     pub fn take_scroll_to_selected(&mut self) -> bool {
         std::mem::take(&mut self.scroll_to_selected)
@@ -366,11 +401,81 @@ impl WorkflowArgsState {
             .is_some_and(|arg| self.form.missing().contains(&arg.name.as_str()))
     }
 
+    pub fn missing_names(&self) -> Vec<&str> {
+        self.form.missing()
+    }
+
+    /// 恢复单个参数到默认状态（有默认值回填默认值，否则清空并回到未填写状态）。
+    pub fn reset_arg(&mut self, index: usize) {
+        if index < self.buffers.len() {
+            self.form.clear(index);
+            self.buffers[index] = self.form.value(index).to_string();
+            self.error = None;
+        }
+    }
+
+    /// 实时命令预览：所有参数合法时展示最终渲染命令，否则把已填参数代入模板占位符
+    ///（兼容 `{name}`、`{ name }`、`{{name}}`、`{{ name }}` 及显式空默认值），
+    /// 让用户在填写参数时即时看到最终要插入提示符的命令形态。
+    pub fn live_command_preview(&self) -> String {
+        if let Ok(rendered) = self.form.render() {
+            return rendered;
+        }
+        let bindings: Vec<(&str, &str)> = self
+            .form
+            .args()
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| self.form.is_set(*index))
+            .map(|(index, arg)| (arg.name.as_str(), self.form.value(index)))
+            .collect();
+        substitute_preview_placeholders(&self.form.workflow().command, &bindings)
+    }
+
     /// 用当前输入渲染命令模板。所有校验（值里的控制/隐形字符、缺失占位符、
     /// 渲染结果的 review-input 边界）都在核心的 `render` 里。
     pub fn render(&self) -> Result<String, String> {
         self.form.render()
     }
+}
+
+fn substitute_preview_placeholders(template: &str, bindings: &[(&str, &str)]) -> String {
+    let bytes = template.as_bytes();
+    let mut out = String::with_capacity(template.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                if let Some(rel_end) = template[i + 2..].find("}}") {
+                    let end = i + 2 + rel_end;
+                    let name = template[i + 2..end].trim();
+                    if let Some((_, value)) = bindings.iter().find(|(key, _)| *key == name) {
+                        out.push_str(value);
+                        i = end + 2;
+                        continue;
+                    }
+                    out.push_str(&template[i..end + 2]);
+                    i = end + 2;
+                    continue;
+                }
+            } else if let Some(rel_end) = template[i + 1..].find('}') {
+                let end = i + 1 + rel_end;
+                let name = template[i + 1..end].trim();
+                if let Some((_, value)) = bindings.iter().find(|(key, _)| *key == name) {
+                    out.push_str(value);
+                    i = end + 1;
+                    continue;
+                }
+                out.push_str(&template[i..=end]);
+                i = end + 1;
+                continue;
+            }
+        }
+        let ch = template[i..].chars().next().expect("UTF-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 #[cfg(test)]
@@ -901,5 +1006,24 @@ mod tests {
         assert!(
             display_command_preview(&"x".repeat(MAX_PREVIEW_BYTES + 10)).len() <= MAX_PREVIEW_BYTES
         );
+    }
+
+    #[test]
+    fn live_command_preview_handles_trimmed_double_braces_and_explicit_empty_defaults() {
+        let mut wf = workflow("deploy", "", &[]);
+        wf.command = "deploy {{ service }} --env {env} --tag {tag}".to_string();
+        wf.args = vec![
+            arg("service", Some("api")),
+            arg("env", None),
+            arg("tag", Some("")),
+        ];
+        let mut state = WorkflowArgsState::new(wf);
+        assert_eq!(
+            state.live_command_preview(),
+            "deploy api --env {env} --tag "
+        );
+        *state.row_mut(1).unwrap().1 = "prod".to_string();
+        state.sync();
+        assert_eq!(state.live_command_preview(), "deploy api --env prod --tag ");
     }
 }

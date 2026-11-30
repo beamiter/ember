@@ -94,6 +94,45 @@ fn inspector_button(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Resp
     response
 }
 
+fn inspector_copy_button(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    key: &str,
+    idle_label: &str,
+) -> egui::Response {
+    let id = egui::Id::new(("reference-inspector-copied", key));
+    let now = std::time::Instant::now();
+    let active = ui.ctx().data(|data| {
+        data.get_temp::<std::time::Instant>(id)
+            .is_some_and(|until| until > now)
+    });
+    let response = if active {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(200));
+        ui.add_enabled(
+            enabled,
+            egui::Button::new(
+                RichText::new("Copied ✓").color(Color32::from_rgb(132, 232, 168)),
+            )
+            .fill(Color32::from_rgba_unmultiplied(46, 160, 96, 42))
+            .stroke(Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(88, 210, 134, 120),
+            )),
+        )
+    } else {
+        ui.add_enabled(enabled, egui::Button::new(idle_label))
+    };
+    remember_inspector_control(ui, &response);
+    if response.clicked() {
+        let expires = now + std::time::Duration::from_millis(1600);
+        ui.ctx().data_mut(|data| data.insert_temp(id, expires));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(200));
+    }
+    response
+}
+
 /// Inspector copies use exactly the same bounded, redacted text as the view.
 /// A private tab must not reveal its title-derived directory through a tooltip
 /// or clipboard action on a different chrome surface.
@@ -845,16 +884,36 @@ impl TerminalApp {
                         egui::pos2(8.0 + i as f32 * 29.0, (layout.titlebar.height - 28.0) * 0.5),
                         egui::vec2(28.0, 28.0),
                     );
-                    if ui
-                        .put(
-                            r,
-                            egui::Button::new(RichText::new(glyph).size(16.0))
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE),
-                        )
-                        .on_hover_text(tip)
-                        .clicked()
-                    {
+                    let btn_resp = ui
+                        .push_id(("reference-window-control", i), |ui| {
+                            if i == 0 {
+                                let visuals = ui.visuals_mut();
+                                visuals.widgets.hovered.weak_bg_fill =
+                                    Color32::from_rgba_unmultiplied(220, 68, 68, 210);
+                                visuals.widgets.hovered.bg_fill =
+                                    Color32::from_rgba_unmultiplied(220, 68, 68, 210);
+                                visuals.widgets.active.weak_bg_fill =
+                                    Color32::from_rgba_unmultiplied(192, 48, 48, 235);
+                                visuals.widgets.active.bg_fill =
+                                    Color32::from_rgba_unmultiplied(192, 48, 48, 235);
+                            } else {
+                                let visuals = ui.visuals_mut();
+                                visuals.widgets.hovered.weak_bg_fill =
+                                    shell::rgba(shell::token::BUTTON_HOVER);
+                                visuals.widgets.hovered.bg_fill =
+                                    shell::rgba(shell::token::BUTTON_HOVER);
+                            }
+                            ui.put(
+                                r,
+                                egui::Button::new(RichText::new(glyph).size(16.0))
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(shell::CONTROL_RADIUS),
+                            )
+                        })
+                        .inner
+                        .on_hover_text(tip);
+                    if btn_resp.clicked() {
                         match i {
                             0 => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
                             1 => ui
@@ -1085,13 +1144,13 @@ impl TerminalApp {
                     let shortcut_galley = (scale <= 1.0).then(|| {
                         ui.painter().layout_no_wrap(
                             shortcut,
-                            FontId::proportional(9.0 * scale),
+                            FontId::monospace(8.5 * scale),
                             shell::rgba(shell::token::TEXT),
                         )
                     });
                     let caption_right =
                         shortcut_galley.as_ref().map_or(r.right() - 8.0, |galley| {
-                            r.right() - 12.0 - galley.size().x - 12.0
+                            r.right() - 12.0 - galley.size().x - 20.0
                         });
                     let caption = egui::Rect::from_min_max(
                         egui::pos2(r.left() + 32.0, r.top() + 4.0),
@@ -1109,15 +1168,29 @@ impl TerminalApp {
                         shell::rgba(shell::token::MUTED_TEXT),
                     );
                     if let Some(galley) = shortcut_galley {
+                        let pill_w = galley.size().x + 10.0;
+                        let pill_h = (galley.size().y + 4.0).min(r.height() - 6.0);
+                        let pill_rect = egui::Rect::from_min_size(
+                            egui::pos2(r.right() - 7.0 - pill_w, r.center().y - pill_h * 0.5),
+                            egui::vec2(pill_w, pill_h),
+                        );
+                        let painter = ui.painter().with_clip_rect(r.shrink(2.0));
+                        painter.rect_filled(
+                            pill_rect,
+                            4.0,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                        );
+                        painter.rect_stroke(
+                            pill_rect,
+                            4.0,
+                            Stroke::new(1.0, shell::rgba(shell::token::BORDER)),
+                            egui::StrokeKind::Inside,
+                        );
                         let position = egui::pos2(
-                            r.right() - 12.0 - galley.size().x,
-                            r.center().y - galley.size().y * 0.5,
+                            pill_rect.center().x - galley.size().x * 0.5,
+                            pill_rect.center().y - galley.size().y * 0.5,
                         );
-                        ui.painter().with_clip_rect(r.shrink(4.0)).galley(
-                            position,
-                            galley,
-                            shell::rgba(shell::token::TEXT),
-                        );
+                        painter.galley(position, galley, shell::rgba(shell::token::TEXT));
                     }
                 }
             });
@@ -1155,9 +1228,10 @@ impl TerminalApp {
             }))
             .show_bounded(root, |ui| {
                 chrome_style(ui, scale);
+                let nav_visible = self.reference_navigation_visible(ui.ctx());
                 for (key, hint) in conversation::RAIL_NAVIGATION {
                     let hint = if key == "workspace" {
-                        if self.reference_navigation_visible(ui.ctx()) {
+                        if nav_visible {
                             "Hide left sidebar"
                         } else {
                             "Show left sidebar"
@@ -1175,18 +1249,43 @@ impl TerminalApp {
                         "agent" => sidebar::SidebarView::Tasks,
                         _ => sidebar::SidebarView::Sessions,
                     };
+                    let selected = match key {
+                        "workspace" => {
+                            self.sidebar.visible && self.sidebar.view == sidebar::SidebarView::Sessions
+                        }
+                        "folder" => {
+                            self.sidebar.visible && self.sidebar.view == sidebar::SidebarView::Files
+                        }
+                        "agent" => {
+                            self.sidebar.visible && self.sidebar.view == sidebar::SidebarView::Tasks
+                        }
+                        "search" => self.command_palette.is_open,
+                        _ => false,
+                    };
                     let size = shell::SELECTED_RAIL_SIZE;
                     let response = ui.add_sized(
                         [size, size],
                         egui::Button::new("")
-                            .fill(if key == "workspace" && self.sidebar.visible {
+                            .fill(if selected {
                                 shell::rgba(shell::token::SELECTED_NAV)
                             } else {
                                 Color32::TRANSPARENT
                             })
-                            .stroke(Stroke::NONE)
+                            .stroke(if selected {
+                                Stroke::new(1.0, shell::rgba(shell::token::BORDER))
+                            } else {
+                                Stroke::NONE
+                            })
                             .corner_radius(shell::CONTROL_RADIUS),
                     );
+                    if selected {
+                        let bar = egui::Rect::from_min_max(
+                            egui::pos2(response.rect.left() + 1.0, response.rect.top() + 5.0),
+                            egui::pos2(response.rect.left() + 3.5, response.rect.bottom() - 5.0),
+                        );
+                        ui.painter()
+                            .rect_filled(bar, 2.0, rgb(color::ACCENT));
+                    }
                     icon(
                         ui,
                         egui::Rect::from_center_size(
@@ -1194,7 +1293,11 @@ impl TerminalApp {
                             egui::Vec2::splat(14.0),
                         ),
                         kind,
-                        shell::rgba(shell::token::TEXT),
+                        if selected {
+                            shell::rgba(shell::token::TEXT)
+                        } else {
+                            shell::rgba(shell::token::MUTED_TEXT)
+                        },
                     );
                     if response.on_hover_text(hint).clicked() {
                         if key == "workspace" {
@@ -1821,7 +1924,9 @@ impl TerminalApp {
             ui.add_space(12.0);
         }
         ui.horizontal_wrapped(|ui| {
-            if inspector_button(ui, !private && cwd.is_some(), "Copy directory").clicked() {
+            if inspector_copy_button(ui, !private && cwd.is_some(), "context-dir", "Copy directory")
+                .clicked()
+            {
                 ui.ctx().copy_text(displayed_cwd.clone());
             }
             if inspector_button(ui, browse_directory.is_some(), "Browse directory")
@@ -1836,15 +1941,75 @@ impl TerminalApp {
                     ui.ctx().request_repaint();
                 }
             }
-            if inspector_button(ui, true, "Copy session details").clicked() {
-                ui.ctx().copy_text(fields.iter().map(|(key, value)| format!("{key}: {value}")).collect::<Vec<_>>().join("\n"));
+            if inspector_copy_button(ui, true, "context-details", "Copy session details").clicked()
+            {
+                ui.ctx().copy_text(
+                    fields
+                        .iter()
+                        .map(|(key, value)| format!("{key}: {value}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
             }
         });
         ui.separator();
         ui.strong("Latest command");
         if let Some((command, outcome, exact)) = latest {
-            ui.add(egui::Label::new(RichText::new(&command).monospace()).wrap());
-            ui.label(&outcome);
+            let (badge_bg, badge_border, badge_fg) = if outcome.starts_with("Exit 0") {
+                (
+                    Color32::from_rgba_unmultiplied(46, 160, 96, 36),
+                    Color32::from_rgba_unmultiplied(88, 210, 134, 96),
+                    Color32::from_rgb(132, 232, 168),
+                )
+            } else if outcome.starts_with("Exit ") {
+                (
+                    Color32::from_rgba_unmultiplied(220, 82, 82, 42),
+                    Color32::from_rgba_unmultiplied(245, 118, 118, 108),
+                    Color32::from_rgb(252, 148, 148),
+                )
+            } else if outcome.starts_with("Running") {
+                (
+                    Color32::from_rgba_unmultiplied(92, 126, 240, 42),
+                    Color32::from_rgba_unmultiplied(120, 152, 255, 110),
+                    Color32::from_rgb(176, 198, 255),
+                )
+            } else {
+                (
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                    shell::rgba(shell::token::BORDER),
+                    rgb(color::CHROME_MUTED),
+                )
+            };
+            ui.add_space(4.0);
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(10, 15, 26))
+                .stroke(Stroke::new(1.0, shell::rgba(shell::token::BORDER)))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&command)
+                                .monospace()
+                                .color(Color32::from_rgb(224, 234, 255)),
+                        )
+                        .wrap(),
+                    );
+                });
+            ui.add_space(4.0);
+            egui::Frame::NONE
+                .fill(badge_bg)
+                .stroke(Stroke::new(1.0, badge_border))
+                .corner_radius(egui::CornerRadius::same(9))
+                .inner_margin(egui::Margin::symmetric(7, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(&outcome)
+                            .size((9.0 * scale).max(9.0))
+                            .color(badge_fg),
+                    );
+                });
             if !exact && !private {
                 ui.label(
                     RichText::new("Command text reconstructed from the terminal")
@@ -1856,11 +2021,27 @@ impl TerminalApp {
                 .as_ref()
                 .map(|output| inspector_context_text(&output.text, private, redact, 8192));
             if let Some(output) = output.as_deref().filter(|text| !text.trim().is_empty()) {
-                egui::ScrollArea::vertical()
-                    .id_salt(("reference-context-output", &id))
-                    .max_height(180.0)
+                ui.add_space(4.0);
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(10, 15, 26))
+                    .stroke(Stroke::new(1.0, shell::rgba(shell::token::BORDER)))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
-                        ui.add(egui::Label::new(RichText::new(output).monospace()).wrap());
+                        ui.set_min_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .id_salt(("reference-context-output", &id))
+                            .max_height(180.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(output)
+                                            .monospace()
+                                            .color(Color32::from_rgb(206, 218, 240)),
+                                    )
+                                    .wrap(),
+                                );
+                            });
                     });
                 if retained.as_ref().is_some_and(|output| output.truncated) {
                     ui.label(
@@ -1876,13 +2057,16 @@ impl TerminalApp {
                         .weak(),
                 );
             }
+            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                if inspector_button(ui, !private, "Copy command").clicked() {
+                if inspector_copy_button(ui, !private, "context-command", "Copy command").clicked()
+                {
                     ui.ctx().copy_text(command);
                 }
-                if inspector_button(
+                if inspector_copy_button(
                     ui,
                     !private && output.as_ref().is_some_and(|text| !text.is_empty()),
+                    "context-output",
                     "Copy output preview",
                 )
                 .clicked()
