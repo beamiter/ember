@@ -130,6 +130,7 @@ const REPAINT_LIMIT: Duration = Duration::from_secs(1);
 
 #[allow(dead_code)] // Paint state belongs to the binary workspace.
 pub(crate) struct PublishedTerminalFrame {
+    pub graphics: Arc<crate::ui::PublishedKittyGraphics>,
     pub observer: Arc<crate::observer::Frame>,
     pub viewport: ProjectedViewport,
     pub canvas: crate::transcript_canvas::CanvasGeometry,

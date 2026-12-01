@@ -18,6 +18,7 @@ use jterm_core::kitty_graphics as kitty;
 use kitty::{Action, Assembled, Assembler, Caps, Command, Format, Step};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 const MAX_KITTY_IMAGES: usize = 100;
 const MAX_KITTY_CACHE_MB: u64 = 256;
@@ -70,7 +71,7 @@ pub struct KittyImage {
     pub revision: u64,
     pub width: u32,
     pub height: u32,
-    pub data: Vec<u8>, // 原始或解码后的图像数据
+    pub data: Arc<Vec<u8>>, // 原始或解码后的图像数据
 }
 
 /// Kitty 图像放置
@@ -146,6 +147,22 @@ pub struct KittyGraphicsParams {
     resolved_storage_id: Option<u32>,
 }
 
+/// Immutable published graphics, sharing the admitted decoded pixel owners.
+#[derive(Clone, Default)]
+pub(crate) struct KittyGraphicsSnapshot {
+    images: HashMap<u32, KittyImage>,
+    placements: Vec<KittyPlacement>,
+}
+
+impl KittyGraphicsSnapshot {
+    pub(crate) fn get_image(&self, id: u32) -> Option<&KittyImage> {
+        self.images.get(&id)
+    }
+    pub(crate) fn get_placements(&self) -> &[KittyPlacement] {
+        &self.placements
+    }
+}
+
 /// Kitty 图像协议状态管理
 pub struct KittyGraphicsState {
     images: HashMap<u32, KittyImage>,
@@ -165,7 +182,7 @@ pub struct KittyGraphicsState {
     /// started chunked transfer, so a single slot mirrors it exactly.
     current_transfer: Option<KittyGraphicsParams>,
     total_bytes_processed: u64,
-    total_image_memory: u64,
+    admitted_images: Vec<Weak<Vec<u8>>>,
     access_order: std::collections::VecDeque<u32>,
     /// Protocol responses (e.g. query replies) awaiting transmission to the PTY.
     pending_responses: Vec<u8>,
@@ -187,7 +204,7 @@ impl KittyGraphicsState {
             assembler: Assembler::new(CAPS),
             current_transfer: None,
             total_bytes_processed: 0,
-            total_image_memory: 0,
+            admitted_images: Vec::new(),
             access_order: std::collections::VecDeque::new(),
             pending_responses: Vec::new(),
             next_generated_image_id: u32::MAX,
@@ -305,21 +322,57 @@ impl KittyGraphicsState {
         self.prune_scrollback();
     }
 
-    fn enforce_image_limits(&mut self) {
-        while self.images.len() > MAX_KITTY_IMAGES
-            || self.total_image_memory > MAX_KITTY_CACHE_MB * 1024 * 1024
-        {
-            if let Some(oldest_id) = self.access_order.pop_front() {
-                if let Some(img) = self.images.remove(&oldest_id) {
-                    self.total_image_memory -= img.data.len() as u64;
-                    self.placements.retain(|p| p.image_id != oldest_id);
-                    self.hidden_screen_placements
-                        .retain(|p| p.image_id != oldest_id);
+    /// Admission includes decoded revisions retained by published frames. Weak
+    /// entries release capacity only when the final actual pixel owner drops.
+    fn admit_image(&mut self, replacing: u32, bytes: usize) -> Result<(), String> {
+        self.admitted_images
+            .retain(|image| image.strong_count() > 0);
+        loop {
+            let mut count = 0;
+            let mut memory = 0u64;
+            for weak in &self.admitted_images {
+                if let Some(data) = weak.upgrade() {
+                    let replaced_without_reader = self.images.get(&replacing).is_some_and(|old| {
+                        Arc::ptr_eq(&old.data, &data) && Arc::strong_count(&data) == 2
+                    });
+                    if !replaced_without_reader {
+                        count += 1;
+                        memory = memory.saturating_add(data.len() as u64);
+                    }
                 }
-            } else {
-                break;
             }
+            if count < MAX_KITTY_IMAGES
+                && memory.saturating_add(bytes as u64) <= MAX_KITTY_CACHE_MB * 1024 * 1024
+            {
+                return Ok(());
+            }
+            let victim = self.access_order.iter().copied().find(|id| {
+                *id != replacing
+                    && self
+                        .images
+                        .get(id)
+                        .is_some_and(|image| Arc::strong_count(&image.data) == 1)
+            });
+            let Some(victim) = victim else {
+                return Err("ENOSPC: decoded Kitty images retained by published frames".into());
+            };
+            self.remove_image_data(victim);
+            self.placements.retain(|p| p.image_id != victim);
+            self.hidden_screen_placements
+                .retain(|p| p.image_id != victim);
         }
+    }
+
+    /// RIS resets protocol state, but cannot erase still-owned decoded pixels.
+    pub(crate) fn inherit_resident_budget(&mut self, previous: &mut Self) {
+        self.admitted_images = std::mem::take(&mut previous.admitted_images);
+    }
+
+    pub(crate) fn snapshot(&self) -> Arc<KittyGraphicsSnapshot> {
+        Arc::new(KittyGraphicsSnapshot {
+            images: self.images.clone(),
+            placements: self.placements.clone(),
+        })
     }
 
     /// Parse a graphics APC without terminal-position context. Tests and
@@ -524,12 +577,14 @@ impl KittyGraphicsState {
                     "ENOENT"
                 } else if error.contains("Too many Kitty placements")
                     || error.contains("No Kitty image ids available")
+                    || error.starts_with("ENOSPC:")
                 {
                     "ENOSPC"
                 } else {
                     "EINVAL"
                 };
-                let message = bound_protocol_message(error);
+                let message =
+                    bound_protocol_message(error.strip_prefix("ENOSPC: ").unwrap_or(error));
                 format!("{code}:{message}")
             }
         };
@@ -737,11 +792,7 @@ impl KittyGraphicsState {
     }
 
     fn remove_image_data(&mut self, storage_id: u32) {
-        if let Some(image) = self.images.remove(&storage_id) {
-            self.total_image_memory = self
-                .total_image_memory
-                .saturating_sub(image.data.len() as u64);
-        }
+        self.images.remove(&storage_id);
         self.access_order.retain(|id| *id != storage_id);
     }
 
@@ -829,11 +880,15 @@ impl KittyGraphicsState {
         let data_size = final_data.len() as u64;
         self.total_bytes_processed = self.total_bytes_processed.saturating_add(data_size);
 
+        // The incoming decoder workspace remains bounded by CAPS. Admission
+        // below covers resident decoded payloads, including retired revisions
+        // still owned by published frames; it is not a GPU/RSS budget.
+        self.admit_image(image_id, final_data.len())?;
+        let final_data = Arc::new(final_data);
+        self.admitted_images.push(Arc::downgrade(&final_data));
+
         // Retransmission replaces the image and invalidates all its placements.
-        if let Some(old) = self.images.remove(&image_id) {
-            self.total_image_memory = self
-                .total_image_memory
-                .saturating_sub(old.data.len() as u64);
+        if self.images.remove(&image_id).is_some() {
             self.access_order.retain(|&id| id != image_id);
             self.placements
                 .retain(|placement| placement.image_id != image_id);
@@ -841,7 +896,6 @@ impl KittyGraphicsState {
                 .retain(|placement| placement.image_id != image_id);
         }
 
-        self.total_image_memory = self.total_image_memory.saturating_add(data_size);
         self.access_order.push_back(image_id);
         let revision = NEXT_IMAGE_REVISION.fetch_add(1, Ordering::Relaxed);
         self.images.insert(
@@ -856,7 +910,6 @@ impl KittyGraphicsState {
                 data: final_data,
             },
         );
-        self.enforce_image_limits();
 
         if display {
             let mut placement_params = params;
@@ -1501,7 +1554,12 @@ impl KittyGraphicsState {
     }
 
     pub fn image_memory_mb(&self) -> u64 {
-        self.total_image_memory / 1_000_000
+        self.admitted_images
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|data| data.len() as u64)
+            .sum::<u64>()
+            / 1_000_000
     }
 }
 
@@ -1516,6 +1574,105 @@ mod tests {
     use super::*;
     use base64::Engine as _;
     use image::ImageEncoder;
+
+    #[test]
+    fn published_graphics_snapshot_keeps_pixels_placements_and_revision() {
+        let mut state = KittyGraphicsState::new();
+        state
+            .parse_graphics_payload("Ga=T,f=32,s=1,v=1,i=1;AQIDBA==")
+            .unwrap();
+        let frame = state.snapshot();
+        let old = frame.get_image(1).unwrap();
+        assert!(Arc::ptr_eq(&old.data, &state.get_image(1).unwrap().data));
+        state
+            .parse_graphics_payload("Ga=T,f=32,s=1,v=1,i=1;BQYHCA==")
+            .unwrap();
+        assert_eq!(frame.get_image(1).unwrap().data.as_slice(), [1, 2, 3, 4]);
+        assert_eq!(state.get_image(1).unwrap().data.as_slice(), [5, 6, 7, 8]);
+        assert_ne!(
+            frame.get_image(1).unwrap().revision,
+            state.get_image(1).unwrap().revision
+        );
+        assert_eq!(frame.get_placements().len(), 1);
+        state.parse_graphics_payload("Ga=d,d=A").unwrap();
+        assert!(state.get_placements().is_empty());
+        assert_eq!(frame.get_placements().len(), 1);
+        assert_eq!(
+            state
+                .admitted_images
+                .iter()
+                .filter_map(Weak::upgrade)
+                .map(|d| d.len())
+                .sum::<usize>(),
+            4
+        );
+        drop(frame);
+        assert_eq!(
+            state
+                .admitted_images
+                .iter()
+                .filter_map(Weak::upgrade)
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn published_graphics_revisions_stay_charged_until_last_frame_drop() {
+        let mut state = KittyGraphicsState::new();
+        for id in 1..=MAX_KITTY_IMAGES {
+            state
+                .parse_graphics_payload(&format!("Ga=t,f=32,s=1,v=1,i={id};AQIDBA=="))
+                .unwrap();
+        }
+        state.take_responses();
+        let frame = state.snapshot();
+        let other_reader = frame.clone();
+        assert!(state
+            .parse_graphics_payload("Ga=t,f=32,s=1,v=1,i=1;BQYHCA==")
+            .unwrap_err()
+            .contains("ENOSPC"));
+        assert!(String::from_utf8(state.take_responses())
+            .unwrap()
+            .starts_with("\x1b_Gi=1;ENOSPC:"));
+        assert_eq!(state.get_image(1).unwrap().data.as_slice(), [1, 2, 3, 4]);
+        for id in 1..=MAX_KITTY_IMAGES {
+            state
+                .parse_graphics_payload(&format!("Ga=d,d=I,i={id}"))
+                .unwrap();
+        }
+        assert_eq!(state.image_count(), 0);
+        assert_eq!(
+            state
+                .admitted_images
+                .iter()
+                .filter_map(Weak::upgrade)
+                .map(|data| data.len())
+                .sum::<usize>(),
+            400
+        );
+        assert!(state
+            .parse_graphics_payload("Ga=t,f=32,s=1,v=1,i=101;BQYHCA==")
+            .unwrap_err()
+            .contains("ENOSPC"));
+        drop(frame);
+        assert!(state
+            .parse_graphics_payload("Ga=t,f=32,s=1,v=1,i=101;BQYHCA==")
+            .unwrap_err()
+            .contains("ENOSPC"));
+        drop(other_reader);
+        state
+            .parse_graphics_payload("Ga=t,f=32,s=1,v=1,i=101;BQYHCA==")
+            .unwrap();
+        assert_eq!(
+            state
+                .admitted_images
+                .iter()
+                .filter_map(Weak::upgrade)
+                .count(),
+            1
+        );
+    }
 
     fn encode(data: &[u8]) -> String {
         base64::engine::general_purpose::STANDARD.encode(data)
@@ -1618,7 +1775,7 @@ mod tests {
         state
             .parse_graphics_payload("Gf=32,i=1,s=1,v=1; AQID BA \n")
             .unwrap();
-        assert_eq!(state.get_image(1).unwrap().data, [1, 2, 3, 4]);
+        assert_eq!(state.get_image(1).unwrap().data.as_slice(), [1, 2, 3, 4]);
         assert_eq!(state.image_count(), 1);
     }
 
@@ -1638,8 +1795,8 @@ mod tests {
         // The id-less final chunk still lands in the chunked transfer, and
         // still carries the placement geometry of its own first chunk.
         state.parse_graphics_payload("Gm=0;BA==").unwrap();
-        assert_eq!(state.get_image(60).unwrap().data, [1, 2, 3, 4]);
-        assert_eq!(state.get_image(61).unwrap().data, [5, 6, 7, 8]);
+        assert_eq!(state.get_image(60).unwrap().data.as_slice(), [1, 2, 3, 4]);
+        assert_eq!(state.get_image(61).unwrap().data.as_slice(), [5, 6, 7, 8]);
         let placement = &state.get_placements()[0];
         assert_eq!(placement.image_id, 60);
         assert_eq!((placement.width, placement.height), (5, 6));
@@ -1656,7 +1813,7 @@ mod tests {
 
         let image = state.get_image(5).unwrap();
         assert_eq!((image.width, image.height), (1, 1));
-        assert_eq!(image.data, rgba);
+        assert_eq!(image.data.as_slice(), rgba);
     }
 
     #[test]
@@ -1665,7 +1822,7 @@ mod tests {
         state
             .parse_graphics_payload(&format!("Gf=24,i=6,s=1,v=1;{}", encode(&[9, 8, 7])))
             .unwrap();
-        assert_eq!(state.get_image(6).unwrap().data, [9, 8, 7, 255]);
+        assert_eq!(state.get_image(6).unwrap().data.as_slice(), [9, 8, 7, 255]);
     }
 
     #[test]
@@ -1677,7 +1834,7 @@ mod tests {
             .unwrap();
         let image = state.get_image(7).unwrap();
         assert_eq!((image.width, image.height), (1, 1));
-        assert_eq!(image.data, [10, 20, 30, 255]);
+        assert_eq!(image.data.as_slice(), [10, 20, 30, 255]);
 
         // The shared PNG sniff rejects the payload structurally, before the
         // `image` decoder is ever handed a buffer.
@@ -1705,7 +1862,7 @@ mod tests {
 
         let image = state.get_image(9).unwrap();
         assert_eq!((image.width, image.height), (2, 1));
-        assert_eq!(image.data, rgba);
+        assert_eq!(image.data.as_slice(), rgba);
         assert!(!state.assembler.has_pending());
     }
 
@@ -1717,7 +1874,7 @@ mod tests {
             .parse_graphics_payload(&format!("Gf=32,i=10,s=1,v=1,m=1;{}", encode(&rgba)))
             .unwrap();
         state.parse_graphics_payload("Gm=0;").unwrap();
-        assert_eq!(state.get_image(10).unwrap().data, rgba);
+        assert_eq!(state.get_image(10).unwrap().data.as_slice(), rgba);
     }
 
     #[test]

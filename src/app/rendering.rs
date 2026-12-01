@@ -1848,6 +1848,7 @@ fn prepare_terminal_projection(
     }
     if let Some(frame) = &session.terminal_presentation.last_frame {
         if held || terminal.inline_drag_holds_frame() {
+            renderer.set_retained_graphics(frame.graphics.clone());
             renderer.set_retained_projection_frame(
                 terminal,
                 frame.viewport.clone(),
@@ -1879,6 +1880,7 @@ fn prepare_terminal_projection(
         viewport
             .is_available()
             .then(|| crate::session::PublishedTerminalFrame {
+                graphics: renderer.published_kitty_graphics(terminal, &viewport),
                 observer: crate::observer::Frame::capture(viewport.clone(), renderer, terminal),
                 viewport: viewport.clone(),
                 canvas: renderer.canvas_geometry,

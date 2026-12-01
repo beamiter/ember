@@ -1610,7 +1610,7 @@ fn kitty_graphics_routes_only_standard_g_apc() {
         .get_image(41)
         .expect("standard Kitty APC should reach the graphics state");
     assert_eq!((image.width, image.height), (1, 1));
-    assert_eq!(image.data, [255, 0, 0, 255]);
+    assert_eq!(image.data.as_slice(), [255, 0, 0, 255]);
 }
 
 #[test]
@@ -10752,4 +10752,29 @@ fn repeated_dec_1049_clears_stale_selection_without_archiving_or_losing_primary_
     assert_eq!(terminal.scrollback_len(), history);
     terminal.process_input(b"\x1b[3;6H\x1b[?1048h\x1b[?1049l\x1b[6n");
     assert_eq!(terminal.output_buffer.as_slice(), b"\x1b[2;3R");
+}
+
+#[test]
+fn kitty_published_frame_budget_survives_ris_until_last_owner_release() {
+    let mut terminal = TerminalState::new(80, 24);
+    for id in 1..=100 {
+        terminal
+            .kitty_graphics
+            .parse_graphics_payload(&format!("Ga=t,f=32,s=1,v=1,i={id};AQIDBA=="))
+            .unwrap();
+    }
+    let frame = terminal.kitty_graphics.snapshot();
+    terminal.process_input(b"\x1bc");
+    assert_eq!(terminal.kitty_graphics.image_count(), 0);
+    assert!(terminal
+        .kitty_graphics
+        .parse_graphics_payload("Ga=t,f=32,s=1,v=1,i=101;BQYHCA==")
+        .unwrap_err()
+        .contains("ENOSPC"));
+    assert_eq!(frame.get_image(1).unwrap().data.as_slice(), [1, 2, 3, 4]);
+    drop(frame);
+    terminal
+        .kitty_graphics
+        .parse_graphics_payload("Ga=t,f=32,s=1,v=1,i=101;BQYHCA==")
+        .unwrap();
 }

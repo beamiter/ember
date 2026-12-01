@@ -453,7 +453,7 @@ fn corpus_known_effects_and_abnormal_reset_recovery() {
     assert_eq!(t.osc52.pending_queries.len(), 2);
     let t = run(CASES[4].1, [CASES[4].1.len()]);
     assert_eq!(
-        t.kitty_graphics.get_image(41).unwrap().data,
+        t.kitty_graphics.get_image(41).unwrap().data.as_slice(),
         [255, 0, 0, 255]
     );
     assert!(!t.output_buffer.is_empty());
@@ -964,8 +964,7 @@ fn semantic_migration_recorded_oracle() {
                 // contract, never from current output or a recaptured golden.
                 let expected = if actual[0] == "styles"
                     && (slot == 3
-                        || actual[1].as_u64().unwrap() as usize
-                            >= setup.len() + b"\x1b[3 q".len())
+                        || actual[1].as_u64().unwrap() as usize >= setup.len() + b"\x1b[3 q".len())
                 {
                     let mut modes = jterm_engine::protocol_state::TerminalModes::default();
                     for mode in [7, 25, 1007, 1036] {

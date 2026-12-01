@@ -1626,6 +1626,12 @@ fn block_menu_button(
         .clicked()
 }
 
+/// Pixels, placements, and transformed anchors from one published surface.
+pub(crate) struct PublishedKittyGraphics {
+    pixels: std::sync::Arc<crate::kitty_graphics::KittyGraphicsSnapshot>,
+    anchors: Vec<Option<DisplayPoint>>,
+}
+
 pub struct TerminalRenderer {
     pub font_size: f32,
     pub char_width: f32,
@@ -1705,6 +1711,7 @@ pub struct TerminalRenderer {
     /// Session-owned projection materialized by the app before link detection.
     /// The terminal pointer prevents a renderer reused by another tab/pane
     /// from consuming a stale snapshot; the value is drained by render.
+    retained_graphics: Option<std::sync::Arc<PublishedKittyGraphics>>,
     frame_projection: Option<(usize, ProjectedViewport, TerminalFrame)>,
     requested_collapsed_zone_ids: std::collections::HashSet<u64>,
     /// Tighten card-only spacing/radius without changing the terminal grid or
@@ -1866,6 +1873,7 @@ impl TerminalRenderer {
             chat_native_owner: None,
             chat_pressed_action: None,
             history_projection: HistoryProjection::identity(),
+            retained_graphics: None,
             frame_projection: None,
             requested_collapsed_zone_ids: std::collections::HashSet::new(),
             block_compact: false,
@@ -2243,12 +2251,40 @@ impl TerminalRenderer {
         viewport
     }
 
+    pub(crate) fn published_kitty_graphics(
+        &self,
+        terminal: &TerminalState,
+        viewport: &ProjectedViewport,
+    ) -> std::sync::Arc<PublishedKittyGraphics> {
+        std::sync::Arc::new(PublishedKittyGraphics {
+            pixels: terminal.kitty_graphics.snapshot(),
+            anchors: if viewport.is_transformed() {
+                terminal
+                    .kitty_graphics
+                    .get_placements()
+                    .iter()
+                    .map(|placement| Self::projected_kitty_anchor(terminal, viewport, placement))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        })
+    }
+
+    pub(crate) fn set_retained_graphics(
+        &mut self,
+        graphics: std::sync::Arc<PublishedKittyGraphics>,
+    ) {
+        self.retained_graphics = Some(graphics);
+    }
+
     pub fn set_projection_frame(
         &mut self,
         terminal: &TerminalState,
         viewport: ProjectedViewport,
         policy: &crate::terminal::ProjectionPolicy,
     ) {
+        self.retained_graphics = None;
         self.frame_projection = Some((
             terminal as *const TerminalState as usize,
             viewport,
@@ -2728,15 +2764,19 @@ impl TerminalRenderer {
         line_height: f32,
         layer: KittyImageLayer,
     ) {
-        if !viewport.is_available() {
+        if !viewport.is_available() && self.retained_graphics.is_none() {
             return;
         }
         let viewport_rows = i64::try_from(viewport.rows()).unwrap_or(i64::MAX);
-        let mut placements: Vec<_> = terminal
-            .kitty_graphics
-            .get_placements()
+        let graphics = self.retained_graphics.clone();
+        let placements_source = graphics.as_ref().map_or_else(
+            || terminal.kitty_graphics.get_placements(),
+            |frame| frame.pixels.get_placements(),
+        );
+        let mut placements: Vec<_> = placements_source
             .iter()
-            .filter_map(|placement| {
+            .enumerate()
+            .filter_map(|(placement_index, placement)| {
                 if !layer.contains(placement.z_index) {
                     return None;
                 }
@@ -2754,7 +2794,11 @@ impl TerminalRenderer {
                     {
                         return None;
                     }
-                    let point = Self::projected_kitty_anchor(terminal, viewport, placement)?;
+                    let point = if let Some(frame) = graphics.as_ref() {
+                        frame.anchors.get(placement_index).copied().flatten()?
+                    } else {
+                        Self::projected_kitty_anchor(terminal, viewport, placement)?
+                    };
                     (i64::try_from(point.row).ok()?, point.column)
                 } else {
                     (
@@ -2772,7 +2816,10 @@ impl TerminalRenderer {
         let painter = painter.with_clip_rect(content_rect);
         let pixels_per_point = ctx.pixels_per_point().max(0.1);
         for (placement, viewport_row, viewport_col) in placements {
-            let Some(image) = terminal.kitty_graphics.get_image(placement.image_id) else {
+            let Some(image) = graphics.as_ref().map_or_else(
+                || terminal.kitty_graphics.get_image(placement.image_id),
+                |frame| frame.pixels.get_image(placement.image_id),
+            ) else {
                 continue;
             };
             let natural_width = placement.source_width as f32 / pixels_per_point;
@@ -5146,6 +5193,9 @@ impl TerminalRenderer {
             .map(|(_, viewport, frame)| (viewport, frame))
             .unwrap_or_else(|| (self.projected_viewport(terminal), TerminalFrame::Live));
         let retained = matches!(frame, TerminalFrame::Retained { .. });
+        if !retained {
+            self.retained_graphics = None;
+        }
         if !retained && (terminal.projection_unavailable().is_some() || !viewport.is_available()) {
             // No raw/native fallback: it could reveal content outside the scope
             // that requested this projection. Drop all previously armed geometry.
@@ -6494,7 +6544,10 @@ impl TerminalRenderer {
             app_mouse: terminal.application_owns_pointer(),
             selection: terminal.has_text_selection(),
             preedit: !terminal.preedit_text.is_empty(),
-            images: !terminal.kitty_graphics.get_placements().is_empty(),
+            images: self.retained_graphics.as_ref().map_or_else(
+                || !terminal.kitty_graphics.get_placements().is_empty(),
+                |frame| !frame.pixels.get_placements().is_empty(),
+            ),
             scroll_stable: terminal.scroll_offset == initial_scroll_offset,
             projected_scroll_pending: self.projected_scroll_request.is_some(),
         };
@@ -6559,7 +6612,10 @@ impl TerminalRenderer {
             && !(self.glass_chat_requested || self.chat_mode && self.chat_command_bubbles)
             && !terminal.is_alt_buffer()
             && self.opacity == 1.0
-            && terminal.kitty_graphics.get_placements().is_empty()
+            && self.retained_graphics.as_ref().map_or_else(
+                || terminal.kitty_graphics.get_placements().is_empty(),
+                |frame| frame.pixels.get_placements().is_empty(),
+            )
             && native_buffer.is_none()
             && !search_state.is_open
         {
@@ -10769,6 +10825,59 @@ mod tests {
             &events,
         );
         assert_eq!(encoded, b"x");
+    }
+
+    #[test]
+    fn kitty_held_paint_uses_published_pixels_after_live_replace_and_delete() {
+        for operation in ["Ga=T,f=32,s=1,v=1,i=17;BQYH/w==", "Ga=d,d=A"] {
+            let ctx = egui::Context::default();
+            let mut terminal = TerminalState::new(80, 24);
+            let mut renderer = TerminalRenderer::new(
+                14.0,
+                0.0,
+                1.0,
+                crate::config::ScrollbarVisibility::Always,
+                crate::theme::Theme::default(),
+            );
+            terminal
+                .kitty_graphics
+                .parse_graphics_payload("Ga=T,f=32,s=1,v=1,i=17,c=16,r=8;AQID/w==")
+                .unwrap();
+            let viewport = renderer.projected_viewport(&mut terminal);
+            let frame = renderer.published_kitty_graphics(&terminal, &viewport);
+            terminal
+                .kitty_graphics
+                .parse_graphics_payload(operation)
+                .unwrap();
+            renderer.set_retained_graphics(frame);
+            renderer.projected_kitty_rows_remaining = viewport
+                .is_transformed()
+                .then(|| projected_kitty_row_budget(viewport.rows()));
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                renderer.paint_kitty_image_layer(
+                    &ctx,
+                    ui.painter(),
+                    &terminal,
+                    &viewport,
+                    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0)),
+                    8.0,
+                    16.0,
+                    KittyImageLayer::AboveText,
+                );
+            });
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Mesh(mesh) if !mesh.indices.is_empty())));
+            assert!(output
+                .textures_delta
+                .set
+                .iter()
+                .flat_map(|(_, deltas)| deltas.iter())
+                .any(|delta| {
+                    let egui::ImageData::Color(image) = &delta.image;
+                    image.size == [1, 1] && image.pixels == [egui::Color32::from_rgb(1, 2, 3)]
+                }));
+            output.textures_delta.clear();
+        }
     }
 
     #[test]

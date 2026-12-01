@@ -1389,6 +1389,7 @@ impl super::TerminalState {
             .alternate_scroll_generation
             .and_then(|value| value.checked_add(1));
         let host_window_focused = self.host_window_focused;
+        let mut previous_graphics = std::mem::take(&mut self.kitty_graphics);
         let mut previous_protocol = std::mem::take(&mut self.vt.protocol);
         #[cfg(test)]
         let replay_legacy_alternate = self.replay_legacy_alternate;
@@ -1398,6 +1399,9 @@ impl super::TerminalState {
             self.host_context.clone(),
             self.sync_output_clock.clone(),
         );
+        self.kitty_graphics
+            .inherit_resident_budget(&mut previous_graphics);
+        drop(previous_graphics);
         #[cfg(test)]
         {
             self.replay_legacy_alternate = replay_legacy_alternate;
