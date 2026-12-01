@@ -1305,6 +1305,13 @@ impl TerminalApp {
                 } => {
                     claimed_in_batch = false;
                 }
+                egui::Event::Text(text)
+                    if !pointer_owns_suffix
+                        && self.frame_ime_owner.is_some()
+                        && text.chars().any(|character| !character.is_control()) =>
+                {
+                    self.terminal_ime.observe_keyboard_text();
+                }
                 egui::Event::Ime(event) => {
                     use crate::terminal_ime::Event;
                     #[allow(deprecated)]

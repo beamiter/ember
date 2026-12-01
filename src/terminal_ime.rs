@@ -119,6 +119,17 @@ impl Ownership {
         }
     }
 
+    /// Fresh keyboard text ends the one-shot candidate key guard. Keep the
+    /// composition identity so a later IME Commit is still subject to ownership.
+    pub fn observe_keyboard_text(&mut self) {
+        if matches!(
+            self.composition,
+            Composition::Active { empty: true } | Composition::Cancelled { closed: false }
+        ) {
+            self.enter_claimed = true;
+        }
+    }
+
     /// Claim only one cancelled candidate hold. NativeEnterOwnership handles
     /// repeats and real releases, with no second persistent egui release latch.
     pub fn claim_enter(&mut self) -> bool {
@@ -207,6 +218,36 @@ mod tests {
         assert!(
             !s.admit(Event::Commit),
             "empty never relinquishes source ownership"
+        );
+    }
+
+    #[test]
+    fn keyboard_text_after_empty_preedit_admits_a_fresh_enter() {
+        let mut s = Ownership::default();
+        s.sync(owner(1, 10));
+        s.admit(PREEDIT);
+        s.admit(Event::Preedit { empty: true });
+        s.observe_keyboard_text();
+        assert!(!s.claim_enter());
+        assert!(
+            s.admit(Event::Commit),
+            "the original owner may still commit"
+        );
+
+        s.admit(PREEDIT);
+        s.observe_keyboard_text();
+        assert!(
+            s.claim_enter(),
+            "a visible composition still owns its candidate key"
+        );
+        s.admit(Event::Commit);
+        s.admit(PREEDIT);
+        s.sync(owner(2, 20));
+        s.observe_keyboard_text();
+        assert!(!s.claim_enter());
+        assert!(
+            !s.admit(Event::Commit),
+            "a previous owner still cannot commit"
         );
     }
 
