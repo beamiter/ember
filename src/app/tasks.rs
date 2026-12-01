@@ -169,6 +169,8 @@ pub struct TaskSidebarState {
     dashboard_attention: Option<DashboardAttentionKind>,
     scroll_to_selected: bool,
     pending_creation: Option<PendingTaskCreation>,
+    #[cfg(feature = "eva-handoff-recovery")]
+    pending_eva_save: Option<PendingEvaSave>,
     composer: TaskComposer,
     follow_up_drafts: HashMap<TaskId, String>,
     follow_up_versions: HashMap<TaskId, u64>,
@@ -194,6 +196,14 @@ pub struct TaskSidebarState {
 }
 
 impl TaskSidebarState {
+    fn creation_pending(&self) -> bool {
+        #[cfg(feature = "eva-handoff-recovery")]
+        if self.pending_eva_save.is_some() {
+            return true;
+        }
+        self.pending_creation.is_some()
+    }
+
     pub(crate) fn open_workspace_task(&mut self, id: TaskId) {
         self.selected = Some(id);
         self.show_hidden = false;
@@ -443,6 +453,14 @@ struct PreparedTask {
     provider: AgentProvider,
     record: crate::agent::recovery::Record,
     journal: crate::agent::recovery::Journal,
+}
+
+#[cfg(feature = "eva-handoff-recovery")]
+struct PendingEvaSave {
+    id: TaskId,
+    operation: String,
+    journal: crate::agent::recovery::Journal,
+    record: crate::agent::recovery::Record,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1724,7 +1742,7 @@ impl TerminalApp {
         ctx: &egui::Context,
     ) {
         let op = handoff.operation_id.clone();
-        let creating = self.task_sidebar.pending_creation.is_some()
+        let creating = self.task_sidebar.creation_pending()
             || self.task_sidebar.recovery_job.is_some();
         if let Some(reason) = self
             .task_sidebar
@@ -1754,7 +1772,7 @@ impl TerminalApp {
     /// A handoff draft that was closed without a task (and is not being
     /// created) is reported once and unlinked.
     pub(crate) fn settle_eva_composer(&mut self) {
-        let creating = self.task_sidebar.pending_creation.is_some();
+        let creating = self.task_sidebar.creation_pending();
         if let Some(op) = self.task_sidebar.composer.take_abandoned_eva(creating) {
             self.organism.eva.handoff_closed(&op);
         }
@@ -1767,7 +1785,7 @@ impl TerminalApp {
         if !self.config.experimental_task_sidebar {
             return Err("Enable Tasks in Settings before creating a task draft.".into());
         }
-        if self.task_sidebar.pending_creation.is_some() || self.task_sidebar.recovery_job.is_some()
+        if self.task_sidebar.creation_pending() || self.task_sidebar.recovery_job.is_some()
         {
             return Err(
                 "Wait for the current task creation to finish. The handoff is retained.".into(),
@@ -1823,7 +1841,14 @@ impl TerminalApp {
     }
 
     fn begin_worktree_task(&mut self, request: TaskCreationRequest) -> Result<(), String> {
-        if self.task_sidebar.pending_creation.is_some() || self.task_sidebar.recovery_job.is_some()
+        #[cfg(feature = "eva-handoff-recovery")]
+        {
+            if request.brief.is_some() && self.task_sidebar.composer.eva_operation.is_some()
+                && !request.provider.supports_native_driver() {
+                return Err("Choose Codex, Claude or Kimi to save this Eva task for recovery.".into());
+            }
+        }
+        if self.task_sidebar.creation_pending() || self.task_sidebar.recovery_job.is_some()
         {
             return Err(
                 "Another task worktree is still being created; your draft is preserved.".into(),
@@ -1994,7 +2019,7 @@ impl TerminalApp {
 
     fn register_prepared_task(
         &mut self,
-        mut journal: crate::agent::recovery::Journal,
+        journal: crate::agent::recovery::Journal,
         record: crate::agent::recovery::Record,
         task: crate::agent::NewTask,
         brief: Option<TaskBrief>,
@@ -2002,6 +2027,24 @@ impl TerminalApp {
     ) {
         self.task_sidebar.recovery_records = journal.records().to_vec();
         let authored = brief.is_some();
+        #[cfg(feature = "eva-handoff-recovery")]
+        if let (Some(brief), Some(operation)) = (brief.as_ref(), self.task_sidebar.composer.eva_operation.clone()) {
+            let result = self.organism.eva.handoff_binding(&operation)
+                .ok_or_else(|| "The Eva handoff is no longer available. Reopen it from Eva.".to_string())
+                .and_then(|binding| self.agent_runtime.save_eva_draft(task, brief.clone(), binding)
+                    .map_err(|error| error.to_string()));
+            match result {
+                Ok(id) => {
+                    self.task_sidebar.composer.eva_operation = None;
+                    self.task_sidebar.pending_eva_save = Some(PendingEvaSave { id, operation, journal, record });
+                }
+                Err(error) => {
+                    self.task_sidebar.composer.error = Some(error.clone());
+                    self.task_sidebar.recovery_error = Some(error);
+                }
+            }
+            return;
+        }
         match crate::agent::recovery::register_with_brief(
             &mut self.task_manager,
             &record,
@@ -2009,45 +2052,7 @@ impl TerminalApp {
             brief,
         ) {
             Ok(id) => {
-                self.task_sidebar.selected = Some(id);
-                self.task_sidebar.scroll_to_selected = true;
-                self.task_sidebar.show_dashboard();
-                if authored {
-                    if let Some(op) = self.task_sidebar.composer.eva_operation.take() {
-                        #[cfg(feature = "eva-handoff-recovery")]
-                        if let Some(binding) = self.organism.eva.handoff_binding(&op) {
-                            if let Err(error) = self.task_manager.bind_eva_handoff(id, binding) {
-                                log::warn!(
-                                    "Eva task recovery could not record the origin: {error}"
-                                );
-                            }
-                        }
-                        self.organism.eva.handoff_created(&op, id);
-                    }
-                    self.task_sidebar.dashboard_query.clear();
-                    self.task_sidebar.dashboard_view = jterm_core::agent_task::DashboardView::All;
-                    self.task_sidebar.dashboard_provider = None;
-                    self.task_sidebar.dashboard_project = None;
-                    self.task_sidebar.composer.open = false;
-                    self.task_sidebar.composer.title.clear();
-                    self.task_sidebar.composer.goal.clear();
-                    self.task_sidebar.composer.validation_command.clear();
-                    self.task_sidebar.composer.error = None;
-                }
-                self.task_sidebar.unconfirmed_registrations.insert(id);
-                self.start_recovery_job(move || {
-                    // Core registration is in memory; this marker is a separate commit.
-                    // No provider starts until the marker write succeeds.
-                    journal
-                        .registered(record.id, id)
-                        .map_err(|e| crate::agent::recovery::error_message(&e))?;
-                    Ok(RecoveryResult::Registered(
-                        journal.records().to_vec(),
-                        id,
-                        record.provider,
-                        autostart,
-                    ))
-                });
+                self.finish_registered_task(journal, record, id, authored, autostart);
             }
             Err(error) => {
                 self.task_sidebar.recovery_records = journal.records().to_vec();
@@ -2059,10 +2064,43 @@ impl TerminalApp {
         }
     }
 
+    fn finish_registered_task(
+        &mut self,
+        mut journal: crate::agent::recovery::Journal,
+        record: crate::agent::recovery::Record,
+        id: TaskId,
+        authored: bool,
+        autostart: bool,
+    ) {
+        self.task_sidebar.selected = Some(id);
+        self.task_sidebar.scroll_to_selected = true;
+        self.task_sidebar.show_dashboard();
+        if authored {
+            if let Some(operation) = self.task_sidebar.composer.eva_operation.take() {
+                self.organism.eva.handoff_created(&operation, id);
+            }
+            self.task_sidebar.dashboard_query.clear();
+            self.task_sidebar.dashboard_view = jterm_core::agent_task::DashboardView::All;
+            self.task_sidebar.dashboard_provider = None;
+            self.task_sidebar.dashboard_project = None;
+            self.task_sidebar.composer.open = false;
+            self.task_sidebar.composer.title.clear();
+            self.task_sidebar.composer.goal.clear();
+            self.task_sidebar.composer.validation_command.clear();
+            self.task_sidebar.composer.error = None;
+        }
+        self.task_sidebar.unconfirmed_registrations.insert(id);
+        self.start_recovery_job(move || {
+            // The worktree journal is independent of hosted task persistence.
+            journal.registered(record.id, id).map_err(|error| crate::agent::recovery::error_message(&error))?;
+            Ok(RecoveryResult::Registered(journal.records().to_vec(), id, record.provider, autostart))
+        });
+    }
+
     fn poll_task_recovery(&mut self, ctx: &egui::Context) {
         if !self.task_sidebar.recovery_loaded
             && self.task_sidebar.recovery_job.is_none()
-            && self.task_sidebar.pending_creation.is_none()
+            && !self.task_sidebar.creation_pending()
         {
             self.task_sidebar.recovery_loaded = true;
             self.start_recovery_job(|| {
@@ -2177,7 +2215,7 @@ impl TerminalApp {
 
     fn render_task_recovery(&mut self, ui: &mut egui::Ui) {
         use crate::agent::recovery::{Journal, Stage};
-        let busy = self.task_sidebar.pending_creation.is_some()
+        let busy = self.task_sidebar.creation_pending()
             || self.task_sidebar.recovery_job.is_some();
         let mut action = None;
         if self.task_sidebar.recovery_error.is_some()
@@ -2320,7 +2358,7 @@ impl TerminalApp {
             .collect();
         composer_projects.sort();
         composer_projects.dedup();
-        let creation_busy = self.task_sidebar.pending_creation.is_some()
+        let creation_busy = self.task_sidebar.creation_pending()
             || self.task_sidebar.recovery_job.is_some();
         if let Some(request) = show_task_composer(
             ui.ctx(),
@@ -3658,8 +3696,8 @@ impl TerminalApp {
         ctx: &egui::Context,
         frame: &mut eframe::Frame,
     ) -> bool {
-        #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
-        if self.workspace_wake.as_ref().is_some_and(crate::runtime_wake::WorkspaceWake::take_catalog_hint) {
+        #[cfg(target_os = "linux")]
+        if self.workspace_wake.as_ref().is_some_and(crate::workspace_wake::WorkspaceWake::begin_poll) {
             self.agent_runtime.invalidate_hosted_catalog();
         }
         let current_policy = NativePromptPolicy {
@@ -3679,7 +3717,24 @@ impl TerminalApp {
         let report = self
             .agent_runtime
             .poll(&mut self.task_manager, current_policy);
-        #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+        #[cfg(feature = "eva-handoff-recovery")]
+        for outcome in self.agent_runtime.take_eva_draft_outcomes() {
+            if self.task_sidebar.pending_eva_save.as_ref().is_some_and(|pending| pending.id == outcome.task_id) {
+                let pending = self.task_sidebar.pending_eva_save.take().expect("matched Eva draft");
+                match outcome.result {
+                    Ok(()) => {
+                        self.organism.eva.handoff_created(&pending.operation, pending.id);
+                        self.finish_registered_task(pending.journal, pending.record, pending.id, true, false);
+                    }
+                    Err(error) => {
+                        self.task_sidebar.composer.eva_operation = Some(pending.operation);
+                        self.task_sidebar.composer.error = Some(error.clone());
+                        self.task_sidebar.recovery_error = Some(error);
+                    }
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
         if let Some(wake) = &self.workspace_wake {
             wake.finish_poll(self.agent_runtime.hosted_catalog_refresh_pending());
         }

@@ -1879,6 +1879,9 @@ impl TerminalApp {
                 self.block_ask_agent_about_target(&target)
             }
             crate::block_mode::BlockMenuAction::AskAi => self.block_ask_ai_about_target(&target),
+            crate::block_mode::BlockMenuAction::AnalyzeFailureWithEva => {
+                self.review_failed_block_with_eva(&target);
+            }
             crate::block_mode::BlockMenuAction::CopyOutputs => {
                 self.copy_block_context(&target, CopyKind::Output)
             }
@@ -1911,6 +1914,58 @@ impl TerminalApp {
             crate::block_mode::BlockMenuAction::ExpandOutput => {
                 self.block_set_output_collapsed(&target, false)
             }
+        }
+    }
+
+    fn review_failed_block_with_eva(&mut self, target: &CommandTarget) {
+        let excerpt = self
+            .session_manager
+            .sessions()
+            .get(self.session_manager.active_index())
+            .filter(|session| {
+                session.metadata.session_id == target.session_id
+                    && session.purpose == crate::session::SessionPurpose::Interactive
+                    && matches!(
+                        crate::ssh_files_follow::observe_session(session),
+                        crate::ssh_files_follow::Observation::None
+                    )
+                    && !matches!(
+                        crate::session_manager::get_foreground_command(session.get_shell_pid())
+                            .as_deref(),
+                        Some("ssh" | "mosh" | "telnet")
+                    )
+            })
+            .and_then(|session| {
+                let terminal = session.terminal.lock();
+                let record = terminal.command_record(&target.execution_id)?;
+                if terminal.is_alt_buffer_active() || !crate::block_mode::eva_failure_record(record) {
+                    return None;
+                }
+                let live_output = if record.captured_output.is_none() {
+                    terminal.command_output_text(
+                        &target.execution_id,
+                        crate::eva_companion::CONTEXT_EXCERPT_BYTES,
+                    )
+                } else {
+                    None
+                };
+                let output = record
+                    .captured_output
+                    .as_ref()
+                    .or(live_output.as_ref())
+                    .map_or("", |output| output.text.as_str());
+                Some(companion_host::work_card::failed_command_excerpt(
+                    record.command.as_deref()?,
+                    record.exit_code?,
+                    output,
+                ))
+            });
+        let Some(excerpt) = excerpt else {
+            self.set_status("No reviewable failure is available from this local terminal.");
+            return;
+        };
+        if let Err(reason) = self.organism.eva.review_failed_output(&target.session_id, &excerpt) {
+            self.set_status(reason);
         }
     }
 

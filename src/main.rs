@@ -70,6 +70,8 @@ mod remote_fs;
 mod remote_picker;
 mod review_text;
 mod runtime_wake;
+#[cfg(target_os = "linux")]
+mod workspace_wake;
 mod search;
 mod search_replace;
 mod search_replace_panel;
@@ -3065,7 +3067,7 @@ impl TerminalApp {
         wgpu_render_state: Option<egui_wgpu::RenderState>,
     ) -> std::result::Result<Self, String> {
         let terminal_font_pixels_per_point = repaint_ctx.pixels_per_point();
-        #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+        #[cfg(target_os = "linux")]
         let workspace_ui_wake = runtime_wake::egui_wake(repaint_ctx.clone());
         crate::pty::set_auto_vim_gui(cfg.vim9.auto_gui);
         let startup_request = vim9_ide::startup_target()?;
@@ -3322,8 +3324,8 @@ impl TerminalApp {
         let agent_runtime = agent::AgentRuntimeManager::hosted(
             app::agent_sessions::workspace_task_namespace(),
         );
-        #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
-        let workspace_wake = runtime_wake::WorkspaceWake::attach(&agent_runtime, workspace_ui_wake);
+        #[cfg(target_os = "linux")]
+        let workspace_wake = workspace_wake::WorkspaceWake::attach(&agent_runtime, workspace_ui_wake);
 
         Ok(TerminalApp {
             session_manager,
@@ -3447,7 +3449,7 @@ impl TerminalApp {
             agent_diff: agent::AgentDiffPanel::new(),
             task_manager: agent::TaskManager::new(),
             agent_runtime,
-            #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
+            #[cfg(target_os = "linux")]
             workspace_wake,
             jsh_notice: jsh_ui::JshNotice::default(),
             config: cfg.clone(),
@@ -3472,6 +3474,7 @@ impl TerminalApp {
             font_zoom: font_zoom::FontZoom::default(),
             frame_events: Vec::new(),
             frame_keyboard: Default::default(),
+            terminal_trace_prepared_pass: None,
             kitty_keyboard: Default::default(),
             paste_key_state: Default::default(),
             keyboard_input_buffer: Vec::new(),
@@ -6272,6 +6275,7 @@ impl TerminalApp {
         root_ui: &mut egui::Ui,
         frame_pointer_input_blocked: bool,
         frame_selection_input_blocked: bool,
+        trace_terminal_output: bool,
     ) {
         // egui 0.35 起 Panel/CentralPanel 都改成在 Ui 上 .show(ui, ...) 调用;
         // 但仍有部分代码(浮窗 Window、各种 input/viewport 操作)需要 &Context,
@@ -6375,6 +6379,14 @@ impl TerminalApp {
                             frame_pointer_input_blocked,
                             frame_selection_input_blocked,
                         );
+                        if trace_terminal_output {
+                            let pass = ctx.cumulative_pass_nr();
+                            self.terminal_trace_prepared_pass = Some(pass);
+                            eva_native_trace::trace_terminal_stage(
+                                pass,
+                                "terminal_widget_prepared",
+                            );
+                        }
                         self.render_reference_rich_canvas(ui);
                     }
                 });
@@ -6419,6 +6431,12 @@ impl TerminalApp {
 }
 
 impl eframe::App for TerminalApp {
+    fn on_native_root_painter_returned(&mut self, pass: u64) {
+        if self.terminal_trace_prepared_pass.take() == Some(pass) {
+            eva_native_trace::trace_terminal_stage(pass, "wgpu_painter_returned");
+        }
+    }
+
     fn native_frame_feedback_required(&mut self, viewport: egui::ViewportId, pass: u64) -> bool {
         viewport == egui::ViewportId::ROOT && self.organism.eva.native_frame_feedback_required(pass)
     }
@@ -7690,6 +7708,11 @@ impl eframe::App for TerminalApp {
             };
             let mut has_more_data = progress.has_more;
             let active_processed_bytes = progress.bytes_applied;
+            let trace_terminal_output = active_processed_bytes != 0
+                && log::log_enabled!(target: "eva_terminal_latency", log::Level::Trace);
+            if trace_terminal_output {
+                eva_native_trace::trace_terminal_stage(ctx.cumulative_pass_nr(), "pty_output_applied");
+            }
             let mut output_followup_needed = progress.parked;
             if progress.parked {
                 self.organism.watch_parked(&active_session_id);
@@ -7738,6 +7761,12 @@ impl eframe::App for TerminalApp {
             let output_backlogged = background_has_more
                 || has_more_data
                 || processed_bytes >= self.adaptive_frame_budget.saturating_mul(3) / 4;
+            if log::log_enabled!(target: "eva_workspace_latency", log::Level::Trace)
+                && terminal_parse_time >= Duration::from_millis(8)
+            {
+                log::trace!(target: "eva_workspace_latency", "workspace stage=terminal_parse pass={} elapsed_ns={} processed_bytes={processed_bytes}",
+                    ctx.cumulative_pass_nr(), terminal_parse_time.as_nanos());
+            }
             self.adaptive_frame_budget = app::rendering::adapt_frame_budget(
                 self.adaptive_frame_budget,
                 processed_bytes,
@@ -9339,6 +9368,19 @@ impl eframe::App for TerminalApp {
             // insertion/rotation.
             self.prune_block_bookmarks_to_retained_records();
 
+            // A catalog or snapshot reply can arrive during busy PTY output
+            // after the frame's first drain. Give the visible card one more
+            // nonblocking drain before it paints the task facts.
+            #[cfg(target_os = "linux")]
+            if self.organism.eva.card_owns_input()
+                && self
+                    .workspace_wake
+                    .as_ref()
+                    .is_some_and(workspace_wake::WorkspaceWake::ready_before_render)
+            {
+                self.poll_native_agent_runtime(ctx, frame);
+            }
+
             // 渲染 UI
             // A host-owned Ctrl-link press must not start renderer-local text
             // selection in the same frame. The mouse capture already suppresses
@@ -9351,6 +9393,7 @@ impl eframe::App for TerminalApp {
                 (terminal_pointer_input_blocked && !organism_pointer_claimed)
                     || link_press_override,
                 frame_selection_input_blocked || link_press_override,
+                trace_terminal_output,
             );
 
             if !terminal_pointer_input_blocked && !self.terminal_input_blocked(ctx) {

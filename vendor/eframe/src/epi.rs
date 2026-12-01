@@ -324,6 +324,12 @@ pub trait App {
     #[cfg(not(target_arch = "wasm32"))]
     fn native_frame_feedback_required(&mut self, _viewport: egui::ViewportId, _pass: u64) -> bool { false }
 
+    /// Diagnostic callback after the root WGPU painter returns from `Queue::present`.
+    /// The UI pass identifies local painter work only. Compositor receipts use
+    /// `on_native_frame_presented`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn on_native_root_painter_returned(&mut self, _pass: u64) {}
+
     /// Producer-confirmed X11 frame included in a successful compositor scene
     /// swap. Carries the original submitted UI pass; not physical scanout proof.
     #[cfg(not(target_arch = "wasm32"))]

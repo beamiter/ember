@@ -100,7 +100,7 @@ def run_session(scenario, token):
     env['EMBER_MOTION_PRIVATE_BUS_ADDRESS'] = address
     env['EMBER_MOTION_FIXTURE_TOKEN'] = token
     env['EMBER_MOTION_FIXTURE_SCENARIO'] = scenario
-    command = ['cargo', 'test', '--locked', '--all-features', '--bin', 'ember',
+    command = ['cargo', 'test', '--locked', '--bin', 'ember',
                'organism_ui::system_motion_native_tests::owned_portal_events_preserve_host_policy',
                '--', '--ignored', '--exact', '--nocapture', '--test-threads=1']
     child = subprocess.Popen(command, env=env)
