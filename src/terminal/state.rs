@@ -108,13 +108,22 @@ impl InlineTextSelection {
                 }
             }
             let cells = self.viewport.cells().get(row)?;
-            text.extend(
-                cells
-                    .get(left..=right)?
-                    .iter()
-                    .filter(|cell| !cell.flags.wide_continuation())
-                    .map(|cell| cell.character),
-            );
+            for (column, cell) in cells.iter().enumerate().take(right + 1).skip(left) {
+                if cell.flags.wide_continuation() {
+                    continue;
+                }
+                let mut scalar = [0; 4];
+                let original = self
+                    .viewport
+                    .native_rich_cluster(row, column)
+                    .unwrap_or_else(|| cell.character.encode_utf8(&mut scalar));
+                if self.viewport.native_rich_ready()
+                    && original.len() > 1024 * 1024 - text.len().min(1024 * 1024)
+                {
+                    return None;
+                }
+                text.push_str(original);
+            }
             previous_row = Some(row);
         }
         Some(text)
@@ -296,7 +305,14 @@ impl super::TerminalState {
 
     /// Construct a local terminal after application identity initialization.
     pub fn new(cols: usize, rows: usize) -> Self {
-        Self::new_with_host_context(cols, rows, TerminalHostContext::resolve_local())
+        let mut terminal =
+            Self::new_with_host_context(cols, rows, TerminalHostContext::resolve_local());
+        if std::env::var_os("EMBER_EXPERIMENTAL_NATIVE_GRAPHEMES").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            terminal.enable_native_grapheme_model();
+        }
+        terminal
     }
 
     /// Construct a terminal with explicit host inputs, without resolving any
@@ -342,6 +358,8 @@ impl super::TerminalState {
         kitty_graphics.resize(cols, rows);
 
         TerminalState {
+            native_rich: None,
+            native_rich_enabled: false,
             #[cfg(test)]
             replay_legacy_alternate: false,
             vt: jterm_engine::native_terminal::NativeTerminal::adopt(
@@ -1357,6 +1375,8 @@ impl super::TerminalState {
 
 impl super::TerminalState {
     pub(super) fn hard_reset(&mut self) {
+        let rich_enabled = self.native_rich_enabled;
+        let rich_saved = self.native_rich.take();
         self.record_reset_interrupted_agent_command();
         // Completion events are application-owned once produced. RIS clears
         // terminal history, but must not erase an already-finished event or
@@ -1405,6 +1425,17 @@ impl super::TerminalState {
         #[cfg(test)]
         {
             self.replay_legacy_alternate = replay_legacy_alternate;
+        }
+        self.native_rich_enabled = rich_enabled;
+        if let Some(mut rich) = rich_saved {
+            rich.input.invalidate();
+            if let Some(scope) = jterm_engine::native_graphemes::NativeGraphemeInput::fresh_scope()
+            {
+                rich.scope = scope;
+                self.native_rich = Some(rich);
+            } else {
+                self.native_rich_enabled = false;
+            }
         }
         if previous_protocol.modes().supports_pixel_mouse() {
             self.enable_pixel_mouse();
@@ -5462,6 +5493,92 @@ impl super::TerminalState {
         view_state: &mut ProjectionViewState,
         presentation_rows: Option<usize>,
     ) -> ProjectedViewport {
+        let frame = self.projected_viewport_with_rows_unstamped(
+            projection,
+            block_mode,
+            policy,
+            view_state,
+            presentation_rows,
+        );
+        self.stamp_native_rich_viewport(frame)
+    }
+
+    fn stamp_native_rich_viewport(&self, frame: ProjectedViewport) -> ProjectedViewport {
+        let Some(state) = self.native_rich.as_ref() else {
+            return frame;
+        };
+        let source = (state.scope.get(), self.search_source_revision);
+        if frame.native_rich_source() == Some(source) && frame.native_rich_ready() {
+            return frame;
+        }
+        let mut pending = Vec::new();
+        let mut bytes = 128usize;
+        let mut rows = HashMap::new();
+        for (row, cells) in frame.cells().iter().enumerate() {
+            for (column, cell) in cells.iter().enumerate() {
+                if cell.flags.wide_continuation() {
+                    continue;
+                }
+                let Some(anchor) = frame.raw_anchor_at(DisplayPoint::new(row, column)) else {
+                    continue;
+                };
+                let absolute = *rows
+                    .entry(anchor.row_id)
+                    .or_insert_with(|| self.retained_absolute_for_raw(anchor.row_id));
+                let Some(absolute) = absolute else {
+                    return frame.native_rich_unavailable();
+                };
+                use jterm_engine::native_rich_text::NativeRichRow;
+                let text = if absolute < self.scrollback.len() {
+                    NativeRichRow::retained_cluster(&self.scrollback[absolute], anchor.column)
+                } else {
+                    NativeRichRow::live_cluster(
+                        &self.vt.screen.grid,
+                        absolute - self.scrollback.len(),
+                        anchor.column,
+                    )
+                };
+                if let Some(text) = text {
+                    bytes = bytes.saturating_add(640 + text.len());
+                    if bytes > 512 * 1024 {
+                        return frame.native_rich_unavailable();
+                    }
+                    pending.push(((row, column), text));
+                }
+            }
+        }
+        static PROCESS: std::sync::OnceLock<
+            Arc<jterm_engine::retained_bytes::RetainedBytesBudget>,
+        > = std::sync::OnceLock::new();
+        let budget = PROCESS.get_or_init(|| {
+            Arc::new(jterm_engine::retained_bytes::RetainedBytesBudget::new(
+                32 * 1024 * 1024,
+            ))
+        });
+        let Some(lease) = budget.reserve(bytes) else {
+            return frame.native_rich_unavailable();
+        };
+        let heads = pending
+            .into_iter()
+            .map(|(point, text)| (point, Arc::from(text)))
+            .collect();
+        frame.with_native_rich_snapshot(
+            source,
+            super::projection::NativeRichSnapshot {
+                heads,
+                _lease: lease,
+            },
+        )
+    }
+
+    fn projected_viewport_with_rows_unstamped(
+        &mut self,
+        projection: HistoryProjection,
+        block_mode: bool,
+        policy: &ProjectionPolicy,
+        view_state: &mut ProjectionViewState,
+        presentation_rows: Option<usize>,
+    ) -> ProjectedViewport {
         view_state.active_transformed = false;
         self.observe_chat_native_takeover();
         let bypass = !block_mode
@@ -6338,6 +6455,14 @@ impl super::TerminalState {
         projection: HistoryProjection,
         block_mode: bool,
     ) -> ProjectedViewport {
+        let frame = self.projected_viewport_unstamped(projection, block_mode);
+        self.stamp_native_rich_viewport(frame)
+    }
+    fn projected_viewport_unstamped(
+        &mut self,
+        projection: HistoryProjection,
+        block_mode: bool,
+    ) -> ProjectedViewport {
         if self.projection_failure.is_some() {
             return self.unavailable_viewport(projection);
         }
@@ -6688,6 +6813,10 @@ impl super::TerminalState {
         self.inline_text_selection
             .as_ref()
             .is_some_and(|selection| {
+                if self.native_rich_enabled && selection.viewport.native_rich_ready() {
+                    return selection.dragging
+                        && !self.native_grapheme_view_current(&selection.viewport);
+                }
                 let key = selection.viewport.key();
                 selection.dragging
                     && (key.grid_version != self.grid_version
@@ -6703,9 +6832,14 @@ impl super::TerminalState {
         point: (usize, usize),
         mode: SelectionMode,
     ) -> bool {
+        if self.native_rich_enabled && std::env::var_os("EMBER_P06_TRACE").is_some() {
+            eprintln!("P06_INLINE point={point:?} ready={} available={} transformed={} offset={} composer={:?} alt={} current={}",viewport.native_rich_ready(),viewport.is_available(),viewport.is_transformed(),viewport.scroll_offset(),viewport.chat_composer_rows(),viewport.key().alt_screen,self.native_grapheme_view_current(viewport));
+        }
         // History bytes are selected from the painted frame. A later live
         // output batch can replace the projection without replacing that text.
-        if (self.inline_text_scope().is_none() && viewport.scroll_offset() == 0)
+        if (!self.native_rich_enabled
+            && self.inline_text_scope().is_none()
+            && viewport.scroll_offset() == 0)
             || self.projection_unavailable().is_some()
             || viewport.unavailable_reason().is_some()
             || viewport.key().alt_screen
@@ -6714,6 +6848,13 @@ impl super::TerminalState {
             return false;
         }
         let Some(anchor) = InlineTextSelection::point(viewport, point, mode) else {
+            if self.native_rich_enabled && std::env::var_os("EMBER_P06_TRACE").is_some() {
+                eprintln!(
+                    "P06_POINT_NONE kind={:?} bounds={:?}",
+                    viewport.row_kind(point.0),
+                    viewport.real_column_bounds(point.0)
+                );
+            }
             return false;
         };
         self.clear_text_selection();
@@ -6731,6 +6872,12 @@ impl super::TerminalState {
     }
 
     pub(crate) fn update_inline_text_selection(&mut self, point: (usize, usize)) {
+        if self.native_rich_enabled && std::env::var_os("EMBER_P06_TRACE").is_some() {
+            eprintln!(
+                "P06_UPDATE point={point:?} prior={:?}",
+                self.inline_text_selection.as_ref().map(|s| s.range)
+            );
+        }
         let Some(selection) = self
             .inline_text_selection
             .as_mut()
@@ -6748,6 +6895,12 @@ impl super::TerminalState {
     }
 
     pub(crate) fn finish_inline_text_selection(&mut self, keep: bool) -> bool {
+        if self.native_rich_enabled && std::env::var_os("EMBER_P06_TRACE").is_some() {
+            eprintln!(
+                "P06_FINISH keep={keep} range={:?}",
+                self.inline_text_selection.as_ref().map(|s| s.range)
+            );
+        }
         let Some(selection) = self
             .inline_text_selection
             .as_mut()
@@ -6916,6 +7069,9 @@ impl super::TerminalState {
         viewport: &ProjectedViewport,
         display_pos: (usize, usize),
     ) {
+        if self.native_rich_enabled && !self.native_grapheme_view_current(viewport) {
+            return;
+        }
         if self.projection_unavailable().is_some() || !viewport.is_available() {
             return;
         }
@@ -7005,6 +7161,9 @@ impl super::TerminalState {
         viewport: &ProjectedViewport,
         display_pos: (usize, usize),
     ) {
+        if self.native_rich_enabled && !self.native_grapheme_view_current(viewport) {
+            return;
+        }
         self.selection_link_text = None;
         if self.projection_unavailable().is_some() || !viewport.is_available() {
             return;
@@ -7436,6 +7595,37 @@ impl super::TerminalState {
                     .col_start
                     .checked_add(overlap_start - slice_start)?;
                 let source_end = source_start.checked_add(overlap_end - overlap_start)?;
+                if self.native_rich_enabled {
+                    if let Some(origin) = slice.origin {
+                        if self.raw_row_id_at_absolute(source_absolute) != Some(origin.row) {
+                            return None;
+                        }
+                    }
+                    use jterm_engine::native_rich_text::NativeRichRow;
+                    let rich = if source_absolute < self.scrollback.len() {
+                        NativeRichRow::retained(
+                            &self.scrollback[source_absolute],
+                            jterm_engine::MAX_TERMINAL_COLS,
+                        )
+                        .ok()?
+                    } else {
+                        NativeRichRow::live(
+                            &self.vt.screen.grid,
+                            source_absolute - self.scrollback.len(),
+                            jterm_engine::MAX_TERMINAL_COLS,
+                        )
+                        .ok()?
+                    };
+                    result.push_str(
+                        &rich
+                            .copy_columns(
+                                source_start..source_end,
+                                1024 * 1024 - result.len().min(1024 * 1024),
+                            )
+                            .ok()?,
+                    );
+                    continue;
+                }
                 for cell in source.get(source_start..source_end)? {
                     if !cell.flags.wide_continuation() {
                         result.push(cell.character);
@@ -7447,6 +7637,9 @@ impl super::TerminalState {
                 result.push('\n');
                 hard_break_pending = false;
             }
+        }
+        if self.native_rich_enabled && result.len() > 1024 * 1024 {
+            return None;
         }
         Some(result)
     }
@@ -7549,6 +7742,15 @@ impl super::TerminalState {
     }
 
     pub fn copy_selection(&self) -> Option<String> {
+        if self.native_rich_enabled && std::env::var_os("EMBER_P06_TRACE").is_some() {
+            eprintln!(
+                "P06_COPY raw={:?} projected={} inline={} failure={:?}",
+                self.selection,
+                self.projected_selection.is_some(),
+                self.inline_text_selection.is_some(),
+                self.projection_unavailable()
+            );
+        }
         let displayed = self.copy_displayed_selection()?;
         if let Some((original, target, exact_file)) = &self.selection_link_text {
             if displayed == *original
@@ -7585,6 +7787,66 @@ impl super::TerminalState {
         }
         if self.projected_selection.is_some() {
             return self.copy_projected_selection();
+        }
+        if self.native_rich_enabled {
+            let sel = self.selection?;
+            let (first, last) = if sel.anchor <= sel.active {
+                (sel.anchor, sel.active)
+            } else {
+                (sel.active, sel.anchor)
+            };
+            let total = self.scrollback.len() + self.vt.screen.grid.rows();
+            let mut out = String::new();
+            for row in first.0..last.0.saturating_add(1).min(total) {
+                use jterm_engine::native_rich_text::NativeRichRow;
+                let view = if row < self.scrollback.len() {
+                    NativeRichRow::retained(&self.scrollback[row], jterm_engine::MAX_TERMINAL_COLS)
+                        .ok()?
+                } else {
+                    NativeRichRow::live(
+                        &self.vt.screen.grid,
+                        row - self.scrollback.len(),
+                        jterm_engine::MAX_TERMINAL_COLS,
+                    )
+                    .ok()?
+                };
+                let (left, right) = if sel.mode == SelectionMode::Block {
+                    (
+                        sel.anchor.1.min(sel.active.1),
+                        sel.anchor.1.max(sel.active.1),
+                    )
+                } else {
+                    (
+                        if row == first.0 { first.1 } else { 0 },
+                        if row == last.0 {
+                            last.1
+                        } else {
+                            self.vt.screen.grid.cols().saturating_sub(1)
+                        },
+                    )
+                };
+                let mut text = view
+                    .copy_columns(
+                        left..right.saturating_add(1),
+                        1024 * 1024 - out.len().min(1024 * 1024),
+                    )
+                    .ok()?;
+                if !preserve_soft_spaces
+                    && sel.mode != SelectionMode::Block
+                    && view.wrapped()
+                    && row < last.0
+                {
+                    text.truncate(text.trim_end_matches(' ').len());
+                }
+                out.push_str(&text);
+                if row < last.0 && (sel.mode == SelectionMode::Block || !view.wrapped()) {
+                    if out.len() == 1024 * 1024 {
+                        return None;
+                    }
+                    out.push('\n');
+                }
+            }
+            return Some(out);
         }
         self.selection.map(|sel| {
             use jterm_engine::selection::{SelectionCopy, SoftWrapSpaces};
@@ -7724,6 +7986,9 @@ impl super::TerminalState {
             return;
         }
 
+        if let Some(rich) = &mut self.native_rich {
+            rich.input.invalidate();
+        }
         self.retire_alternate_scroll();
         self.invalidate_search_source();
         self.invalidate_search_scrollback_seals();

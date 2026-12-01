@@ -156,12 +156,95 @@ impl super::TerminalState {
         }
     }
 
+    /// Experimental text-model gate, never enabled by construction or config.
+    /// Rendering, pointer hit testing and Frost are not activated by this call.
+    pub fn enable_native_grapheme_model(&mut self) -> bool {
+        if self.native_rich_enabled {
+            return self.native_rich.is_some();
+        }
+        if !self.scrollback.is_empty()
+            || self.vt.screen.last_printed_char.is_some()
+            || self.vt.parser.retained_bytes() != 0
+        {
+            return false;
+        }
+        let Some(scope) = jterm_engine::native_graphemes::NativeGraphemeInput::fresh_scope() else {
+            return false;
+        };
+        self.native_rich = Some(Box::new(NativeRichState {
+            input: Default::default(),
+            scope,
+            unsupported: 0,
+            needs_placement: 0,
+        }));
+        self.native_rich_enabled = true;
+        true
+    }
+    pub(crate) fn native_grapheme_view_current(&self, viewport: &ProjectedViewport) -> bool {
+        viewport.is_available()
+            && self.native_rich.as_ref().is_some_and(|state| {
+                viewport.native_rich_source()
+                    == Some((state.scope.get(), self.search_source_revision))
+            })
+    }
+    pub(crate) fn native_grapheme_frame_available(&self, view: &ProjectedViewport) -> bool {
+        view.is_available()
+            && view.native_rich_ready()
+            && self.native_rich.as_ref().is_some_and(|state| {
+                view.native_rich_source()
+                    .is_some_and(|(scope, _)| scope == state.scope.get())
+            })
+    }
+    pub fn native_grapheme_model_enabled(&self) -> bool {
+        self.native_rich_enabled
+    }
+    /// Bind original paint text to the retained physical source, never an
+    /// already-shifted grid or a synthetic/transformed row.
+    pub(crate) fn native_grapheme_paint_text<'a>(
+        &self,
+        viewport: &'a ProjectedViewport,
+        row: usize,
+        column: usize,
+    ) -> Result<Option<&'a str>, ()> {
+        if !self.native_rich_enabled {
+            return Ok(None);
+        }
+        if !self.native_grapheme_frame_available(viewport) {
+            return Err(());
+        }
+        Ok(viewport.native_rich_cluster(row, column))
+    }
+
+    pub fn native_grapheme_report(&self) -> Option<(usize, usize)> {
+        self.native_rich
+            .as_ref()
+            .map(|s| (s.unsupported, s.needs_placement))
+    }
+
     pub fn process_input(&mut self, input: &[u8]) {
         if !input.is_empty() {
             self.invalidate_search_source();
         }
         let stream_start = self.shell_marker_clock.begin_feed(input.len());
-        jterm_engine::native_terminal::NativeTerminal::feed_ember(self, input, stream_start);
+        if let Some(mut rich) = self.native_rich.take() {
+            let report = jterm_engine::native_terminal::NativeTerminal::feed_ember_graphemes(
+                self,
+                input,
+                stream_start,
+                &mut rich.input,
+                &mut rich.scope,
+            );
+            rich.unsupported = rich.unsupported.saturating_add(report.unsupported);
+            rich.needs_placement = rich.needs_placement.saturating_add(report.needs_placement);
+            if !report.scope_exhausted {
+                self.native_rich = Some(rich);
+                self.native_rich_enabled = true;
+            } else {
+                self.native_rich_enabled = false;
+            }
+        } else {
+            jterm_engine::native_terminal::NativeTerminal::feed_ember(self, input, stream_start);
+        }
     }
 
     #[cfg(test)]

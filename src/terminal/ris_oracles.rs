@@ -35,6 +35,8 @@ impl TerminalState {
         kitty_graphics.resize(cols, rows);
 
         TerminalState {
+            native_rich: None,
+            native_rich_enabled: false,
             replay_legacy_alternate: true,
             vt: jterm_engine::native_terminal::NativeTerminal::adopt(
                 jterm_engine::native_terminal::NativeProfile::Ember,

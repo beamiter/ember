@@ -2,6 +2,8 @@ mod completed_history;
 #[cfg(test)]
 mod composition_oracles;
 mod native_alternate;
+#[cfg(test)]
+mod native_grapheme_oracles;
 mod projection_budget;
 use completed_history::ARCHIVED_COMMAND_ID_PREFIX;
 pub use projection_budget::ProjectionUnavailable;
@@ -532,7 +534,17 @@ pub(crate) struct PtyWindowPixels {
     pub pixels: (u16, u16),
 }
 
+struct NativeRichState {
+    input: jterm_engine::native_graphemes::NativeGraphemeInput,
+    scope: std::num::NonZeroU64,
+    unsupported: usize,
+    needs_placement: usize,
+}
+
 pub struct TerminalState {
+    /// Explicit experimental model/copy path only; renderer remains scalar.
+    native_rich: Option<Box<NativeRichState>>,
+    native_rich_enabled: bool,
     #[cfg(test)]
     replay_legacy_alternate: bool,
     /// Live VT storage and drawing state; history and host effects remain here.
