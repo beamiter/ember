@@ -482,6 +482,8 @@ struct InlineTextSelection {
     viewport: ProjectedViewport,
     range: Selection,
     dragging: bool,
+    /// An admitted drag may return to its original cell and still select it.
+    extended: bool,
 }
 
 /// Selection coordinates in a transformed projected document. These cannot

@@ -65,7 +65,7 @@ impl InlineTextSelection {
     }
 
     fn copy(&self, preserve_soft_spaces: bool) -> Option<String> {
-        if self.range.anchor == self.range.active {
+        if !self.extended {
             return None;
         }
         let (start, end) = (
@@ -6885,6 +6885,7 @@ impl super::TerminalState {
                 mode,
             },
             dragging: true,
+            extended: false,
         });
         self.bump_selection_revision();
         true
@@ -6906,10 +6907,12 @@ impl super::TerminalState {
         };
         if let Some(point) =
             InlineTextSelection::point(&selection.viewport, point, selection.range.mode)
-                .filter(|point| *point != selection.range.active)
         {
-            selection.range.active = point;
-            self.bump_selection_revision();
+            if !selection.extended || point != selection.range.active {
+                selection.extended = true;
+                selection.range.active = point;
+                self.bump_selection_revision();
+            }
         }
     }
 
@@ -6927,7 +6930,7 @@ impl super::TerminalState {
         else {
             return false;
         };
-        if keep && selection.range.anchor != selection.range.active {
+        if keep && selection.extended {
             selection.dragging = false;
             true
         } else {
@@ -8272,6 +8275,26 @@ mod hist001_snapshot_copy {
         let start = locate('A');
         let end = locate('B');
         (terminal, viewport, start, end)
+    }
+
+    #[test]
+    fn an_admitted_same_cell_drag_copies_one_cell_while_a_click_stays_empty() {
+        let (mut terminal, viewport, start, _) = retained("AB");
+        assert!(terminal.start_inline_text_selection(&viewport, start, SelectionMode::Normal));
+        assert_eq!(terminal.copy_selection(), None);
+        assert!(!terminal.finish_inline_text_selection(true));
+
+        assert!(terminal.start_inline_text_selection(&viewport, start, SelectionMode::Normal));
+        terminal.update_inline_text_selection(start);
+        assert_eq!(terminal.copy_selection().as_deref(), Some("A"));
+        assert!(terminal.finish_inline_text_selection(true));
+        assert_eq!(terminal.copy_selection().as_deref(), Some("A"));
+        assert_eq!(
+            terminal.row_selection_cols_projected(&viewport, start.0),
+            Some((start.1, start.1))
+        );
+        terminal.process_input(b"replacement live text");
+        assert_eq!(terminal.copy_selection().as_deref(), Some("A"));
     }
 
     #[test]
