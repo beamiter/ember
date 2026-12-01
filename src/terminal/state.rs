@@ -6,11 +6,30 @@ use super::projection::{
 use super::*;
 
 impl InlineTextSelection {
-    fn point(viewport: &ProjectedViewport, (row, col): (usize, usize)) -> Option<(usize, usize)> {
+    fn column_bounds(
+        viewport: &ProjectedViewport,
+        row: usize,
+        mode: SelectionMode,
+    ) -> Option<(usize, usize)> {
         if !matches!(viewport.row_kind(row), Some(ProjectedRowKind::Raw)) {
             return None;
         }
         let (left, right) = viewport.real_column_bounds(row)?;
+        if mode == SelectionMode::Block {
+            // A rectangle includes the visible blank suffix of the selected
+            // terminal row, even when history reflow gives it no raw origin.
+            let last_column = viewport.cells().get(row)?.len().checked_sub(1)?;
+            return Some((left, last_column));
+        }
+        Some((left, right))
+    }
+
+    fn point(
+        viewport: &ProjectedViewport,
+        (row, col): (usize, usize),
+        mode: SelectionMode,
+    ) -> Option<(usize, usize)> {
+        let (left, right) = Self::column_bounds(viewport, row, mode)?;
         let col = col.clamp(left, right);
         let cell = viewport.cells().get(row)?.get(col)?;
         Some((
@@ -20,9 +39,6 @@ impl InlineTextSelection {
     }
 
     fn columns(&self, row: usize) -> Option<(usize, usize)> {
-        if !matches!(self.viewport.row_kind(row), Some(ProjectedRowKind::Raw)) {
-            return None;
-        }
         let Selection {
             anchor,
             active,
@@ -32,7 +48,7 @@ impl InlineTextSelection {
         if !(start.0..=end.0).contains(&row) {
             return None;
         }
-        let (left, right) = self.viewport.real_column_bounds(row)?;
+        let (left, right) = Self::column_bounds(&self.viewport, row, mode)?;
         let (start_col, end_col) = match mode {
             SelectionMode::Block => (anchor.1.min(active.1), anchor.1.max(active.1)),
             SelectionMode::Normal => (
@@ -6693,7 +6709,7 @@ impl super::TerminalState {
         {
             return false;
         }
-        let Some(anchor) = InlineTextSelection::point(viewport, point) else {
+        let Some(anchor) = InlineTextSelection::point(viewport, point, mode) else {
             return false;
         };
         self.clear_text_selection();
@@ -6718,8 +6734,9 @@ impl super::TerminalState {
         else {
             return;
         };
-        if let Some(point) = InlineTextSelection::point(&selection.viewport, point)
-            .filter(|point| *point != selection.range.active)
+        if let Some(point) =
+            InlineTextSelection::point(&selection.viewport, point, selection.range.mode)
+                .filter(|point| *point != selection.range.active)
         {
             selection.range.active = point;
             self.bump_selection_revision();
@@ -7474,8 +7491,8 @@ impl super::TerminalState {
         };
         if let Some(selection) = &self.inline_text_selection {
             let (Some(start), Some(end)) = (
-                InlineTextSelection::point(viewport, start),
-                InlineTextSelection::point(viewport, end),
+                InlineTextSelection::point(viewport, start, SelectionMode::Normal),
+                InlineTextSelection::point(viewport, end, SelectionMode::Normal),
             ) else {
                 return false;
             };
@@ -7984,6 +8001,28 @@ mod hist001_snapshot_copy {
         // A new live frame cannot change bytes already selected from history.
         terminal.process_input(b"\x1b[2J\x1b[Hreplacement live content");
         assert_eq!(terminal.copy_selection().as_deref(), Some(text));
+    }
+
+    #[test]
+    fn retained_rectangle_keeps_visible_padding_in_both_drag_directions() {
+        let (mut terminal, viewport, start, end) = retained("Axxxxxxx  B");
+        assert!(viewport.row_wrapped()[start.0]);
+        assert_eq!(viewport.real_column_bounds(end.0), Some((0, 0)));
+        assert_eq!(end.1, 0);
+        let top = (start.0, 0);
+        let bottom = (end.0, 2);
+        for (anchor, active) in [(top, bottom), (bottom, top)] {
+            assert!(terminal.start_inline_text_selection(&viewport, anchor, SelectionMode::Block));
+            terminal.update_inline_text_selection(active);
+            assert!(terminal.finish_inline_text_selection(true));
+            assert_eq!(terminal.copy_selection().as_deref(), Some("  A\nB  "));
+            for row in [start.0, end.0] {
+                assert_eq!(
+                    terminal.row_selection_cols_projected(&viewport, row),
+                    Some((0, 2))
+                );
+            }
+        }
     }
 
     #[test]
