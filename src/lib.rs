@@ -1,4 +1,6 @@
 mod alternate_scroll;
+#[cfg(all(target_os = "linux", feature = "native-rich-pango"))]
+mod native_grapheme_paint;
 mod terminal_focus;
 // Library export for benchmarks and testing
 

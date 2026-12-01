@@ -256,6 +256,32 @@ pub(crate) fn grid_position_from_content(
     (row, col)
 }
 
+/// Local text selection owns a rich glyph at its physical head; application
+/// mouse reporting retains the untouched physical-column mapper.
+fn native_rich_selection_point(
+    viewport: &ProjectedViewport,
+    rich: bool,
+    (row, col): (usize, usize),
+) -> (usize, usize) {
+    if rich
+        && col > 0
+        && viewport
+            .cells()
+            .get(row)
+            .and_then(|r| r.get(col))
+            .is_some_and(|c| c.flags.wide_continuation())
+        && viewport
+            .cells()
+            .get(row)
+            .and_then(|r| r.get(col - 1))
+            .is_some_and(|c| c.flags.wide())
+    {
+        (row, col - 1)
+    } else {
+        (row, col)
+    }
+}
+
 /// Normalize a semantic anchor onto the physical row that actually holds it.
 ///
 /// `column == cols` is a PENDING-WRAP sentinel recorded at the width in effect
@@ -1627,6 +1653,10 @@ fn block_menu_button(
 }
 
 pub struct TerminalRenderer {
+    #[cfg(all(target_os = "linux", feature = "native-rich-pango"))]
+    native_rich_cache: crate::native_grapheme_paint::Cache,
+    #[cfg(all(target_os = "linux", feature = "native-rich-pango"))]
+    native_rich_family: String,
     pub font_size: f32,
     pub char_width: f32,
     pub line_height: f32,
@@ -1809,6 +1839,14 @@ impl TerminalRenderer {
     const MAX_KITTY_TEXTURE_CACHE_BYTES: usize = 64 * 1024 * 1024;
     const MAX_KITTY_TEXTURE_CACHE_ENTRIES: usize = 100;
 
+    pub fn set_native_rich_font_family(&mut self, family: &str) {
+        #[cfg(all(target_os = "linux", feature = "native-rich-pango"))]
+        {
+            self.native_rich_family = family.to_owned();
+        }
+        #[cfg(not(all(target_os = "linux", feature = "native-rich-pango")))]
+        let _ = family;
+    }
     pub fn new(
         font_size: f32,
         padding: f32,
@@ -1822,6 +1860,10 @@ impl TerminalRenderer {
         let line_height = font_size * line_spacing;
 
         TerminalRenderer {
+            #[cfg(all(target_os = "linux", feature = "native-rich-pango"))]
+            native_rich_cache: Default::default(),
+            #[cfg(all(target_os = "linux", feature = "native-rich-pango"))]
+            native_rich_family: "monospace".into(),
             font_size,
             char_width,
             line_height,
@@ -6029,9 +6071,14 @@ impl TerminalRenderer {
         let modifier_block_gesture_owns_drag = block_press_claimed;
         let canvas = self.canvas_geometry;
         let mapping_rect = self.canvas_mapping_rect(content_rect);
+        let rich_selection = terminal.native_grapheme_model_enabled();
         let selection_point = |mut pos: egui::Pos2| {
             pos.y = canvas.inverse_y(pos.y, content_rect.top(), line_height);
-            grid_position_from_content(pos, mapping_rect, char_width, line_height, cols, rows)
+            native_rich_selection_point(
+                &viewport,
+                rich_selection,
+                grid_position_from_content(pos, mapping_rect, char_width, line_height, cols, rows),
+            )
         };
         if selection_enabled
             && local_selection_enabled
@@ -6654,6 +6701,9 @@ impl TerminalRenderer {
         block_row_backdrops: &[Option<Color32>],
         retained: bool,
     ) -> bool {
+        if terminal.native_grapheme_model_enabled() {
+            return false;
+        }
         let render_state = match &self.wgpu_render_state {
             Some(rs) => rs,
             None => return false,
@@ -7612,9 +7662,22 @@ impl TerminalRenderer {
                     continue;
                 }
                 let cell = &row[col_idx];
+                let rich_text = if terminal.native_grapheme_model_enabled()
+                    && !cell.flags.wide_continuation()
+                {
+                    match terminal.native_grapheme_paint_text(viewport, row_idx, col_idx) {
+                        Ok(text) => text,
+                        Err(()) => {
+                            col_idx += 1;
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
                 if cell.flags.wide_continuation()
                     || cell.flags.concealed()
-                    || (cell.character == ' ' && !cell.flags.overline())
+                    || (cell.character == ' ' && !cell.flags.overline() && rich_text.is_none())
                 {
                     col_idx += 1;
                     continue;
@@ -7674,17 +7737,53 @@ impl TerminalRenderer {
                 } else {
                     cw
                 };
-                if cell.character != ' ' {
-                    let mut font_id = FontId::monospace(self.font_size);
-                    if bold {
-                        font_id.size *= 1.1;
+                if cell.character != ' ' || rich_text.is_some() {
+                    #[allow(unused_mut)]
+                    let mut complex_painted = false;
+                    #[cfg(all(target_os = "linux", feature = "native-rich-pango"))]
+                    if let Some(text) = rich_text {
+                        complex_painted = self.native_rich_cache.paint(
+                            ui.ctx(),
+                            &painter,
+                            text,
+                            &self.native_rich_family,
+                            self.font_size,
+                            bold,
+                            cell.flags.italic(),
+                            fg_color,
+                            egui::Rect::from_min_size(
+                                egui::pos2(cx, y),
+                                egui::vec2(cell_w, snapped_height),
+                            ),
+                        );
                     }
-                    let galley =
-                        ui.painter()
-                            .layout_no_wrap(cell.character.to_string(), font_id, fg_color);
-                    let text_y = y + (snapped_height - galley.size().y) / 2.0;
-                    let glyph_x = cx + (cell_w - galley.size().x) / 2.0;
-                    painter.galley(egui::pos2(glyph_x, text_y), galley, fg_color);
+                    if !complex_painted {
+                        let mut font_id = FontId::monospace(self.font_size);
+                        if bold {
+                            font_id.size *= 1.1;
+                        }
+                        let galley = ui.painter().layout_no_wrap(
+                            rich_text
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| cell.character.to_string()),
+                            font_id,
+                            fg_color,
+                        );
+                        let text_y = y + (snapped_height - galley.size().y) / 2.0;
+                        let glyph_x = cx + (cell_w - galley.size().x) / 2.0;
+                        if rich_text.is_some() {
+                            painter
+                                .with_clip_rect(painter.clip_rect().intersect(
+                                    egui::Rect::from_min_size(
+                                        egui::pos2(cx, y),
+                                        egui::vec2(cell_w, snapped_height),
+                                    ),
+                                ))
+                                .galley(egui::pos2(glyph_x, text_y), galley, fg_color);
+                        } else {
+                            painter.galley(egui::pos2(glyph_x, text_y), galley, fg_color);
+                        }
+                    }
                 }
 
                 col_idx += if is_wide { 2 } else { 1 };
@@ -14872,5 +14971,123 @@ mod alternate_scroll_encoder_tests {
             egui::Event::Text("tail".into()),
         ];
         assert_eq!(encode(1, true, false, &disambiguated), b"\x1b[120;3utail");
+    }
+}
+
+#[cfg(test)]
+mod native_rich_render_gate {
+    use super::*;
+    #[test]
+    fn production_cpu_paint_jobs_and_local_hits_preserve_all_six_original_clusters() {
+        for text in [
+            "e\u{301}",
+            "👩\u{200d}💻",
+            "👍🏽",
+            "🇨🇳",
+            "👩🏽\u{200d}💻",
+            "✈\u{fe0f}",
+        ] {
+            let mut terminal = TerminalState::new_with_host_context(
+                32,
+                4,
+                crate::terminal::TerminalHostContext::new(None, "isolated paint gate"),
+            );
+            assert!(terminal.enable_native_grapheme_model());
+            terminal.process_input(format!("{text}X").as_bytes());
+            let mut view_state = crate::terminal::ProjectionViewState::new();
+            let viewport = terminal.projected_viewport_with_state(
+                HistoryProjection::identity(),
+                true,
+                &crate::terminal::ProjectionPolicy::new(),
+                &mut view_state,
+            );
+            assert!(viewport.is_available() && !viewport.is_transformed());
+            let mut renderer = TerminalRenderer::new(
+                12.0,
+                0.0,
+                1.0,
+                crate::config::ScrollbarVisibility::Auto,
+                crate::theme::Theme::default(),
+            );
+            let ctx = egui::Context::default();
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(256.0, 80.0));
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ui| {
+                    let painter = ui.painter().clone();
+                    renderer.render_grid_cpu(
+                        ui,
+                        &painter,
+                        &terminal,
+                        &viewport,
+                        &crate::search::SearchState::new(),
+                        &[],
+                        &None,
+                        viewport.cells(),
+                        4,
+                        32,
+                        rect,
+                        8.0,
+                        20.0,
+                        None,
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            let jobs: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| {
+                    if let egui::Shape::Text(ref text) = shape.shape {
+                        Some((
+                            text.galley.job.text.clone(),
+                            text.galley
+                                .rows
+                                .iter()
+                                .map(|r| r.glyphs.len())
+                                .sum::<usize>(),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            #[cfg(not(all(target_os = "linux", feature = "native-rich-pango")))]
+            let glyphs = jobs
+                .iter()
+                .find(|(job, _)| job == text)
+                .expect("actual CPU original cluster job")
+                .1;
+            #[cfg(all(target_os = "linux", feature = "native-rich-pango"))]
+            let glyphs = {
+                let report = renderer
+                    .native_rich_cache
+                    .report(text)
+                    .expect("production complex texture");
+                assert!(report.ink_pixels > 0);
+                if text.contains('\u{200d}') {
+                    assert_eq!(report.glyphs, 1);
+                }
+                report.glyphs
+            };
+            let width = if text.starts_with('e') { 1 } else { 2 };
+            let point = grid_position_from_content(
+                egui::pos2((width as f32 - 0.5) * 8.0, 10.0),
+                rect,
+                8.0,
+                20.0,
+                32,
+                4,
+            );
+            let point = native_rich_selection_point(&viewport, true, point);
+            assert_eq!(point, (0, 0));
+            terminal.start_selection_projected(&viewport, point);
+            terminal.update_selection_projected(&viewport, point);
+            assert_eq!(terminal.copy_selection().as_deref(), Some(text));
+            println!("NATIVE_RICH_PAINT utf8_hex={} galley_glyphs={} physical_columns={width} hit_head=true copy_exact=true",text.as_bytes().iter().map(|b|format!("{b:02x}")).collect::<String>(),glyphs);
+        }
     }
 }

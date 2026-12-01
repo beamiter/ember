@@ -1829,7 +1829,9 @@ fn prepare_terminal_projection(
             .as_ref()
             .is_some_and(|frame| {
                 frame.inline_text_scope == scope
-                    && (scope.is_some() || frame.viewport.scroll_offset() > 0)
+                    && (scope.is_some()
+                        || frame.viewport.scroll_offset() > 0
+                        || terminal.native_grapheme_frame_available(&frame.viewport))
                     && frame.terminal_size == terminal_size
                     && frame.pane_rect == content_rect
                     && frame.cell_size == cell_size

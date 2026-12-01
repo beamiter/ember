@@ -2306,8 +2306,21 @@ pub struct ChatCommandSpan {
 /// The cell `Arc` is the exact allocation returned by the pre-projection
 /// visible-cell path. Thus the identity fast path adds no cell clone and P0
 /// preserves every byte and geometry decision made by the existing reflow.
+pub(super) struct NativeRichSnapshot {
+    pub(super) heads: std::collections::BTreeMap<(usize, usize), Arc<str>>,
+    pub(super) _lease: jterm_engine::retained_bytes::RetainedBytes,
+}
+impl std::fmt::Debug for NativeRichSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeRichSnapshot")
+            .field("heads", &self.heads)
+            .finish_non_exhaustive()
+    }
+}
 #[derive(Clone, Debug)]
 pub struct ProjectedViewport {
+    native_rich_source: Option<(u64, u64)>,
+    native_rich_heads: Option<Arc<NativeRichSnapshot>>,
     failure: Option<super::ProjectionUnavailable>,
     validity: Arc<std::sync::atomic::AtomicBool>,
     key: ProjectionCacheKey,
@@ -2331,6 +2344,34 @@ pub struct ProjectedViewport {
 }
 
 impl ProjectedViewport {
+    pub(super) fn with_native_rich_snapshot(
+        mut self,
+        source: (u64, u64),
+        heads: NativeRichSnapshot,
+    ) -> Self {
+        self.native_rich_source = Some(source);
+        self.native_rich_heads = Some(Arc::new(heads));
+        self
+    }
+    pub(super) fn native_rich_cluster(&self, row: usize, column: usize) -> Option<&str> {
+        self.native_rich_heads
+            .as_ref()?
+            .heads
+            .get(&(row, column))
+            .map(AsRef::as_ref)
+    }
+    pub(super) fn native_rich_ready(&self) -> bool {
+        self.native_rich_heads.is_some()
+    }
+    pub(super) fn native_rich_unavailable(mut self) -> Self {
+        self.failure = Some(super::ProjectionUnavailable::RawCells);
+        self
+    }
+
+    pub(super) fn native_rich_source(&self) -> Option<(u64, u64)> {
+        self.native_rich_source
+    }
+
     pub fn is_available(&self) -> bool {
         self.failure.is_none() && self.validity.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -2385,6 +2426,8 @@ impl ProjectedViewport {
         });
         Self {
             failure: None,
+            native_rich_source: None,
+            native_rich_heads: None,
             validity: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             key,
             cells,
@@ -2436,6 +2479,8 @@ impl ProjectedViewport {
         });
         Self {
             failure: None,
+            native_rich_source: None,
+            native_rich_heads: None,
             validity: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             key,
             cells: Arc::new(cells),

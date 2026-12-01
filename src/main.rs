@@ -21,9 +21,9 @@ mod debug;
 mod debug_panel;
 mod delimited_reference;
 mod eva_companion;
+mod eva_glyphs;
 mod eva_native_trace;
 mod eva_task_attention;
-mod eva_glyphs;
 mod execution_journal;
 mod fold_preview;
 mod font_file;
@@ -52,6 +52,8 @@ mod local_preview;
 mod local_preview_panel;
 mod local_reference;
 mod native_enter;
+#[cfg(all(target_os = "linux", feature = "native-rich-pango"))]
+mod native_grapheme_paint;
 mod native_keypad;
 mod navigation_drawer;
 #[cfg(unix)]
@@ -70,8 +72,6 @@ mod remote_fs;
 mod remote_picker;
 mod review_text;
 mod runtime_wake;
-#[cfg(target_os = "linux")]
-mod workspace_wake;
 mod search;
 mod search_replace;
 mod search_replace_panel;
@@ -96,6 +96,8 @@ mod windows_compat;
 mod workflow_picker;
 mod workflows;
 mod workspace_chat_bridge;
+#[cfg(target_os = "linux")]
+mod workspace_wake;
 use jterm_core::agent_workspace::controllers::context as workspace_context;
 mod workspace_inspector;
 mod workspace_missions;
@@ -3271,6 +3273,7 @@ impl TerminalApp {
         );
         renderer.opacity = cfg.opacity;
         renderer.font_ligatures = cfg.font_ligatures;
+        renderer.set_native_rich_font_family(cfg.get_font_family());
         renderer.click_moves_cursor = cfg.click_moves_cursor;
         renderer.block_mode = cfg.command_cards_enabled();
         renderer.chat_mode = cfg.chat_mode_enabled();
@@ -3321,11 +3324,11 @@ impl TerminalApp {
             .as_ref()
             .map(|_| std::time::Instant::now() + Duration::from_secs(10));
         let initial_status_message = startup_notice.unwrap_or_default();
-        let agent_runtime = agent::AgentRuntimeManager::hosted(
-            app::agent_sessions::workspace_task_namespace(),
-        );
+        let agent_runtime =
+            agent::AgentRuntimeManager::hosted(app::agent_sessions::workspace_task_namespace());
         #[cfg(target_os = "linux")]
-        let workspace_wake = workspace_wake::WorkspaceWake::attach(&agent_runtime, workspace_ui_wake);
+        let workspace_wake =
+            workspace_wake::WorkspaceWake::attach(&agent_runtime, workspace_ui_wake);
 
         Ok(TerminalApp {
             session_manager,
@@ -3535,6 +3538,8 @@ impl TerminalApp {
         self.renderer.theme = self.current_theme.clone();
         self.renderer.opacity = self.config.opacity;
         self.renderer.font_ligatures = self.config.font_ligatures;
+        self.renderer
+            .set_native_rich_font_family(self.config.get_font_family());
         self.renderer.click_moves_cursor = self.config.click_moves_cursor;
         self.renderer.block_mode = self.config.command_cards_enabled();
         self.renderer.chat_mode = self.config.chat_mode_enabled();
@@ -3551,6 +3556,7 @@ impl TerminalApp {
             renderer.theme = self.current_theme.clone();
             renderer.opacity = self.config.opacity;
             renderer.font_ligatures = self.config.font_ligatures;
+            renderer.set_native_rich_font_family(self.config.get_font_family());
             renderer.click_moves_cursor = self.config.click_moves_cursor;
             renderer.block_mode = self.config.command_cards_enabled();
             renderer.chat_mode = self.config.chat_mode_enabled();
@@ -6853,20 +6859,20 @@ impl eframe::App for TerminalApp {
             ctx.input(|i| self.frame_events.extend(i.events.iter().cloned()));
             let eva_owns_keyboard = self.eva_card_owns_terminal_input(ctx);
             let palette_owns_keyboard = self.command_palette.is_open;
-            if self.organism
-                .eva
-                .route_card_shortcut(
-                    ctx,
-                    &mut self.frame_events,
-                    eva_owns_keyboard,
-                    palette_owns_keyboard,
-                )
-            {
+            if self.organism.eva.route_card_shortcut(
+                ctx,
+                &mut self.frame_events,
+                eva_owns_keyboard,
+                palette_owns_keyboard,
+            ) {
                 self.return_focus_to_terminal(ctx);
             }
             if palette_owns_keyboard {
                 let before = self.frame_events.len();
-                if self.command_palette.guard_ime_confirmation(&mut self.frame_events) {
+                if self
+                    .command_palette
+                    .guard_ime_confirmation(&mut self.frame_events)
+                {
                     self.native_enter_ownership.claim_pressed();
                 }
                 if self.frame_events.len() != before {
@@ -7718,7 +7724,10 @@ impl eframe::App for TerminalApp {
             let trace_terminal_output = active_processed_bytes != 0
                 && log::log_enabled!(target: "eva_terminal_latency", log::Level::Trace);
             if trace_terminal_output {
-                eva_native_trace::trace_terminal_stage(ctx.cumulative_pass_nr(), "pty_output_applied");
+                eva_native_trace::trace_terminal_stage(
+                    ctx.cumulative_pass_nr(),
+                    "pty_output_applied",
+                );
             }
             let mut output_followup_needed = progress.parked;
             if progress.parked {

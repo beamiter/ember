@@ -11,14 +11,15 @@ categories = ["command-line-utilities", "gui"]
 
 [features]
 eva-handoff-recovery = []
+native-rich-pango = ["dep:pango", "dep:pangocairo", "dep:cairo-rs"]
 
 [dependencies]
 # The Git declarations are the published baseline for the local family candidate.
-jterm_engine = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "5e8ccc642516810c90622a7f793af10a5d0a3537" }
+jterm_engine = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "882cea85151d3909e829dc167d0945b97b5e4a93" }
 companion-host = { version = "0.1.0", path = "vendor/companion-host" }
 libc = "0.2"
-jterm_core = { version = "0.2.0", features = ["terminal-session-actor"], git = "https://github.com/beamiter/jterm_core.git", rev = "5e8ccc642516810c90622a7f793af10a5d0a3537" }
-jterm_protocol = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "5e8ccc642516810c90622a7f793af10a5d0a3537" }
+jterm_core = { version = "0.2.0", features = ["terminal-session-actor"], git = "https://github.com/beamiter/jterm_core.git", rev = "882cea85151d3909e829dc167d0945b97b5e4a93" }
+jterm_protocol = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "882cea85151d3909e829dc167d0945b97b5e4a93" }
 log = "0.4"
 env_logger = "0.11"
 crossbeam-channel = "0.5"
@@ -62,7 +63,7 @@ unicode-normalization = "=0.1.26"
 sha2 = "0.10"
 # Test-only lossless original-production oracle transport.
 flate2 = "=1.1.9"
-jterm_core = { version = "0.2.0", features = ["session-parity-tests", "terminal-session-actor-test-hooks"], git = "https://github.com/beamiter/jterm_core.git", rev = "5e8ccc642516810c90622a7f793af10a5d0a3537" }
+jterm_core = { version = "0.2.0", features = ["session-parity-tests", "terminal-session-actor-test-hooks"], git = "https://github.com/beamiter/jterm_core.git", rev = "882cea85151d3909e829dc167d0945b97b5e4a93" }
 criterion = { version = "0.8", features = ["html_reports"] }
 
 [[bench]]
@@ -132,3 +133,8 @@ smithay-clipboard = { path = "vendor/smithay-clipboard" }
 [patch."https://github.com/beamiter/jcompanion.git"]
 companion-protocol = { path = "vendor/companion-protocol" }
 companion-client = { path = "vendor/companion-client" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pango = { version = "0.22.8", features = ["v1_50"], optional = true }
+pangocairo = { version = "0.22.8", optional = true }
+cairo-rs = { version = "0.22.0", optional = true }
