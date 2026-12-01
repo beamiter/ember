@@ -3040,7 +3040,7 @@ impl TerminalApp {
         {
             return false;
         }
-        crate::debug_log!("[IME] Commit: {:?}", text);
+        crate::debug_log!("[IME] Commit: {} bytes", text.len());
         let queued = self
             .session_manager
             .get_active_session_mut()
@@ -3556,7 +3556,7 @@ impl TerminalApp {
                         terminal.ime_enabled = true;
                     }
                     egui::ImeEvent::Preedit { text, .. } => {
-                        crate::debug_log!("[IME] Preedit: {:?}", text);
+                        crate::debug_log!("[IME] Preedit: {} bytes", text.len());
                         // egui 0.35 起 Enabled/Disabled 不再触发,改由 Preedit 的 text 是否为空来表达
                         // IME 活跃状态:非空 = 输入中,空 = 已退出。
                         crate::ui::apply_terminal_preedit_event(&mut terminal, ime_event);
