@@ -958,6 +958,32 @@ fn semantic_migration_recorded_oracle() {
                         std::borrow::Cow::Owned(restored)
                     }
                 };
+                // Core 7d02d969 made DECSCUSR share mode 12's blink state.
+                // The sealed old scanner witness predates that policy. Derive
+                // only its intentional mode change from the published command
+                // contract, never from current output or a recaptured golden.
+                let expected = if actual[0] == "styles"
+                    && (slot == 3
+                        || actual[1].as_u64().unwrap() as usize
+                            >= setup.len() + b"\x1b[3 q".len())
+                {
+                    let mut modes = jterm_engine::protocol_state::TerminalModes::default();
+                    for mode in [7, 25, 1007, 1036] {
+                        modes.insert(mode);
+                    }
+                    let fingerprint = |modes: &jterm_engine::protocol_state::TerminalModes| {
+                        let lanes = BTreeMap::from([("modes", format!("{modes:?}"))]);
+                        serde_json::to_value(&migration_fingerprints(lanes)["modes"]).unwrap()
+                    };
+                    assert_eq!(expected["modes"], fingerprint(&modes));
+                    // CSI 3 SP q independently specifies blinking underline.
+                    modes.insert(12);
+                    let mut updated = expected.into_owned();
+                    updated["modes"] = fingerprint(&modes);
+                    std::borrow::Cow::Owned(updated)
+                } else {
+                    expected
+                };
                 assert_eq!(
                     &actual[slot],
                     expected.as_ref(),
