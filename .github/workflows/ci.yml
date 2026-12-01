@@ -233,7 +233,7 @@ jobs:
           shared-key: clippy
 
       - name: Run Clippy
-        run: cargo clippy -p ember --all-targets --all-features --locked -- -D warnings
+        run: cargo clippy -p ember --all-targets --locked -- -D warnings
 
   test:
     name: Tests
@@ -299,7 +299,7 @@ jobs:
         run: cargo test -p egui-winit --lib ember_keyboard_fallback_tests --locked
 
       - name: Run tests
-        run: cargo test -p ember --all-targets --all-features --locked
+        run: cargo test -p ember --all-targets --locked
 
       - name: Gate shared host restart and draft ownership
         if: ${{ !cancelled() }}
@@ -310,7 +310,7 @@ jobs:
       - name: Gate native Vim fractional selection against a real PTY
         timeout-minutes: 3
         run: >-
-          cargo test --lib --all-features --locked
+          cargo test --lib --locked
           vim9_buffer::native_input_tests::real_vim_fractional_click_drag_yank_and_cancel_use_the_presented_source
           -- --ignored --exact --nocapture
 
@@ -368,7 +368,7 @@ jobs:
           --lib native_keyboard_unplug -- --ignored --test-threads=1 --nocapture
 
       - name: Build release binary
-        run: cargo build -p ember --release --all-features --locked
+        run: cargo build -p ember --release --locked
 
       - name: Install official desktop test packages
         timeout-minutes: 6

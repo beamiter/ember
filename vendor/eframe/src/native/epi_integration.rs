@@ -242,12 +242,19 @@ impl EpiIntegration {
         app: &mut dyn epi::App,
         now: Instant,
     ) -> (bool, Option<Instant>) {
-        let due = self.frame.next_logic.is_some_and(|deadline| deadline <= now);
-        if due {
+        let due = self.frame.next_logic.filter(|deadline| *deadline <= now);
+        if let Some(deadline) = due {
             self.frame.next_logic = None;
+            if log::log_enabled!(target: "eva_workspace_latency", log::Level::Trace) {
+                let late = now.saturating_duration_since(deadline);
+                if late >= std::time::Duration::from_millis(8) {
+                    log::trace!(target: "eva_workspace_latency", "workspace stage=scheduled_logic pass={} lateness_ns={}",
+                        self.egui_ctx.cumulative_pass_nr(), late.as_nanos());
+                }
+            }
             app.background_logic(&self.egui_ctx, &mut self.frame);
         }
-        (due, self.frame.next_logic)
+        (due.is_some(), self.frame.next_logic)
     }
 
     /// If `true`, it is time to close the native window.

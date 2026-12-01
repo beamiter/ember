@@ -660,6 +660,7 @@ pub enum BlockMenuAction {
     /// frost 的 `BlockMenuAction::AskAi`：把块作为不可信证据附加到 Agent
     /// 面板的当前对话（不新建任务），任何已完成块都可用。
     AskAi,
+    AnalyzeFailureWithEva,
     CopyOutputs,
     CopyBlocks,
     CopyMarkdown,
@@ -675,6 +676,16 @@ pub enum BlockMenuAction {
     CopyJson,
     CollapseOutput,
     ExpandOutput,
+}
+
+pub(crate) fn eva_failure_record(record: &crate::terminal::CommandRecord) -> bool {
+    record.complete
+        && !record.is_archived()
+        && record.command_exact
+        && !record.command_truncated
+        && assess_lifecycle(record.start_mark_seen, record.completion_provenance)
+            == BlockLifecycleHealth::Healthy
+        && classify_completed(record.command.as_deref(), record.exit_code).is_failed()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

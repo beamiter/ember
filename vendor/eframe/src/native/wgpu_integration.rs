@@ -625,6 +625,8 @@ impl WgpuWinitRunning<'_> {
         {
             // Keep input and texture deltas queued. Completion requests one
             // deferred repaint; receipt handling itself never spins an idle UI.
+            log::trace!(target: "eva_workspace_latency", "workspace stage=paint_deferred pass={}",
+                self.integration.egui_ctx.cumulative_pass_nr_for(viewport_id));
             return Ok(EventResult::Wait);
         }
 
@@ -812,6 +814,14 @@ impl WgpuWinitRunning<'_> {
 
         egui_winit.handle_platform_output_with_event_loop(window, event_loop, platform_output);
 
+        if log::log_enabled!(target: "eva_workspace_latency", log::Level::Trace) {
+            let elapsed_ns = frame_timer.total_time_ns();
+            if elapsed_ns >= 8_000_000 {
+                log::trace!(target: "eva_workspace_latency", "workspace stage=ui_assembled pass={} elapsed_ns={elapsed_ns}",
+                    egui_ctx.cumulative_pass_nr().saturating_sub(1));
+            }
+        }
+
         let vsync_secs = if is_visible {
             let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
 
@@ -839,6 +849,12 @@ impl WgpuWinitRunning<'_> {
                 screenshot_commands,
                 window,
             );
+            if log::log_enabled!(target: "eva_terminal_latency", log::Level::Trace)
+                && viewport_id == ViewportId::ROOT
+                && painter.last_presented_viewport() == Some(viewport_id)
+            {
+                app.on_native_root_painter_returned(pass);
+            }
 
             for action in viewport.actions_requested.drain(..) {
                 match action {

@@ -4366,6 +4366,12 @@ impl TerminalRenderer {
                         );
                         ui.separator();
                     }
+                    if crate::block_mode::eva_failure_record(clicked)
+                        && ui.button("Analyze failure with Eva").clicked()
+                    {
+                        chosen = Some(crate::block_mode::BlockMenuAction::AnalyzeFailureWithEva);
+                        ui.close();
+                    }
                     if block_menu_button(
                         ui,
                         if plural {

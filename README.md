@@ -1735,9 +1735,9 @@ Important modules:
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy -p ember --all-targets --all-features -- -D warnings
-cargo test -p ember --all-targets --all-features
-cargo build -p ember --release --all-features
+cargo clippy -p ember --all-targets -- -D warnings
+cargo test -p ember --all-targets
+cargo build -p ember --release
 bash scripts/test-install-paths.sh
 bash scripts/security-check.sh
 ```

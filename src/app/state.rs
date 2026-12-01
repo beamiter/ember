@@ -459,8 +459,8 @@ pub struct TerminalApp {
     /// This state is process-local and is never included in session
     /// persistence; every child is cancelled and reaped during shutdown.
     pub agent_runtime: crate::agent::AgentRuntimeManager,
-    #[cfg(all(target_os = "linux", feature = "eva-handoff-recovery"))]
-    pub(crate) workspace_wake: Option<crate::runtime_wake::WorkspaceWake>,
+    #[cfg(target_os = "linux")]
+    pub(crate) workspace_wake: Option<crate::workspace_wake::WorkspaceWake>,
     /// Background "is a newer jsh published?" check and the offer it produced.
     pub jsh_notice: crate::jsh_ui::JshNotice,
 
@@ -511,6 +511,8 @@ pub struct TerminalApp {
     // 每帧事件缓存，避免多次克隆
     pub frame_events: Vec<egui::Event>,
     pub(crate) frame_keyboard: crate::native_keypad::FrameKeyboard,
+    /// Root pass whose terminal output reached the widget during opt-in tracing.
+    pub(crate) terminal_trace_prepared_pass: Option<u64>,
     pub(crate) kitty_keyboard: crate::native_keypad::KittyKeyboardState,
 
     /// Matches V presses (including semantic text-paste events) with releases

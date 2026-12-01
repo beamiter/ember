@@ -12,6 +12,16 @@ use core::num::NonZeroU32;
 use egui::{Context, Event, UserData, ViewportId, ViewportIdMap, ViewportIdSet};
 use std::sync::Arc;
 
+#[inline]
+fn trace_workspace_wait(context: &Context, stage: &str, elapsed: std::time::Duration) {
+    if log::log_enabled!(target: "eva_workspace_latency", log::Level::Trace)
+        && elapsed >= std::time::Duration::from_millis(8)
+    {
+        log::trace!(target: "eva_workspace_latency", "workspace stage={stage} pass={} elapsed_ns={}",
+            context.cumulative_pass_nr().saturating_sub(1), elapsed.as_nanos());
+    }
+}
+
 struct SurfaceState {
     surface: wgpu::Surface<'static>,
     alpha_mode: wgpu::CompositeAlphaMode,
@@ -620,7 +630,9 @@ impl Painter {
             // This is what vsync-waiting happens on my Mac.
             let start = web_time::Instant::now();
             let output_frame = surface_state.surface.get_current_texture();
-            vsync_sec += start.elapsed().as_secs_f32();
+            let elapsed = start.elapsed();
+            vsync_sec += elapsed.as_secs_f32();
+            trace_workspace_wait(&self.context, "wgpu_surface_acquire", elapsed);
             output_frame
         };
 
@@ -753,7 +765,9 @@ impl Painter {
             render_state
                 .queue
                 .submit(core::iter::chain(user_cmd_bufs, [encoded]));
-            vsync_sec += start.elapsed().as_secs_f32();
+            let elapsed = start.elapsed();
+            vsync_sec += elapsed.as_secs_f32();
+            trace_workspace_wait(&self.context, "wgpu_queue_submit", elapsed);
         };
 
         // Ensure that the queue guard does not do unnecessary work when dropped
@@ -808,7 +822,9 @@ impl Painter {
                 window.finish_native_frame_feedback(pass, published);
             }
             self.last_presented_viewport = Some(viewport_id);
-            vsync_sec += start.elapsed().as_secs_f32();
+            let elapsed = start.elapsed();
+            vsync_sec += elapsed.as_secs_f32();
+            trace_workspace_wait(&self.context, "wgpu_present_and_publication", elapsed);
         }
 
         vsync_sec
