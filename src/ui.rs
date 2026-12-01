@@ -7863,7 +7863,30 @@ impl TerminalRenderer {
                                 input.extend_from_slice(&report);
                             }
                         } else {
-                            if meta_sends_escape && alt_held {
+                            // Alt can be released before this batch is encoded.
+                            // Paired text keeps its own key's modifiers.
+                            let text_alt_held = event_index
+                                .checked_sub(1)
+                                .and_then(|key_index| match events.get(key_index)? {
+                                    egui::Event::Key {
+                                        key,
+                                        pressed: true,
+                                        modifiers,
+                                        ..
+                                    } if matches!(
+                                        normalized_key(*key),
+                                        jterm_engine::input::Key::Character(_)
+                                    ) && paired_printable_key_text(events, key_index)
+                                        .is_some_and(|(text_index, _)| {
+                                            text_index == event_index
+                                        }) =>
+                                    {
+                                        Some(modifiers.alt)
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or(alt_held);
+                            if meta_sends_escape && text_alt_held {
                                 input.push(0x1b);
                             }
                             input.extend_from_slice(filtered.as_bytes());
@@ -7930,6 +7953,14 @@ impl TerminalRenderer {
                         kitty_encode_key_event(*key, *modifiers, effective_keyboard_flags)
                     {
                         input.extend(encoded.as_bytes());
+                        encoded_text_index = if matches!(
+                            normalized_key(*key),
+                            jterm_engine::input::Key::Character(_)
+                        ) {
+                            paired_printable_key_text(events, event_index).map(|(index, _)| index)
+                        } else {
+                            None
+                        };
                         continue;
                     }
 
@@ -14747,5 +14778,99 @@ mod alternate_scroll_encoder_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn scalar_alt_uses_key_time_modifiers_and_consumes_only_encoded_pair() {
+        let renderer = TerminalRenderer::new(
+            14.0,
+            8.0,
+            1.0,
+            crate::config::ScrollbarVisibility::Auto,
+            crate::theme::Theme::default(),
+        );
+        let alt = egui::Modifiers {
+            alt: true,
+            ..egui::Modifiers::NONE
+        };
+        let key = |modifiers, pressed| egui::Event::Key {
+            key: egui::Key::X,
+            physical_key: Some(egui::Key::X),
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        let encode = |flags, meta_sends_escape, frame_alt, events: &[egui::Event]| {
+            let mut bytes = Vec::new();
+            renderer.handle_keyboard_input(
+                &egui::Context::default(),
+                &mut bytes,
+                &std::collections::HashSet::new(),
+                false,
+                flags,
+                false,
+                0,
+                0,
+                false,
+                false,
+                false,
+                meta_sends_escape,
+                frame_alt,
+                events,
+            );
+            bytes
+        };
+        let fast_alt = [
+            key(alt, true),
+            egui::Event::Text("x".into()),
+            key(egui::Modifiers::NONE, false),
+        ];
+        assert_eq!(encode(0, true, false, &fast_alt), b"\x1bx");
+        assert_eq!(encode(0, false, false, &fast_alt), b"x");
+        let plain = [
+            key(egui::Modifiers::NONE, true),
+            egui::Event::Text("x".into()),
+        ];
+        assert_eq!(encode(0, true, true, &plain), b"x");
+        // Text-only callers keep their existing explicit modifier fallback.
+        assert_eq!(
+            encode(0, true, true, &[egui::Event::Text("x".into())]),
+            b"\x1bx"
+        );
+        // A neighboring non-printing key does not own independent text.
+        let independent = [
+            egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: Some(egui::Key::Enter),
+                pressed: true,
+                repeat: false,
+                modifiers: alt,
+            },
+            egui::Event::Text("x".into()),
+        ];
+        assert!(key_to_terminal_sequence(egui::Key::Enter, alt, false, false).is_none());
+        assert_eq!(encode(0, true, false, &independent), b"x");
+        let named_then_text = [
+            egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: Some(egui::Key::Enter),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    shift: true,
+                    ..egui::Modifiers::NONE
+                },
+            },
+            egui::Event::Text("x".into()),
+        ];
+        assert_eq!(encode(1, true, false, &named_then_text), b"\x1b[13;2ux");
+        let unpaired_text = [key(alt, true), egui::Event::Text("xy".into())];
+        assert_eq!(encode(0, true, false, &unpaired_text), b"xy");
+        let disambiguated = [
+            key(alt, true),
+            egui::Event::Text("x".into()),
+            egui::Event::Text("tail".into()),
+        ];
+        assert_eq!(encode(1, true, false, &disambiguated), b"\x1b[120;3utail");
     }
 }
