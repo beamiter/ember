@@ -193,13 +193,25 @@ impl ShellSession {
     }
 
     pub fn write(&self, data: &[u8]) -> Result<(), ShellWriteError> {
+        self.write_from_view(data, false)
+    }
+
+    pub(crate) fn write_paste(&self, data: &[u8]) -> Result<(), ShellWriteError> {
+        self.write_from_view(data, true)
+    }
+
+    fn write_from_view(&self, data: &[u8], paste: bool) -> Result<(), ShellWriteError> {
         let Some(view) = self.view.try_lock() else {
             return Err(view_busy(data.len()));
         };
         if !view.attached() {
             return Err(ShellWriteError::Closed);
         }
-        self.actor.write(data)
+        if paste {
+            self.actor.write_paste(data.to_vec())
+        } else {
+            self.actor.write(data)
+        }
     }
 
     /// Runtime protocol traffic retains the original FIFO while a GUI view is absent.

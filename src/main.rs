@@ -1124,7 +1124,7 @@ fn write_paste_to_session(
     }
     session
         .shell
-        .write(&paste.bytes)
+        .write_paste(&paste.bytes)
         .map_err(PasteWriteError::Write)?;
     let mut terminal = session.terminal.lock();
     terminal.note_user_input(&paste.bytes);
