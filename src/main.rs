@@ -1505,6 +1505,7 @@ fn application_cell_at_pointer(
     viewport.application_cell(terminal::DisplayPoint::new(row, col))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn application_mouse_position(
     space: MouseReportSpace,
     pointer: egui::Pos2,
@@ -1513,6 +1514,7 @@ fn application_mouse_position(
     char_width: f32,
     line_height: f32,
     viewport: &terminal::ProjectedViewport,
+    pixels_per_point: f32,
 ) -> Option<MousePosition> {
     let mapped_pointer = renderer.canvas_pointer_position(pointer);
     match space {
@@ -1532,6 +1534,7 @@ fn application_mouse_position(
                 mapped_pointer,
                 renderer.canvas_mapping_rect(rect),
                 egui::vec2(renderer.char_width, renderer.line_height),
+                pixels_per_point,
                 viewport,
             )
         }
@@ -8543,6 +8546,7 @@ impl eframe::App for TerminalApp {
                             pointer_renderer.char_width,
                             pointer_renderer.line_height,
                             &mouse_projection_viewport,
+                            ctx.pixels_per_point(),
                         )
                     });
                 let reported_to_app =
@@ -8760,6 +8764,7 @@ impl eframe::App for TerminalApp {
                             char_width,
                             line_height,
                             &mouse_projection_viewport,
+                            ctx.pixels_per_point(),
                         )
                     };
                     let pixel_mode = space != MouseReportSpace::Cells;

@@ -24,6 +24,7 @@ impl PixelViewport {
         pointer: egui::Pos2,
         rect: egui::Rect,
         cell_size: egui::Vec2,
+        pixels_per_point: f32,
         viewport: &ProjectedViewport,
     ) -> Option<MousePosition> {
         if !rect.is_finite()
@@ -31,27 +32,34 @@ impl PixelViewport {
             || !cell_size.is_finite()
             || cell_size.x <= 0.0
             || cell_size.y <= 0.0
+            || !pixels_per_point.is_finite()
+            || pixels_per_point <= 0.0
         {
             return None;
         }
-        // Keep the position within the displayed cell as its row maps back to
-        // the live grid. Normalizing over the full measured area avoids
-        // accumulating the rounding error of a physical cell size.
-        let x = f64::from(pointer.x - rect.left()) / f64::from(cell_size.x);
-        let y = f64::from(pointer.y - rect.top()) / f64::from(cell_size.y);
+        // Keep the native pointer displacement before division. Published
+        // integer extents are rounded bounds, not a continuous renderer scale.
+        let dx = f64::from(pointer.x) - f64::from(rect.left());
+        let dy = f64::from(pointer.y) - f64::from(rect.top());
+        let cell_width = f64::from(cell_size.x);
+        let cell_height = f64::from(cell_size.y);
+        let x = dx / cell_width;
+        let y = dy / cell_height;
         let (screen_col, screen_row) = (x as usize, y as usize);
         let (row, col) = viewport.application_cell(DisplayPoint::new(screen_row, screen_col))?;
         let (cols, rows) = self.size.grid;
         if col >= cols || row >= rows {
             return None;
         }
-        let physical = |cell: usize, fraction: f64, cells: usize, pixels: u16| {
-            let pixel = (cell as f64 + fraction) * f64::from(pixels) / cells as f64;
+        let scale = f64::from(pixels_per_point);
+        let physical = |cell: usize, delta: f64, pitch: f64, screen_cell: usize, pixels: u16| {
+            let within_cell = delta - screen_cell as f64 * pitch;
+            let pixel = (cell as f64 * pitch + within_cell) * scale;
             (pixel.floor() as u32).min(u32::from(pixels - 1))
         };
         Some(MousePosition::Pixel {
-            x: physical(col, x.fract(), cols, self.size.pixels.0),
-            y: physical(row, y.fract(), rows, self.size.pixels.1),
+            x: physical(col, dx, cell_width, screen_col, self.size.pixels.0),
+            y: physical(row, dy, cell_height, screen_row, self.size.pixels.1),
         })
     }
 }
@@ -115,11 +123,12 @@ mod tests {
         let origin = egui::pos2(10.0, 20.0);
         let cell = egui::vec2(16.0, 18.0);
         let rect = egui::Rect::from_min_size(origin, egui::vec2(cell.x * 3.0, cell.y * 2.0));
-        let position = |x, y| pixels.position_at(origin + egui::vec2(x, y), rect, cell, &viewport);
+        let position =
+            |x, y| pixels.position_at(origin + egui::vec2(x, y), rect, cell, 1.0, &viewport);
         let first = position(18.0, 27.0).unwrap();
         let next = position(24.0, 27.0).unwrap();
-        assert_eq!(first, MousePosition::Pixel { x: 18, y: 23 });
-        assert_eq!(next, MousePosition::Pixel { x: 24, y: 23 });
+        assert_eq!(first, MousePosition::Pixel { x: 18, y: 27 });
+        assert_eq!(next, MousePosition::Pixel { x: 24, y: 27 });
         assert_ne!(
             MouseMotion::new(space, first, 32),
             MouseMotion::new(space, next, 32)
@@ -169,5 +178,108 @@ mod tests {
             MouseReportSpace::for_terminal(&terminal),
             MouseReportSpace::Pixels(Some(_))
         ));
+    }
+
+    fn measured_terminal(
+        grid: (usize, usize),
+        extent: (u16, u16),
+    ) -> (TerminalState, PixelViewport) {
+        let mut terminal = TerminalState::new(grid.0, grid.1);
+        terminal.enable_pixel_mouse();
+        terminal.process_input(b"\x1b[?1002;1016h");
+        terminal.install_pty_window_pixels(Some(PtyWindowPixels {
+            grid,
+            pixels: extent,
+        }));
+        let pixels = PixelViewport::for_terminal(&terminal).unwrap();
+        (terminal, pixels)
+    }
+
+    #[test]
+    fn native_adjacent_device_pixels_do_not_rescale_by_rounded_grid_extent() {
+        let (terminal, pixels) = measured_terminal((52, 20), (532, 480));
+        let viewport = terminal.projected_viewport(HistoryProjection::identity(), false);
+        let cell = egui::vec2(17.0 * 1233.0 / 2048.0, 24.0);
+        let rect =
+            egui::Rect::from_min_size(egui::pos2(533.0, 246.0), egui::vec2(cell.x * 52.0, 480.0));
+        for delta in 0..200 {
+            assert_eq!(
+                pixels.position_at(
+                    egui::pos2(533.0 + delta as f32, 256.0),
+                    rect,
+                    cell,
+                    1.0,
+                    &viewport
+                ),
+                Some(MousePosition::Pixel { x: delta, y: 10 })
+            );
+        }
+    }
+
+    #[test]
+    fn fractional_origin_and_subpixel_points_stay_below_their_true_pixel_boundary() {
+        let (terminal, pixels) = measured_terminal((52, 20), (532, 480));
+        let viewport = terminal.projected_viewport(HistoryProjection::identity(), false);
+        let cell = egui::vec2(17.0 * 1233.0 / 2048.0, 24.0);
+        let rect =
+            egui::Rect::from_min_size(egui::pos2(533.25, 246.0), egui::vec2(cell.x * 52.0, 480.0));
+        for (x, expected) in [
+            (533.5, 0),
+            (533.999, 0),
+            (534.249, 0),
+            (534.251, 1),
+            (535.25, 2),
+        ] {
+            assert_eq!(
+                pixels.position_at(egui::pos2(x, 246.0), rect, cell, 1.0, &viewport),
+                Some(MousePosition::Pixel { x: expected, y: 0 })
+            );
+        }
+    }
+
+    #[test]
+    fn physical_gpu_pitch_converted_to_logical_uses_context_scale_exactly_once() {
+        let (terminal, pixels) = measured_terminal((52, 20), (663, 600));
+        let viewport = terminal.projected_viewport(HistoryProjection::identity(), false);
+        let cell = egui::vec2(12.75 / 1.25, 30.0 / 1.25);
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(533.0, 246.0),
+            egui::vec2(cell.x * 52.0, cell.y * 20.0),
+        );
+        assert_eq!(
+            pixels.position_at(egui::pos2(535.0, 250.0), rect, cell, 1.25, &viewport),
+            Some(MousePosition::Pixel { x: 2, y: 5 })
+        );
+    }
+
+    #[test]
+    fn port_or_synthetic_reported_extent_caps_without_inventing_scale() {
+        let cell = egui::vec2(17.0 * 1233.0 / 2048.0, 24.0);
+        let rect =
+            egui::Rect::from_min_size(egui::pos2(533.0, 246.0), egui::vec2(cell.x * 52.0, 480.0));
+        for (extent, expected) in [((65535, 65535), (1, 1)), ((1, 1), (0, 0))] {
+            let (terminal, pixels) = measured_terminal((52, 20), extent);
+            let viewport = terminal.projected_viewport(HistoryProjection::identity(), false);
+            assert_eq!(
+                pixels.position_at(egui::pos2(534.0, 247.0), rect, cell, 1.0, &viewport),
+                Some(MousePosition::Pixel {
+                    x: expected.0,
+                    y: expected.1
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_context_scale_is_not_inferred_from_measured_pty_size() {
+        let (terminal, pixels) = measured_terminal((52, 20), (532, 480));
+        let viewport = terminal.projected_viewport(HistoryProjection::identity(), false);
+        let cell = egui::vec2(10.2, 24.0);
+        let rect = egui::Rect::from_min_size(egui::pos2(533.0, 246.0), egui::vec2(532.0, 480.0));
+        for scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(pixels
+                .position_at(egui::pos2(534.0, 247.0), rect, cell, scale, &viewport)
+                .is_none());
+        }
     }
 }
