@@ -1,8 +1,16 @@
 use egui::{Color32, RichText};
+use jterm_engine::retained_bytes::RetainedBytesUsage;
 use std::collections::VecDeque;
 use std::time::Instant;
 
 const FRAME_HISTORY_SIZE: usize = 120;
+
+fn retained_charge_text(usage: RetainedBytesUsage) -> String {
+    format!(
+        "{} / {} B (peak {} B)",
+        usage.retained_bytes, usage.capacity_bytes, usage.peak_retained_bytes
+    )
+}
 
 pub struct DebugPanel {
     pub is_open: bool,
@@ -135,6 +143,19 @@ impl DebugPanel {
                         format!("{} imgs", texture_cache_size),
                     ),
                     ("Renderer cache RGBA", format!("{} B", texture_cache_bytes)),
+                    (
+                        "Fontdue shaped-run charge",
+                        retained_charge_text(
+                            crate::gpu::fontdue_backend::SHAPED_RUN_CACHE_BUDGET.usage(),
+                        ),
+                    ),
+                    #[cfg(all(target_os = "linux", feature = "native-rich-pango"))]
+                    (
+                        "Pango glyph texture charge",
+                        retained_charge_text(
+                            crate::native_grapheme_paint::CLUSTER_TEXTURE_CACHE_BUDGET.usage(),
+                        ),
+                    ),
                     ("Active Kitty images", format!("{}", kitty_images_count)),
                     ("Active image backing", format!("{} B", kitty_memory_bytes)),
                 ];

@@ -4,8 +4,12 @@ use egui::{Color32, Context, Painter, Rect, TextureHandle};
 use jterm_engine::retained_bytes::{RetainedBytes, RetainedBytesBudget};
 use std::{
     collections::VecDeque,
-    sync::{Arc, OnceLock},
+    sync::{Arc, LazyLock},
 };
+
+pub(crate) static CLUSTER_TEXTURE_CACHE_BUDGET: LazyLock<Arc<RetainedBytesBudget>> =
+    LazyLock::new(|| Arc::new(RetainedBytesBudget::new(32 * 1024 * 1024)));
+
 #[derive(Clone, Debug)]
 pub(crate) struct Report {
     pub glyphs: usize,
@@ -174,9 +178,6 @@ impl Cache {
                 return false;
             };
             let charge = bitmap.rgba.len().saturating_mul(2) + text.len() + family.len() + 256;
-            static PROCESS: OnceLock<Arc<RetainedBytesBudget>> = OnceLock::new();
-            let budget =
-                PROCESS.get_or_init(|| Arc::new(RetainedBytesBudget::new(32 * 1024 * 1024)));
             while self.entries.len() >= 128
                 || self
                     .entries
@@ -190,7 +191,7 @@ impl Cache {
                     return false;
                 }
             }
-            let Some(lease) = budget.reserve(charge) else {
+            let Some(lease) = CLUSTER_TEXTURE_CACHE_BUDGET.reserve(charge) else {
                 return false;
             };
             let image = egui::ColorImage::from_rgba_premultiplied([size.0, size.1], &bitmap.rgba);

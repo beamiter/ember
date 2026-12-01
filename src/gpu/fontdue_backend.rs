@@ -6,9 +6,11 @@ use jterm_engine::retained_bytes::{RetainedBytes, RetainedBytesBudget};
 use lru::LruCache;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 
 const PROCESS_SHAPED_RUN_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) static SHAPED_RUN_CACHE_BUDGET: LazyLock<Arc<RetainedBytesBudget>> =
+    LazyLock::new(|| Arc::new(RetainedBytesBudget::new(PROCESS_SHAPED_RUN_BYTES)));
 
 struct FontBytes(Arc<eframe::egui::FontData>);
 
@@ -1026,10 +1028,7 @@ impl FontBackend for FontdueAtlas {
         // rescales UVs and would leave the earlier glyphs in this vec pointing at the
         // wrong region.
         if self.atlas_generation == generation_before {
-            static PROCESS: OnceLock<Arc<RetainedBytesBudget>> = OnceLock::new();
-            let budget = PROCESS
-                .get_or_init(|| Arc::new(RetainedBytesBudget::new(PROCESS_SHAPED_RUN_BYTES)));
-            cache_shaped_run(&mut self.shape_cache, budget, probe, &arc);
+            cache_shaped_run(&mut self.shape_cache, &SHAPED_RUN_CACHE_BUDGET, probe, &arc);
         }
 
         arc
