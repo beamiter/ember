@@ -204,6 +204,32 @@ impl TaskSidebarState {
         self.pending_creation.is_some()
     }
 
+    /// Accept only the runtime outcome belonging to the pending persisted draft.
+    /// The caller may report Created only when this returns the consumed save.
+    #[cfg(feature = "eva-handoff-recovery")]
+    fn resolve_eva_save(
+        &mut self,
+        outcome: jterm_core::agent_task::EvaDraftOutcome,
+    ) -> Option<PendingEvaSave> {
+        if !self
+            .pending_eva_save
+            .as_ref()
+            .is_some_and(|pending| pending.id == outcome.task_id)
+        {
+            return None;
+        }
+        let pending = self.pending_eva_save.take().expect("matched Eva draft");
+        match outcome.result {
+            Ok(()) => Some(pending),
+            Err(error) => {
+                self.composer.eva_operation = Some(pending.operation);
+                self.composer.error = Some(error.clone());
+                self.recovery_error = Some(error);
+                None
+            }
+        }
+    }
+
     pub(crate) fn open_workspace_task(&mut self, id: TaskId) {
         self.selected = Some(id);
         self.show_hidden = false;
@@ -3719,19 +3745,9 @@ impl TerminalApp {
             .poll(&mut self.task_manager, current_policy);
         #[cfg(feature = "eva-handoff-recovery")]
         for outcome in self.agent_runtime.take_eva_draft_outcomes() {
-            if self.task_sidebar.pending_eva_save.as_ref().is_some_and(|pending| pending.id == outcome.task_id) {
-                let pending = self.task_sidebar.pending_eva_save.take().expect("matched Eva draft");
-                match outcome.result {
-                    Ok(()) => {
-                        self.organism.eva.handoff_created(&pending.operation, pending.id);
-                        self.finish_registered_task(pending.journal, pending.record, pending.id, true, false);
-                    }
-                    Err(error) => {
-                        self.task_sidebar.composer.eva_operation = Some(pending.operation);
-                        self.task_sidebar.composer.error = Some(error.clone());
-                        self.task_sidebar.recovery_error = Some(error);
-                    }
-                }
+            if let Some(pending) = self.task_sidebar.resolve_eva_save(outcome) {
+                self.organism.eva.handoff_created(&pending.operation, pending.id);
+                self.finish_registered_task(pending.journal, pending.record, pending.id, true, false);
             }
         }
         #[cfg(target_os = "linux")]
@@ -4785,6 +4801,170 @@ mod management_v2_tests {
             title: "找出 build 失败原因".into(),
             goal: "找出 build 失败原因并给出最小修复\n\nEva 的说明：没有附带终端输出。".into(),
         }
+    }
+
+    #[cfg(feature = "eva-handoff-recovery")]
+    struct EvaSaveProfile(PathBuf);
+
+    #[cfg(feature = "eva-handoff-recovery")]
+    impl EvaSaveProfile {
+        fn new() -> Self {
+            let root =
+                std::env::temp_dir().join(format!("ember-eva-save-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+
+        fn pending(&self, id: TaskId, operation: &str) -> PendingEvaSave {
+            PendingEvaSave {
+                id,
+                operation: operation.into(),
+                journal: crate::agent::recovery::Journal::open(&self.0).unwrap(),
+                record: crate::agent::recovery::Record::requested(
+                    &self.0,
+                    self.0.join("project"),
+                    AgentProvider::Codex,
+                ),
+            }
+        }
+    }
+
+    #[cfg(feature = "eva-handoff-recovery")]
+    impl Drop for EvaSaveProfile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // These exercise the production outcome reducer, not workspace durability.
+    // Success is an already-verified runtime outcome; the process matrix owns
+    // the socket, persistence and provider-call evidence behind that outcome.
+    #[test]
+    #[cfg(feature = "eva-handoff-recovery")]
+    fn eva_saved_draft_failure_preserves_fields_and_old_reply_cannot_settle_retry() {
+        use jterm_core::agent_task::EvaDraftOutcome;
+        let profile = EvaSaveProfile::new();
+        let mut state = TaskSidebarState::default();
+        state.composer = composer();
+        state.composer.prefill_eva_handoff(eva_handoff("op-save"));
+        let original = state.composer.clone();
+        let first = TaskId::new();
+        state.pending_eva_save = Some(profile.pending(first, "op-save"));
+        state.composer.eva_operation = None;
+        assert!(state
+            .resolve_eva_save(EvaDraftOutcome {
+                task_id: TaskId::new(),
+                result: Ok(()),
+            })
+            .is_none());
+        assert!(
+            state.creation_pending(),
+            "an unrelated reply cannot release the pending save"
+        );
+        assert!(
+            state
+                .resolve_eva_save(EvaDraftOutcome {
+                    task_id: first,
+                    result: Err("persistence acknowledgement unavailable".into()),
+                })
+                .is_none(),
+            "a failed save does not authorize Created"
+        );
+        assert!(!state.creation_pending());
+        let mut expected = original;
+        expected.error = Some("persistence acknowledgement unavailable".into());
+        assert_eq!(
+            state.composer, expected,
+            "the exact editable draft is retained"
+        );
+        assert_eq!(state.recovery_error, expected.error);
+
+        let retry = TaskId::new();
+        state.pending_eva_save = Some(profile.pending(retry, "op-save"));
+        state.composer.eva_operation = None;
+        for result in [Ok(()), Err("late failure".into())] {
+            assert!(state
+                .resolve_eva_save(EvaDraftOutcome {
+                    task_id: first,
+                    result
+                })
+                .is_none());
+            assert_eq!(state.pending_eva_save.as_ref().unwrap().id, retry);
+            assert!(state.composer.eva_operation.is_none());
+        }
+        assert!(state
+            .resolve_eva_save(EvaDraftOutcome {
+                task_id: retry,
+                result: Ok(()),
+            })
+            .is_some());
+    }
+
+    #[test]
+    #[cfg(feature = "eva-handoff-recovery")]
+    fn eva_saved_draft_pending_and_success_keep_start_explicit_and_receipt_once() {
+        use jterm_core::agent_task::EvaDraftOutcome;
+        let profile = EvaSaveProfile::new();
+        let mut state = TaskSidebarState::default();
+        state.composer = composer();
+        state.composer.prefill_eva_handoff(eva_handoff("op-save"));
+        let mut board = companion_host::handoff::HandoffBoard::default();
+        board.observe(&companion_host::Reply::AgentHandoff {
+            handoff: eva_handoff("op-save"),
+        });
+        board.take().unwrap();
+        let id = TaskId::new();
+        state.pending_eva_save = Some(profile.pending(id, "op-save"));
+        state.composer.eva_operation = None;
+        assert!(state.creation_pending());
+        assert_eq!(
+            state
+                .composer
+                .eva_handoff_refusal(true, state.creation_pending()),
+            Some("task_creation_busy")
+        );
+        state.composer.open = false;
+        let busy = state.creation_pending();
+        assert!(state.composer.take_abandoned_eva(busy).is_none());
+        assert_eq!(
+            board.linked_tasks().count(),
+            0,
+            "pending persistence emits no Created"
+        );
+        assert!(!state.composer.request().unwrap().autostart);
+
+        let pending = state
+            .resolve_eva_save(EvaDraftOutcome {
+                task_id: id,
+                result: Ok(()),
+            })
+            .unwrap();
+        assert_eq!(pending.id, id);
+        assert_eq!(pending.operation, "op-save");
+        assert!(board
+            .created(&pending.operation, &pending.id.to_string())
+            .is_some());
+        drop(pending);
+        assert!(!state.creation_pending());
+        assert!(state
+            .resolve_eva_save(EvaDraftOutcome {
+                task_id: id,
+                result: Ok(())
+            })
+            .is_none());
+        assert!(board.created("op-save", &id.to_string()).is_none());
+        assert_eq!(board.linked_tasks().collect::<Vec<_>>(), [id.to_string()]);
+        board.observe(&companion_host::Reply::AgentHandoff {
+            handoff: eva_handoff("op-save"),
+        });
+        assert!(
+            board.take().is_none(),
+            "old operation replay cannot reopen the composer"
+        );
+        assert!(
+            !state.composer.request().unwrap().autostart,
+            "a saved draft still requires Start"
+        );
     }
 
     #[test]
