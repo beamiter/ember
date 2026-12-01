@@ -2549,9 +2549,10 @@ impl EvaHost {
                 paused: self.memory_paused,
             });
         }
-        ui.horizontal(|ui| {
-            ui.label("Search");
-            ui.text_edit_singleline(&mut self.memory_query);
+        let search_label = ui.label("Search");
+        ui.add(egui::TextEdit::singleline(&mut self.memory_query).desired_width(f32::INFINITY))
+            .labelled_by(search_label.id);
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Inspect").clicked() {
                 if let Some(scope) = scope.clone() {
                     self.runtime.as_mut().unwrap().send(Request::MemoryList {
@@ -2586,7 +2587,7 @@ impl EvaHost {
             for line in work_card::memory_detail_lines(&row) {
                 ui.small(line);
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Edit draft").clicked() {
                     self.memory_key = entry.key.clone();
                     self.memory_value = entry.value.clone();
@@ -2617,7 +2618,7 @@ impl EvaHost {
                 .desired_rows(2)
                 .char_limit(4000),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Review save").clicked() {
                 if let Some(scope) = scope.clone() {
                     let target = self.memory_edit_target.as_ref();
@@ -2656,7 +2657,7 @@ impl EvaHost {
             ui.label("Review exact change (not saved yet)");
             ui.label(format!("{:?}", review.change));
             ui.small(format!("Digest {}", review.digest));
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(
                         origin == context,
