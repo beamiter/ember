@@ -67,7 +67,26 @@ impl InlineTextSelection {
                     && self.range.mode == SelectionMode::Normal
                     && self.viewport.row_wrapped().get(previous) == Some(&true);
                 if soft_wrap && !preserve_soft_spaces {
-                    text.truncate(text.trim_end_matches(' ').len());
+                    // The selected frame retains drawn-space occupancy. Only
+                    // synthetic padding may disappear at a soft-wrap seam;
+                    // explicitly printed spaces remain part of the text.
+                    let padding = self
+                        .columns(previous)
+                        .and_then(|(left, right)| {
+                            self.viewport.cells().get(previous)?.get(left..=right)
+                        })
+                        .map_or(0, |cells| {
+                            cells
+                                .iter()
+                                .rev()
+                                .take_while(|cell| {
+                                    cell.character == ' '
+                                        && !cell.flags.wide_continuation()
+                                        && !cell.is_written_space()
+                                })
+                                .count()
+                        });
+                    text.truncate(text.len().saturating_sub(padding));
                 } else if !soft_wrap {
                     text.push('\n');
                 }
@@ -7904,3 +7923,74 @@ pub(super) mod ember_csi_oracles;
 #[cfg(test)]
 #[path = "sync_output_oracles.rs"]
 mod sync_output_oracles;
+
+#[cfg(test)]
+mod hist001_snapshot_copy {
+    use super::*;
+
+    fn retained(
+        text: &str,
+    ) -> (
+        TerminalState,
+        ProjectedViewport,
+        (usize, usize),
+        (usize, usize),
+    ) {
+        let mut terminal = TerminalState::new_with_host_context(
+            12,
+            4,
+            TerminalHostContext::new(None, "HIST001 immutable copy witness"),
+        );
+        terminal.process_input(format!("\x1b[1;3H{text}\x1b[4;1H{}", "\r\n".repeat(8)).as_bytes());
+        terminal.scroll(1000);
+        let mut policy = ProjectionPolicy::new();
+        policy.set_retain_identity_canvas(true);
+        let viewport = terminal.projected_viewport_with_state(
+            HistoryProjection::identity(),
+            true,
+            &policy,
+            &mut ProjectionViewState::new(),
+        );
+        let locate = |needle| {
+            viewport
+                .cells()
+                .iter()
+                .enumerate()
+                .find_map(|(row, cells)| {
+                    cells
+                        .iter()
+                        .position(|cell| cell.character == needle)
+                        .map(|col| (row, col))
+                })
+                .expect("the selected snapshot contains the marker")
+        };
+        let start = locate('A');
+        let end = locate('B');
+        (terminal, viewport, start, end)
+    }
+
+    #[test]
+    fn retained_soft_wrap_keeps_explicit_spaces_from_the_selected_frame() {
+        let text = "Axxxxxxx  B";
+        let (mut terminal, viewport, start, end) = retained(text);
+        assert!(viewport.row_wrapped()[start.0]);
+        let cells = &viewport.cells()[start.0];
+        assert!(cells[cells.len() - 2..]
+            .iter()
+            .all(TerminalCell::is_written_space));
+        assert!(terminal.start_inline_text_selection(&viewport, start, SelectionMode::Normal));
+        terminal.update_inline_text_selection(end);
+        assert_eq!(terminal.copy_selection().as_deref(), Some(text));
+        // A new live frame cannot change bytes already selected from history.
+        terminal.process_input(b"\x1b[2J\x1b[Hreplacement live content");
+        assert_eq!(terminal.copy_selection().as_deref(), Some(text));
+    }
+
+    #[test]
+    fn retained_early_wide_wrap_does_not_add_synthetic_padding() {
+        let (mut terminal, viewport, start, end) = retained("Axxxxxxxx界B");
+        assert!(terminal.start_inline_text_selection(&viewport, start, SelectionMode::Normal));
+        terminal.update_inline_text_selection(end);
+        assert_eq!(terminal.copy_selection().as_deref(), Some("Axxxxxxxx界B"));
+    }
+}
