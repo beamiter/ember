@@ -181,6 +181,12 @@ pub(super) fn route_history_picker_events(
             PromptFillEnterKeyRoute::Suppress => return false,
             PromptFillEnterKeyRoute::Pass => {}
         }
+        // The confirming Enter can remain quarantined after the picker closes.
+        // Every other key still belongs to the terminal when no picker owned
+        // this batch, including Vim's completion and page-navigation chords.
+        if !owned_frame {
+            return true;
+        }
         if let egui::Event::Key {
             key,
             modifiers,
@@ -4064,6 +4070,47 @@ mod tests {
             PromptFillEnterKeyRoute::Pass,
             "an observed release permits the next intentional Enter"
         );
+    }
+
+    #[test]
+    fn closed_history_picker_preserves_terminal_navigation_and_held_enter() {
+        let press = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let navigation = vec![
+            press(egui::Key::N, egui::Modifiers::CTRL),
+            press(egui::Key::P, egui::Modifiers::CTRL),
+            press(egui::Key::PageUp, egui::Modifiers::NONE),
+            press(egui::Key::PageDown, egui::Modifiers::NONE),
+            press(egui::Key::Home, egui::Modifiers::CTRL),
+            press(egui::Key::End, egui::Modifiers::CTRL),
+        ];
+        for mut latch in [PromptFillEnterLatch::Idle, PromptFillEnterLatch::Held] {
+            let mut events = navigation.clone();
+            events.push(press(egui::Key::Enter, egui::Modifiers::NONE));
+            let mut expected = navigation.clone();
+            if latch == PromptFillEnterLatch::Idle {
+                expected.push(press(egui::Key::Enter, egui::Modifiers::NONE));
+            }
+            assert!(!route_history_picker_events(
+                &mut None,
+                &mut latch,
+                &mut events
+            ));
+            assert_eq!(events, expected);
+        }
+        let mut picker = Some(crate::history_picker::HistoryPickerState::new(Vec::new()));
+        let mut navigation_owned_by_picker = navigation;
+        assert!(route_history_picker_events(
+            &mut picker,
+            &mut PromptFillEnterLatch::Idle,
+            &mut navigation_owned_by_picker,
+        ));
+        assert!(navigation_owned_by_picker.is_empty());
     }
 
     #[test]
