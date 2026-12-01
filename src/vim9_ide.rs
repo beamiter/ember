@@ -1767,7 +1767,11 @@ impl TerminalApp {
             direct.cancel();
             return claimed;
         }
-        if !down && !pressed && matches!(frame.mode.as_str(), "n" | "i") {
+        if !down
+            && !pressed
+            && matches!(frame.mode.as_str(), "n" | "i")
+            && self.alternate_scroll_wheel.native_wheel_available()
+        {
             if let Some(point) = point.filter(|point| content.contains(*point)) {
                 let window = direct
                     .wheel_window_at(frame, geometry, point)
@@ -1813,6 +1817,9 @@ impl TerminalApp {
                     })
                 };
                 if accepted {
+                    self.alternate_scroll_wheel.claim_native_wheel(|event| {
+                        crate::vim9_buffer::wheel_lines(event, geometry.line_height, rows).is_some()
+                    });
                     self.frame_events.retain(|event| {
                         crate::vim9_buffer::wheel_lines(event, geometry.line_height, rows).is_none()
                     });

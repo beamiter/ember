@@ -9,7 +9,7 @@ pub(crate) struct AlternateScrollWheel {
     frame_start_pointer: Option<eframe::egui::Pos2>,
     frame_captured: bool,
     frame_events: Vec<eframe::egui::Event>,
-    alternate_read: bool,
+    wheel_read: bool,
     alternate_claimed: bool,
     tracking_read: bool,
 }
@@ -38,7 +38,7 @@ impl AlternateScrollWheel {
         use eframe::egui::Event;
         self.frame_start_pointer = pointer;
         self.frame_captured = true;
-        self.alternate_read = false;
+        self.wheel_read = false;
         self.alternate_claimed = false;
         self.tracking_read = false;
         self.frame_events.clear();
@@ -56,6 +56,24 @@ impl AlternateScrollWheel {
                 })
                 .cloned(),
         );
+    }
+
+    /// A raw wheel batch has one owner across every egui layout pass.
+    pub(crate) fn native_wheel_available(&self) -> bool {
+        self.frame_captured && !self.wheel_read && !self.tracking_read
+    }
+
+    /// Retire native-owned pulses from the independent raw snapshot before
+    /// alternate scrolling or application mouse tracking can observe them.
+    /// Pointer boundaries and unclaimed modifier groups retain their order.
+    pub(crate) fn claim_native_wheel(
+        &mut self,
+        mut claimed: impl FnMut(&eframe::egui::Event) -> bool,
+    ) {
+        debug_assert!(self.native_wheel_available());
+        self.wheel_read = true;
+        self.sync(None);
+        self.frame_events.retain(|event| !claimed(event));
     }
 
     pub(crate) fn take_tracking_events(
@@ -93,14 +111,14 @@ impl AlternateScrollWheel {
             eframe::egui::Vec2,
         ) -> isize,
     ) -> isize {
-        if self.alternate_read || self.tracking_read || !self.frame_captured {
+        if self.wheel_read || self.tracking_read || !self.frame_captured {
             // A layout pass may change eligibility after raw input was used.
             // Observe that idle boundary without replaying any event/pulse.
             self.sync(route.filter(|_| final_pointer_over && !frame_override));
             self.pointer_over = final_pointer_over;
             return 0;
         }
-        self.alternate_read = true;
+        self.wheel_read = true;
         self.alternate_claimed = route.is_some();
         let events = std::mem::take(&mut self.frame_events);
         let steps = self.collect_events(
@@ -401,6 +419,82 @@ mod tests {
         wheel.recycle_tracking_events(events);
         assert!(wheel.take_tracking_events().is_none());
         assert_eq!(wheel.collect_frame(route, rect, true, false, accumulate), 0);
+    }
+
+    #[test]
+    fn native_wheel_claim_prevents_both_legacy_routes_and_layout_replay() {
+        use eframe::egui::{Event, Modifiers, MouseWheelUnit, Pos2, Rect, TouchPhase, Vec2};
+        let pointer = Some(Pos2::new(20.0, 20.0));
+        let rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0)));
+        let event = Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            phase: TouchPhase::Move,
+            delta: Vec2::new(0.0, -1.0),
+            modifiers: Modifiers::NONE,
+        };
+        let mut wheel = AlternateScrollWheel::default();
+        wheel.capture_frame(pointer, &[event.clone()]);
+        assert!(wheel.native_wheel_available());
+        wheel
+            .claim_native_wheel(|event| crate::vim9_buffer::wheel_lines(event, 20.0, 40).is_some());
+        assert!(
+            !wheel.native_wheel_available(),
+            "a second layout pass cannot replay native input"
+        );
+        assert_eq!(
+            wheel.collect_frame(
+                Some(("editor", 1, 20)),
+                rect,
+                true,
+                false,
+                |_, _, _, _| panic!("native wheel was counted as an alternate pulse")
+            ),
+            0
+        );
+        let (_, remaining) = wheel.take_tracking_events().unwrap();
+        assert!(
+            remaining.is_empty(),
+            "native wheel must not emit a PTY mouse report"
+        );
+        wheel.recycle_tracking_events(remaining);
+        wheel.capture_frame(pointer, &[event]);
+        assert!(
+            wheel.native_wheel_available(),
+            "a fresh OS batch may choose its own owner"
+        );
+        assert_eq!(
+            wheel.collect_frame(None, rect, true, false, |_, _, _, _| 0),
+            0
+        );
+        assert!(
+            !wheel.native_wheel_available(),
+            "legacy admission retires native eligibility"
+        );
+        assert_eq!(wheel.take_tracking_events().unwrap().1.len(), 1);
+    }
+
+    #[test]
+    fn native_wheel_claim_preserves_unclaimed_raw_boundaries() {
+        use eframe::egui::{Event, Modifiers, MouseWheelUnit, Pos2, TouchPhase, Vec2};
+        let plain = Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            phase: TouchPhase::Move,
+            delta: Vec2::new(0.0, -1.0),
+            modifiers: Modifiers::NONE,
+        };
+        let zoom = Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            phase: TouchPhase::Move,
+            delta: Vec2::new(0.0, -1.0),
+            modifiers: Modifiers::CTRL,
+        };
+        let pointer = Event::PointerMoved(Pos2::new(30.0, 40.0));
+        let mut wheel = AlternateScrollWheel::default();
+        wheel.capture_frame(None, &[plain, pointer.clone(), zoom.clone()]);
+        wheel
+            .claim_native_wheel(|event| crate::vim9_buffer::wheel_lines(event, 20.0, 40).is_some());
+        assert_eq!(wheel.take_tracking_events().unwrap().1, vec![pointer, zoom]);
+        assert!(!wheel.native_wheel_available());
     }
 
     #[test]
