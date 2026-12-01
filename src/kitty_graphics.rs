@@ -330,8 +330,13 @@ impl KittyGraphicsState {
         loop {
             let mut count = 0;
             let mut memory = 0u64;
+            let mut retired = false;
             for weak in &self.admitted_images {
                 if let Some(data) = weak.upgrade() {
+                    retired |= !self
+                        .images
+                        .values()
+                        .any(|image| Arc::ptr_eq(&image.data, &data));
                     let replaced_without_reader = self.images.get(&replacing).is_some_and(|old| {
                         Arc::ptr_eq(&old.data, &data) && Arc::strong_count(&data) == 2
                     });
@@ -346,13 +351,26 @@ impl KittyGraphicsState {
             {
                 return Ok(());
             }
-            let victim = self.access_order.iter().copied().find(|id| {
-                *id != replacing
-                    && self
-                        .images
+            // Prefer capacity that is immediately reclaimable. If every LRU
+            // candidate is published, retire at most one active owner and let
+            // the next scheduled publication release its frame. Repeated
+            // failures while that frame is held cannot flush the whole cache.
+            let eligible = |id: &u32| *id != replacing && self.images.contains_key(id);
+            let victim = self
+                .access_order
+                .iter()
+                .copied()
+                .filter(eligible)
+                .find(|id| {
+                    self.images
                         .get(id)
                         .is_some_and(|image| Arc::strong_count(&image.data) == 1)
-            });
+                })
+                .or_else(|| {
+                    (!retired)
+                        .then(|| self.access_order.iter().copied().find(eligible))
+                        .flatten()
+                });
             let Some(victim) = victim else {
                 return Err("ENOSPC: decoded Kitty images retained by published frames".into());
             };
@@ -1637,9 +1655,11 @@ mod tests {
             .starts_with("\x1b_Gi=1;ENOSPC:"));
         assert_eq!(state.get_image(1).unwrap().data.as_slice(), [1, 2, 3, 4]);
         for id in 1..=MAX_KITTY_IMAGES {
-            state
-                .parse_graphics_payload(&format!("Ga=d,d=I,i={id}"))
-                .unwrap();
+            if state.get_image(id as u32).is_some() {
+                state
+                    .parse_graphics_payload(&format!("Ga=d,d=I,i={id}"))
+                    .unwrap();
+            }
         }
         assert_eq!(state.image_count(), 0);
         assert_eq!(
@@ -1671,6 +1691,60 @@ mod tests {
                 .filter_map(Weak::upgrade)
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn published_lru_eviction_releases_capacity_on_next_publication() {
+        let mut state = KittyGraphicsState::new();
+        for id in 1..=MAX_KITTY_IMAGES {
+            state
+                .parse_graphics_payload(&format!("Ga=t,f=32,s=1,v=1,i={id};AQIDBA=="))
+                .unwrap();
+        }
+        let old_frame = state.snapshot();
+        assert!(state
+            .parse_graphics_payload("Ga=t,f=32,s=1,v=1,i=101;BQYHCA==")
+            .unwrap_err()
+            .contains("ENOSPC"));
+        assert_eq!(state.image_count(), 99);
+        assert!(state.get_image(1).is_none());
+        assert!(old_frame.get_image(1).is_some());
+        assert_eq!(
+            state
+                .admitted_images
+                .iter()
+                .filter_map(Weak::upgrade)
+                .count(),
+            100
+        );
+        assert!(state
+            .parse_graphics_payload("Ga=t,f=32,s=1,v=1,i=102;BQYHCA==")
+            .unwrap_err()
+            .contains("ENOSPC"));
+        assert_eq!(
+            state.image_count(),
+            99,
+            "a held frame cannot trigger cascading retirement"
+        );
+        assert!(state.get_image(2).is_some());
+        let new_frame = state.snapshot();
+        drop(old_frame);
+        assert_eq!(
+            state
+                .admitted_images
+                .iter()
+                .filter_map(Weak::upgrade)
+                .count(),
+            99
+        );
+        state
+            .parse_graphics_payload("Ga=t,f=32,s=1,v=1,i=101;BQYHCA==")
+            .unwrap();
+        assert_eq!(state.image_count(), 100);
+        assert_eq!(
+            new_frame.get_image(2).unwrap().data.as_slice(),
+            [1, 2, 3, 4]
         );
     }
 
