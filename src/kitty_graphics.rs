@@ -1571,13 +1571,18 @@ impl KittyGraphicsState {
         self.images.len()
     }
 
-    pub fn image_memory_mb(&self) -> u64 {
+    /// Report this owner's admitted backing that still has a live Arc owner.
+    /// This includes published-frame holds and is independent of GPU caches.
+    pub fn image_memory_bytes(&self) -> u64 {
         self.admitted_images
             .iter()
             .filter_map(Weak::upgrade)
             .map(|data| data.len() as u64)
             .sum::<u64>()
-            / 1_000_000
+    }
+
+    pub fn image_memory_mb(&self) -> u64 {
+        self.image_memory_bytes() / 1_000_000
     }
 }
 

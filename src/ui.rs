@@ -2708,6 +2708,12 @@ impl TerminalRenderer {
         self.texture_cache.len()
     }
 
+    /// Logical RGBA charges retained by this cache, excluding backend pools
+    /// and any resources still held by an already submitted graphics frame.
+    pub(crate) fn texture_cache_bytes(&self) -> usize {
+        self.texture_cache_bytes
+    }
+
     /// 获取或创建图像纹理
     fn get_image_texture(
         &mut self,

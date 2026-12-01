@@ -84,9 +84,10 @@ impl DebugPanel {
         scrollback_used: usize,
         scrollback_max: usize,
         kitty_images_count: usize,
-        kitty_memory_mb: u64,
+        kitty_memory_bytes: u64,
         pending_output_bytes: usize,
         texture_cache_size: usize,
+        texture_cache_bytes: usize,
         frame_budget_kb: usize,
     ) {
         if !self.is_open {
@@ -129,9 +130,13 @@ impl DebugPanel {
                         format!("{} / {}", scrollback_used, scrollback_max),
                     ),
                     ("Pending", format!("{} B", pending_output_bytes)),
-                    ("Tex Cache", format!("{} imgs", texture_cache_size)),
-                    ("Kitty Images", format!("{}", kitty_images_count)),
-                    ("Kitty Memory", format!("{} MB", kitty_memory_mb)),
+                    (
+                        "Renderer cache entries",
+                        format!("{} imgs", texture_cache_size),
+                    ),
+                    ("Renderer cache RGBA", format!("{} B", texture_cache_bytes)),
+                    ("Active Kitty images", format!("{}", kitty_images_count)),
+                    ("Active image backing", format!("{} B", kitty_memory_bytes)),
                 ];
 
                 let copy_id = egui::Id::new("debug_overlay_copied_until");

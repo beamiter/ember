@@ -5243,12 +5243,21 @@ impl TerminalApp {
             let grid_rows = terminal.vt.screen.grid.rows();
             let scrollback_used = terminal.scrollback.len();
             let kitty_images_count = terminal.kitty_graphics.image_count();
-            let kitty_memory_mb = terminal.kitty_graphics.image_memory_mb();
+            let kitty_memory_bytes = terminal.kitty_graphics.image_memory_bytes();
             let scrollback_max = terminal.max_scrollback();
             drop(terminal);
             let pending_output_bytes = session.shell.buffered_output_bytes();
             let session_count = self.session_manager.len();
-            let texture_cache_size = self.renderer.texture_cache_len();
+            // Include warm standalone and split-pane caches. These logical
+            // cache charges are separate from backend allocation and residency.
+            let (texture_cache_size, texture_cache_bytes) = std::iter::once(&self.renderer)
+                .chain(self.pane_renderers.iter())
+                .fold((0usize, 0usize), |(entries, bytes), renderer| {
+                    (
+                        entries.saturating_add(renderer.texture_cache_len()),
+                        bytes.saturating_add(renderer.texture_cache_bytes()),
+                    )
+                });
             let frame_budget_kb = self.adaptive_frame_budget / 1024;
             self.debug_panel.show(
                 ctx,
@@ -5258,9 +5267,10 @@ impl TerminalApp {
                 scrollback_used,
                 scrollback_max,
                 kitty_images_count,
-                kitty_memory_mb,
+                kitty_memory_bytes,
                 pending_output_bytes,
                 texture_cache_size,
+                texture_cache_bytes,
                 frame_budget_kb,
             );
         }
