@@ -401,6 +401,13 @@ impl super::TerminalState {
 
             host_window_focused: false,
             output_buffer: Vec::new(),
+            reply_ownership: false,
+            reply_fragment_active: false,
+            current_reply_owner: None,
+            control_reply_owner: None,
+            owned_protocol_output: Default::default(),
+            clipboard_reply_destination: None,
+            dropped_unowned_replies: 0,
             osc5522: Default::default(),
             kitty_graphics,
             dirty_region,
@@ -1409,6 +1416,12 @@ impl super::TerminalState {
             .alternate_scroll_generation
             .and_then(|value| value.checked_add(1));
         let host_window_focused = self.host_window_focused;
+        let reply_ownership = self.reply_ownership;
+        let reply_fragment_active = self.reply_fragment_active;
+        let current_reply_owner = self.current_reply_owner;
+        let owned_protocol_output = std::mem::take(&mut self.owned_protocol_output);
+        let clipboard_reply_destination = self.clipboard_reply_destination;
+        let dropped_unowned_replies = self.dropped_unowned_replies;
         let mut previous_graphics = std::mem::take(&mut self.kitty_graphics);
         let mut previous_protocol = std::mem::take(&mut self.vt.protocol);
         #[cfg(test)]
@@ -1422,6 +1435,12 @@ impl super::TerminalState {
         self.kitty_graphics
             .inherit_resident_budget(&mut previous_graphics);
         drop(previous_graphics);
+        self.reply_ownership = reply_ownership;
+        self.reply_fragment_active = reply_fragment_active;
+        self.current_reply_owner = current_reply_owner;
+        self.owned_protocol_output = owned_protocol_output;
+        self.clipboard_reply_destination = clipboard_reply_destination;
+        self.dropped_unowned_replies = dropped_unowned_replies;
         #[cfg(test)]
         {
             self.replay_legacy_alternate = replay_legacy_alternate;

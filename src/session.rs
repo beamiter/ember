@@ -479,6 +479,8 @@ impl Session {
         session_id: String,
     ) -> Self {
         terminal.lock().bind_watch_source(shell.output_source());
+        #[cfg(target_os = "linux")]
+        terminal.lock().enable_reply_ownership();
         Session {
             metadata: SessionMetadata::with_session_id(name, tags, session_id),
             terminal,

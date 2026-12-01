@@ -1234,8 +1234,7 @@ fn enqueue_terminal_protocol_response(
             // so this bounded batch is retried before any newer PTY requests
             // are accepted. Prepend to preserve response order.
             let mut terminal = terminal.lock();
-            response.append(&mut terminal.output_buffer);
-            terminal.output_buffer = response;
+            response_tx.restore_terminal_output(&mut terminal, response);
         } else {
             log::debug!("{context} cancelled: {error}");
         }
@@ -2649,11 +2648,11 @@ fn finish_osc52_clipboard_read(
         log::debug!("OSC 52 response refused or cancelled: {error}");
         enqueue_worker_protocol_response(response_tx, fallback.clone(), fallback, "OSC 52");
     }
-    while let Some(terminator) = response_tx.next_osc52_refusal() {
+    while let Some((refusal_tx, terminator)) = response_tx.next_owned_osc52_refusal() {
         let refusal =
             osc52_clipboard_response_with_limit("", MAX_OSC52_CLIPBOARD_RESPONSE_BYTES, terminator);
         enqueue_worker_protocol_response(
-            response_tx,
+            &refusal_tx,
             refusal.clone(),
             refusal,
             "OSC 52 deferred refusal",
@@ -2840,8 +2839,15 @@ impl TerminalApp {
             log::warn!("background session {}: {}", session_idx + 1, error);
         }
         if self.config.osc52_clipboard_read {
-            for (session_idx, requests) in background_pump.clipboard_requests.drain(..) {
-                let response_tx = self.session_manager.protocol_response_sender(session_idx);
+            for (session_idx, requests, destination) in background_pump.clipboard_requests.drain(..)
+            {
+                if destination == crate::terminal::ReplyDestination::Unknown {
+                    continue;
+                }
+                let response_tx = self
+                    .session_manager
+                    .protocol_response_sender(session_idx)
+                    .map(|sender| sender.with_reply_destination(destination));
                 if let Some(session) = self.session_manager.get_session_mut(session_idx) {
                     if let Some(response_tx) = response_tx {
                         service_osc5522_clipboard_requests(
@@ -2856,8 +2862,15 @@ impl TerminalApp {
                 }
             }
         } else {
-            for (session_idx, requests) in background_pump.clipboard_requests.drain(..) {
-                let response_tx = self.session_manager.protocol_response_sender(session_idx);
+            for (session_idx, requests, destination) in background_pump.clipboard_requests.drain(..)
+            {
+                if destination == crate::terminal::ReplyDestination::Unknown {
+                    continue;
+                }
+                let response_tx = self
+                    .session_manager
+                    .protocol_response_sender(session_idx)
+                    .map(|sender| sender.with_reply_destination(destination));
                 if let Some(session) = self.session_manager.get_session_mut(session_idx) {
                     if let Some(response_tx) = response_tx {
                         for _ in &requests {
@@ -2882,7 +2895,10 @@ impl TerminalApp {
                 );
             }
         }
-        for (session_idx, terminator) in background_pump.osc52_queries.drain(..) {
+        for (session_idx, terminator, destination) in background_pump.osc52_queries.drain(..) {
+            if destination == crate::terminal::ReplyDestination::Unknown {
+                continue;
+            }
             let response_route = self
                 .session_manager
                 .protocol_response_sender(session_idx)
@@ -2893,6 +2909,7 @@ impl TerminalApp {
                         .map(|session| Arc::clone(&session.terminal)),
                 );
             if let Some((response_tx, terminal)) = response_route {
+                let response_tx = response_tx.with_reply_destination(destination);
                 if self.config.osc52_clipboard_read {
                     service_osc52_clipboard_query(
                         self.clipboard.is_some(),
@@ -7791,20 +7808,26 @@ impl eframe::App for TerminalApp {
             );
 
             // Step 7: 发送终端输出回 shell（DSR 响应等）
+            let clipboard_destination;
+            let clipboard_responses;
             {
                 let mut terminal = session.terminal.lock();
                 terminal.check_sync_output_timeout();
-                let output = terminal.get_output();
-                if let Err((error, mut output)) = active_protocol_responses.try_enqueue(output) {
+                if let Err(error) = active_protocol_responses.capture_terminal_output(&mut terminal)
+                {
                     if error == ProtocolResponseQueueError::Full {
-                        output.append(&mut terminal.output_buffer);
-                        terminal.output_buffer = output;
                         has_more_data = true;
                     } else {
                         log::warn!("terminal protocol response queue rejected output: {error}");
                     }
                 }
-                let clipboard_requests = terminal.take_clipboard_read_requests();
+                clipboard_destination = terminal.take_clipboard_reply_destination();
+                clipboard_responses =
+                    active_protocol_responses.with_reply_destination(clipboard_destination);
+                let mut clipboard_requests = terminal.take_clipboard_read_requests();
+                if clipboard_destination == crate::terminal::ReplyDestination::Unknown {
+                    clipboard_requests.clear();
+                }
                 drop(terminal);
                 if let Err(error) = active_protocol_responses.flush(&session.shell) {
                     if !error.is_backpressure() {
@@ -7817,13 +7840,13 @@ impl eframe::App for TerminalApp {
                         &self.osc52_read_allowed,
                         &self.clipboard_request_in_flight,
                         Arc::clone(&session.terminal),
-                        active_protocol_responses.clone(),
+                        clipboard_responses.clone(),
                         clipboard_requests,
                     );
                 } else if !clipboard_requests.is_empty() {
                     for _ in &clipboard_requests {
                         enqueue_terminal_protocol_response(
-                            &active_protocol_responses,
+                            &clipboard_responses,
                             &session.terminal,
                             osc_5522_packet("type=read:status=EPERM", None),
                             "OSC 5522 read-disabled response",
@@ -7845,8 +7868,11 @@ impl eframe::App for TerminalApp {
                         );
                     }
                 }
-                let osc52_queries: Vec<_> =
+                let mut osc52_queries: Vec<_> =
                     std::iter::from_fn(|| terminal.take_osc52_clipboard_query()).collect();
+                if clipboard_destination == crate::terminal::ReplyDestination::Unknown {
+                    osc52_queries.clear();
+                }
                 drop(terminal);
                 // Reading the clipboard exposes user data to a terminal program,
                 // so it remains opt-in. Even when enabled, the external helper
@@ -7858,13 +7884,13 @@ impl eframe::App for TerminalApp {
                             &self.osc52_read_allowed,
                             &self.clipboard_request_in_flight,
                             Arc::clone(&session.terminal),
-                            active_protocol_responses.clone(),
+                            clipboard_responses.clone(),
                             terminator,
                             &mut self.osc52_read_rate_limit,
                         );
                     } else {
                         enqueue_terminal_protocol_response(
-                            &active_protocol_responses,
+                            &clipboard_responses,
                             &session.terminal,
                             osc52_clipboard_response_with_limit(
                                 "",

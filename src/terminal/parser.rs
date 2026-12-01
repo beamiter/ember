@@ -245,6 +245,13 @@ impl super::TerminalState {
         } else {
             jterm_engine::native_terminal::NativeTerminal::feed_ember(self, input, stream_start);
         }
+        if self.reply_ownership && !self.reply_fragment_active {
+            self.dropped_unowned_replies = self
+                .dropped_unowned_replies
+                .saturating_add(self.output_buffer.len() as u64);
+            self.output_buffer.clear();
+            self.clipboard_reply_destination = Some(ReplyDestination::Unknown);
+        }
     }
 
     #[cfg(test)]

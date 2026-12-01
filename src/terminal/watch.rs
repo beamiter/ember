@@ -270,11 +270,19 @@ impl super::TerminalState {
             let accepted = self.watch.begin_fragment(fragment, pending);
             let Some(accepted) = accepted else {
                 let retained = self.watch.clone();
-                self.process_batch(fragment.bytes);
+                if self.reply_ownership {
+                    self.process_owned_output_fragment(fragment);
+                } else {
+                    self.process_batch(fragment.bytes);
+                }
                 self.watch = retained;
                 continue;
             };
-            self.process_batch(fragment.bytes);
+            if self.reply_ownership {
+                self.process_owned_output_fragment(fragment);
+            } else {
+                self.process_batch(fragment.bytes);
+            }
             let pending = self.watch_pending_control();
             let mut update =
                 self.watch

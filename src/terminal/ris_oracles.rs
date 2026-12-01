@@ -78,6 +78,13 @@ impl TerminalState {
 
             host_window_focused: false,
             output_buffer: Vec::new(),
+            reply_ownership: false,
+            reply_fragment_active: false,
+            current_reply_owner: None,
+            control_reply_owner: None,
+            owned_protocol_output: Default::default(),
+            clipboard_reply_destination: None,
+            dropped_unowned_replies: 0,
             osc5522: Default::default(),
             kitty_graphics,
             dirty_region,

@@ -947,6 +947,9 @@ impl std::os::fd::AsFd for Pty {
 
 #[cfg(unix)]
 impl jterm_core::session_actor::SessionTransport for Pty {
+    fn track_reply_owners() -> bool {
+        cfg!(target_os = "linux")
+    }
     fn read(&mut self, buffer: &mut [u8]) -> std::result::Result<ReadOutcome, String> {
         Pty::read(self, buffer).map_err(|error| error.to_string())
     }

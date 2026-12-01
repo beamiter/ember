@@ -545,6 +545,13 @@ pub struct TerminalState {
     /// Explicit experimental model/copy path only; renderer remains scalar.
     native_rich: Option<Box<NativeRichState>>,
     native_rich_enabled: bool,
+    pub(super) reply_ownership: bool,
+    pub(super) reply_fragment_active: bool,
+    pub(super) current_reply_owner: Option<crate::output_batch::ReplyOwner>,
+    pub(super) control_reply_owner: Option<crate::output_batch::ReplyOwner>,
+    pub(crate) owned_protocol_output: std::collections::VecDeque<OwnedProtocolReply>,
+    pub(super) clipboard_reply_destination: Option<ReplyDestination>,
+    pub(super) dropped_unowned_replies: u64,
     #[cfg(test)]
     replay_legacy_alternate: bool,
     /// Live VT storage and drawing state; history and host effects remain here.
@@ -754,3 +761,6 @@ mod alternate_parity_tests;
 #[cfg(test)]
 #[path = "osc52_oracles.rs"]
 mod osc52_oracles;
+
+mod reply_owner;
+pub(crate) use reply_owner::{OwnedProtocolReply, ReplyDestination};

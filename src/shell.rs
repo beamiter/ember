@@ -218,6 +218,13 @@ impl ShellSession {
     pub(crate) fn write_protocol(&self, data: &[u8]) -> Result<(), ShellWriteError> {
         self.actor.write(data)
     }
+    pub(crate) fn write_protocol_owned(
+        &self,
+        owner: crate::output_batch::ReplyOwner,
+        data: &[u8],
+    ) -> Result<(), ShellWriteError> {
+        self.actor.write_response_owned(owner, data.to_vec())
+    }
     pub fn view_attached(&self) -> bool {
         self.view.lock().attached()
     }

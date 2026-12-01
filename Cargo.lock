@@ -2183,7 +2183,7 @@ dependencies = [
 [[package]]
 name = "jterm_core"
 version = "0.2.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=fbd3dd8754cc7ed296eb40dc14b1015508691137#fbd3dd8754cc7ed296eb40dc14b1015508691137"
+source = "git+https://github.com/beamiter/jterm_core.git?rev=edef259c1b7fae1f1391a2a730bb04d0e73329af#edef259c1b7fae1f1391a2a730bb04d0e73329af"
 dependencies = [
  "companion-client",
  "companion-core",
@@ -2218,7 +2218,7 @@ dependencies = [
 [[package]]
 name = "jterm_engine"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=fbd3dd8754cc7ed296eb40dc14b1015508691137#fbd3dd8754cc7ed296eb40dc14b1015508691137"
+source = "git+https://github.com/beamiter/jterm_core.git?rev=edef259c1b7fae1f1391a2a730bb04d0e73329af#edef259c1b7fae1f1391a2a730bb04d0e73329af"
 dependencies = [
  "smallvec",
  "unicode-normalization",
@@ -2229,7 +2229,7 @@ dependencies = [
 [[package]]
 name = "jterm_protocol"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=fbd3dd8754cc7ed296eb40dc14b1015508691137#fbd3dd8754cc7ed296eb40dc14b1015508691137"
+source = "git+https://github.com/beamiter/jterm_core.git?rev=edef259c1b7fae1f1391a2a730bb04d0e73329af#edef259c1b7fae1f1391a2a730bb04d0e73329af"
 dependencies = [
  "jterm_engine",
  "serde",
@@ -2238,7 +2238,7 @@ dependencies = [
 [[package]]
 name = "jterm_remote_client"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=fbd3dd8754cc7ed296eb40dc14b1015508691137#fbd3dd8754cc7ed296eb40dc14b1015508691137"
+source = "git+https://github.com/beamiter/jterm_core.git?rev=edef259c1b7fae1f1391a2a730bb04d0e73329af#edef259c1b7fae1f1391a2a730bb04d0e73329af"
 dependencies = [
  "serde",
  "serde_json",
@@ -2247,7 +2247,7 @@ dependencies = [
 [[package]]
 name = "jterm_runtime"
 version = "0.1.0"
-source = "git+https://github.com/beamiter/jterm_core.git?rev=fbd3dd8754cc7ed296eb40dc14b1015508691137#fbd3dd8754cc7ed296eb40dc14b1015508691137"
+source = "git+https://github.com/beamiter/jterm_core.git?rev=edef259c1b7fae1f1391a2a730bb04d0e73329af#edef259c1b7fae1f1391a2a730bb04d0e73329af"
 dependencies = [
  "crossbeam-channel",
  "libc",

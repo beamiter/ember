@@ -72,17 +72,41 @@ impl fmt::Display for ProtocolResponseQueueError {
     }
 }
 
+#[derive(Clone, Debug)]
+struct ProtocolResponse {
+    destination: crate::terminal::ReplyDestination,
+    bytes: Vec<u8>,
+}
+impl PartialEq<Vec<u8>> for ProtocolResponse {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.bytes == *other
+    }
+}
+impl std::ops::Deref for ProtocolResponse {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+impl<'a> IntoIterator for &'a ProtocolResponse {
+    type Item = &'a u8;
+    type IntoIter = std::slice::Iter<'a, u8>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.bytes.iter()
+    }
+}
+
 struct ProtocolResponseState {
     /// One FIFO preserves request/response ordering. Capacity reservation lets
     /// small replies enter behind a bulk response without jumping ahead of it.
-    pending: VecDeque<Vec<u8>>,
+    pending: VecDeque<ProtocolResponse>,
     accounted_bytes: usize,
     accounted_messages: usize,
     closed: bool,
     // OSC 52 has no request IDs: busy refusals must follow the older read.
     // Persist across parser batches, scoped to this exact session route.
     osc52_read_pending: bool,
-    osc52_refusals: VecDeque<&'static [u8]>,
+    osc52_refusals: VecDeque<(crate::terminal::ReplyDestination, &'static [u8])>,
 }
 
 struct ProtocolResponseQueue {
@@ -97,6 +121,7 @@ struct ProtocolResponseQueue {
 /// forwards queued bytes to the session's `ShellSession`.
 #[derive(Clone)]
 pub struct ProtocolResponseSender {
+    destination: crate::terminal::ReplyDestination,
     queue: Arc<ProtocolResponseQueue>,
 }
 
@@ -110,6 +135,7 @@ impl ProtocolResponseSender {
         debug_assert!(limits.critical_reserve_bytes < limits.byte_capacity);
         debug_assert!(limits.critical_reserve_messages < limits.message_capacity);
         Self {
+            destination: crate::terminal::ReplyDestination::Legacy,
             queue: Arc::new(ProtocolResponseQueue {
                 state: ParkingMutex::new(ProtocolResponseState {
                     pending: VecDeque::new(),
@@ -126,6 +152,50 @@ impl ProtocolResponseSender {
         }
     }
 
+    pub(crate) fn with_reply_destination(
+        &self,
+        destination: crate::terminal::ReplyDestination,
+    ) -> Self {
+        Self {
+            queue: self.queue.clone(),
+            destination,
+        }
+    }
+    pub(crate) fn capture_terminal_output(
+        &self,
+        terminal: &mut TerminalState,
+    ) -> Result<(), ProtocolResponseQueueError> {
+        if !terminal.reply_ownership {
+            let response = terminal.get_output();
+            if let Err((error, mut response)) = self.try_enqueue(response) {
+                if error == ProtocolResponseQueueError::Full {
+                    response.append(&mut terminal.output_buffer);
+                    terminal.output_buffer = response;
+                }
+                return Err(error);
+            }
+            return Ok(());
+        }
+        terminal.capture_host_protocol_output();
+        while let Some(reply) = terminal.owned_protocol_output.pop_front() {
+            if let Err((error, bytes)) = self
+                .with_reply_destination(reply.destination)
+                .try_enqueue(reply.bytes)
+            {
+                if error == ProtocolResponseQueueError::Full {
+                    terminal.owned_protocol_output.push_front(
+                        crate::terminal::OwnedProtocolReply {
+                            destination: reply.destination,
+                            bytes,
+                        },
+                    );
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     /// Return true when an older OSC 52 read owns this route. Keep only a
     /// bounded suffix of refusals; dropping overflow is preferable to sending
     /// an uncorrelated reply ahead of that read or retaining unbounded work.
@@ -135,7 +205,9 @@ impl ProtocolResponseSender {
             return false;
         }
         if !state.closed && state.osc52_refusals.len() < 8 {
-            state.osc52_refusals.push_back(terminator);
+            state
+                .osc52_refusals
+                .push_back((self.destination, terminator));
         }
         true
     }
@@ -153,7 +225,18 @@ impl ProtocolResponseSender {
         if next.is_none() {
             state.osc52_read_pending = false;
         }
-        next
+        next.map(|(_, terminator)| terminator)
+    }
+    pub(crate) fn next_owned_osc52_refusal(&self) -> Option<(Self, &'static [u8])> {
+        let mut state = self.queue.state.lock();
+        let next = state.osc52_refusals.pop_front();
+        if next.is_none() {
+            state.osc52_read_pending = false;
+        }
+        next.map(|(destination, terminator)| (self.with_reply_destination(destination), terminator))
+    }
+    pub(crate) fn restore_terminal_output(&self, terminal: &mut TerminalState, response: Vec<u8>) {
+        terminal.restore_protocol_output(self.destination, response);
     }
 
     fn effective_capacity(&self, critical: bool) -> (usize, usize) {
@@ -199,7 +282,10 @@ impl ProtocolResponseSender {
     fn enqueue_locked(&self, state: &mut ProtocolResponseState, response: Vec<u8>) {
         state.accounted_bytes += response.len();
         state.accounted_messages += 1;
-        state.pending.push_back(response);
+        state.pending.push_back(ProtocolResponse {
+            destination: self.destination,
+            bytes: response,
+        });
         self.queue.repaint_ctx.request_repaint();
     }
 
@@ -210,7 +296,7 @@ impl ProtocolResponseSender {
         response: Vec<u8>,
         critical: bool,
     ) -> Result<(), (ProtocolResponseQueueError, Vec<u8>)> {
-        if response.is_empty() {
+        if response.is_empty() || self.destination == crate::terminal::ReplyDestination::Unknown {
             return Ok(());
         }
         if let Err(error) = self.validate(response.len()) {
@@ -268,7 +354,7 @@ impl ProtocolResponseSender {
         mut response: Vec<u8>,
         mut permission: Option<(&AtomicBool, Vec<u8>)>,
     ) -> Result<(), ProtocolResponseQueueError> {
-        if response.is_empty() {
+        if response.is_empty() || self.destination == crate::terminal::ReplyDestination::Unknown {
             return Ok(());
         }
         self.validate(response.len())?;
@@ -303,7 +389,14 @@ impl ProtocolResponseSender {
                 return Ok(flushed);
             };
 
-            match shell.write_protocol(response) {
+            let write = match response.destination {
+                crate::terminal::ReplyDestination::Known(owner) => {
+                    shell.write_protocol_owned(owner, response)
+                }
+                crate::terminal::ReplyDestination::Legacy => shell.write_protocol(response),
+                crate::terminal::ReplyDestination::Unknown => Ok(()),
+            };
+            match write {
                 Ok(()) => {
                     let response = state.pending.pop_front().expect("front response existed");
                     state.accounted_bytes = state.accounted_bytes.saturating_sub(response.len());
@@ -422,9 +515,13 @@ pub struct BackgroundPumpResult {
     /// one. `None` means the event channel disconnected without a status.
     pub exited_sessions: Vec<ExitedSession>,
     pub errors: Vec<(usize, String)>,
-    pub clipboard_requests: Vec<(usize, Vec<ClipboardReadRequest>)>,
+    pub clipboard_requests: Vec<(
+        usize,
+        Vec<ClipboardReadRequest>,
+        crate::terminal::ReplyDestination,
+    )>,
     pub osc52_writes: Vec<(usize, String)>,
-    pub osc52_queries: Vec<(usize, &'static [u8])>,
+    pub osc52_queries: Vec<(usize, &'static [u8], crate::terminal::ReplyDestination)>,
     pub notifications: Vec<(usize, String, String)>,
     /// Sessions that rang BEL during this pump. One entry per session even
     /// if the PTY emitted many bells in the batch.
@@ -852,29 +949,29 @@ impl SessionManager {
 
             // Timers and terminal side effects also progress when a PTY is silent.
             terminal.check_sync_output_timeout();
-            let response = terminal.get_output();
-            if let Err((error, mut response)) = protocol_responses.try_enqueue(response) {
-                // `get_output` drains. Restore the older reply before anything
-                // appended concurrently/later so retry preserves byte order.
+            if let Err(error) = protocol_responses.capture_terminal_output(&mut terminal) {
                 if error == ProtocolResponseQueueError::Full {
-                    response.append(&mut terminal.output_buffer);
-                    terminal.output_buffer = response;
                     result.has_more = true;
                 } else {
                     result.errors.push((session_idx, error.to_string()));
                 }
             }
+            let clipboard_destination = terminal.take_clipboard_reply_destination();
             let clipboard_requests = terminal.take_clipboard_read_requests();
             if !clipboard_requests.is_empty() {
-                result
-                    .clipboard_requests
-                    .push((session_idx, clipboard_requests));
+                result.clipboard_requests.push((
+                    session_idx,
+                    clipboard_requests,
+                    clipboard_destination,
+                ));
             }
             if let Some(text) = terminal.take_osc52_clipboard_set() {
                 result.osc52_writes.push((session_idx, text));
             }
             while let Some(terminator) = terminal.take_osc52_clipboard_query() {
-                result.osc52_queries.push((session_idx, terminator));
+                result
+                    .osc52_queries
+                    .push((session_idx, terminator, clipboard_destination));
             }
             for (title, body) in terminal.pending_notifications.drain(..) {
                 result.notifications.push((session_idx, title, body));
@@ -1297,6 +1394,7 @@ impl SessionManager {
         if session.purpose == SessionPurpose::RetainedCommand {
             return Some(Ok(0));
         }
+        let _ = sender.capture_terminal_output(&mut session.terminal.lock());
         Some(sender.flush(&session.shell))
     }
 
@@ -2337,8 +2435,20 @@ mod tests {
         let state = sender.queue.state.lock();
         assert_eq!(state.accounted_bytes, 10);
         assert_eq!(state.accounted_messages, 2);
-        assert_eq!(state.pending.front().map(Vec::as_slice), Some(&[1; 8][..]));
-        assert_eq!(state.pending.get(1).map(Vec::as_slice), Some(&[2, 2][..]));
+        assert_eq!(
+            state
+                .pending
+                .front()
+                .map(|response| response.bytes.as_slice()),
+            Some(&[1; 8][..])
+        );
+        assert_eq!(
+            state
+                .pending
+                .get(1)
+                .map(|response| response.bytes.as_slice()),
+            Some(&[2, 2][..])
+        );
     }
 
     #[test]
@@ -2400,7 +2510,11 @@ mod tests {
         result.unwrap().unwrap();
         let state = sender.queue.state.lock();
         assert_eq!(
-            state.pending.iter().cloned().collect::<Vec<_>>(),
+            state
+                .pending
+                .iter()
+                .map(|response| response.bytes.clone())
+                .collect::<Vec<_>>(),
             vec![vec![2; 2], b"no".to_vec()]
         );
         assert_eq!(state.accounted_bytes, 4);
@@ -2431,7 +2545,19 @@ mod tests {
 
         let state = sender.queue.state.lock();
         assert_eq!(state.pending.len(), 2);
-        assert_eq!(state.pending.front().map(Vec::as_slice), Some(&[2, 2][..]));
-        assert_eq!(state.pending.get(1).map(Vec::as_slice), Some(&[3][..]));
+        assert_eq!(
+            state
+                .pending
+                .front()
+                .map(|response| response.bytes.as_slice()),
+            Some(&[2, 2][..])
+        );
+        assert_eq!(
+            state
+                .pending
+                .get(1)
+                .map(|response| response.bytes.as_slice()),
+            Some(&[3][..])
+        );
     }
 }
