@@ -164,6 +164,27 @@ impl Default for SearchState {
 }
 
 impl SearchState {
+    /// Both scanners stop their match callback at MAX_SEARCH_MATCHES. A
+    /// truncated scan below that count therefore exhausted the text budget.
+    /// Keep this warning distinct from an exhaustive empty result.
+    pub fn limit_message(&self) -> Option<&'static str> {
+        if !self.results_truncated {
+            None
+        } else if self.matches.len() >= MAX_SEARCH_MATCHES {
+            Some("Showing the first 20,000 matches. Results are partial.")
+        } else {
+            Some("Partial results: 8 MiB text scan budget reached.")
+        }
+    }
+
+    pub fn empty_match_label(&self) -> &'static str {
+        if self.results_truncated {
+            "0 matches (partial)"
+        } else {
+            "No matches"
+        }
+    }
+
     pub fn refresh_for_terminal(
         &mut self,
         terminal: &crate::terminal::TerminalState,
@@ -1440,6 +1461,18 @@ mod tests {
         assert!(error.is_none());
         assert!(truncated);
         assert_eq!(matches.len(), MAX_SEARCH_MATCHES);
+        let state = SearchState {
+            matches,
+            results_truncated: truncated,
+            ..SearchState::new()
+        };
+        assert_eq!(
+            state.limit_message(),
+            Some("Showing the first 20,000 matches. Results are partial.")
+        );
+        let complete = SearchState::new();
+        assert_eq!(complete.empty_match_label(), "No matches");
+        assert_eq!(complete.limit_message(), None);
 
         let blank_terminal = crate::terminal::TerminalState::new(64, 2);
         let (padding_matches, error, truncated) =
@@ -1458,6 +1491,14 @@ mod tests {
         assert!(error.is_none());
         assert!(truncated);
         assert!(matches.is_empty());
+        let mut state = SearchState::new();
+        state.matches = matches;
+        state.results_truncated = truncated;
+        assert_eq!(state.empty_match_label(), "0 matches (partial)");
+        assert_eq!(
+            state.limit_message(),
+            Some("Partial results: 8 MiB text scan budget reached.")
+        );
         let (matches, error, truncated) =
             SearchEngine::search(&terminal, "zzzz", false, true, &mut None);
         assert!(error.is_none());

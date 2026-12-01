@@ -3823,7 +3823,7 @@ impl TerminalApp {
                                 .inner_margin(egui::Margin::symmetric(6, 1))
                                 .show(ui, |ui| {
                                     ui.label(
-                                        egui::RichText::new("No matches")
+                                        egui::RichText::new(self.search_state.empty_match_label())
                                             .size(
                                                 (crate::theme::workspace_font_size(ui) - 0.5)
                                                     .max(9.0),
@@ -3874,14 +3874,11 @@ impl TerminalApp {
                                 reveal_hidden_match = true;
                             }
                         });
-                    } else if self.search_state.results_truncated {
+                    } else if let Some(message) = self.search_state.limit_message() {
                         ui.label(
-                            egui::RichText::new(format!(
-                                "Showing the first {} matches",
-                                crate::search::MAX_SEARCH_MATCHES
-                            ))
-                            .size(crate::theme::workspace_font_size(ui))
-                            .color(egui::Color32::from_rgb(245, 198, 118)),
+                            egui::RichText::new(message)
+                                .size(crate::theme::workspace_font_size(ui))
+                                .color(egui::Color32::from_rgb(245, 198, 118)),
                         );
                     }
                 });
