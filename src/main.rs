@@ -6431,6 +6431,11 @@ impl TerminalApp {
 }
 
 impl eframe::App for TerminalApp {
+    #[cfg(target_os = "linux")]
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.organism.eva.clear_wayland_owner();
+    }
+
     fn on_native_root_painter_returned(&mut self, pass: u64) {
         if self.terminal_trace_prepared_pass.take() == Some(pass) {
             eva_native_trace::trace_terminal_stage(pass, "wgpu_painter_returned");
@@ -6641,6 +6646,8 @@ impl eframe::App for TerminalApp {
         if ctx.viewport_id() != egui::ViewportId::ROOT {
             return;
         }
+        #[cfg(target_os = "linux")]
+        self.organism.eva.clear_wayland_owner();
         self.kitty_keyboard.clear();
         // No UI pass runs: never replay the last frame's keyboard/IME events,
         // resize the PTY, publish a fake presentation, or touch observer input.
@@ -9395,6 +9402,8 @@ impl eframe::App for TerminalApp {
                 frame_selection_input_blocked || link_press_override,
                 trace_terminal_output,
             );
+            #[cfg(target_os = "linux")]
+            self.organism.eva.register_wayland_owner(ctx, frame);
 
             if !terminal_pointer_input_blocked && !self.terminal_input_blocked(ctx) {
                 let selection_for_primary = match primary_copy_route {

@@ -210,6 +210,13 @@ impl Trace {
     }
 }
 
+#[allow(dead_code)] // Shared with hosts that only trace the companion widgets.
+pub(crate) fn trace_terminal_stage(pass: u64, stage: &'static str) {
+    if let Some(at_ns) = monotonic_ns() {
+        log::trace!(target: "eva_terminal_latency", "terminal stage={stage} pass={pass} monotonic_ns={at_ns}");
+    }
+}
+
 #[cfg(unix)]
 fn monotonic_ns() -> Option<u64> {
     let mut time = libc::timespec {

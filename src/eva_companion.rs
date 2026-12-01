@@ -8,6 +8,7 @@ use jterm_core::{
     agent_workspace::WorkspaceRow,
 };
 use host::{
+    conversation_switch::ProjectConversationSwitch,
     provider::{CloudMode, ModelRole},
     work_card::{self, ConversationTransferView, DialogueStatus, ReplyPart},
 };
@@ -48,8 +49,34 @@ fn draft_scope(context: &host::ContextRef) -> DraftScope {
     )
 }
 
+#[derive(Default)]
+struct DialogueEditorScope {
+    revision: u64,
+    retry_active: bool,
+}
+
+impl DialogueEditorScope {
+    fn retire(&mut self, draft: &mut String) {
+        // egui saves undo state on the widget ID, separate from the text.
+        self.revision = self.revision.saturating_add(1);
+        if std::mem::take(&mut self.retry_active) {
+            draft.clear();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct WaylandOwnerRegistration {
+    // Release the guest's event queue before the retained winit owner.
+    guest: host::wayland_owner::GuestRegistration,
+    window: std::sync::Arc<winit::window::Window>,
+    retry_at: Option<Instant>,
+}
+
 pub(crate) struct EvaHost {
     runtime: Option<SharedHost>,
+    #[cfg(target_os = "linux")]
+    wayland_owner: Option<WaylandOwnerRegistration>,
     enabled: Option<bool>,
     close_requested: bool,
     close_paused_for_work: bool,
@@ -104,6 +131,7 @@ pub(crate) struct EvaHost {
     approved_selection: Option<host::SelectionEvidence>,
     conversation_source: Option<host::SelectionEvidence>,
     dialogue_draft: String,
+    dialogue_editor_scope: DialogueEditorScope,
     dialogue_keys: crate::ai_chat_panel::ComposerKeys,
     scoped_drafts: std::collections::BTreeMap<DraftScope, String>,
     dialogue_turn: Option<(String, host::ContextRef)>,
@@ -113,6 +141,9 @@ pub(crate) struct EvaHost {
     dialogue_has_private_source: bool,
     dialogue_status: DialogueStatus,
     conversation_requested: Option<host::ContextRef>,
+    conversation_id: Option<String>,
+    project_switch: ProjectConversationSwitch,
+    project_return: Option<host::ContextRef>,
     conversation_paused: bool,
     conversation_selection_until: Option<Instant>,
     conversation_history: Option<(usize, Vec<host::HistorySource>)>,
@@ -153,6 +184,8 @@ impl Default for EvaHost {
     fn default() -> Self {
         Self {
             runtime: None,
+            #[cfg(target_os = "linux")]
+            wayland_owner: None,
             enabled: None,
             close_requested: false,
             close_paused_for_work: false,
@@ -207,6 +240,7 @@ impl Default for EvaHost {
             approved_selection: None,
             conversation_source: None,
             dialogue_draft: String::new(),
+            dialogue_editor_scope: Default::default(),
             dialogue_keys: Default::default(),
             scoped_drafts: Default::default(),
             dialogue_turn: None,
@@ -216,6 +250,9 @@ impl Default for EvaHost {
             dialogue_has_private_source: false,
             dialogue_status: DialogueStatus::READY,
             conversation_requested: None,
+            conversation_id: None,
+            project_switch: Default::default(),
+            project_return: None,
             conversation_paused: false,
             conversation_selection_until: None,
             conversation_history: None,
@@ -554,6 +591,69 @@ impl EvaHost {
     pub fn host_id(&mut self, ctx: &egui::Context) -> String {
         self.runtime(ctx).gate.host_id().into()
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn clear_wayland_owner(&mut self) {
+        self.wayland_owner = None;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn register_wayland_owner(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+
+        let Some(runtime) = self.runtime.as_mut().filter(|_| !self.close_requested) else {
+            self.wayland_owner = None;
+            return;
+        };
+        let Some(challenge) = runtime.wayland_owner_challenge() else {
+            self.wayland_owner = None;
+            return;
+        };
+        let Some(window) = frame
+            .winit_window()
+            .filter(|_| !ctx.input(|input| input.viewport().minimized.unwrap_or(false)))
+        else {
+            self.wayland_owner = None;
+            return;
+        };
+        let handles = frame.display_handle().ok().zip(frame.window_handle().ok());
+        let Some((RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(surface))) =
+            handles.map(|(display, surface)| (display.as_raw(), surface.as_raw()))
+        else {
+            self.wayland_owner = None;
+            return;
+        };
+        if self.wayland_owner.as_ref().is_some_and(|owner| !std::sync::Arc::ptr_eq(&owner.window, window)) {
+            self.wayland_owner = None;
+        }
+        let owner = self.wayland_owner.get_or_insert_with(|| WaylandOwnerRegistration {
+            // The active root frame authorizes the borrowed toplevel and the
+            // retained winit window keeps its toolkit display alive.
+            guest: unsafe { host::wayland_owner::GuestRegistration::new(display.display) },
+            window: window.clone(),
+            retry_at: None,
+        });
+        let now = Instant::now();
+        if let Some(retry_at) = owner.retry_at.filter(|at| *at > now) {
+            ctx.request_repaint_after(retry_at.saturating_duration_since(now));
+            return;
+        }
+        if !owner.guest.poll_pending() {
+            self.wayland_owner = None;
+            return;
+        }
+        // Obtain the current root surface from the toolkit on each marshal.
+        if unsafe { owner.guest.register(surface.surface, challenge) }.is_some() {
+            let challenge = challenge.to_owned();
+            self.wayland_owner = None;
+            runtime.wayland_owner_registration_sent(&challenge);
+        } else {
+            let delay = std::time::Duration::from_millis(30);
+            owner.retry_at = Some(now + delay);
+            ctx.request_repaint_after(delay);
+        }
+    }
+
     /// Start healthy withdrawal; never treat a timeout or IPC receipt as retirement.
     pub fn can_close_now(&mut self) -> bool {
         if !self.enabled() || self.force_close {
@@ -807,6 +907,11 @@ impl EvaHost {
                 self.dialogue_display_pending = None;
                 self.dialogue_status = DialogueStatus::READY;
                 self.conversation_requested = None;
+                self.conversation_id = None;
+                self.project_switch.clear();
+                self.project_switch.observe_context(self.context.as_ref());
+                self.project_return = None;
+                self.dialogue_editor_scope.retire(&mut self.dialogue_draft);
                 self.conversation_history = None;
                 if let Some(context) = self.context.clone() {
                     self.runtime
@@ -843,6 +948,12 @@ impl EvaHost {
             self.conversation_selection_until = None;
             self.conversation_history = None;
             self.conversation_transfer.clear();
+            self.conversation_id = None;
+            self.conversation_requested = None;
+            self.project_switch.clear();
+            self.project_switch.observe_context(self.context.as_ref());
+            self.project_return = None;
+            self.dialogue_editor_scope.retire(&mut self.dialogue_draft);
             self.dialogue_turn = None;
             self.dialogue_save.clear();
             self.dialogue_text.clear();
@@ -879,6 +990,8 @@ impl EvaHost {
                 self.earlier_replies.clear();
                 self.dialogue_status = DialogueStatus::READY;
                 self.conversation_requested = None;
+                self.conversation_id = None;
+                self.dialogue_editor_scope.retire(&mut self.dialogue_draft);
                 self.memory_retrieval.clear();
                 self.memory_retrieval_until = None;
             }
@@ -898,6 +1011,7 @@ impl EvaHost {
         }
         if let Some(host::Reply::ConversationContext {
             context,
+            conversation_id,
             paused,
             selection_expires_in_ms,
             turn_id,
@@ -907,6 +1021,25 @@ impl EvaHost {
         }) = runtime.take_conversation()
         {
             if self.context.as_ref() == Some(&context) {
+                if self
+                    .conversation_id
+                    .as_deref()
+                    .is_some_and(|previous| previous != conversation_id)
+                {
+                    self.dialogue_editor_scope.retire(&mut self.dialogue_draft);
+                    self.dialogue_save.clear();
+                    self.dialogue_turn = None;
+                    self.dialogue_text.clear();
+                    self.earlier_replies.clear();
+                    self.dialogue_status = DialogueStatus::READY;
+                    self.conversation_history = None;
+                }
+                if let Some(turn) = turn_id.as_deref() {
+                    self.dialogue_save
+                        .confirm_conversation(turn, &context, &conversation_id);
+                }
+                self.project_switch.acknowledge(&context, &conversation_id);
+                self.conversation_id = Some(conversation_id);
                 self.conversation_paused = paused;
                 self.conversation_selection_until = selection_expires_in_ms
                     .map(|ms| Instant::now() + std::time::Duration::from_millis(ms));
@@ -932,9 +1065,15 @@ impl EvaHost {
             reply,
         }) = self.runtime.as_mut().unwrap().take_dialogue()
         {
-            self.dialogue_save
-                .observe(&turn_id, &context, &status, reply.as_deref());
-            if self.dialogue_turn.as_ref() == Some(&(turn_id, context)) {
+            if self.dialogue_status.pending()
+                && self.context.as_ref() == Some(&context)
+                && self
+                    .dialogue_turn
+                    .as_ref()
+                    .is_some_and(|(id, origin)| id == &turn_id && origin == &context)
+            {
+                self.dialogue_save
+                    .observe(&turn_id, &context, &status, reply.as_deref());
                 self.dialogue_status = DialogueStatus::from_wire(&status);
                 if self.dialogue_status.state == work_card::DialogueState::Cancelled {
                     self.trace.arm(Metric::Cancel, 1);
@@ -1111,12 +1250,16 @@ impl EvaHost {
                                 }
                             });
                         });
+                        if let Some(owner) = self.runtime.as_ref().unwrap().owner_diagnostics() {
+                            ui.label(owner.status());
+                        }
                         let scroll_id = if self.card_settings { "eva-settings" } else { "eva-chat" };
                         egui::ScrollArea::vertical()
                             .id_salt(scroll_id)
                             .max_height(ui.available_height())
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
+                                self.owner_diagnostics_ui(ui);
                                 if self.card_settings {
                                     self.settings_ui(ui);
                                 } else {
@@ -1142,8 +1285,36 @@ impl EvaHost {
         }
     }
 
+    fn owner_diagnostics_ui(&mut self, ui: &mut Ui) {
+        let focused = ui.input(|input| input.focused) && !self.card_preedit;
+        let runtime = self.runtime.as_mut().unwrap();
+        let Some(owner) = runtime.owner_diagnostics() else {
+            return;
+        };
+        let locate = ui
+            .collapsing("Previous Eva window", |ui| {
+                if let Some(location) = owner.location_text() {
+                    ui.label(location);
+                }
+                owner.locator_available()
+                    && ui
+                        .add_enabled(focused && owner.can_locate(), egui::Button::new("Locate previous window"))
+                        .clicked()
+            })
+            .body_returned
+            .unwrap_or(false);
+        if locate {
+            if let Err(reason) = runtime.locate_previous_owner() {
+                ui.label(reason);
+            }
+        }
+    }
+
     fn chat_ui(&mut self, ui: &mut Ui, pass: u64, send_on_enter: bool) {
-        ui.label(self.runtime.as_ref().unwrap().gate.status());
+        let runtime = self.runtime.as_ref().unwrap();
+        if runtime.owner_diagnostics().is_none() {
+            ui.label(runtime.gate.status());
+        }
         // Proactive notice (negotiated only). Its offer is a label; nothing here runs it.
         if let Some(notice) = self.runtime.as_ref().unwrap().notices.latest().cloned() {
             ui.group(|ui| {
@@ -1196,16 +1367,33 @@ impl EvaHost {
             ui.label(format!("Accompanying task: {status:?}"));
         }
         ui.separator();
+        self.project_switch_ui(ui);
         self.conversation_ui(ui);
         self.task_attention_ui(ui);
         self.proactivity_ui(ui);
         self.provider_ui(ui, false);
-        self.dialogue_composer(ui, send_on_enter);
+        let composer = self.dialogue_composer(ui, send_on_enter);
         let status = ui.label(self.dialogue_status.text);
         if self.dialogue_status.state == work_card::DialogueState::Cancelled
             && ui.clip_rect().contains_rect(status.rect)
         {
             self.trace.drawn(Metric::Cancel, 1);
+        }
+        if self.dialogue_draft.is_empty()
+            && !self.card_preedit
+            && self.capture_requested.is_none()
+            && self.selection_request.is_none()
+            && self.selection_review.is_none()
+            && self.approved_selection.is_none()
+        {
+            if let Some(input) = self.failed_message_input() {
+                if ui.button("Edit and resend").clicked() {
+                    self.dialogue_draft = input.to_owned();
+                    self.dialogue_editor_scope.retry_active = true;
+                    composer.request_focus();
+                    ui.ctx().request_repaint();
+                }
+            }
         }
         self.dialogue_replies(ui, pass);
         self.history_sources_ui(ui);
@@ -1294,7 +1482,17 @@ impl EvaHost {
         (self.context.as_ref() == Some(&origin)).then_some(one_use)
     }
 
-    fn dialogue_composer(&mut self, ui: &mut Ui, enter_sends: bool) {
+    fn failed_message_input(&self) -> Option<&str> {
+        let (turn, origin) = self.dialogue_turn.as_ref()?;
+        let current = self.context.as_ref().filter(|current| *current == origin)?;
+        if self.dialogue_status.pending() {
+            return None;
+        }
+        self.dialogue_save
+            .editable_failure_input_in(turn, current, self.conversation_id.as_deref()?)
+    }
+
+    fn dialogue_composer(&mut self, ui: &mut Ui, enter_sends: bool) -> egui::Response {
         let newline_modifiers = if enter_sends || ui.input(|input| input.modifiers.shift) {
             egui::Modifiers::SHIFT
         } else {
@@ -1302,7 +1500,7 @@ impl EvaHost {
         };
         let composer = ui.add(
             egui::TextEdit::multiline(&mut self.dialogue_draft)
-                .id(egui::Id::new(("eva-composer", self.context.as_ref().map(draft_scope))))
+                .id(egui::Id::new(("eva-composer", self.dialogue_editor_scope.revision)))
                 .desired_width(f32::INFINITY)
                 .desired_rows(2)
                 .char_limit(4000)
@@ -1315,6 +1513,13 @@ impl EvaHost {
         );
         if ui.clip_rect().contains_rect(composer.rect) {
             self.trace.drawn(Metric::CardOpened, 1);
+        }
+        if self.dialogue_draft.is_empty() && self.dialogue_editor_scope.retry_active {
+            self.dialogue_editor_scope.retry_active = false;
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), composer.id) {
+                state.clear_undoer();
+                state.store(ui.ctx(), composer.id);
+            }
         }
         let focused = composer.has_focus();
         let key_send = ui.input(|input| {
@@ -1338,6 +1543,7 @@ impl EvaHost {
                 }
             }
         });
+        composer
     }
 
     fn dialogue_replies(&mut self, ui: &mut Ui, pass: u64) {
@@ -1402,6 +1608,10 @@ impl EvaHost {
         let Some(context) = self.context.clone() else {
             return;
         };
+        if self.dialogue_editor_scope.retry_active && self.failed_message_input().is_none() {
+            self.dialogue_editor_scope.retire(&mut self.dialogue_draft);
+            return;
+        }
         let turn_id = uuid::Uuid::new_v4().to_string();
         let runtime = self.runtime.as_mut().expect("work card runtime");
         let request = runtime.provider_card.dialogue(
@@ -1433,7 +1643,12 @@ impl EvaHost {
                 runtime.send(request);
                 self.dialogue_save
                     .begin(&turn_id, &context, &self.dialogue_draft);
+                if let Some(conversation) = self.conversation_id.as_deref() {
+                    self.dialogue_save
+                        .confirm_conversation(&turn_id, &context, conversation);
+                }
                 self.dialogue_draft.clear();
+                self.dialogue_editor_scope.retry_active = false;
                 self.approved_selection = None;
                 self.conversation_transfer.clear();
                 self.model_role = ModelRole::Work;
@@ -1627,6 +1842,9 @@ impl EvaHost {
             self.conversation_history = None;
         }
         if matches!(action, New | Clear) {
+            self.conversation_id = None;
+            self.conversation_requested = None;
+            self.dialogue_editor_scope.retire(&mut self.dialogue_draft);
             if !self.memory_retrieval.is_empty() {
                 self.send_memory_retrieval(context, Vec::new());
             }
@@ -1640,6 +1858,61 @@ impl EvaHost {
         if action == New {
             self.dialogue_draft.clear();
         }
+    }
+
+    fn project_switch_ui(&mut self, ui: &mut Ui) {
+        let now = Instant::now();
+        self.project_switch.expire(now);
+        if let Some(deadline) = self.project_switch.return_deadline() {
+            ui.ctx().request_repaint_after(deadline.saturating_duration_since(now));
+        }
+        if let Some(status) = self.project_switch.status() {
+            ui.label(status);
+        }
+        let Some(context) = self.context.clone().filter(|context| {
+            self.runtime.as_ref().is_some_and(|runtime| {
+                runtime.gate.admits_work_card() && runtime.gate.conversation_supported()
+            })
+                && self.project_switch.previous(context).is_some()
+        }) else {
+            return;
+        };
+        let ready = ui.input(|input| input.focused)
+            && !self.dialogue_status.pending()
+            && !self.card_preedit;
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(ready, egui::Button::new("Return to the original Eva conversation")).clicked() {
+                self.project_return = self.project_switch.begin_return(&context);
+            }
+            if ui.add_enabled(ready, egui::Button::new("Start a new Eva conversation here")).clicked()
+                && self.project_switch.start_here(&context)
+            {
+                let draft = (!self.dialogue_editor_scope.retry_active)
+                    .then(|| std::mem::take(&mut self.dialogue_draft));
+                self.conversation_control(host::ConversationAction::New);
+                if let Some(draft) = draft {
+                    self.dialogue_draft = draft;
+                }
+            }
+        });
+    }
+
+    pub(crate) fn take_project_return(&mut self) -> Option<host::ContextRef> {
+        self.project_return.take()
+    }
+
+    pub(crate) fn project_return_is_bound(&self, origin: &host::ContextRef) -> bool {
+        self.runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.gate.admits_work_card() && runtime.gate.host_id() == origin.host_id)
+            && origin
+                .project_id
+                .as_ref()
+                .is_some_and(|project| self.project_conversations.get(&origin.pane_id) == Some(project))
+    }
+
+    pub(crate) fn project_return_unavailable(&mut self) {
+        self.project_switch.unavailable();
     }
 
     fn conversation_ui(&mut self, ui: &mut Ui) {
@@ -1984,6 +2257,14 @@ impl EvaHost {
                 .as_ref()
                 .is_none_or(|previous| draft_scope(previous) != draft_scope(&context))
         {
+            self.dialogue_editor_scope.retire(&mut self.dialogue_draft);
+            self.conversation_id = None;
+            self.conversation_requested = None;
+            self.dialogue_turn = None;
+            self.dialogue_save.clear();
+            self.dialogue_text.clear();
+            self.dialogue_display_pending = None;
+            self.dialogue_status = DialogueStatus::READY;
             self.context_source_revision = revision;
             context.revision = self.context.as_ref().map_or(context.revision, |previous| {
                 previous.revision.saturating_add(1).max(context.revision)
@@ -2005,6 +2286,7 @@ impl EvaHost {
                 self.dialogue_draft = self.scoped_drafts.remove(&scope).unwrap_or_default();
             }
             self.context = Some(context.clone());
+            self.project_switch.observe_context(Some(&context));
             self.attention_review = None;
             self.earlier_replies.clear();
             self.memory_retrieval.clear();
@@ -2628,6 +2910,42 @@ fn agent_validation(status: jterm_core::agent_task::TaskValidationStatus) -> hos
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_input_is_exact_and_scope_retirement_preserves_an_independent_draft() {
+        let context = host::ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane".into(),
+            task_id: None,
+            project_id: Some("project".into()),
+            revision: 4,
+        };
+        let mut eva = EvaHost {
+            context: Some(context.clone()),
+            dialogue_turn: Some(("turn".into(), context.clone())),
+            conversation_id: Some("conversation".into()),
+            dialogue_status: DialogueStatus::from_wire("provider_Timeout"),
+            ..EvaHost::default()
+        };
+        eva.dialogue_save.begin("turn", &context, "Original question");
+        eva.dialogue_save
+            .confirm_conversation("turn", &context, "conversation");
+        eva.dialogue_save
+            .observe("turn", &context, "provider_Timeout", None);
+        assert_eq!(eva.failed_message_input(), Some("Original question"));
+        eva.dialogue_draft = "Independent draft".into();
+        eva.dialogue_editor_scope.retire(&mut eva.dialogue_draft);
+        assert_eq!(eva.dialogue_draft, "Independent draft");
+        eva.dialogue_draft = eva.failed_message_input().unwrap().to_owned();
+        eva.dialogue_editor_scope.retry_active = true;
+        let previous_revision = eva.dialogue_editor_scope.revision;
+        eva.context.as_mut().unwrap().revision += 1;
+        assert_eq!(eva.failed_message_input(), None);
+        eva.dialogue_editor_scope.retire(&mut eva.dialogue_draft);
+        assert!(eva.dialogue_draft.is_empty());
+        assert!(eva.dialogue_editor_scope.revision > previous_revision);
+    }
+
     #[test]
     fn card_shortcut_claims_printable_text_before_shell_input() {
         let ctx = egui::Context::default();
