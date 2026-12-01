@@ -1705,7 +1705,8 @@ fn app_mouse_press_reports_from_snapshot<P>(
 
 fn app_mouse_frame_route<P: Copy>(
     uses_active_projection: bool,
-    projected_pointer: Option<Option<P>>,
+    project_current: impl FnOnce() -> Option<P>,
+    project_release: impl FnOnce() -> Option<P>,
     captured_last_position: Option<P>,
 ) -> AppMouseFrameRoute<P> {
     if !uses_active_projection {
@@ -1715,10 +1716,9 @@ fn app_mouse_frame_route<P: Copy>(
         };
     }
 
-    let current = projected_pointer.flatten();
     AppMouseFrameRoute {
-        current,
-        release: current.or(captured_last_position),
+        current: project_current(),
+        release: project_release().or(captured_last_position),
     }
 }
 
@@ -7036,6 +7036,12 @@ impl eframe::App for TerminalApp {
             // The compact inspector overlays live cells without resizing the PTY.
             let inspector_drawer_owns_pointer = inspector_owned_pointer_at_frame_start
                 || self.reference_inspector_drawer_owns_pointer(ctx);
+            let terminal_mouse_press = ctx.input(|input| {
+                [0, 2, 1].into_iter().find_map(|button| {
+                    app_mouse_button_edge(&input.events, button, true)
+                        .map(|(position, modifiers)| (button, position, modifiers))
+                })
+            });
 
             // Route pointer input to the pane under the pointer before taking the
             // active-session borrow below. The renderer used to switch focus only
@@ -7045,20 +7051,19 @@ impl eframe::App for TerminalApp {
                 && !sidebar_resize_pointer_claimed
                 && !inspector_drawer_owns_pointer
                 && !app::input::semantic_paste_precedes_mouse_input(&self.frame_events)
-                && ctx.input(|input| {
-                    input.pointer.button_pressed(egui::PointerButton::Primary)
-                        || input.pointer.button_pressed(egui::PointerButton::Secondary)
-                        || input.pointer.button_pressed(egui::PointerButton::Middle)
-                        || input
+                && (terminal_mouse_press.is_some()
+                    || ctx.input(|input| {
+                        input
                             .events
                             .iter()
                             .any(|event| matches!(event, egui::Event::MouseWheel { .. }))
-                });
+                    }));
             let session_before_pointer_focus = self.session_manager.active_index();
             if pointer_targets_terminal && self.layout().panes().len() > 1 {
-                if let Some(pos) =
+                let target_pointer = terminal_mouse_press.map(|(_, position, _)| position);
+                if let Some(pos) = target_pointer.or_else(|| {
                     ctx.input(|input| input.pointer.interact_pos().or(input.pointer.hover_pos()))
-                {
+                }) {
                     let on_divider = self.layout().divider_at(pos).is_some();
                     if !on_divider && self.layout_mut().focus_pane_at(pos).is_some() {
                         self.sync_active_session_to_focused_pane();
@@ -8468,17 +8473,6 @@ impl eframe::App for TerminalApp {
             }
 
             // Step 11: 鼠标处理（包括滚轮）
-            let terminal_button_pressed = ctx.input(|input| {
-                if input.pointer.button_pressed(egui::PointerButton::Primary) {
-                    Some(0)
-                } else if input.pointer.button_pressed(egui::PointerButton::Secondary) {
-                    Some(2)
-                } else if input.pointer.button_pressed(egui::PointerButton::Middle) {
-                    Some(1)
-                } else {
-                    None
-                }
-            });
             let terminal_buttons_released = ctx.input(|input| {
                 let mut buttons: SmallVec<[u8; 3]> = SmallVec::new();
                 if input.pointer.button_released(egui::PointerButton::Primary) {
@@ -8504,39 +8498,40 @@ impl eframe::App for TerminalApp {
                 })
             });
             let mut mouse_capture_started = false;
-            if let Some(button) = terminal_button_pressed.filter(|button| {
-                !mouse_cancelled
-                    && mouse_capture_accepts_new_press(self.terminal_mouse_capture.is_some())
-                    && (mouse_enabled || *button == 0)
-                    && !terminal_pointer_input_blocked
-                    && pointer_over_active_terminal
-            }) {
+            if let Some((button, press_pointer, modifiers)) =
+                terminal_mouse_press.filter(|(button, position, _)| {
+                    !mouse_cancelled
+                        && mouse_capture_accepts_new_press(self.terminal_mouse_capture.is_some())
+                        && (mouse_enabled || *button == 0)
+                        && !terminal_pointer_input_blocked
+                        && active_terminal_content_rect.is_some_and(|rect| rect.contains(*position))
+                })
+            {
                 let pointer_renderer = active_pane_renderer_idx
                     .and_then(|index| self.pane_renderers.get(index))
                     .unwrap_or(&self.renderer);
                 let content_rect = pointer_renderer
                     .last_content_rect
                     .unwrap_or_else(|| ctx.viewport_rect());
-                let (press_pointer, modifiers) = ctx.input(|input| {
-                    app_mouse_button_edge(&input.events, button, true)
-                        .map_or((pointer_pos, input.modifiers), |(pos, modifiers)| {
-                            (Some(pos), modifiers)
-                        })
-                });
-                let route_requested = mouse_press_reports_to_app(
-                    mouse_enabled,
-                    modifiers.shift,
-                    pointer_app_mouse_eligible,
-                    link_press_override,
-                );
-                let space = MouseReportSpace::for_terminal(&session.terminal.lock());
-                let press_pointer = if space == MouseReportSpace::Cells {
-                    pointer_pos
-                } else {
-                    press_pointer
+                let (space, route_requested) = {
+                    let terminal = session.terminal.lock();
+                    let app_surface = pointer_renderer.pointer_app_mouse_eligible_projected(
+                        &terminal,
+                        &mouse_projection_viewport,
+                        press_pointer,
+                    );
+                    (
+                        MouseReportSpace::for_terminal(&terminal),
+                        mouse_press_reports_to_app(
+                            mouse_enabled,
+                            modifiers.shift,
+                            app_surface,
+                            link_press_override,
+                        ),
+                    )
                 };
-                let last_position = press_pointer
-                    .filter(|_| route_requested)
+                let last_position = route_requested
+                    .then_some(press_pointer)
                     .and_then(|pointer| {
                         application_mouse_position(
                             space,
@@ -8770,25 +8765,33 @@ impl eframe::App for TerminalApp {
                     let pixel_mode = space != MouseReportSpace::Cells;
                     let frame_route = app_mouse_frame_route(
                         mouse_uses_active_projection,
-                        (mouse_uses_active_projection && !inspector_drawer_owns_pointer).then(
-                            || {
-                                pointer_pos
-                                    .filter(|_| !pixel_mode || pointer_app_mouse_eligible)
-                                    .and_then(position_at)
-                            },
-                        ),
+                        || {
+                            pointer_pos
+                                .filter(|_| !inspector_drawer_owns_pointer)
+                                .filter(|_| !pixel_mode || pointer_app_mouse_eligible)
+                                .and_then(position_at)
+                        },
+                        || {
+                            let button = reported_capture_release.filter(|_| !only_release)?;
+                            let (position, _) = ctx.input(|input| {
+                                app_mouse_button_edge(&input.events, button, false)
+                            })?;
+                            renderer
+                                .pointer_app_mouse_eligible_projected(
+                                    &terminal,
+                                    &mouse_projection_viewport,
+                                    position,
+                                )
+                                .then(|| position_at(position))
+                                .flatten()
+                        },
                         fallback_position,
                     );
 
                     if !only_release {
                         if let Some(capture) = self.terminal_mouse_capture.as_mut() {
                             if mouse_capture_started {
-                                let press = if pixel_mode {
-                                    capture.last_position
-                                } else {
-                                    frame_route.current
-                                };
-                                if let Some(report) = press.and_then(|position| {
+                                if let Some(report) = capture.last_position.and_then(|position| {
                                     let modifiers = ctx.input(|input| {
                                         app_mouse_edge_modifiers(
                                             &input.events,
@@ -8884,28 +8887,15 @@ impl eframe::App for TerminalApp {
                         reported_capture_release,
                         self.terminal_mouse_capture.as_mut(),
                     ) {
-                        let release = if pixel_mode {
-                            let has_press = capture.press_accepted
-                                || capture.pending_controls.iter().any(|pending| {
-                                    pending.kind
-                                        == crate::app::state::PendingMouseControlKind::Press
-                                });
-                            if !has_press {
-                                capture.retire_reporting();
-                                None
-                            } else {
-                                let edge = (mouse_uses_active_projection && !only_release)
-                                    .then(|| {
-                                        ctx.input(|input| {
-                                            app_mouse_button_edge(&input.events, button, false)
-                                        })
-                                    })
-                                    .flatten();
-                                edge.and_then(|(pos, _)| position_at(pos))
-                                    .or(fallback_position)
-                            }
-                        } else {
+                        let has_press = capture.press_accepted
+                            || capture.pending_controls.iter().any(|pending| {
+                                pending.kind == crate::app::state::PendingMouseControlKind::Press
+                            });
+                        let release = if has_press {
                             frame_route.release
+                        } else {
+                            capture.retire_reporting();
+                            None
                         };
                         if let Some(report) = release.and_then(|position| {
                             modes.get_mouse_release_report_at(
@@ -9987,7 +9977,7 @@ mod tests {
                 &viewport
             ));
             let last_real = (2, 3);
-            let route = app_mouse_frame_route(true, Some(None), Some(last_real));
+            let route = app_mouse_frame_route(true, || None, || None, Some(last_real));
             assert_eq!(route.current, None);
             assert_eq!(route.release, Some(last_real));
         }
@@ -10050,7 +10040,7 @@ mod tests {
                         application_cell_at_pointer(point, content, 10.0, line_height, &viewport);
                     assert_eq!(cell, None);
                     assert!(!app_mouse_press_reports_from_snapshot(true, cell));
-                    let route = app_mouse_frame_route(true, Some(cell), Some((3, 7)));
+                    let route = app_mouse_frame_route(true, || cell, || cell, Some((3, 7)));
                     assert_eq!(route.current, None);
                     assert_eq!(route.release, Some((3, 7)));
                 }
@@ -10125,7 +10115,7 @@ mod tests {
                 true,
                 false
             ));
-            let route = app_mouse_frame_route(true, Some(None), Some((4, 9)));
+            let route = app_mouse_frame_route(true, || None, || None, Some((4, 9)));
             assert_eq!(route.release, Some((4, 9)));
         }
         assert!(checked >= 4);
@@ -10430,7 +10420,7 @@ mod tests {
             ));
         }
         // Host admission never consumes or cancels the separate PTY release.
-        let route = app_mouse_frame_route(true, Some(None), Some((4, 9)));
+        let route = app_mouse_frame_route(true, || None, || None, Some((4, 9)));
         assert_eq!(route.release, Some((4, 9)));
     }
 
@@ -10569,7 +10559,7 @@ mod tests {
             )
         ));
 
-        let summary_route = app_mouse_frame_route(true, Some(None), Some(raw_cell));
+        let summary_route = app_mouse_frame_route(true, || None, || None, Some(raw_cell));
         assert_eq!(summary_route.current, None);
         assert_eq!(summary_route.release, Some(raw_cell));
     }
@@ -10577,10 +10567,82 @@ mod tests {
     #[test]
     fn inactive_mouse_capture_uses_only_its_last_raw_cell_for_release() {
         let last_raw_cell = (2, 7);
-        let route = app_mouse_frame_route(false, Some(Some((99, 101))), Some(last_raw_cell));
+        let route = app_mouse_frame_route(
+            false,
+            || panic!("inactive capture must not project motion"),
+            || panic!("inactive capture must not project release"),
+            Some(last_raw_cell),
+        );
 
         assert_eq!(route.current, None);
         assert_eq!(route.release, Some(last_raw_cell));
+    }
+
+    #[test]
+    fn cell_mouse_edges_keep_their_positions_when_motion_follows_in_the_same_frame() {
+        use super::{app_mouse_button, app_mouse_button_edge, app_mouse_edge_modifiers};
+        use crate::terminal::HistoryProjection;
+
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(80.0, 40.0));
+        let mut terminal = crate::terminal::TerminalState::new(8, 4);
+        terminal.process_input(b"\x1b[?1002;1006h");
+        let viewport = terminal.projected_viewport(HistoryProjection::identity(), false);
+        let cell = |position| application_cell_at_pointer(position, rect, 10.0, 10.0, &viewport);
+        let press = egui::pos2(15.0, 5.0);
+        let release = egui::pos2(35.0, 15.0);
+        let latest = egui::pos2(75.0, 35.0);
+        let control = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let alt = egui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let edge = |pos, pressed, modifiers| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        let events = [
+            edge(press, true, control),
+            edge(release, false, alt),
+            egui::Event::PointerMoved(latest),
+        ];
+        let (press_position, press_modifiers) = app_mouse_button_edge(&events, 0, true).unwrap();
+        let press_cell = cell(press_position).unwrap();
+        let route = app_mouse_frame_route(
+            true,
+            || cell(latest),
+            || app_mouse_button_edge(&events, 0, false).and_then(|(position, _)| cell(position)),
+            Some(press_cell),
+        );
+        let release_cell = route.release.unwrap();
+        assert_eq!(route.current, Some((3, 7)));
+        assert_eq!(
+            terminal
+                .get_mouse_report(
+                    app_mouse_button(0, press_modifiers),
+                    press_cell.1,
+                    press_cell.0
+                )
+                .as_deref(),
+            Some(b"\x1b[<16;2;1M".as_slice()),
+        );
+        assert_eq!(
+            terminal
+                .get_mouse_release_report(
+                    app_mouse_button(
+                        0,
+                        app_mouse_edge_modifiers(&events, 0, false, egui::Modifiers::NONE)
+                    ),
+                    release_cell.1,
+                    release_cell.0,
+                )
+                .as_deref(),
+            Some(b"\x1b[<8;4;2m".as_slice()),
+        );
     }
 
     #[test]
