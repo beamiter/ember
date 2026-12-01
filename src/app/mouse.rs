@@ -197,7 +197,7 @@ mod tests {
 
     #[test]
     fn native_adjacent_device_pixels_do_not_rescale_by_rounded_grid_extent() {
-        let (terminal, pixels) = measured_terminal((52, 20), (532, 480));
+        let (mut terminal, pixels) = measured_terminal((52, 20), (532, 480));
         let viewport = terminal.projected_viewport(HistoryProjection::identity(), false);
         let cell = egui::vec2(17.0 * 1233.0 / 2048.0, 24.0);
         let rect =
@@ -218,7 +218,7 @@ mod tests {
 
     #[test]
     fn fractional_origin_and_subpixel_points_stay_below_their_true_pixel_boundary() {
-        let (terminal, pixels) = measured_terminal((52, 20), (532, 480));
+        let (mut terminal, pixels) = measured_terminal((52, 20), (532, 480));
         let viewport = terminal.projected_viewport(HistoryProjection::identity(), false);
         let cell = egui::vec2(17.0 * 1233.0 / 2048.0, 24.0);
         let rect =
@@ -239,7 +239,7 @@ mod tests {
 
     #[test]
     fn physical_gpu_pitch_converted_to_logical_uses_context_scale_exactly_once() {
-        let (terminal, pixels) = measured_terminal((52, 20), (663, 600));
+        let (mut terminal, pixels) = measured_terminal((52, 20), (663, 600));
         let viewport = terminal.projected_viewport(HistoryProjection::identity(), false);
         let cell = egui::vec2(12.75 / 1.25, 30.0 / 1.25);
         let rect = egui::Rect::from_min_size(
@@ -258,7 +258,7 @@ mod tests {
         let rect =
             egui::Rect::from_min_size(egui::pos2(533.0, 246.0), egui::vec2(cell.x * 52.0, 480.0));
         for (extent, expected) in [((65535, 65535), (1, 1)), ((1, 1), (0, 0))] {
-            let (terminal, pixels) = measured_terminal((52, 20), extent);
+            let (mut terminal, pixels) = measured_terminal((52, 20), extent);
             let viewport = terminal.projected_viewport(HistoryProjection::identity(), false);
             assert_eq!(
                 pixels.position_at(egui::pos2(534.0, 247.0), rect, cell, 1.0, &viewport),
@@ -272,7 +272,7 @@ mod tests {
 
     #[test]
     fn invalid_context_scale_is_not_inferred_from_measured_pty_size() {
-        let (terminal, pixels) = measured_terminal((52, 20), (532, 480));
+        let (mut terminal, pixels) = measured_terminal((52, 20), (532, 480));
         let viewport = terminal.projected_viewport(HistoryProjection::identity(), false);
         let cell = egui::vec2(10.2, 24.0);
         let rect = egui::Rect::from_min_size(egui::pos2(533.0, 246.0), egui::vec2(532.0, 480.0));
