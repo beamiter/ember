@@ -44,7 +44,7 @@ ignore = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-git = [
-  "https://github.com/beamiter/jagent.git?rev=f269c3c6afafcf9b6d60b3cccd741649fdb74576",
-  "https://github.com/beamiter/jcompanion.git?rev=9aa569540091524d637a7115b64c587b9177a55b",
-  "https://github.com/beamiter/jterm_core.git?rev=58843a094fb43c0c5ff322f5d01433280a646cfd",
+  "https://github.com/beamiter/jagent.git?rev=6d4b1b180314a775affe957b167fba3c2a0b80f8",
+  "https://github.com/beamiter/jcompanion.git?rev=400995de94b6eac9badc0ff8c72bca2905668547",
+  "https://github.com/beamiter/jterm_core.git?rev=a9017fd3bd105906115531186df813d18f16530b",
 ]
