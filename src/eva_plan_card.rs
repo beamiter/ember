@@ -1,0 +1,521 @@
+//! Native egui presentation over the shared project-plan authority.
+use companion_host::{
+    plan_work_card::{Action, DraftTask, View},
+    ContextRef,
+};
+use egui::{RichText, Ui};
+
+const ROLES: [(&str, &str); 6] = [
+    ("architect", "Architect"),
+    ("research", "Research"),
+    ("coding", "Coding"),
+    ("testing", "Testing"),
+    ("review", "Review"),
+    ("optimization", "Optimization"),
+];
+
+pub(crate) struct PlanPane {
+    scope: Option<ContextRef>,
+    selected_plan: Option<String>,
+    selected_node: Option<String>,
+    selected_proposal: Option<String>,
+    saved_seen: Option<String>,
+    last_status: String,
+    retirement_key: Option<(String, String)>,
+    confirm_retirement: bool,
+    task_id: String,
+    role: String,
+    goal: String,
+    dependencies: String,
+    draft: Vec<DraftTask>,
+    destination: String,
+    claim_code: String,
+    error: Option<String>,
+}
+impl Default for PlanPane {
+    fn default() -> Self {
+        Self {
+            scope: None,
+            selected_plan: None,
+            selected_node: None,
+            selected_proposal: None,
+            saved_seen: None,
+            last_status: String::new(),
+            retirement_key: None,
+            confirm_retirement: false,
+            task_id: String::new(),
+            role: "coding".into(),
+            goal: String::new(),
+            dependencies: String::new(),
+            draft: Vec::new(),
+            destination: String::new(),
+            claim_code: String::new(),
+            error: None,
+        }
+    }
+}
+fn input(ui: &mut Ui, title: &str, value: &mut String, multiline: bool, limit: usize) {
+    let label = ui.label(title);
+    let edit = if multiline {
+        egui::TextEdit::multiline(value).desired_rows(2)
+    } else {
+        egui::TextEdit::singleline(value)
+    };
+    ui.add(
+        edit.desired_width(f32::INFINITY)
+            .hint_text(title)
+            .char_limit(limit),
+    )
+    .labelled_by(label.id);
+}
+fn data(ui: &mut Ui, value: &impl serde::Serialize) {
+    let text = serde_json::to_string_pretty(value).expect("plan presentation");
+    ui.add(
+        egui::Label::new(RichText::new(text).monospace())
+            .wrap()
+            .selectable(true),
+    );
+}
+impl PlanPane {
+    pub fn scope_changed(&mut self, current: Option<&ContextRef>) {
+        let same_origin = self.scope.as_ref().zip(current).is_some_and(|(old, new)| {
+            old.host_id == new.host_id
+                && old.pane_id == new.pane_id
+                && old.project_id == new.project_id
+        });
+        if !same_origin {
+            *self = Self {
+                scope: current.cloned(),
+                ..Default::default()
+            };
+        } else if self.scope.as_ref() != current {
+            self.withdrawn();
+            self.scope = current.cloned();
+        }
+    }
+    /// Keep the user's unsent draft in its pane, while review controls require
+    /// fresh acknowledgement after a withdrawal or context revision change.
+    pub fn withdrawn(&mut self) {
+        self.selected_node = None;
+        self.selected_proposal = None;
+        self.retirement_key = None;
+        self.confirm_retirement = false;
+        self.destination.clear();
+        self.claim_code.clear();
+        self.error = None;
+    }
+    pub fn outcome(&mut self, result: Result<(), String>) {
+        self.error = result.err();
+    }
+    fn add_task(&mut self) {
+        self.draft.push(DraftTask {
+            id: self.task_id.trim().into(),
+            role: self.role.clone(),
+            description: self.goal.clone(),
+            dependencies: self
+                .dependencies
+                .split(|character: char| character == ',' || character.is_whitespace())
+                .filter(|part| !part.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        });
+        self.task_id.clear();
+        self.goal.clear();
+        self.dependencies.clear();
+        self.role = "coding".into();
+    }
+    pub fn show(&mut self, ui: &mut Ui, context: &ContextRef, view: &View) -> Option<Action> {
+        self.scope_changed(Some(context));
+        if view.status == "Plan claimed. Review it in this pane." && self.last_status != view.status
+        {
+            self.claim_code.clear();
+        }
+        self.last_status = view.status.clone();
+        if view.saved_plan.is_some() && self.saved_seen != view.saved_plan {
+            self.saved_seen = view.saved_plan.clone();
+            self.selected_plan = view.saved_plan.clone();
+            if view.status == "Plan saved." {
+                self.draft.clear();
+                self.task_id.clear();
+                self.goal.clear();
+                self.dependencies.clear();
+                self.role = "coding".into();
+            }
+            self.withdrawn();
+        }
+        let mut action = None;
+        egui::CollapsingHeader::new("Project plans")
+            .id_salt("eva-project-plans")
+            .show(ui, |ui| {
+                ui.label(format!("Project {}", view.project_id));
+                let idle = !view.pending && view.binding.is_none();
+                if ui
+                    .add_enabled(idle, egui::Button::new("Refresh plans"))
+                    .clicked()
+                {
+                    action = Some(Action::Catalog);
+                }
+                if !view.status.is_empty() {
+                    ui.label(&view.status);
+                }
+                if let Some(error) = &self.error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                let selected_label = self
+                    .selected_plan
+                    .as_ref()
+                    .and_then(|id| view.rows.iter().find(|row| &row.plan_id == id))
+                    .map(|row| format!("{} · {}", row.label, row.state))
+                    .unwrap_or_else(|| "Choose a plan".into());
+                let previous = self.selected_plan.clone();
+                ui.add_enabled_ui(idle, |ui| {
+                    egui::ComboBox::from_label("Saved plan")
+                        .selected_text(selected_label)
+                        .width(240.)
+                        .show_ui(ui, |ui| {
+                            for row in &view.rows {
+                                ui.selectable_value(
+                                    &mut self.selected_plan,
+                                    Some(row.plan_id.clone()),
+                                    format!("{} · {}", row.label, row.state),
+                                );
+                            }
+                        });
+                });
+                if self.selected_plan != previous {
+                    self.selected_node = None;
+                    self.selected_proposal = None;
+                    self.confirm_retirement = false;
+                }
+                if let Some(row) = self
+                    .selected_plan
+                    .as_ref()
+                    .and_then(|id| view.rows.iter().find(|row| &row.plan_id == id))
+                {
+                    ui.small(&row.plan_id);
+                    if let Some(counts) = &row.counts {
+                        ui.label(format!(
+                            "{} nodes · {} ready · {} completed · {} unknown",
+                            row.node_count, counts.ready, counts.completed, counts.unknown
+                        ));
+                    }
+                    if let Some(detail) = &row.detail {
+                        ui.label(detail);
+                    }
+                    if ui
+                        .add_enabled(idle, egui::Button::new("Review plan"))
+                        .clicked()
+                    {
+                        action = Some(Action::Review {
+                            plan_id: row.plan_id.clone(),
+                        });
+                    }
+                } else if view.loaded && view.rows.is_empty() {
+                    ui.label("No plans saved in this pane.");
+                }
+                if let Some(review) = view
+                    .review
+                    .as_ref()
+                    .filter(|review| self.selected_plan.as_deref() == Some(review.plan_id.as_str()))
+                {
+                    ui.collapsing("Reviewed graph and execution evidence", |ui| {
+                        data(ui, &review.graph);
+                        for node in &review.nodes {
+                            ui.push_id(&node.node_id, |ui| {
+                                egui::CollapsingHeader::new(format!(
+                                    "{} · {}",
+                                    node.node_id, node.state
+                                ))
+                                .show(ui, |ui| data(ui, node));
+                            });
+                        }
+                    });
+                    let ready: Vec<_> = review
+                        .nodes
+                        .iter()
+                        .filter(|node| node.state == "ready")
+                        .collect();
+                    if self
+                        .selected_node
+                        .as_ref()
+                        .is_some_and(|id| !ready.iter().any(|node| &node.node_id == id))
+                    {
+                        self.selected_node = None;
+                    }
+                    if self.selected_proposal.as_ref().is_some_and(|id| {
+                        !view
+                            .proposals
+                            .iter()
+                            .any(|proposal| &proposal.proposal_id == id)
+                    }) {
+                        self.selected_proposal = None;
+                    }
+                    ui.add_enabled_ui(idle, |ui| {
+                        egui::ComboBox::from_label("Ready plan node")
+                            .selected_text(
+                                self.selected_node
+                                    .as_deref()
+                                    .unwrap_or("Choose a ready node"),
+                            )
+                            .show_ui(ui, |ui| {
+                                for node in &ready {
+                                    ui.selectable_value(
+                                        &mut self.selected_node,
+                                        Some(node.node_id.clone()),
+                                        &node.node_id,
+                                    );
+                                }
+                            });
+                        let selected = self.selected_proposal.as_ref().and_then(|id| {
+                            view.proposals
+                                .iter()
+                                .find(|proposal| &proposal.proposal_id == id)
+                        });
+                        egui::ComboBox::from_label("Eva task suggestion")
+                            .selected_text(
+                                selected.map_or("Choose a task suggestion", |proposal| {
+                                    proposal.title.as_str()
+                                }),
+                            )
+                            .show_ui(ui, |ui| {
+                                for proposal in &view.proposals {
+                                    ui.selectable_value(
+                                        &mut self.selected_proposal,
+                                        Some(proposal.proposal_id.clone()),
+                                        &proposal.title,
+                                    );
+                                }
+                            });
+                    });
+                    let proposal = self.selected_proposal.as_ref().and_then(|id| {
+                        view.proposals
+                            .iter()
+                            .find(|proposal| &proposal.proposal_id == id)
+                    });
+                    if let Some(proposal) = proposal {
+                        ui.add(egui::Label::new(&proposal.text).wrap().selectable(true));
+                    }
+                    if ui
+                        .add_enabled(
+                            idle && self.selected_node.is_some() && proposal.is_some(),
+                            egui::Button::new("Bind suggestion"),
+                        )
+                        .clicked()
+                    {
+                        let proposal = proposal.expect("selected suggestion");
+                        action = Some(Action::Bind {
+                            plan_id: review.plan_id.clone(),
+                            node_id: self.selected_node.clone().expect("selected node"),
+                            proposal_id: proposal.proposal_id.clone(),
+                            proposal_digest: proposal.digest.clone(),
+                        });
+                    }
+                    let key = review
+                        .retirement_digest
+                        .as_ref()
+                        .map(|digest| (review.plan_id.clone(), digest.clone()));
+                    if self.retirement_key != key {
+                        self.retirement_key = key;
+                        self.confirm_retirement = false;
+                    }
+                    if let Some(digest) = &review.retirement_digest {
+                        ui.add_enabled_ui(idle, |ui| {
+                            ui.checkbox(
+                                &mut self.confirm_retirement,
+                                "Confirm retirement of reviewed plan",
+                            );
+                        });
+                        if ui
+                            .add_enabled(
+                                idle && self.confirm_retirement,
+                                egui::Button::new("Retire plan"),
+                            )
+                            .clicked()
+                        {
+                            self.confirm_retirement = false;
+                            action = Some(Action::Retire {
+                                plan_id: review.plan_id.clone(),
+                                digest: digest.clone(),
+                            });
+                        }
+                    }
+                }
+                if let Some(binding) = &view.binding {
+                    ui.group(|ui| {
+                        ui.label(format!(
+                            "Bound to {} · {}",
+                            binding.plan_id, binding.node_id
+                        ));
+                        ui.add(egui::Label::new(&binding.text).wrap().selectable(true));
+                        if ui
+                            .add_enabled(
+                                !view.pending,
+                                egui::Button::new("Approve task for this node"),
+                            )
+                            .clicked()
+                        {
+                            action = Some(Action::Approve {
+                                selection_id: binding.selection_id.clone(),
+                            });
+                        }
+                    });
+                }
+                ui.collapsing("Transfer plan control", |ui| {
+                    ui.label("Plan receiver address");
+                    if ui.button("Copy plan receiver address").clicked() {
+                        ui.ctx().copy_text(view.receiver_address.clone());
+                    }
+                    ui.add(
+                        egui::Label::new(&view.receiver_address)
+                            .wrap()
+                            .selectable(true),
+                    );
+                    ui.add_enabled_ui(idle, |ui| {
+                        input(
+                            ui,
+                            "Destination pane address",
+                            &mut self.destination,
+                            true,
+                            2048,
+                        );
+                        let reviewed = view.review.as_ref().filter(|review| {
+                            self.selected_plan.as_deref() == Some(review.plan_id.as_str())
+                        });
+                        if ui
+                            .add_enabled(
+                                reviewed.is_some() && !self.destination.trim().is_empty(),
+                                egui::Button::new("Create plan transfer code"),
+                            )
+                            .clicked()
+                        {
+                            action = Some(Action::Export {
+                                plan_id: reviewed.expect("reviewed plan").plan_id.clone(),
+                                receiver_address: self.destination.clone(),
+                            });
+                        }
+                        if let Some(offer) = view.transfer.as_ref().filter(|offer| {
+                            reviewed.is_some_and(|review| review.plan_id == offer.plan_id)
+                        }) {
+                            ui.label("Plan transfer offer code");
+                            ui.add(egui::Label::new(&offer.code).selectable(true));
+                            if ui.button("Copy plan transfer code").clicked() {
+                                ui.ctx().copy_text(offer.code.clone());
+                            }
+                        }
+                        input(ui, "Plan transfer code", &mut self.claim_code, false, 128);
+                        if ui
+                            .add_enabled(
+                                !self.claim_code.trim().is_empty(),
+                                egui::Button::new("Claim plan"),
+                            )
+                            .clicked()
+                        {
+                            action = Some(Action::Claim {
+                                code: self.claim_code.trim().into(),
+                            });
+                        }
+                    });
+                });
+                ui.collapsing("Author a plan", |ui| {
+                    ui.add_enabled_ui(idle, |ui| {
+                        input(ui, "Plan task ID", &mut self.task_id, false, 128);
+                        egui::ComboBox::from_label("Plan task role")
+                            .selected_text(
+                                ROLES
+                                    .iter()
+                                    .find(|(role, _)| *role == self.role)
+                                    .map_or("Coding", |(_, label)| *label),
+                            )
+                            .show_ui(ui, |ui| {
+                                for (role, label) in ROLES {
+                                    ui.selectable_value(&mut self.role, role.into(), label);
+                                }
+                            });
+                        input(ui, "Plan task goal", &mut self.goal, true, 4096);
+                        input(ui, "Plan dependencies", &mut self.dependencies, false, 4096);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(
+                                    self.draft.len() < 32
+                                        && !self.task_id.trim().is_empty()
+                                        && !self.goal.trim().is_empty(),
+                                    egui::Button::new("Add task"),
+                                )
+                                .clicked()
+                            {
+                                self.add_task();
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.draft.is_empty(),
+                                    egui::Button::new("Remove last task"),
+                                )
+                                .clicked()
+                            {
+                                self.draft.pop();
+                            }
+                            let unfinished = !self.task_id.trim().is_empty()
+                                || !self.goal.trim().is_empty()
+                                || !self.dependencies.trim().is_empty();
+                            if ui
+                                .add_enabled(
+                                    !self.draft.is_empty() && !unfinished,
+                                    egui::Button::new("Save plan"),
+                                )
+                                .clicked()
+                            {
+                                action = Some(Action::Create {
+                                    tasks: self.draft.clone(),
+                                });
+                            }
+                        });
+                        for task in &self.draft {
+                            let suffix = if task.dependencies.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" · depends on {}", task.dependencies.join(", "))
+                            };
+                            ui.label(format!(
+                                "{} · {} · {}{suffix}",
+                                task.id, task.role, task.description
+                            ));
+                        }
+                    });
+                });
+            });
+        action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn context(project: &str, revision: u64) -> ContextRef {
+        ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane".into(),
+            task_id: None,
+            project_id: Some(project.into()),
+            revision,
+        }
+    }
+    #[test]
+    fn draft_stays_in_its_project_and_confirmation_retires_on_revision_change() {
+        let mut pane = PlanPane::default();
+        pane.scope_changed(Some(&context("alpha", 1)));
+        pane.task_id = "build".into();
+        pane.goal = "Review the build".into();
+        pane.dependencies = "prepare, prepare".into();
+        pane.add_task();
+        assert_eq!(pane.draft[0].dependencies, ["prepare", "prepare"]);
+        pane.confirm_retirement = true;
+        pane.destination = "old destination".into();
+        pane.scope_changed(Some(&context("alpha", 2)));
+        assert_eq!(pane.draft.len(), 1);
+        assert!(!pane.confirm_retirement);
+        assert!(pane.destination.is_empty());
+        pane.scope_changed(Some(&context("beta", 3)));
+        assert!(pane.draft.is_empty());
+        assert_eq!(pane.role, "coding");
+    }
+}

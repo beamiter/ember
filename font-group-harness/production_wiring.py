@@ -134,6 +134,11 @@ def verify_workspace_font_group_wiring(main):
                 .show(ui, |ui| self.render_sidebar_tasks(ui));
         } else {
             self.render_terminal_content(ui, ctx, frame_pointer_input_blocked, frame_selection_input_blocked);
+            if trace_terminal_output {
+                let pass = ctx.cumulative_pass_nr();
+                self.terminal_trace_prepared_pass = Some(pass);
+                eva_native_trace::trace_terminal_stage(pass, "terminal_widget_prepared",);
+            }
             self.render_reference_rich_canvas(ui);
         }
     ''')

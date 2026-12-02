@@ -21,6 +21,7 @@ mod debug;
 mod debug_panel;
 mod delimited_reference;
 mod eva_companion;
+mod eva_plan_card;
 mod eva_glyphs;
 mod eva_native_trace;
 mod eva_task_attention;

@@ -111,6 +111,8 @@ pub(crate) struct EvaHost {
     revision: u64,
     admission_generation: u64,
     work_card_withdrawal: u64,
+    plans: host::plan_work_card::PlanWorkCard,
+    plan_pane: crate::eva_plan_card::PlanPane,
     task: Option<(String, u64, host::TaskStatus)>,
     anchor: Option<(String, String)>,
     context: Option<host::ContextRef>,
@@ -220,6 +222,8 @@ impl Default for EvaHost {
             revision: 0,
             admission_generation: 0,
             work_card_withdrawal: 0,
+            plans: Default::default(),
+            plan_pane: Default::default(),
             task: None,
             anchor: None,
             context: None,
@@ -885,6 +889,8 @@ impl EvaHost {
             let generation = self.runtime.as_ref().unwrap().gate.admission_generation();
             if generation != self.admission_generation {
                 self.admission_generation = generation;
+                self.plans = Default::default();
+                self.plan_pane.withdrawn();
                 self.geometry = None;
                 self.focus = None;
                 self.input = None;
@@ -939,6 +945,8 @@ impl EvaHost {
         let withdrawal = runtime.work_card_withdrawal_generation();
         if self.work_card_withdrawal != withdrawal {
             self.work_card_withdrawal = withdrawal;
+            self.plans = Default::default();
+            self.plan_pane.withdrawn();
             self.selection_review = None;
             self.selection_request = None;
             self.capture_requested = None;
@@ -963,6 +971,10 @@ impl EvaHost {
             self.model_role = ModelRole::Work;
             self.memory_retrieval.clear();
             self.memory_retrieval_until = None;
+        }
+        self.plans.drain(runtime, self.context.as_ref(), Instant::now());
+        if let Some(deadline) = self.plans.deadline() {
+            ui.ctx().request_repaint_after(deadline.saturating_duration_since(Instant::now()));
         }
         if self.card
             && runtime.gate.provider_controls_supported()
@@ -1333,7 +1345,9 @@ impl EvaHost {
             ui.group(|ui| {
                 ui.label(host::proposal::card_text(&proposal));
                 ui.horizontal(|ui| {
-                    if ui.button("Approve").clicked() {
+                    let standalone = !self.plans.manages_proposal(&proposal.proposal_id)
+                        && !self.runtime.as_ref().unwrap().proposals.is_plan_bound(&proposal.proposal_id);
+                    if ui.add_enabled(standalone, egui::Button::new("Approve")).clicked() {
                         self.runtime.as_mut().unwrap().approve_proposal(&proposal.proposal_id);
                     }
                     if ui.button("Decline").clicked() {
@@ -1370,6 +1384,7 @@ impl EvaHost {
         self.project_switch_ui(ui);
         self.conversation_ui(ui);
         self.task_attention_ui(ui);
+        self.plans_ui(ui);
         self.proactivity_ui(ui);
         self.provider_ui(ui, false);
         let composer = self.dialogue_composer(ui, send_on_enter);
@@ -2141,6 +2156,36 @@ impl EvaHost {
         }
     }
 
+    fn plans_ui(&mut self, ui: &mut Ui) {
+        let Some(context) = self.context.clone() else {
+            return;
+        };
+        let Some(runtime) = self.runtime.as_ref() else {
+            return;
+        };
+        if !host::plan_work_card::PlanWorkCard::enabled(runtime) {
+            return;
+        }
+        if context.project_id.is_none() {
+            ui.collapsing("Project plans", |ui| {
+                ui.label("Set this pane's shared project scope in Continue in another window.");
+            });
+            return;
+        }
+        let Some(view) = self.plans.view(runtime, &context) else {
+            return;
+        };
+        if let Some(action) = self.plan_pane.show(ui, &context, &view) {
+            let result = self.plans.begin(
+                self.runtime.as_mut().expect("plan runtime"),
+                context,
+                action,
+            );
+            self.plan_pane.outcome(result);
+            ui.ctx().request_repaint();
+        }
+    }
+
     fn memory_retrieval_ui(&mut self, ui: &mut Ui, context: &host::ContextRef) {
         if self.memory_retrieval_until.is_some_and(|until| until <= Instant::now()) {
             self.memory_retrieval.clear();
@@ -2285,6 +2330,8 @@ impl EvaHost {
                 }
                 self.dialogue_draft = self.scoped_drafts.remove(&scope).unwrap_or_default();
             }
+            self.plans = Default::default();
+            self.plan_pane.scope_changed(Some(&context));
             self.context = Some(context.clone());
             self.project_switch.observe_context(Some(&context));
             self.attention_review = None;

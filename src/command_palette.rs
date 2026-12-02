@@ -1490,7 +1490,10 @@ mod tests {
             ("Pause Eva cloud", Command::EvaPauseCloud),
         ] {
             palette.set_query(name);
-            assert!(palette.get_results().iter().any(|(row, _)| row.name == name && row.command == command));
+            assert!(palette
+                .get_results()
+                .iter()
+                .any(|(row, _)| row.name == name && row.command == command));
             assert_eq!(command.to_string().parse(), Ok(command));
         }
     }

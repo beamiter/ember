@@ -2,6 +2,8 @@
 
 新版 Shared Eva 默认启用，由 JWM 随图形会话启动共享协调器。四端只连接同一协调器；设置 `eva_companion_enabled = false` 并重启窗口可关闭。旧本地 Organism 仅在显式关闭 Shared Eva 后使用。
 
+Eva 的 Chat 工作卡提供原生 **Project plans**。先在 **Continue in another window** 为当前 pane 设置共享项目 scope，再刷新计划目录。可以编写节点、角色和依赖，审阅图与执行证据，绑定当前 Eva 建议后单独批准，并确认退休所审阅的计划。**Transfer plan control** 展示精确接收地址与一次性代码，供同项目的已连接窗格明确移交控制。任务创建、启动、权限审批和验证继续使用现有任务界面。
+
 ember is a Linux terminal emulator written in Rust. It combines an egui
 desktop shell with a WGPU text pipeline, a built-in VTE/ANSI parser, tabs,
 split panes, searchable scrollback and Kitty protocol extensions.

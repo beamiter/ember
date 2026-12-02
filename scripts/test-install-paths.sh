@@ -305,7 +305,7 @@ assert_regular_file "atomically replaced destination" "${installed_binary}"
 cmp -- "${prebuilt_binary}" "${installed_binary}" \
     || fail "atomically replaced binary differs from its source"
 shopt -s nullglob
-binary_temps=("${installed_binary}.install."*)
+binary_temps=("${installed_binary%/*}/.ember.install."*)
 desktop_temps=("${roundtrip_stage}${roundtrip_share}/applications/.${APP_ID}.desktop.install."*)
 shopt -u nullglob
 (( ${#binary_temps[@]} == 0 )) || fail "binary install left temporary files"
@@ -390,6 +390,72 @@ assert_regular_file "atomically replaced metainfo" "${resource_metainfo}"
 env HOME="${TEST_HOME}" PATH="${TEST_PATH}" DESTDIR="${resource_stage}" \
     "${UNINSTALLER}" --prefix "${resource_prefix}" >/dev/null
 
+# A failed resource publication or final binary rename must restore the whole
+# previous generation, including inode ownership and modes. These are explicit
+# fault injections; the installed files are controlled synthetic fixtures.
+for failure_at in 2 6; do
+    transaction_root="${TEST_ROOT}/transaction-${failure_at}"
+    transaction_stage="${transaction_root}/stage"
+    transaction_prefix="/opt/ember-transaction"
+    transaction_tools="${transaction_root}/tools"
+    transaction_state="${transaction_root}/mv-count"
+    mkdir -p "${transaction_tools}"
+    env HOME="${TEST_HOME}" PATH="${TEST_PATH}" DESTDIR="${transaction_stage}" \
+        "${INSTALLER}" --binary "${prebuilt_binary}" \
+        --prefix "${transaction_prefix}" --no-config >/dev/null
+    transaction_share="${transaction_stage}${transaction_prefix}/share"
+    transaction_targets=(
+        "${transaction_share}/applications/${APP_ID}.desktop"
+        "${transaction_share}/metainfo/${APP_ID}.metainfo.xml"
+        "${transaction_share}/icons/hicolor/scalable/apps/${APP_ID}.svg"
+        "${transaction_share}/icons/hicolor/128x128/apps/${APP_ID}.png"
+        "${transaction_share}/icons/hicolor/256x256/apps/${APP_ID}.png"
+        "${transaction_stage}${transaction_prefix}/bin/ember"
+    )
+    transaction_identities=()
+    for index in "${!transaction_targets[@]}"; do
+        printf 'previous generation %s\n' "${index}" >"${transaction_targets[index]}"
+        chmod 0600 "${transaction_targets[index]}"
+        transaction_identities+=("$(stat -c '%d:%i:%u:%g' -- "${transaction_targets[index]}")")
+    done
+    # shellcheck disable=SC2016
+    printf '%s\n' \
+        '#!/bin/sh' \
+        'set -eu' \
+        'state=${EMBER_TRANSACTION_STATE:?}' \
+        'count=0' \
+        '[ ! -f "$state" ] || read -r count <"$state"' \
+        'count=$((count + 1))' \
+        'printf "%s\n" "$count" >"$state"' \
+        'if [ "$count" -eq "${EMBER_TRANSACTION_FAIL_AT:?}" ]; then' \
+        '    : >"$state.fired"' \
+        '    exit 74' \
+        'fi' \
+        'exec /usr/bin/mv "$@"' \
+        >"${transaction_tools}/mv"
+    chmod 0755 "${transaction_tools}/mv"
+    if env HOME="${TEST_HOME}" PATH="${transaction_tools}:${TEST_PATH}" \
+        DESTDIR="${transaction_stage}" EMBER_TRANSACTION_STATE="${transaction_state}" \
+        EMBER_TRANSACTION_FAIL_AT="${failure_at}" \
+        "${INSTALLER}" --binary "${prebuilt_binary}" \
+        --prefix "${transaction_prefix}" --no-config \
+        >"${transaction_root}/failure.log" 2>&1; then
+        fail "installer accepted generation publication failure ${failure_at}"
+    fi
+    [[ -f "${transaction_state}.fired" ]] || fail "transaction injection did not run"
+    for index in "${!transaction_targets[@]}"; do
+        [[ "$(<"${transaction_targets[index]}")" == "previous generation ${index}" ]] \
+            || fail "transaction failure changed ${transaction_targets[index]}"
+        [[ "$(stat -c '%a' -- "${transaction_targets[index]}")" == 600 ]] \
+            || fail "transaction failure changed a previous mode"
+        [[ "$(stat -c '%d:%i:%u:%g' -- "${transaction_targets[index]}")" == \
+            "${transaction_identities[index]}" ]] \
+            || fail "transaction failure changed a previous inode or owner"
+    done
+    [[ -z "$(find "${transaction_stage}" \( -name '*.install.*' -o -name '*.rollback.*' \) -print -quit)" ]] \
+        || fail "transaction rollback left staging or backup artifacts"
+done
+
 # Force a signal after the same-directory temporary has been populated but
 # before rename. EXIT cleanup must remove the temp and leave the old target.
 interrupt_tools="${TEST_ROOT}/interrupt-tools"
@@ -403,12 +469,10 @@ printf 'old interrupt ember\n' >"${interrupt_binary}"
 printf '%s\n' \
     '#!/bin/sh' \
     'set -eu' \
-    'last=""' \
-    'for argument do last="${argument}"; done' \
-    '/usr/bin/install "$@"' \
-    'case "${last}" in *.install.*) kill -TERM "${PPID}" ;; esac' \
-    >"${interrupt_tools}/install"
-chmod 0755 "${interrupt_tools}/install"
+    '/usr/bin/cat "$@"' \
+    'kill -TERM "${PPID}"' \
+    >"${interrupt_tools}/cat"
+chmod 0755 "${interrupt_tools}/cat"
 if {
     env HOME="${TEST_HOME}" PATH="${interrupt_tools}:${TEST_PATH}" \
         DESTDIR="${interrupt_stage}" "${INSTALLER}" --binary "${prebuilt_binary}" \
@@ -419,7 +483,7 @@ fi
 [[ "$(<"${interrupt_binary}")" == 'old interrupt ember' ]] \
     || fail "pre-rename interruption replaced the old binary"
 shopt -s nullglob
-interrupt_temps=("${interrupt_binary}.install."*)
+interrupt_temps=("${interrupt_binary%/*}/.ember.install."*)
 shopt -u nullglob
 (( ${#interrupt_temps[@]} == 0 )) \
     || fail "pre-rename interruption left a binary temporary"
