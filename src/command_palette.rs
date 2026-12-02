@@ -705,27 +705,27 @@ impl CommandPalette {
                 crate::keybindings::Command::HelpToggle,
             ),
             CommandInfo::new(
-                "Ask Eva",
+                jterm_core::keybindings::EvaAction::Ask.title(),
                 CommandCategory::Window,
-                "Open the Eva work card",
+                jterm_core::keybindings::EvaAction::Ask.description(),
                 crate::keybindings::Command::EvaAsk,
             ),
             CommandInfo::new(
-                "Explain selection",
+                jterm_core::keybindings::EvaAction::ExplainSelection.title(),
                 CommandCategory::Window,
-                "Review the current terminal selection for one Eva message",
+                jterm_core::keybindings::EvaAction::ExplainSelection.description(),
                 crate::keybindings::Command::EvaExplainSelection,
             ),
             CommandInfo::new(
-                "Show needs you",
+                jterm_core::keybindings::EvaAction::NeedsYou.title(),
                 CommandCategory::Window,
-                "Review tasks waiting for your input in Eva",
+                jterm_core::keybindings::EvaAction::NeedsYou.description(),
                 crate::keybindings::Command::EvaNeedsYou,
             ),
             CommandInfo::new(
-                "Pause cloud",
+                jterm_core::keybindings::EvaAction::PauseCloud.title(),
                 CommandCategory::Window,
-                "Switch Eva to local companion mode",
+                jterm_core::keybindings::EvaAction::PauseCloud.description(),
                 crate::keybindings::Command::EvaPauseCloud,
             ),
             CommandInfo::new(
@@ -1485,9 +1485,9 @@ mod tests {
         palette.open();
         for (name, command) in [
             ("Ask Eva", Command::EvaAsk),
-            ("Explain selection", Command::EvaExplainSelection),
-            ("Show needs you", Command::EvaNeedsYou),
-            ("Pause cloud", Command::EvaPauseCloud),
+            ("Explain selection with Eva", Command::EvaExplainSelection),
+            ("Show what Eva needs from you", Command::EvaNeedsYou),
+            ("Pause Eva cloud", Command::EvaPauseCloud),
         ] {
             palette.set_query(name);
             assert!(palette.get_results().iter().any(|(row, _)| row.name == name && row.command == command));
