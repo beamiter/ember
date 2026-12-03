@@ -1222,6 +1222,8 @@ fn task_row_button(
             |ui| {
                 ui.set_clip_rect(content.intersect(ui.clip_rect()));
                 ui.spacing_mut().item_spacing.y = row_spacing;
+                // The row owns the click, including over its display text.
+                ui.style_mut().interaction.selectable_labels = false;
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(format!("{marker} {}", row.title))
@@ -4712,6 +4714,57 @@ mod management_v3_tests {
         assert!(!frame(&second, &second_shared, pointer(false)).clicked());
         assert!(!frame(&second, &second_shared, pointer(true)).clicked());
         assert!(frame(&second, &second_shared, pointer(false)).clicked());
+    }
+
+    #[test]
+    fn clicking_the_task_card_title_selects_the_task() {
+        fn text_center(shape: &egui::Shape, title: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(shape) if shape.galley.text().contains(title) => {
+                    Some(shape.galley.rect.translate(shape.pos.to_vec2()).center())
+                }
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().find_map(|shape| text_center(shape, title))
+                }
+                _ => None,
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let (_, row, shared) =
+            fixture(TaskStatus::WaitingForApproval, TaskValidationStatus::NotRun);
+        let frame = |events| {
+            let mut clicked = false;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    clicked = task_row_button(ui, &row, &shared, false, 1_060_000, false).clicked();
+                    assert!(ui.style().interaction.selectable_labels);
+                },
+            );
+            let title = output
+                .shapes
+                .iter()
+                .find_map(|shape| text_center(&shape.shape, &row.title))
+                .expect("task title painted");
+            output.textures_delta.clear();
+            (clicked, title)
+        };
+        let (_, pos) = frame(vec![]);
+        frame(vec![egui::Event::PointerMoved(pos)]);
+        let pointer = |pressed| {
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        assert!(!frame(pointer(true)).0);
+        assert!(frame(pointer(false)).0);
     }
 
     #[test]
