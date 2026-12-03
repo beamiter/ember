@@ -197,6 +197,11 @@ fn accept_model_reply_compat(session: &mut AgentSession, raw: &str) -> Result<()
     if let Some(snapshot) = checkpoint {
         match AgentSession::restore(snapshot) {
             Ok(mut restored) => {
+                // Rearm only the local state machine before recording this
+                // already-received reply's rejection. No transport is started.
+                if restored.can_retry_model() {
+                    let _ = restored.retry_model();
+                }
                 let _ = restored.model_failed(message.clone());
                 *session = restored;
             }
@@ -2379,6 +2384,33 @@ mod tests {
         write_private(&oversized, vec![b'x'; MAX_AGENT_SNAPSHOT_JSON_BYTES + 1]);
         assert!(read_snapshot_file(&oversized).is_none());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn local_rejected_reply_restores_a_retryable_failure_without_dispatch() {
+        let mut session = AgentSession::new(4);
+        session.submit_user("inspect safely").unwrap();
+        let before_turns = session.turns_used();
+        // The common protocol accepts the replacement glyph. This surface
+        // rejects it before displaying a command, exercising its rollback.
+        let error = accept_model_reply_compat(
+            &mut session,
+            &serde_json::json!({"action":"run", "command":"printf \u{fffd}"}).to_string(),
+        )
+        .unwrap_err();
+        assert!(error.starts_with("model proposal rejected before display:"));
+        assert_eq!(session.state(), AgentState::Ready);
+        assert_eq!(session.turns_used(), before_turns);
+        assert!(session.model_request_token().is_none());
+        assert!(session.can_retry_model());
+        assert!(
+            matches!(session.transcript().last(), Some(Turn::ProtocolError(note))
+            if note == &error)
+        );
+        assert!(session
+            .transcript()
+            .iter()
+            .all(|turn| !matches!(turn, Turn::AssistantProposed { .. })));
     }
 
     #[test]
