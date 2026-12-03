@@ -2942,6 +2942,8 @@ impl crate::TerminalApp {
             } else {
                 None
             };
+            let material_owner = self.workspace_selected_row().map(|row| row.id);
+            self.organism.eva.selected_material_task(material_owner);
             let was_open = self.organism.eva.card_owns_input();
             self.organism.eva.root(
                 ui,

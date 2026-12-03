@@ -304,6 +304,17 @@ impl TerminalApp {
             && !context.loading()
             && !context.saving()
             && !context.building();
+        if ui
+            .add_enabled(
+                ready && draft.revision > 0,
+                egui::Button::new("Review with Eva"),
+            )
+            .clicked()
+        {
+            self.organism
+                .eva
+                .review_workspace_materials(ui.ctx(), row, draft.revision);
+        }
         ui.weak("Preview handoff to");
         ui.horizontal_wrapped(|ui| {
             for (provider, label) in [

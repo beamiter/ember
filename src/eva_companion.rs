@@ -83,6 +83,7 @@ struct X11OwnerRegistration {
 
 pub(crate) struct EvaHost {
     runtime: Option<SharedHost>,
+    materials: crate::eva_workspace_materials::Materials,
     #[cfg(target_os = "linux")]
     wayland_owner: Option<WaylandOwnerRegistration>,
     #[cfg(target_os = "linux")]
@@ -198,6 +199,7 @@ impl Default for EvaHost {
     fn default() -> Self {
         Self {
             runtime: None,
+            materials: Default::default(),
             #[cfg(target_os = "linux")]
             wayland_owner: None,
             #[cfg(target_os = "linux")]
@@ -428,6 +430,9 @@ impl EvaHost {
     pub(crate) fn toggle_card(&mut self) {
         self.card = !self.card;
         if !self.card {
+            if let Some(runtime) = self.runtime.as_mut() {
+                self.materials.cancel(runtime);
+            }
             self.trace.close_card();
         }
         self.card_settings = false;
@@ -995,6 +1000,7 @@ impl EvaHost {
             let generation = self.runtime.as_ref().unwrap().gate.admission_generation();
             if generation != self.admission_generation {
                 self.admission_generation = generation;
+                self.materials.cancel(self.runtime.as_mut().unwrap());
                 self.plans = Default::default();
                 self.plan_pane.withdrawn();
                 self.geometry = None;
@@ -1051,6 +1057,7 @@ impl EvaHost {
         let withdrawal = runtime.work_card_withdrawal_generation();
         if self.work_card_withdrawal != withdrawal {
             self.work_card_withdrawal = withdrawal;
+            self.materials.cancel(runtime);
             self.plans = Default::default();
             self.plan_pane.withdrawn();
             self.selection_review = None;
@@ -1178,6 +1185,16 @@ impl EvaHost {
                 }
             }
         }
+        if let Some((turn, request)) = self
+            .materials
+            .poll(self.context.as_ref(), self.runtime.as_mut().unwrap())
+        {
+            self.dialogue_turn = self.context.clone().map(|context| (turn, context));
+            self.dialogue_text.clear();
+            self.dialogue_status = DialogueStatus::PREPARING;
+            self.dialogue_has_private_source = true;
+            self.runtime.as_mut().unwrap().send(request);
+        }
         while let Some(host::Reply::Dialogue {
             turn_id,
             context,
@@ -1207,9 +1224,11 @@ impl EvaHost {
                 }
             }
         }
-        while let Some(host::Reply::ContextAccessReview { evidence }) =
-            self.runtime.as_mut().unwrap().take_context_access()
-        {
+        while let Some(reply) = self.runtime.as_mut().unwrap().take_context_access() {
+            let host::Reply::ContextAccessReview { evidence } = reply else {
+                self.materials.reply(reply, self.runtime.as_mut().unwrap());
+                continue;
+            };
             let expected = self
                 .selection_request
                 .as_ref()
@@ -1542,6 +1561,12 @@ impl EvaHost {
         self.plans_ui(ui);
         self.proactivity_ui(ui);
         self.provider_ui(ui, false);
+        self.materials.ui(
+            ui,
+            self.context.as_ref(),
+            self.dialogue_status.pending(),
+            self.runtime.as_mut().unwrap(),
+        );
         let composer = self.dialogue_composer(ui, send_on_enter);
         let status = ui.label(self.dialogue_status.text);
         if self.dialogue_status.state == work_card::DialogueState::Cancelled
@@ -1820,6 +1845,7 @@ impl EvaHost {
         }
         let turn_id = uuid::Uuid::new_v4().to_string();
         let runtime = self.runtime.as_mut().expect("work card runtime");
+        self.materials.cancel(runtime);
         let request = runtime.provider_card.dialogue(
             self.model_role,
             turn_id.clone(),
@@ -2056,6 +2082,7 @@ impl EvaHost {
             self.model_role = ModelRole::Work;
         }
         if matches!(action, New | Clear | Pause | RevokeSelection) {
+            self.materials.cancel(self.runtime.as_mut().unwrap());
             self.selection_review = None;
             self.selection_request = None;
             self.capture_requested = None;
@@ -2533,6 +2560,38 @@ impl EvaHost {
         });
     }
 
+    pub(crate) fn selected_material_task(
+        &mut self,
+        id: Option<jterm_core::agent_workspace::ConversationId>,
+    ) {
+        if let Some(runtime) = self.runtime.as_mut() {
+            self.materials.selected(id, runtime);
+        }
+    }
+    pub(crate) fn review_workspace_materials(
+        &mut self,
+        ctx: &egui::Context,
+        row: &WorkspaceRow,
+        revision: u64,
+    ) {
+        let Some(context) = self.context.clone() else {
+            self.materials.notice = "Connect Eva and choose the saved project first.".into();
+            return;
+        };
+        self.card = true;
+        self.card_settings = false;
+        if let Some(runtime) = self.runtime.as_mut() {
+            self.materials.begin(
+                context,
+                row.id.clone(),
+                row.cwd.clone(),
+                revision,
+                ctx,
+                runtime,
+            );
+        }
+    }
+
     pub fn observe_context(
         &mut self,
         ctx: &egui::Context,
@@ -2562,6 +2621,7 @@ impl EvaHost {
             self.dialogue_text.clear();
             self.dialogue_display_pending = None;
             self.dialogue_status = DialogueStatus::READY;
+            self.materials.cancel(self.runtime.as_mut().unwrap());
             self.context_source_revision = revision;
             context.revision = self.context.as_ref().map_or(context.revision, |previous| {
                 previous.revision.saturating_add(1).max(context.revision)

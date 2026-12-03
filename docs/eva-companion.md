@@ -269,3 +269,11 @@ request its confidence review. Leave both fields empty to clear the assessment.
 The review includes the exact memory body, revision, source and assessment.
 Approve that displayed change separately. The source details show the original
 assessment and the coordinator's decayed value when available.
+
+Open a saved native Workspace task's Context inspector and choose **Review with
+Eva** after assigning its saved Mission ID to the current Eva project scope.
+The card displays the complete saved packet and its source and excerpt details.
+Enter a separate question and choose **Send reviewed materials** to share that
+packet for one request. Workspace checks the current Mission membership, task
+run, packet revision and source anchors again before sending. Closing the card,
+changing the selected task or Eva context, or cancelling releases the review.

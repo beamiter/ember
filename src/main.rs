@@ -25,6 +25,7 @@ mod eva_glyphs;
 mod eva_native_trace;
 mod eva_plan_card;
 mod eva_task_attention;
+mod eva_workspace_materials;
 mod execution_journal;
 mod fold_preview;
 mod font_file;
