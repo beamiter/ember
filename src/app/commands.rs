@@ -1028,9 +1028,11 @@ impl TerminalApp {
                                     ui,
                                     row,
                                     detail,
-                                    replay_guard,
-                                    preferred_fix_provider,
-                                    &self.current_theme,
+                                    CommandDetailOptions {
+                                        replay_guard,
+                                        preferred_fix_provider,
+                                        theme: &self.current_theme,
+                                    },
                                     &mut action,
                                     &mut clear_selection,
                                 );
@@ -1938,7 +1940,8 @@ impl TerminalApp {
             .and_then(|session| {
                 let terminal = session.terminal.lock();
                 let record = terminal.command_record(&target.execution_id)?;
-                if terminal.is_alt_buffer_active() || !crate::block_mode::eva_failure_record(record) {
+                if terminal.is_alt_buffer_active() || !crate::block_mode::eva_failure_record(record)
+                {
                     return None;
                 }
                 let live_output = if record.captured_output.is_none() {
@@ -1964,7 +1967,11 @@ impl TerminalApp {
             self.set_status("No reviewable failure is available from this local terminal.");
             return;
         };
-        if let Err(reason) = self.organism.eva.review_failed_output(&target.session_id, &excerpt) {
+        if let Err(reason) = self
+            .organism
+            .eva
+            .review_failed_output(&target.session_id, &excerpt)
+        {
             self.set_status(reason);
         }
     }
@@ -5492,16 +5499,25 @@ fn command_detail_action_button(
     }
 }
 
+struct CommandDetailOptions<'a> {
+    replay_guard: ReplayGuardSnapshot,
+    preferred_fix_provider: crate::agent::AgentProvider,
+    theme: &'a crate::theme::Theme,
+}
+
 fn render_command_detail(
     ui: &mut egui::Ui,
     row: &CommandRowSnapshot,
     detail: &CommandDetailSnapshot,
-    replay_guard: ReplayGuardSnapshot,
-    preferred_fix_provider: crate::agent::AgentProvider,
-    theme: &crate::theme::Theme,
+    options: CommandDetailOptions<'_>,
     action: &mut Option<CommandAction>,
     clear_selection: &mut bool,
 ) {
+    let CommandDetailOptions {
+        replay_guard,
+        preferred_fix_provider,
+        theme,
+    } = options;
     let failed = completed_command_row_is_failed(row);
     egui::Frame::group(ui.style())
         .corner_radius(egui::CornerRadius::same(5))

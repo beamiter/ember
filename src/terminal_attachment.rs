@@ -31,10 +31,12 @@ impl TerminalViewAttachment {
         self.input_owner.is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn input_owner(&self) -> Option<Arc<()>> {
         self.input_owner.clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn input_ticket(&self) -> Option<Attachment> {
         self.attached().then(|| self.ticket())
     }

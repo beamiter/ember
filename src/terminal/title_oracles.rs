@@ -345,7 +345,7 @@ fn expected_reversed_grid_row(grid: &str, row: usize) -> String {
     const SEPARATOR: &str = "], [TerminalCell {";
     let rows: Vec<_> = grid.split(SEPARATOR).collect();
     assert_eq!(rows.len(), 5, "captured grid height");
-    let (bold, reversed_bold) = if row % 2 == 0 {
+    let (bold, reversed_bold) = if row.is_multiple_of(2) {
         ("bold: false,", "bold: true,")
     } else {
         ("bold: true,", "bold: false,")

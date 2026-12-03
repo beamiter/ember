@@ -794,6 +794,81 @@ fn task_guidance(
     guidance
 }
 
+// Display only: retain the task reducer and all action gates unchanged.
+fn workspace_result_unconfirmed(row: Option<&jterm_core::agent_workspace::WorkspaceRow>) -> bool {
+    row.is_some_and(|row| {
+        row.kind == jterm_core::agent_workspace::ConversationKind::Task
+            && row.attention() == Some(jterm_core::agent_workspace::WorkspaceAttention::Interrupted)
+    })
+}
+
+fn task_outcome_label(status: TaskStatus, unconfirmed: bool) -> &'static str {
+    if unconfirmed {
+        jterm_core::agent_workspace::WorkspaceAttention::Interrupted.label()
+    } else {
+        status.label()
+    }
+}
+
+fn task_guidance_for_outcome(
+    task: &crate::agent::AgentTask,
+    row: &TaskRowSnapshot,
+    registration_pending: bool,
+    registration_orphaned: bool,
+    unconfirmed: bool,
+) -> TaskGuidance {
+    let mut guidance = task_guidance(task, row, registration_pending, registration_orphaned);
+    if unconfirmed && !registration_pending {
+        guidance.title = "Inspect the unconfirmed result";
+        guidance.detail = "The Workspace host was interrupted, so the previous native outcome is unknown. Inspect the preserved worktree and history before choosing an explicit recovery action. No operation was repeated and the work has not been accepted.";
+    }
+    guidance
+}
+
+fn task_inspector_for_outcome(task: &crate::agent::AgentTask, unconfirmed: bool) -> TaskInspector {
+    let mut inspector = TaskInspector::from_task(task);
+    if unconfirmed {
+        for field in &mut inspector.fields {
+            if field.label == "State" {
+                field.value = task_outcome_label(task.status, true).into();
+            }
+            if field.label == "Next step" {
+                field.value = "The previous native result is unconfirmed. Inspect the preserved worktree and history before explicitly resuming. Nothing was repeated or accepted.".into();
+            }
+        }
+    }
+    inspector
+}
+
+#[derive(Clone, Copy, Default)]
+struct NativeViewOptions {
+    approvals_enabled: bool,
+    result_unconfirmed: bool,
+}
+
+fn native_phase_label(view: &CodexAppServerViewSnapshot, unconfirmed: bool) -> &'static str {
+    if unconfirmed {
+        jterm_core::agent_workspace::WorkspaceAttention::Interrupted.label()
+    } else {
+        view.phase.label()
+    }
+}
+
+fn native_turn_heading_for_outcome(
+    view: &CodexAppServerViewSnapshot,
+    unconfirmed: bool,
+) -> Option<(&'static str, usize)> {
+    let (label, ordinal) = native_flat_turn_heading(view)?;
+    Some((
+        if unconfirmed && view.completed_turns < ordinal {
+            "Unconfirmed turn"
+        } else {
+            label
+        },
+        ordinal,
+    ))
+}
+
 fn render_task_guidance(ui: &mut egui::Ui, guidance: &TaskGuidance) {
     ui.group(|ui| {
         ui.strong(format!("Next step · {}", guidance.title));
@@ -1080,16 +1155,28 @@ fn task_row_button(
     shared: &DashboardRow,
     selected: bool,
     now_ms: u64,
+    unconfirmed: bool,
 ) -> egui::Response {
     ui.push_id(("task_overview", row.id), |ui| {
-        let lifecycle = format!("{} · {}", row.provider.display_name(), row.status.label());
+        let lifecycle = format!(
+            "{} · {}",
+            row.provider.display_name(),
+            task_outcome_label(row.status, unconfirmed)
+        );
         let validation = task_validation_label(row);
         let runtime = task_runtime_label(row);
         let context = format!("{} · {}", row.project, row.branch);
         let age = task_update_age(shared.updated_at_ms, now_ms);
         let attention = shared.attention_kind();
         let freshness = match attention {
-            Some(kind) => format!("{} · {age}", kind.label()),
+            Some(kind) => format!(
+                "{} · {age}",
+                if unconfirmed {
+                    jterm_core::agent_workspace::WorkspaceAttention::Interrupted.label()
+                } else {
+                    kind.label()
+                }
+            ),
             None => age,
         };
         let validation_and_runtime = match runtime {
@@ -1216,10 +1303,11 @@ fn render_native_codex_view(
     task_id: TaskId,
     provider: AgentProvider,
     view: &CodexAppServerViewSnapshot,
-    approvals_enabled: bool,
+    options: NativeViewOptions,
     pending: &mut Option<TaskSidebarAction>,
     navigation: &mut Option<(TaskId, ApprovalId)>,
 ) {
+    let approvals_enabled = options.approvals_enabled;
     ui.group(|ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(
@@ -1227,7 +1315,7 @@ fn render_native_codex_view(
                     .small()
                     .strong(),
             );
-            ui.label(egui::RichText::new(view.phase.label()).small().weak());
+            ui.label(egui::RichText::new(native_phase_label(view, options.result_unconfirmed)).small().weak());
             if view.dropped_updates > 0 {
                 ui.label(
                     egui::RichText::new(format!("· This turn: {} updates omitted or compacted", view.dropped_updates))
@@ -1235,7 +1323,7 @@ fn render_native_codex_view(
                         .weak(),
                 );
             }
-            if let Some((kind, ordinal)) = native_flat_turn_heading(view) {
+            if let Some((kind, ordinal)) = native_turn_heading_for_outcome(view, options.result_unconfirmed) {
                 ui.label(
                     egui::RichText::new(format!("· {kind} {ordinal}"))
                         .small()
@@ -1768,8 +1856,8 @@ impl TerminalApp {
         ctx: &egui::Context,
     ) {
         let op = handoff.operation_id.clone();
-        let creating = self.task_sidebar.creation_pending()
-            || self.task_sidebar.recovery_job.is_some();
+        let creating =
+            self.task_sidebar.creation_pending() || self.task_sidebar.recovery_job.is_some();
         if let Some(reason) = self
             .task_sidebar
             .composer
@@ -1811,8 +1899,7 @@ impl TerminalApp {
         if !self.config.experimental_task_sidebar {
             return Err("Enable Tasks in Settings before creating a task draft.".into());
         }
-        if self.task_sidebar.creation_pending() || self.task_sidebar.recovery_job.is_some()
-        {
+        if self.task_sidebar.creation_pending() || self.task_sidebar.recovery_job.is_some() {
             return Err(
                 "Wait for the current task creation to finish. The handoff is retained.".into(),
             );
@@ -1869,13 +1956,16 @@ impl TerminalApp {
     fn begin_worktree_task(&mut self, request: TaskCreationRequest) -> Result<(), String> {
         #[cfg(feature = "eva-handoff-recovery")]
         {
-            if request.brief.is_some() && self.task_sidebar.composer.eva_operation.is_some()
-                && !request.provider.supports_native_driver() {
-                return Err("Choose Codex, Claude or Kimi to save this Eva task for recovery.".into());
+            if request.brief.is_some()
+                && self.task_sidebar.composer.eva_operation.is_some()
+                && !request.provider.supports_native_driver()
+            {
+                return Err(
+                    "Choose Codex, Claude or Kimi to save this Eva task for recovery.".into(),
+                );
             }
         }
-        if self.task_sidebar.creation_pending() || self.task_sidebar.recovery_job.is_some()
-        {
+        if self.task_sidebar.creation_pending() || self.task_sidebar.recovery_job.is_some() {
             return Err(
                 "Another task worktree is still being created; your draft is preserved.".into(),
             );
@@ -2054,15 +2144,31 @@ impl TerminalApp {
         self.task_sidebar.recovery_records = journal.records().to_vec();
         let authored = brief.is_some();
         #[cfg(feature = "eva-handoff-recovery")]
-        if let (Some(brief), Some(operation)) = (brief.as_ref(), self.task_sidebar.composer.eva_operation.clone()) {
-            let result = self.organism.eva.handoff_binding(&operation)
-                .ok_or_else(|| "The Eva handoff is no longer available. Reopen it from Eva.".to_string())
-                .and_then(|binding| self.agent_runtime.save_eva_draft(task, brief.clone(), binding)
-                    .map_err(|error| error.to_string()));
+        if let (Some(brief), Some(operation)) = (
+            brief.as_ref(),
+            self.task_sidebar.composer.eva_operation.clone(),
+        ) {
+            let result = self
+                .organism
+                .eva
+                .handoff_binding(&operation)
+                .ok_or_else(|| {
+                    "The Eva handoff is no longer available. Reopen it from Eva.".to_string()
+                })
+                .and_then(|binding| {
+                    self.agent_runtime
+                        .save_eva_draft(task, brief.clone(), binding)
+                        .map_err(|error| error.to_string())
+                });
             match result {
                 Ok(id) => {
                     self.task_sidebar.composer.eva_operation = None;
-                    self.task_sidebar.pending_eva_save = Some(PendingEvaSave { id, operation, journal, record });
+                    self.task_sidebar.pending_eva_save = Some(PendingEvaSave {
+                        id,
+                        operation,
+                        journal,
+                        record,
+                    });
                 }
                 Err(error) => {
                     self.task_sidebar.composer.error = Some(error.clone());
@@ -2118,8 +2224,15 @@ impl TerminalApp {
         self.task_sidebar.unconfirmed_registrations.insert(id);
         self.start_recovery_job(move || {
             // The worktree journal is independent of hosted task persistence.
-            journal.registered(record.id, id).map_err(|error| crate::agent::recovery::error_message(&error))?;
-            Ok(RecoveryResult::Registered(journal.records().to_vec(), id, record.provider, autostart))
+            journal
+                .registered(record.id, id)
+                .map_err(|error| crate::agent::recovery::error_message(&error))?;
+            Ok(RecoveryResult::Registered(
+                journal.records().to_vec(),
+                id,
+                record.provider,
+                autostart,
+            ))
         });
     }
 
@@ -2241,8 +2354,7 @@ impl TerminalApp {
 
     fn render_task_recovery(&mut self, ui: &mut egui::Ui) {
         use crate::agent::recovery::{Journal, Stage};
-        let busy = self.task_sidebar.creation_pending()
-            || self.task_sidebar.recovery_job.is_some();
+        let busy = self.task_sidebar.creation_pending() || self.task_sidebar.recovery_job.is_some();
         let mut action = None;
         if self.task_sidebar.recovery_error.is_some()
             || !self.task_sidebar.recovery_records.is_empty()
@@ -2384,8 +2496,8 @@ impl TerminalApp {
             .collect();
         composer_projects.sort();
         composer_projects.dedup();
-        let creation_busy = self.task_sidebar.creation_pending()
-            || self.task_sidebar.recovery_job.is_some();
+        let creation_busy =
+            self.task_sidebar.creation_pending() || self.task_sidebar.recovery_job.is_some();
         if let Some(request) = show_task_composer(
             ui.ctx(),
             &mut self.task_sidebar.composer,
@@ -2551,6 +2663,17 @@ impl TerminalApp {
                 ..Default::default()
             },
         );
+        let unconfirmed_tasks: HashSet<TaskId> = search_matches
+            .rows
+            .iter()
+            .filter(|row| {
+                workspace_result_unconfirmed(self.agent_runtime.workspace_row(row.id).as_ref())
+            })
+            .map(|row| row.id)
+            .collect();
+        if !unconfirmed_tasks.is_empty() {
+            ui.label(format!("{} result(s) unconfirmed. Failed and Finished totals include these entries; inspect the outcome before choosing recovery.", unconfirmed_tasks.len()));
+        }
         let views = [
             DashboardView::All,
             DashboardView::NeedsAttention,
@@ -2749,7 +2872,8 @@ impl TerminalApp {
                 for row in &rows {
                     let selected = self.task_sidebar.selected == Some(row.id);
                     let Some(shared) = row_details.get(&row.id) else { continue; };
-                    let response = task_row_button(ui, row, shared, selected, now_ms);
+                    let unconfirmed = unconfirmed_tasks.contains(&row.id);
+                    let response = task_row_button(ui, row, shared, selected, now_ms, unconfirmed);
                     if selected && self.task_sidebar.scroll_to_selected {
                         response.scroll_to_me(Some(egui::Align::Min));
                         self.task_sidebar.scroll_to_selected = false;
@@ -2786,7 +2910,7 @@ impl TerminalApp {
                             let orphaned = registration_pending
                                 && records_settled
                                 && !registration_confirmable(task, &self.task_sidebar.recovery_records);
-                            render_task_guidance(ui, &task_guidance(task, row, registration_pending, orphaned));
+                            render_task_guidance(ui, &task_guidance_for_outcome(task, row, registration_pending, orphaned, unconfirmed));
                         }
                         if let Some(notice) = native_start_notice(row.provider) {
                             ui.label(egui::RichText::new(notice).small().color(egui::Color32::YELLOW));
@@ -3038,7 +3162,7 @@ impl TerminalApp {
                         });
                         });
                         if let Some(task) = task {
-                            render_task_inspector(ui, row.id, &TaskInspector::from_task(task));
+                            render_task_inspector(ui, row.id, &task_inspector_for_outcome(task, unconfirmed));
                         }
                         if let Some(detail) = &row.status_detail {
                             ui.horizontal(|ui| {
@@ -3052,8 +3176,10 @@ impl TerminalApp {
                                 row.id,
                                 row.provider,
                                 view,
-                                self.agent_runtime.has_running(row.id)
-                                    && row.has_active_agent_stream,
+                                NativeViewOptions {
+                                    approvals_enabled: self.agent_runtime.has_running(row.id) && row.has_active_agent_stream,
+                                    result_unconfirmed: unconfirmed,
+                                },
                                 &mut pending,
                                 &mut approval_navigation,
                             );
@@ -3723,7 +3849,11 @@ impl TerminalApp {
         frame: &mut eframe::Frame,
     ) -> bool {
         #[cfg(target_os = "linux")]
-        if self.workspace_wake.as_ref().is_some_and(crate::workspace_wake::WorkspaceWake::begin_poll) {
+        if self
+            .workspace_wake
+            .as_ref()
+            .is_some_and(crate::workspace_wake::WorkspaceWake::begin_poll)
+        {
             self.agent_runtime.invalidate_hosted_catalog();
         }
         let current_policy = NativePromptPolicy {
@@ -3746,8 +3876,16 @@ impl TerminalApp {
         #[cfg(feature = "eva-handoff-recovery")]
         for outcome in self.agent_runtime.take_eva_draft_outcomes() {
             if let Some(pending) = self.task_sidebar.resolve_eva_save(outcome) {
-                self.organism.eva.handoff_created(&pending.operation, pending.id);
-                self.finish_registered_task(pending.journal, pending.record, pending.id, true, false);
+                self.organism
+                    .eva
+                    .handoff_created(&pending.operation, pending.id);
+                self.finish_registered_task(
+                    pending.journal,
+                    pending.record,
+                    pending.id,
+                    true,
+                    false,
+                );
             }
         }
         #[cfg(target_os = "linux")]
@@ -4361,6 +4499,87 @@ mod management_v3_tests {
     }
 
     #[test]
+    fn interrupted_outcome_display_uses_typed_workspace_evidence_only() {
+        use jterm_core::agent_workspace::{
+            ConversationId, ConversationKind, RuntimeState, WorkspaceFacts, WorkspaceRow,
+        };
+        let mut workspace = WorkspaceRow {
+            id: ConversationId("fixture".into()),
+            kind: ConversationKind::Task,
+            title: String::new(),
+            provider: "codex".into(),
+            cwd: String::new(),
+            preview: String::new(),
+            updated_at_ms: 0,
+            archived: false,
+            pinned: false,
+            tags: vec![],
+            runtime: RuntimeState::Idle,
+            facts: WorkspaceFacts::default(),
+        };
+        assert!(!workspace_result_unconfirmed(None));
+        assert!(!workspace_result_unconfirmed(Some(&workspace)));
+        workspace.facts.interrupted = true;
+        assert!(workspace_result_unconfirmed(Some(&workspace)));
+        workspace.archived = true;
+        assert!(
+            !workspace_result_unconfirmed(Some(&workspace)),
+            "hiding a task retains its user-directed lifecycle"
+        );
+        workspace.archived = false;
+        workspace.kind = ConversationKind::Cli;
+        assert!(!workspace_result_unconfirmed(Some(&workspace)));
+        let (task, row, _) = fixture(TaskStatus::Failed, TaskValidationStatus::NotRun);
+        let before = task.clone();
+        assert_eq!(task_outcome_label(task.status, false), "Failed");
+        assert_eq!(task_outcome_label(task.status, true), "Result unconfirmed");
+        assert_eq!(
+            task_guidance_for_outcome(&task, &row, false, false, false),
+            task_guidance(&task, &row, false, false)
+        );
+        assert_eq!(
+            task_guidance_for_outcome(&task, &row, false, false, true).title,
+            "Inspect the unconfirmed result"
+        );
+        assert_eq!(
+            task_guidance_for_outcome(&task, &row, true, false, true),
+            task_guidance(&task, &row, true, false)
+        );
+        let original = TaskInspector::from_task(&task);
+        let projected = task_inspector_for_outcome(&task, true);
+        for (old, new) in original.fields.iter().zip(&projected.fields) {
+            if old.label == "State" {
+                assert_eq!(new.value, "Result unconfirmed");
+            } else if old.label == "Next step" {
+                assert!(new.value.contains("result is unconfirmed"));
+            } else {
+                assert_eq!(old, new);
+            }
+        }
+        assert_eq!(task.status, before.status);
+        assert_eq!(task.validation, before.validation);
+        let mut view = CodexAppServerViewSnapshot {
+            phase: CodexAppServerPhase::Failed,
+            displayed_turn_ordinal: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(native_phase_label(&view, false), "Failed");
+        assert_eq!(native_phase_label(&view, true), "Result unconfirmed");
+        assert_eq!(
+            native_turn_heading_for_outcome(&view, false),
+            Some(("Stopped turn", 1))
+        );
+        assert_eq!(
+            native_turn_heading_for_outcome(&view, true),
+            Some(("Unconfirmed turn", 1))
+        );
+        view.completed_turns = 1;
+        assert_eq!(
+            native_turn_heading_for_outcome(&view, true),
+            Some(("Latest turn", 1))
+        );
+    }
+    #[test]
     fn attention_queue_preserves_hidden_selection_and_pre_filter_counts() {
         let (_, _, approval) =
             fixture(TaskStatus::WaitingForApproval, TaskValidationStatus::Failed);
@@ -4471,7 +4690,7 @@ mod management_v3_tests {
                     ..Default::default()
                 },
                 |ui| {
-                    response = Some(task_row_button(ui, row, shared, false, 1_060_000));
+                    response = Some(task_row_button(ui, row, shared, false, 1_060_000, false));
                 },
             );
             output.textures_delta.clear();
@@ -4598,7 +4817,7 @@ mod management_v3_tests {
                     ..Default::default()
                 },
                 |ui| {
-                    card = Some(task_row_button(ui, &row, &shared, true, 1_060_000));
+                    card = Some(task_row_button(ui, &row, &shared, true, 1_060_000, false));
                 },
             );
             let card = card.unwrap();
@@ -4692,7 +4911,9 @@ mod management_v3_tests {
                             .rect;
                         queue_height = queue_rect.height();
                         queue_right = queue_rect.right();
-                        assert!(!task_row_button(ui, &row, &shared, true, 1_060_000).clicked());
+                        assert!(
+                            !task_row_button(ui, &row, &shared, true, 1_060_000, false).clicked()
+                        );
                         render_task_guidance(ui, &task_guidance(&task, &row, false, false));
                         render_task_inspector(ui, row.id, &TaskInspector::from_task(&task));
                     },
@@ -4844,8 +5065,10 @@ mod management_v2_tests {
     fn eva_saved_draft_failure_preserves_fields_and_old_reply_cannot_settle_retry() {
         use jterm_core::agent_task::EvaDraftOutcome;
         let profile = EvaSaveProfile::new();
-        let mut state = TaskSidebarState::default();
-        state.composer = composer();
+        let mut state = TaskSidebarState {
+            composer: composer(),
+            ..Default::default()
+        };
         state.composer.prefill_eva_handoff(eva_handoff("op-save"));
         let original = state.composer.clone();
         let first = TaskId::new();
@@ -4905,8 +5128,10 @@ mod management_v2_tests {
     fn eva_saved_draft_pending_and_success_keep_start_explicit_and_receipt_once() {
         use jterm_core::agent_task::EvaDraftOutcome;
         let profile = EvaSaveProfile::new();
-        let mut state = TaskSidebarState::default();
-        state.composer = composer();
+        let mut state = TaskSidebarState {
+            composer: composer(),
+            ..Default::default()
+        };
         state.composer.prefill_eva_handoff(eva_handoff("op-save"));
         let mut board = companion_host::handoff::HandoffBoard::default();
         board.observe(&companion_host::Reply::AgentHandoff {
@@ -6207,7 +6432,10 @@ mod approval_navigation_tests {
                         task,
                         AgentProvider::Codex,
                         view,
-                        enabled,
+                        NativeViewOptions {
+                            approvals_enabled: enabled,
+                            result_unconfirmed: false,
+                        },
                         &mut result.action,
                         &mut navigation,
                     );

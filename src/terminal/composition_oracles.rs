@@ -1,7 +1,6 @@
 //! Frozen original scalar-cell composition bodies, independent of the shared
 //! target-selection and NFC composition methods being introduced.
 use super::*;
-use unicode_normalization::UnicodeNormalization;
 
 impl TerminalState {
     fn frozen_compose_mark(&mut self, mark: char) {

@@ -276,9 +276,19 @@ fn decrqm_original_production_golden() {
         let lanes = expected.cases.get(&key).expect("missing captured case");
         assert_eq!(lanes.len(), got.len(), "{key}: lane count");
         for (lane, index) in lanes {
+            let captured = expected.values.get(*index).expect("invalid captured index");
+            // xterm patch 305 and the shared core reset cursor shape on DECSTR.
+            // Apply this extension only after the complete reset was fed; every
+            // partial prefix and every unrelated lane retains the frozen value.
+            let current_shape = format!("{:?}", CursorShape::default());
+            let want = if lane == "cursor_shape" && completed_decstr_case(&key) {
+                &current_shape
+            } else {
+                captured
+            };
             assert_eq!(
                 got.get(lane).expect("missing actual lane"),
-                expected.values.get(*index).expect("invalid captured index"),
+                want,
                 "{key}: {lane}"
             );
         }
@@ -349,4 +359,45 @@ fn uk_nrcs_queries_follow_set_reset_and_saved_mode_on_the_wire() {
         terminal.get_output(),
         b"\x1b[?42;2$y\x1b[?42;1$y\x1b[?42;2$y\x1b[?42;1$y"
     );
+}
+
+fn completed_decstr_case(key: &str) -> bool {
+    let Some((prefix, feed)) = key.rsplit_once("_feed_") else {
+        return false;
+    };
+    let Some((name, partition)) = prefix.rsplit_once("_partition_") else {
+        return false;
+    };
+    if !name.starts_with("seed_") || !name.ends_with("_reset-query") {
+        return false;
+    }
+    let partition: usize = partition.parse().expect("fixture partition");
+    let feed: usize = feed.parse().expect("fixture feed");
+    let input = inputs()
+        .into_iter()
+        .find(|input| input.id == "reset-query")
+        .expect("reset corpus");
+    let data = bytes(&input.bytes_hex);
+    let ends = partitions(data.len());
+    data[..ends[partition][feed]]
+        .windows(4)
+        .any(|prefix| prefix == b"\x1b[!p")
+}
+
+#[test]
+fn cursor_reset_projection_requires_a_complete_decstr() {
+    assert!(!completed_decstr_case("seed_1"));
+    assert!(!completed_decstr_case("seed_1_query_partition_0_feed_0"));
+    assert!(completed_decstr_case(
+        "seed_1_reset-query_partition_0_feed_0"
+    ));
+    // Partition 1 feeds one byte at a time; ESC [ ! alone is not a reset.
+    for feed in 0..3 {
+        assert!(!completed_decstr_case(&format!(
+            "seed_1_reset-query_partition_1_feed_{feed}"
+        )));
+    }
+    assert!(completed_decstr_case(
+        "seed_1_reset-query_partition_1_feed_3"
+    ));
 }

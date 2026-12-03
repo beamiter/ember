@@ -596,6 +596,10 @@ fn plain_body_cell(cell: &crate::terminal::TerminalCell) -> bool {
 }
 
 /// Unmodified wheel arrows use the same native key encoders as a real key.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "Native alternate-screen wheel input")
+)]
 pub(crate) fn alternate_scroll_arrow_bytes(
     up: bool,
     flags: u16,
@@ -715,10 +719,12 @@ pub(crate) struct HeldKittyKeys(
 );
 
 impl HeldKittyKeys {
+    #[allow(dead_code, reason = "Native keyboard state checks for held keys")]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
+    #[allow(dead_code, reason = "Native key release must match an admitted press")]
     pub fn contains(&self, physical: winit::keyboard::PhysicalKey) -> bool {
         self.0.iter().any(|(key, _)| *key == physical)
     }
@@ -2293,6 +2299,10 @@ impl TerminalRenderer {
         viewport
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "Native paint snapshots retained graphics")
+    )]
     pub(crate) fn published_kitty_graphics(
         &self,
         terminal: &TerminalState,
@@ -2313,6 +2323,10 @@ impl TerminalRenderer {
         })
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "Native paint presents retained graphics")
+    )]
     pub(crate) fn set_retained_graphics(
         &mut self,
         graphics: std::sync::Arc<PublishedKittyGraphics>,
@@ -2710,6 +2724,7 @@ impl TerminalRenderer {
 
     /// Logical RGBA charges retained by this cache, excluding backend pools
     /// and any resources still held by an already submitted graphics frame.
+    #[allow(dead_code, reason = "Native renderer memory telemetry")]
     pub(crate) fn texture_cache_bytes(&self) -> usize {
         self.texture_cache_bytes
     }
@@ -10972,15 +10987,10 @@ mod tests {
             });
             assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Mesh(mesh) if !mesh.indices.is_empty())));
-            assert!(output
-                .textures_delta
-                .set
-                .iter()
-                .flat_map(|(_, deltas)| deltas.iter())
-                .any(|delta| {
-                    let egui::ImageData::Color(image) = &delta.image;
-                    image.size == [1, 1] && image.pixels == [egui::Color32::from_rgb(1, 2, 3)]
-                }));
+            assert!(output.textures_delta.set.values().flatten().any(|delta| {
+                let egui::ImageData::Color(image) = &delta.image;
+                image.size == [1, 1] && image.pixels == [egui::Color32::from_rgb(1, 2, 3)]
+            }));
             output.textures_delta.clear();
         }
     }
@@ -14746,7 +14756,7 @@ mod transcript_canvas_tests {
 
     #[test]
     fn history_selection_copies_the_original_rows_after_output_and_resize() {
-        let (mut renderer, _, _) = fixture(false);
+        let (renderer, _, _) = fixture(false);
         let mut terminal = TerminalState::new(36, 6);
         for row in 0..16 {
             terminal.process_input(format!("PAST {row:04} HELLO\r\n").as_bytes());

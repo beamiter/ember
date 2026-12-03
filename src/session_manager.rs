@@ -227,6 +227,10 @@ impl ProtocolResponseSender {
         }
         next.map(|(_, terminator)| terminator)
     }
+    #[allow(
+        dead_code,
+        reason = "Native clipboard responses retain their reply destination"
+    )]
     pub(crate) fn next_owned_osc52_refusal(&self) -> Option<(Self, &'static [u8])> {
         let mut state = self.queue.state.lock();
         let next = state.osc52_refusals.pop_front();
@@ -235,6 +239,10 @@ impl ProtocolResponseSender {
         }
         next.map(|(destination, terminator)| (self.with_reply_destination(destination), terminator))
     }
+    #[allow(
+        dead_code,
+        reason = "Native response pump restores output under backpressure"
+    )]
     pub(crate) fn restore_terminal_output(&self, terminal: &mut TerminalState, response: Vec<u8>) {
         terminal.restore_protocol_output(self.destination, response);
     }
@@ -515,13 +523,13 @@ pub struct BackgroundPumpResult {
     /// one. `None` means the event channel disconnected without a status.
     pub exited_sessions: Vec<ExitedSession>,
     pub errors: Vec<(usize, String)>,
-    pub clipboard_requests: Vec<(
+    pub(crate) clipboard_requests: Vec<(
         usize,
         Vec<ClipboardReadRequest>,
         crate::terminal::ReplyDestination,
     )>,
     pub osc52_writes: Vec<(usize, String)>,
-    pub osc52_queries: Vec<(usize, &'static [u8], crate::terminal::ReplyDestination)>,
+    pub(crate) osc52_queries: Vec<(usize, &'static [u8], crate::terminal::ReplyDestination)>,
     pub notifications: Vec<(usize, String, String)>,
     /// Sessions that rang BEL during this pump. One entry per session even
     /// if the PTY emitted many bells in the batch.

@@ -127,6 +127,13 @@ impl Record {
 
 /// One runtime task per recorded identity, including retries after marker-write errors.
 /// Call only after `Record::verify`, on the UI thread that owns TaskManager.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "Public library recovery without an authored brief"
+    )
+)]
 pub fn register(
     manager: &mut TaskManager,
     record: &Record,

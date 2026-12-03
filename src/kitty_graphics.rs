@@ -1581,6 +1581,7 @@ impl KittyGraphicsState {
             .sum::<u64>()
     }
 
+    #[allow(dead_code, reason = "Public library graphics memory metric")]
     pub fn image_memory_mb(&self) -> u64 {
         self.image_memory_bytes() / 1_000_000
     }

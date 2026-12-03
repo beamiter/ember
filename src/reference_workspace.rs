@@ -450,7 +450,10 @@ impl TerminalApp {
         if !self.organism.eva.card_owns_input() {
             return false;
         }
-        let Some(panel) = self.reference_eva_dock(ctx).and_then(|layout| layout.inspector) else {
+        let Some(panel) = self
+            .reference_eva_dock(ctx)
+            .and_then(|layout| layout.inspector)
+        else {
             return true;
         };
         let rect = egui::Rect::from_min_size(
@@ -1055,7 +1058,9 @@ impl TerminalApp {
                         FontId::proportional(10.0 * scale),
                         shell::rgba(shell::token::TEXT),
                     );
-                    self.organism.eva.trace_topbar(response.clicked(), ui.clip_rect().contains_rect(dock));
+                    self.organism
+                        .eva
+                        .trace_topbar(response.clicked(), ui.clip_rect().contains_rect(dock));
                 }
                 let settings = toggle.translate(egui::vec2(-toggle_w - 6.0 - eva_reserve, 0.0));
                 let response = ui.put(

@@ -116,10 +116,12 @@ impl AgentDiffPanel {
         Self::default()
     }
 
+    #[allow(dead_code, reason = "Public library diff inspection")]
     pub fn state(&self) -> &AgentDiffState {
         &self.state
     }
 
+    #[allow(dead_code, reason = "Public library diff origin")]
     pub fn requested_cwd(&self) -> Option<&Path> {
         self.requested_cwd.as_deref()
     }
@@ -226,6 +228,7 @@ impl AgentDiffPanel {
     }
 
     /// Render only the panel body for embedding in a task or agent surface.
+    #[allow(dead_code, reason = "Public library embeds the diff without a window")]
     pub fn show_contents(&mut self, ui: &mut egui::Ui) {
         self.poll();
         if self.state.loading {

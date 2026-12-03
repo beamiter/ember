@@ -336,6 +336,10 @@ impl LinkDetector {
     }
 
     /// 在当前可视内容中检测链接，支持传入row_wrapped标志以正确处理跨行链接。
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "Public library non-projected link detection")
+    )]
     pub fn detect_links_in_visible_cells_with_wrapping(
         &self,
         visible_cells: &[Vec<crate::terminal::TerminalCell>],
@@ -605,6 +609,10 @@ impl LinkDetector {
     /// Detect both textual links and explicit OSC 8 hyperlinks. Explicit
     /// links take precedence over regex matches and carry the resolved target,
     /// which may intentionally differ from the text displayed in the cells.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "Public library non-projected hyperlink detection")
+    )]
     pub fn detect_links_in_visible_cells_with_wrapping_and_hyperlinks<F>(
         &self,
         visible_cells: &[Vec<crate::terminal::TerminalCell>],

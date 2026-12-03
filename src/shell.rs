@@ -196,6 +196,7 @@ impl ShellSession {
         self.write_from_view(data, false)
     }
 
+    #[allow(dead_code, reason = "Native paste admission uses the PTY paste path")]
     pub(crate) fn write_paste(&self, data: &[u8]) -> Result<(), ShellWriteError> {
         self.write_from_view(data, true)
     }
@@ -228,6 +229,10 @@ impl ShellSession {
     pub fn view_attached(&self) -> bool {
         self.view.lock().attached()
     }
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "Native views inspect the current attachment")
+    )]
     pub(crate) fn view_ticket(&self) -> jterm_protocol::terminal::Attachment {
         self.view.lock().ticket()
     }

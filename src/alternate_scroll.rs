@@ -405,7 +405,7 @@ mod tests {
                 steps + acc.push(delta.y as f64, false) as isize
             };
         let mut wheel = AlternateScrollWheel::default();
-        wheel.capture_frame(pointer, &[event.clone()]);
+        wheel.capture_frame(pointer, std::slice::from_ref(&event));
         assert_eq!(wheel.collect_frame(route, rect, true, false, accumulate), 1);
         assert_eq!(wheel.collect_frame(route, rect, true, false, accumulate), 0);
         assert!(
@@ -433,7 +433,7 @@ mod tests {
             modifiers: Modifiers::NONE,
         };
         let mut wheel = AlternateScrollWheel::default();
-        wheel.capture_frame(pointer, &[event.clone()]);
+        wheel.capture_frame(pointer, std::slice::from_ref(&event));
         assert!(wheel.native_wheel_available());
         wheel
             .claim_native_wheel(|event| crate::vim9_buffer::wheel_lines(event, 20.0, 40).is_some());

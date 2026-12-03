@@ -215,6 +215,10 @@ impl super::TerminalState {
         Ok(viewport.native_rich_cluster(row, column))
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "Public library native grapheme metrics")
+    )]
     pub fn native_grapheme_report(&self) -> Option<(usize, usize)> {
         self.native_rich
             .as_ref()

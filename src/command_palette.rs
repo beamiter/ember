@@ -963,6 +963,7 @@ impl CommandPalette {
     /// Candidate Return belongs to the query editor, including a commit and
     /// its Enter delivered together. Leave composition events and releases
     /// intact and report only a candidate press still held at batch end.
+    #[cfg_attr(not(test), allow(dead_code, reason = "Native window IME input hook"))]
     pub(crate) fn guard_ime_confirmation(&mut self, events: &mut Vec<egui::Event>) -> bool {
         let mut candidate_in_batch = self.query_preedit;
         let mut candidate_held = false;

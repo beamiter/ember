@@ -2829,34 +2829,35 @@ impl crate::TerminalApp {
     fn return_to_eva_project(&mut self, ctx: &egui::Context, origin: &companion_host::ContextRef) {
         let destination = (ctx.input(|input| input.focused)
             && self.organism.eva.project_return_is_bound(origin))
-            .then(|| {
-                self.session_manager.sessions().iter().position(|session| {
-                    if session.metadata.session_id != origin.pane_id
-                        || session.purpose != crate::session::SessionPurpose::Interactive
-                        || !matches!(
-                            crate::ssh_files_follow::observe_session(session),
-                            crate::ssh_files_follow::Observation::None
+        .then(|| {
+            self.session_manager.sessions().iter().position(|session| {
+                if session.metadata.session_id != origin.pane_id
+                    || session.purpose != crate::session::SessionPurpose::Interactive
+                    || !matches!(
+                        crate::ssh_files_follow::observe_session(session),
+                        crate::ssh_files_follow::Observation::None
+                    )
+                    || matches!(
+                        crate::session_manager::get_foreground_command(session.get_shell_pid())
+                            .as_deref(),
+                        Some("ssh" | "mosh" | "telnet")
+                    )
+                {
+                    return false;
+                }
+                session.terminal.try_lock().is_some_and(|terminal| {
+                    let task = companion_task_record(&terminal).map(|record| {
+                        jterm_core::companion_host::host_scoped_task_id(
+                            &origin.host_id,
+                            &origin.pane_id,
+                            record.sequence,
                         )
-                        || matches!(
-                            crate::session_manager::get_foreground_command(session.get_shell_pid()).as_deref(),
-                            Some("ssh" | "mosh" | "telnet")
-                        )
-                    {
-                        return false;
-                    }
-                    session.terminal.try_lock().is_some_and(|terminal| {
-                        let task = companion_task_record(&terminal).map(|record| {
-                            jterm_core::companion_host::host_scoped_task_id(
-                                &origin.host_id,
-                                &origin.pane_id,
-                                record.sequence,
-                            )
-                        });
-                        task == origin.task_id
-                    })
+                    });
+                    task == origin.task_id
                 })
             })
-            .flatten();
+        })
+        .flatten();
         if !destination
             .filter(|index| self.tabs.tab_of_session(*index).is_some())
             .is_some_and(|index| self.activate_session(index))
@@ -2906,7 +2907,9 @@ impl crate::TerminalApp {
                 } else {
                     Vec::new()
                 };
-                self.organism.eva.set_task_attention(rows, self.task_manager.tasks());
+                self.organism
+                    .eva
+                    .set_task_attention(rows, self.task_manager.tasks());
             }
             let card_rect = if self.organism.eva.card_owns_input() {
                 use crate::glass_shell::{token, BoundedPanel as _};
@@ -2940,9 +2943,12 @@ impl crate::TerminalApp {
                 None
             };
             let was_open = self.organism.eva.card_owns_input();
-            self.organism
-                .eva
-                .root(ui, self.vim9_editors.is_empty(), card_rect, self.config.ai_chat_send_on_enter);
+            self.organism.eva.root(
+                ui,
+                self.vim9_editors.is_empty(),
+                card_rect,
+                self.config.ai_chat_send_on_enter,
+            );
             if let Some(origin) = self.organism.eva.take_project_return() {
                 self.return_to_eva_project(ui.ctx(), &origin);
                 return;

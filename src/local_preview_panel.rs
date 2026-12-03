@@ -23,6 +23,7 @@ enum ReadLocation {
 struct RemoteRead {
     host: jterm_core::jsh_remote::RemoteHostConfig,
     label: String,
+    #[cfg_attr(not(test), allow(dead_code, reason = "Native Files intent validation"))]
     context: crate::sidebar::FilesIntentContext,
 }
 
@@ -136,6 +137,7 @@ pub struct LocalPreviewPanel {
     path: PathBuf,
     visible: bool,
     owns_escape: bool,
+    #[allow(dead_code, reason = "Native preview Escape routing state")]
     escape_key: CancelKeyLease,
     pending: Option<(u64, Receiver<PreviewResult>)>,
     text: Option<PreviewText>,
@@ -157,6 +159,10 @@ pub struct LocalPreviewPanel {
 }
 
 impl LocalPreviewPanel {
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "Public library local preview entry point")
+    )]
     pub fn open(&mut self, session_id: String, target: String, cwd: PathBuf) -> Result<(), String> {
         self.open_reference(session_id, &target, &cwd, None)
     }
@@ -183,6 +189,7 @@ impl LocalPreviewPanel {
         self.start_read();
     }
 
+    #[allow(dead_code, reason = "Native sidebar opens remote preview requests")]
     pub(crate) fn open_remote_tree_file(
         &mut self,
         session_id: String,
@@ -207,6 +214,10 @@ impl LocalPreviewPanel {
         self.start_read();
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "Native sidebar validates the preview owner")
+    )]
     pub(crate) fn validate_files_source(&mut self, sidebar: &crate::sidebar::Sidebar) {
         let stale = self
             .last_request
@@ -286,10 +297,12 @@ impl LocalPreviewPanel {
         self.visible && self.session_id == session_id
     }
 
+    #[allow(dead_code, reason = "Native preview Escape ownership hook")]
     pub(crate) fn set_escape_owner(&mut self, owns_escape: bool) {
         self.owns_escape = owns_escape;
     }
 
+    #[allow(dead_code, reason = "Native preview Escape routing hook")]
     pub(crate) fn route_escape(
         &mut self,
         event: &egui::Event,

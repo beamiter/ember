@@ -74,15 +74,13 @@ impl TerminalState {
                 observe(self, "reply");
                 self.output_buffer.extend(response.as_bytes());
             }
-            'q' => {
-                if private_prefix == Some(b'>')
-                    && intermediates.is_empty()
-                    && params.first().copied().unwrap_or(0) == 0
-                {
-                    observe(self, "version");
-                    crate::debug_log!("[XTVERSION] report terminal version request");
-                    self.output_buffer.extend_from_slice(XTERM_VERSION_RESPONSE);
-                }
+            'q' if private_prefix == Some(b'>')
+                && intermediates.is_empty()
+                && params.first().copied().unwrap_or(0) == 0 =>
+            {
+                observe(self, "version");
+                crate::debug_log!("[XTVERSION] report terminal version request");
+                self.output_buffer.extend_from_slice(XTERM_VERSION_RESPONSE);
             }
             _ => {}
         }

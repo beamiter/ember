@@ -25,6 +25,9 @@ impl TerminalState {
         self.vt.protocol.modes_mut().remove(&1);
         self.vt.protocol.modes_mut().remove(&66);
         self.vt.screen.pending_wrap = false;
+        // Intentional shared-core/xterm extension to the frozen Ember policy:
+        // xterm patch 305 resets cursor shape on hard and soft reset.
+        self.vt.screen.cursor_shape = CursorShape::default();
     }
 
     fn frozen_handle_decrqss(&mut self, pt: &[u8]) {
@@ -272,7 +275,7 @@ fn reset_query_original_production_goldens_and_all_partitions() {
         "../../tests/fixtures/reset_query_before_engine.json"
     ))
     .unwrap();
-    let expected: BTreeMap<String, Snapshot> = captured
+    let mut expected: BTreeMap<String, Snapshot> = captured
         .cases
         .into_iter()
         .map(|(name, lanes)| {
@@ -285,6 +288,15 @@ fn reset_query_original_production_goldens_and_all_partitions() {
             )
         })
         .collect();
+    // Keep the original capture immutable; qualify only complete DECSTR cases.
+    for (name, lanes) in &mut expected {
+        if name.ends_with("_cmd_0") || name.ends_with("_cmd_9") {
+            lanes.insert(
+                "cursor_shape".into(),
+                format!("{:?}", CursorShape::default()),
+            );
+        }
+    }
     assert_eq!(cases(), expected);
     let partitions: BTreeMap<String, Snapshot> = serde_json::from_str(include_str!(
         "../../tests/fixtures/reset_query_partition_overrides.json"

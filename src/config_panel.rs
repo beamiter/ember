@@ -16,10 +16,6 @@ fn organism_motion_explanation(motion: Option<OrganismMotion>) -> &'static str {
     }
 }
 
-fn accent_color(_theme: &Theme) -> Color32 {
-    crate::glass_shell::rgba(crate::glass_shell::token::ACCENT_TOP)
-}
-
 fn muted_text_color(_theme: &Theme) -> Color32 {
     crate::glass_shell::rgba(crate::glass_shell::token::MUTED_TEXT)
 }

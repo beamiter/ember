@@ -2104,9 +2104,7 @@ impl TerminalApp {
         self.agent_sessions.workspace_pending = false;
         self.agent_sessions.workspace_task = Some(task_id);
         self.task_sidebar.open_workspace_task(task_id);
-        self.agent_sessions
-            .review
-            .select_task(conversation.clone());
+        self.agent_sessions.review.select_task(conversation.clone());
         self.reference_navigation_entered_canvas(ctx);
     }
 

@@ -21,9 +21,9 @@ mod debug;
 mod debug_panel;
 mod delimited_reference;
 mod eva_companion;
-mod eva_plan_card;
 mod eva_glyphs;
 mod eva_native_trace;
+mod eva_plan_card;
 mod eva_task_attention;
 mod execution_journal;
 mod fold_preview;
@@ -917,6 +917,10 @@ fn main() -> Result<(), eframe::Error> {
                         RawWindowHandle::Xcb(handle) => Some(handle.window.get() as u64),
                         _ => None,
                     });
+                #[cfg(target_os = "linux")]
+                app.organism
+                    .eva
+                    .configure_native_x11_owner(native, cc.winit_window());
                 app.init_desktop_sessions(native, &cc.egui_ctx);
                 Box::new(app) as Box<dyn eframe::App>
             })
@@ -1229,7 +1233,7 @@ fn enqueue_terminal_protocol_response(
     response: Vec<u8>,
     context: &str,
 ) {
-    if let Err((error, mut response)) = response_tx.try_enqueue_critical(response) {
+    if let Err((error, response)) = response_tx.try_enqueue_critical(response) {
         if error == ProtocolResponseQueueError::Full {
             // The parser pump stops while the per-session queue is non-empty,
             // so this bounded batch is retried before any newer PTY requests
@@ -2179,6 +2183,13 @@ fn bounded_wheel_step_accumulate(current: isize, delta: f32, multiplier: usize) 
         )
 }
 
+#[derive(Clone, Copy)]
+struct MouseWheelGeometry {
+    rect: egui::Rect,
+    line_height: f32,
+    rows: usize,
+}
+
 /// Preserve existing signed direction aggregation within one modifier run,
 /// but never combine a fraction or completed run with another Alt binding.
 fn mouse_wheel_runs(
@@ -2186,12 +2197,15 @@ fn mouse_wheel_runs(
     point: &mut jterm_core::wheel::WheelAccumulator,
     previous_alt: &mut Option<bool>,
     events: &[egui::Event],
-    rect: egui::Rect,
-    line_height: f32,
-    rows: usize,
+    geometry: MouseWheelGeometry,
     inline_host: bool,
     frame_alt: bool,
 ) -> Vec<(bool, isize)> {
+    let MouseWheelGeometry {
+        rect,
+        line_height,
+        rows,
+    } = geometry;
     fn flush(
         out: &mut Vec<(bool, isize)>,
         budget: &mut usize,
@@ -6738,6 +6752,8 @@ impl eframe::App for TerminalApp {
         if root_ui.ctx().viewport_id() != egui::ViewportId::ROOT {
             return;
         }
+        #[cfg(target_os = "linux")]
+        self.organism.eva.observe_native_x11_mapping(frame);
         let mut frame_keyboard = std::mem::take(&mut self.frame_keyboard);
         // eframe 0.35 起将原来的 App::update 拆成了 `logic` 和 `ui` 两段:
         // 这里把整个 update 的逻辑迁到 ui 中。许多下游代码(viewport 命令、输入查询、重绘请求)
@@ -8835,9 +8851,11 @@ impl eframe::App for TerminalApp {
                                     &mut self.mouse_point_wheel,
                                     &mut self.mouse_wheel_alt_modifier,
                                     events,
-                                    wheel_rect,
-                                    line_height.max(1.0),
-                                    mouse_rows,
+                                    MouseWheelGeometry {
+                                        rect: wheel_rect,
+                                        line_height: line_height.max(1.0),
+                                        rows: mouse_rows,
+                                    },
                                     inline_cli_host_wheel,
                                     ctx.input(|input| input.modifiers.alt),
                                 )
@@ -11107,14 +11125,17 @@ mod tests {
         let mut point = jterm_core::wheel::WheelAccumulator::default();
         let mut alt = None;
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
+        let geometry = super::MouseWheelGeometry {
+            rect,
+            line_height: 14.0,
+            rows: 24,
+        };
         let runs = super::mouse_wheel_runs(
             &mut line,
             &mut point,
             &mut alt,
             &[event(1.0, false), event(1.0, true), event(-1.0, false)],
-            rect,
-            14.0,
-            24,
+            geometry,
             false,
             false,
         );
@@ -11125,9 +11146,7 @@ mod tests {
                 &mut point,
                 &mut alt,
                 &[event(2.0, false), event(-1.0, false)],
-                rect,
-                14.0,
-                24,
+                geometry,
                 false,
                 false
             ),
@@ -11138,9 +11157,7 @@ mod tests {
             &mut point,
             &mut alt,
             &[event(1000.0, false), event(1000.0, true)],
-            rect,
-            14.0,
-            24,
+            geometry,
             false,
             true,
         );
@@ -11184,9 +11201,7 @@ mod tests {
             &mut point,
             &mut alt,
             &[event(0.6, false), event(0.6, true)],
-            rect,
-            14.0,
-            24,
+            geometry,
             false,
             true
         )
@@ -11197,9 +11212,7 @@ mod tests {
                 &mut point,
                 &mut alt,
                 &[event(0.5, true)],
-                rect,
-                14.0,
-                24,
+                geometry,
                 false,
                 true
             ),
@@ -11214,9 +11227,7 @@ mod tests {
             &mut point,
             &mut alt,
             &[blocked],
-            rect,
-            14.0,
-            24,
+            geometry,
             false,
             true
         )
@@ -11226,9 +11237,7 @@ mod tests {
             &mut point,
             &mut alt,
             &[event(0.6, true)],
-            rect,
-            14.0,
-            24,
+            geometry,
             false,
             true
         )

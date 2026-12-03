@@ -1133,7 +1133,9 @@ fn command_palette_owns_key(event: &egui::Event) -> bool {
     matches!(
         key,
         Key::Escape | Key::Enter | Key::ArrowUp | Key::ArrowDown | Key::PageUp | Key::PageDown
-    ) || (modifiers.ctrl && !modifiers.alt && !modifiers.shift
+    ) || (modifiers.ctrl
+        && !modifiers.alt
+        && !modifiers.shift
         && matches!(key, Key::P | Key::N | Key::Home | Key::End))
 }
 
@@ -1945,15 +1947,22 @@ impl TerminalApp {
             | keybindings::Command::EvaExplainSelection
             | keybindings::Command::EvaNeedsYou
             | keybindings::Command::EvaPauseCloud => {
-                self.organism.eva.configure(self.config.eva_companion_enabled);
+                self.organism
+                    .eva
+                    .configure(self.config.eva_companion_enabled);
                 if !self.organism.eva.enabled() {
                     self.set_status("Enable Eva in Settings first.");
                 } else if command == keybindings::Command::EvaPauseCloud {
-                    let message = self.organism.eva.pause_cloud(ctx)
+                    let message = self
+                        .organism
+                        .eva
+                        .pause_cloud(ctx)
                         .map_or_else(|reason| reason, |()| "Cloud pause requested.");
                     self.set_status(message);
                 } else {
-                    self.organism.eva.open_palette_chat(command == keybindings::Command::EvaNeedsYou);
+                    self.organism
+                        .eva
+                        .open_palette_chat(command == keybindings::Command::EvaNeedsYou);
                     if command == keybindings::Command::EvaExplainSelection {
                         if let Err(reason) = self.organism.eva.queue_selection_review(true) {
                             self.set_status(reason);
@@ -2101,19 +2110,27 @@ impl TerminalApp {
         let query_id = self.command_palette.query_widget_id;
         self.command_palette.close();
         self.save_ui_history();
-        if matches!(command, keybindings::Command::EvaAsk
-            | keybindings::Command::EvaExplainSelection
-            | keybindings::Command::EvaNeedsYou
-            | keybindings::Command::EvaPauseCloud)
-        {
+        if matches!(
+            command,
+            keybindings::Command::EvaAsk
+                | keybindings::Command::EvaExplainSelection
+                | keybindings::Command::EvaNeedsYou
+                | keybindings::Command::EvaPauseCloud
+        ) {
             if let Some(id) = query_id {
                 ctx.memory_mut(|memory| memory.surrender_focus(id));
             }
-            if command == keybindings::Command::EvaExplainSelection && hello_target.as_deref().is_none_or(|target| {
-                self.session_manager.sessions().get(self.session_manager.active_index())
-                    .is_none_or(|session| session.metadata.session_id != target)
-            }) {
-                self.set_status("The source pane changed. Reopen the command palette in the pane to review.");
+            if command == keybindings::Command::EvaExplainSelection
+                && hello_target.as_deref().is_none_or(|target| {
+                    self.session_manager
+                        .sessions()
+                        .get(self.session_manager.active_index())
+                        .is_none_or(|session| session.metadata.session_id != target)
+                })
+            {
+                self.set_status(
+                    "The source pane changed. Reopen the command palette in the pane to review.",
+                );
                 return false;
             }
         }
@@ -2166,7 +2183,9 @@ impl TerminalApp {
     pub(crate) fn open_command_palette(&mut self, ctx: &egui::Context) {
         self.command_palette.open();
         self.command_palette.previous_focus = ctx.memory(|memory| memory.focused());
-        self.command_palette.organism_target = self.session_manager.sessions()
+        self.command_palette.organism_target = self
+            .session_manager
+            .sessions()
             .get(self.session_manager.active_index())
             .map(|session| session.metadata.session_id.clone());
     }
@@ -2698,7 +2717,11 @@ impl TerminalApp {
                 true
             }
         });
-        ctx.input_mut(|input| input.events.retain(|event| !command_palette_owns_key(event)));
+        ctx.input_mut(|input| {
+            input
+                .events
+                .retain(|event| !command_palette_owns_key(event))
+        });
         for evt in &palette_events {
             let egui::Event::Key {
                 key,
@@ -3682,15 +3705,42 @@ mod tests {
             modifiers,
         };
         use egui::{Key, Modifiers};
-        for key in [Key::Escape, Key::Enter, Key::ArrowUp, Key::ArrowDown, Key::PageUp, Key::PageDown] {
+        for key in [
+            Key::Escape,
+            Key::Enter,
+            Key::ArrowUp,
+            Key::ArrowDown,
+            Key::PageUp,
+            Key::PageDown,
+        ] {
             assert!(command_palette_owns_key(&event(key, true, Modifiers::NONE)));
-            assert!(!command_palette_owns_key(&event(key, false, Modifiers::NONE)));
+            assert!(!command_palette_owns_key(&event(
+                key,
+                false,
+                Modifiers::NONE
+            )));
         }
-        assert!(command_palette_owns_key(&event(Key::Enter, true, Modifiers::CTRL)));
-        assert!(command_palette_owns_key(&event(Key::P, true, Modifiers::CTRL)));
-        assert!(!command_palette_owns_key(&event(Key::P, true, Modifiers::NONE)));
-        assert!(!command_palette_owns_key(&egui::Event::Text("typed".into())));
-        assert!(!command_palette_owns_key(&egui::Event::Ime(egui::ImeEvent::Commit("字".into()))));
+        assert!(command_palette_owns_key(&event(
+            Key::Enter,
+            true,
+            Modifiers::CTRL
+        )));
+        assert!(command_palette_owns_key(&event(
+            Key::P,
+            true,
+            Modifiers::CTRL
+        )));
+        assert!(!command_palette_owns_key(&event(
+            Key::P,
+            true,
+            Modifiers::NONE
+        )));
+        assert!(!command_palette_owns_key(&egui::Event::Text(
+            "typed".into()
+        )));
+        assert!(!command_palette_owns_key(&egui::Event::Ime(
+            egui::ImeEvent::Commit("字".into())
+        )));
     }
 
     #[test]

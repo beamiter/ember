@@ -100,9 +100,6 @@ impl TerminalState {
             self.output_buffer = bytes;
         }
     }
-    pub(crate) fn has_owned_protocol_output(&self) -> bool {
-        !self.owned_protocol_output.is_empty()
-    }
     pub(crate) fn process_owned_output_fragment(
         &mut self,
         fragment: crate::output_batch::OutputFragment<'_>,

@@ -350,6 +350,7 @@ impl Session {
         }
     }
 
+    #[allow(dead_code, reason = "Native terminal attachment transition")]
     pub(crate) fn change_view(
         &mut self,
         ticket: &jterm_protocol::terminal::Attachment,
@@ -380,6 +381,7 @@ impl Session {
 
     /// Chat keeps its own transcript position while the dock or a fullscreen
     /// child receives input. The native grid still follows the live cursor.
+    #[allow(dead_code, reason = "Native terminal input commits this scroll state")]
     pub(crate) fn scroll_after_input(&mut self) {
         self.terminal.lock().scroll_to_bottom();
         if !self.projection_policy.chat_mode() {

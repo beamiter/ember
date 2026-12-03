@@ -435,11 +435,13 @@ jobs:
           retention-days: 14
 
       - name: Extract the alternate-screen probe from the locked core archive
+        id: desktop-alternate-probe
+        if: ${{ !cancelled() && steps.desktop-install.outcome == 'success' }}
         run: |
           (cd packaging && sha256sum -c jterm-core-src.tar.gz.sha256)
           tar -xzf packaging/jterm-core-src.tar.gz -C "$RUNNER_TEMP" tests/terminal-family/alternate
       - name: Gate X11 installed release interactions
-        if: steps.desktop-install.outcome == 'success'
+        if: ${{ !cancelled() && steps.desktop-install.outcome == 'success' && steps.desktop-alternate-probe.outcome == 'success' }}
         run: python3 scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/ember-installed/bin/ember" --backend x11 --output native-smoke-artifacts/x11 --alternate-probe "$RUNNER_TEMP/tests/terminal-family/alternate/in_window.py"
 
       - name: Gate X11 active and hidden PTY exit tails
@@ -565,7 +567,7 @@ jobs:
           echo "EMBER_POINTER_HELPER=$RUNNER_TEMP/ember-pointer/native-pointer" >> "$GITHUB_ENV"
 
       - name: Gate Wayland installed release interactions
-        if: ${{ !cancelled() && steps.desktop-install.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.desktop-install.outcome == 'success' && steps.desktop-alternate-probe.outcome == 'success' && steps.desktop-pointer.outcome == 'success' }}
         run: |
           python3 scripts/test-native-clipboard-readback.py
           python3 scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/ember-installed/bin/ember" --backend wayland --output native-smoke-artifacts/wayland --alternate-probe "$RUNNER_TEMP/tests/terminal-family/alternate/in_window.py"

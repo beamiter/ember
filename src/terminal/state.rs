@@ -195,6 +195,16 @@ struct Osc133StartIdentity {
     position: Option<ShellMarkerPosition>,
 }
 
+struct Osc133ExitMetadata<'a> {
+    id: Option<&'a str>,
+    command: Option<&'a str>,
+    cwd: Option<&'a str>,
+    exit_code: Option<i32>,
+    duration_ms: Option<u64>,
+    command_truncated: bool,
+    position: Option<ShellMarkerPosition>,
+}
+
 /// Streaming UTF-8 head+tail collector. It retains the full value while it
 /// fits; only after the first overflow does it repartition into bounded head
 /// and rolling tail storage.
@@ -291,14 +301,22 @@ struct BlockChromePrompts {
     status: Option<(RawCellAnchor, usize)>,
 }
 
+type IdentityProjectionGeometry = (
+    Vec<OriginSpan>,
+    Vec<Option<super::projection::RawRowSource>>,
+    Vec<(usize, usize)>,
+);
+
 impl super::TerminalState {
     /// DECSC / CSI s:保存完整光标状态(含 SGR、字符集、模式)。
+    #[cfg(test)]
     pub(super) fn save_cursor_state(&mut self) {
         self.vt.screen.save_cursor_state(&self.vt.protocol);
     }
 
     /// DECRC / CSI u:恢复 save_cursor_state 保存的完整状态;
     /// 若从未保存过,按规范复位到原点。
+    #[cfg(test)]
     pub(super) fn restore_cursor_state(&mut self) {
         self.vt.screen.restore_cursor_state(&mut self.vt.protocol);
     }
@@ -640,6 +658,10 @@ impl super::TerminalState {
         self.vt.protocol.modes().contains(&1004)
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "Native focus reconciliation reads this state")
+    )]
     pub(crate) fn host_window_focused(&self) -> bool {
         self.host_window_focused
     }
@@ -3041,16 +3063,16 @@ impl super::TerminalState {
         self.remember_consumed_command_id(consumed_id.as_deref());
     }
 
-    fn record_command_exit_with_metadata(
-        &mut self,
-        id: Option<&str>,
-        command: Option<&str>,
-        cwd: Option<&str>,
-        exit_code: Option<i32>,
-        duration_ms: Option<u64>,
-        command_truncated: bool,
-        position: Option<ShellMarkerPosition>,
-    ) {
+    fn record_command_exit_with_metadata(&mut self, metadata: Osc133ExitMetadata<'_>) {
+        let Osc133ExitMetadata {
+            id,
+            command,
+            cwd,
+            exit_code,
+            duration_ms,
+            command_truncated,
+            position,
+        } = metadata;
         if self.vt.screen.use_alt_buffer {
             return;
         }
@@ -3326,7 +3348,7 @@ impl super::TerminalState {
                     position,
                 },
             ),
-            "D" => self.record_command_exit_with_metadata(
+            "D" => self.record_command_exit_with_metadata(Osc133ExitMetadata {
                 id,
                 command,
                 cwd,
@@ -3334,7 +3356,7 @@ impl super::TerminalState {
                 duration_ms,
                 command_truncated,
                 position,
-            ),
+            }),
             _ => {}
         }
     }
@@ -6133,11 +6155,7 @@ impl super::TerminalState {
         &self,
         viewport_rows: usize,
         cols: usize,
-    ) -> (
-        Vec<super::projection::OriginSpan>,
-        Vec<Option<super::projection::RawRowSource>>,
-        Vec<(usize, usize)>,
-    ) {
+    ) -> IdentityProjectionGeometry {
         if viewport_rows == 0 || cols == 0 {
             return (Vec::new(), vec![None; viewport_rows], Vec::new());
         }
@@ -7938,6 +7956,7 @@ impl super::TerminalState {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn strip_trailing_blanks(cells: &[TerminalCell]) -> &[TerminalCell] {
         let mut end = cells.len();
         while end > 0 && cells[end - 1].is_reflow_trimmable_blank() {

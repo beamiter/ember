@@ -702,6 +702,57 @@ fn print_vertical_motion_baseline() {
         )
     });
 }
+// Current core preserves reference eligibility metadata absent from the frozen
+// pre-reference Debug capture. These sealed records ADD exact expected flags;
+// neither the live trace nor any of its fields is normalized away.
+#[derive(serde::Deserialize, Clone)]
+struct ArchiveMetadataExpectation {
+    before_sha256: String,
+    insertions: Vec<(usize, u8)>,
+}
+#[derive(serde::Deserialize)]
+struct ArchiveMetadataCorpus {
+    schema: String,
+    core_revision: String,
+    original_golden_sha256: String,
+    values: Vec<ArchiveMetadataExpectation>,
+    cases: BTreeMap<String, usize>,
+}
+fn add_expected_archive_metadata(
+    original: &str,
+    expectation: &ArchiveMetadataExpectation,
+) -> Result<String, &'static str> {
+    use sha2::{Digest, Sha256};
+    if format!("{:x}", Sha256::digest(original.as_bytes())) != expectation.before_sha256 {
+        return Err("original callback identity changed");
+    }
+    if expectation.insertions.is_empty() {
+        return Err("empty metadata expectation");
+    }
+    let mut previous = None;
+    for &(offset, flags) in &expectation.insertions {
+        if previous.is_some_and(|before| before >= offset)
+            || !original.is_char_boundary(offset)
+            || !original
+                .get(offset..)
+                .is_some_and(|tail| tail.starts_with(", cols:"))
+        {
+            return Err("invalid archive field boundary");
+        }
+        // grid.rs: resized reference64, unproven edge32, ASCII hint16,
+        // synthetic-gap1. Preserve each observed combination exactly.
+        if !matches!(flags, 32 | 48 | 49 | 64 | 96) {
+            return Err("unreviewed archive flags");
+        }
+        previous = Some(offset);
+    }
+    let mut result = original.to_owned();
+    for &(offset, flags) in expectation.insertions.iter().rev() {
+        result.insert_str(offset, &format!(", archive_flags: {flags}"));
+    }
+    Ok(result)
+}
+
 #[test]
 fn vertical_motion_original_production_golden() {
     #[derive(serde::Deserialize)]
@@ -740,6 +791,26 @@ fn vertical_motion_original_production_golden() {
         encoded
     };
     let expected: Captured = serde_json::from_value(decoded).unwrap();
+    let metadata_bytes =
+        include_bytes!("../../tests/fixtures/vertical_motion_archive_metadata.json");
+    assert_eq!(
+        format!("{:x}", sha2::Sha256::digest(metadata_bytes)),
+        "9f40cf4a42f38da49b1c26b5169b7184d0a79071fa179051d02b3c0d8c1751fb",
+        "reviewed metadata corpus identity"
+    );
+    let metadata: ArchiveMetadataCorpus = serde_json::from_slice(metadata_bytes).unwrap();
+    assert_eq!(metadata.schema, "ember-vertical-archive-metadata/v1");
+    assert_eq!(
+        metadata.core_revision,
+        "c07364bc8c5904ccc23c60576216797507b33258"
+    );
+    assert_eq!(
+        metadata.original_golden_sha256,
+        "4012a7af5a2820cbbfb26f25cd1d9668b2c190fbfb90615d4cb9e1baeaca68b9"
+    );
+    assert_eq!(metadata.cases.len(), 3557);
+    assert_eq!(metadata.values.len(), 726);
+    let mut metadata_cases = 0;
     let mut seen = 0;
     let mut independently_modeled = 0;
     for_each_case(|key, got| {
@@ -752,16 +823,31 @@ fn vertical_motion_original_production_golden() {
         let lanes = expected.cases.get(&key).expect("missing case");
         assert_eq!(lanes.len(), got.len(), "{key}: lane count");
         for (lane, index) in lanes {
-            assert_eq!(
-                got.get(lane).unwrap(),
-                compatible
-                    .as_ref()
-                    .map_or(&expected.values[*index], |model| &model[lane]),
-                "{key}: {lane}"
-            );
+            let frozen = compatible
+                .as_ref()
+                .map_or(&expected.values[*index], |model| &model[lane]);
+            let qualified;
+            let want = if lane == "callbacks" {
+                if let Some(&index) = metadata.cases.get(&key) {
+                    metadata_cases += 1;
+                    qualified = add_expected_archive_metadata(frozen, &metadata.values[index])
+                        .expect("exact reviewed metadata insertion");
+                    &qualified
+                } else {
+                    frozen
+                }
+            } else {
+                frozen
+            };
+            assert_eq!(got.get(lane).unwrap(), want, "{key}: {lane}");
         }
         seen += 1;
     });
+    assert_eq!(
+        metadata_cases,
+        metadata.cases.len(),
+        "every reviewed metadata case exercised"
+    );
     assert_eq!(seen, expected.cases.len());
     assert_eq!(
         independently_modeled, 640,
@@ -855,4 +941,42 @@ fn redundant_wide_count_projection_requires_the_complete_adjacent_list() {
         "row, reflow_wide_count: 0, raw_row_id: RawRowId(4)",
         "row, reflow_wide_continuations: [1, 3], unrelated: 0, reflow_wide_count: 2, raw_row_id: RawRowId(4)",
     ] { assert_eq!(omit_default_archive_debug_fields(invalid), invalid); }
+}
+
+#[test]
+fn archive_metadata_expectations_preserve_exact_bits_and_reject_unbound_edits() {
+    use sha2::{Digest, Sha256};
+    let original = "Some([\"identity:ScrollbackLine { data: Plain(\\\"界\\\", 0), is_wrapped: true, cols: 1, raw_row_id: RawRowId(5) }\"])";
+    let offset = original.find(", cols:").unwrap();
+    let base = ArchiveMetadataExpectation {
+        before_sha256: format!("{:x}", Sha256::digest(original.as_bytes())),
+        insertions: vec![(offset, 64)],
+    };
+    for flags in [32, 48, 49, 64, 96] {
+        let mut entry = base.clone();
+        entry.insertions[0].1 = flags;
+        let actual = add_expected_archive_metadata(original, &entry).unwrap();
+        assert_eq!(
+            actual,
+            original.replacen(", cols:", &format!(", archive_flags: {flags}, cols:"), 1)
+        );
+        for other in [32, 48, 49, 64, 96] {
+            if other != flags {
+                assert_ne!(
+                    actual,
+                    original.replacen(", cols:", &format!(", archive_flags: {other}, cols:"), 1)
+                );
+            }
+        }
+    }
+    assert!(add_expected_archive_metadata(&original.replace("界", "字"), &base).is_err());
+    let mut invalid = base.clone();
+    invalid.insertions[0].1 = 65;
+    assert!(add_expected_archive_metadata(original, &invalid).is_err());
+    invalid = base.clone();
+    invalid.insertions[0].0 += 1;
+    assert!(add_expected_archive_metadata(original, &invalid).is_err());
+    invalid = base.clone();
+    invalid.insertions.push((offset, 32));
+    assert!(add_expected_archive_metadata(original, &invalid).is_err());
 }

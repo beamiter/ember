@@ -68,7 +68,7 @@ fn cache_shaped_run(
 fn shaped_run_charge(text: &str, glyph_capacity: usize) -> usize {
     // Include both owned allocations and the cache's node and map overhead.
     let overhead =
-        size_of::<(ShapeCacheKey, CachedShape, Vec<ShapedGlyph>)>() + 8 * size_of::<usize>();
+        size_of::<(ShapeCacheKey, CachedShape, Vec<ShapedGlyph>)>() + size_of::<[usize; 8]>();
     overhead
         .saturating_add(text.len())
         .saturating_add(glyph_capacity.saturating_mul(size_of::<ShapedGlyph>()))

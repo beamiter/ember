@@ -10,6 +10,7 @@ keywords = ["terminal", "terminal-emulator", "egui", "wgpu"]
 categories = ["command-line-utilities", "gui"]
 
 [features]
+default = ["eva-handoff-recovery"]
 eva-handoff-recovery = []
 native-rich-pango = ["dep:pango", "dep:pangocairo", "dep:cairo-rs"]
 
