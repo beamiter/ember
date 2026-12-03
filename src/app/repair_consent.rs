@@ -17,10 +17,10 @@ impl RepairConsent {
         let recovery = pending
             .zip(recovery)
             .map(|(op, digest)| (op.into(), digest.into()));
-        if self.apply != apply {
+        if apply.is_none() || self.apply != apply {
             self.apply_checked = false;
         }
-        if self.recovery != recovery {
+        if recovery.is_none() || self.recovery != recovery {
             self.recovery_checked = false;
         }
         self.apply = apply;
@@ -63,6 +63,14 @@ mod tests {
         c.recovery_checked = true;
         c.clear();
         c.observe(Some("a"), Some("op"), Some("r"));
+        assert!(!c.apply_checked && !c.recovery_checked);
+    }
+    #[test]
+    fn absent_evidence_cannot_carry_checked_state() {
+        let mut c = RepairConsent::default();
+        c.apply_checked = true;
+        c.recovery_checked = true;
+        c.observe(None, None, None);
         assert!(!c.apply_checked && !c.recovery_checked);
     }
 }
