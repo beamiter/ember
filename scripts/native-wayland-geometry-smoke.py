@@ -102,6 +102,7 @@ def main():
         measured = geometry.observe(smoke, 'settled', args.scale, expected_rect, floating)
         time.sleep(1)
         identity = smoke.command('geometry-ready')
+        geometry.park_settings_pointer(smoke, measured)
         smoke.key('o', ('ctrl', 'shift'))
         time.sleep(0.4)
         before = geometry.capture(smoke, 'remote-tab-before', args.scale, expected_rect, floating, measured)

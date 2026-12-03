@@ -85,8 +85,8 @@ class GeometryTests(unittest.TestCase):
         def ocr(args, **kwargs):
             self.assertEqual(args[0], 'tesseract')
             self.assertEqual(args[-3:], ['--psm', '11', 'tsv'])
-            with Image.open(args[1]) as image:self.assertEqual(image.size,(1080,1080))
-            return SimpleNamespace(stdout=header+'5\t100\t100\t50\t20\t96\tRemote\n')
+            with Image.open(args[1]) as image:self.assertEqual(image.size,(2160,2160))
+            return SimpleNamespace(stdout=header+'5\t200\t200\t100\t40\t96\tRemote\n')
         original = source.read_bytes()
         with patch.object(self.smoke, 'run', side_effect=ocr):
             rows = g.settings_words(self.smoke, 'settings', measured, psm=11)
@@ -107,7 +107,7 @@ class GeometryTests(unittest.TestCase):
             Image.new('RGB', g.PHYSICAL, (15,24,38)).save(source)
             def ocr(*args, **kwargs):
                 if case == 'changed-source':source.write_bytes(b'changed')
-                x = 1070 if case == 'cross-crop' else 100
+                x = 2150 if case == 'cross-crop' else 100
                 return SimpleNamespace(stdout=header+f'5\t{x}\t100\t50\t20\t96\tRemote\n')
             with patch.object(self.smoke, 'run', side_effect=ocr), self.assertRaises(RuntimeError):
                 g.settings_words(self.smoke, 'settings', measured, psm=6)

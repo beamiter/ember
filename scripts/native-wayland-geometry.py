@@ -106,8 +106,9 @@ def physical_app_rect(measured):
 def settings_words(smoke, label, measured, *, psm):
     """One fixed grayscale-inverted OCR pass in the measured owned app.
 
-    Native screenshot bytes and physical scale remain unchanged. There is no
-    resampling, whole-screen fallback, text repair or search for desired words.
+    Native screenshot bytes and physical scale remain unchanged. A single fixed
+    2x observation maps back to covering physical pixels. No whole-screen
+    fallback, text repair or search for desired words is admitted.
     """
     from PIL import Image, ImageOps
     if psm not in (6, 11):
@@ -121,7 +122,7 @@ def settings_words(smoke, label, measured, *, psm):
             raise RuntimeError('Unexpected Settings OCR screenshot dimensions')
         crop = image.crop((region['x'], region['y'], region['x'] + region['width'],
                            region['y'] + region['height']))
-        ImageOps.invert(ImageOps.grayscale(crop)).save(analysis)
+        ImageOps.invert(ImageOps.grayscale(crop)).resize((crop.width*2, crop.height*2)).save(analysis)
     analysis_hash = hashlib.sha256(analysis.read_bytes()).hexdigest()
     result = smoke.run(['tesseract', str(analysis), 'stdout', '--psm', str(psm), 'tsv'],
                        capture_output=True, text=True)
@@ -131,10 +132,20 @@ def settings_words(smoke, label, measured, *, psm):
     for row in csv.DictReader(io.StringIO(result.stdout), delimiter='\t', quoting=csv.QUOTE_NONE):
         if not row['text'].strip():
             continue
-        local = word_box(row)
+        scaled = dict(zip(('x','y','width','height'),
+                          (int(row[key]) for key in ('left','top','width','height'))))
+        if min(scaled['x'],scaled['y']) < 0 or min(scaled['width'],scaled['height']) <= 0:
+            raise RuntimeError('Malformed scaled Settings OCR word')
+        if not contains(dict(x=0, y=0, width=region['width']*2, height=region['height']*2), scaled):
+            raise RuntimeError('Settings OCR word crosses the measured app crop')
+        left, top = scaled['x']//2, scaled['y']//2
+        right = (scaled['x']+scaled['width']+1)//2
+        bottom = (scaled['y']+scaled['height']+1)//2
+        local = dict(x=left, y=top, width=right-left, height=bottom-top)
         if not contains(dict(x=0, y=0, width=region['width'], height=region['height']), local):
             raise RuntimeError('Settings OCR word crosses the measured app crop')
-        translated = dict(row, left=str(local['x'] + region['x']), top=str(local['y'] + region['y']))
+        translated = dict(row, left=str(local['x'] + region['x']), top=str(local['y'] + region['y']),
+                          width=str(local['width']), height=str(local['height']))
         logical_box(translated, measured)
         rows.append(translated)
     if (hashlib.sha256(source.read_bytes()).hexdigest() != source_hash or
@@ -143,7 +154,8 @@ def settings_words(smoke, label, measured, *, psm):
     (smoke.out / (label + '-owned-ocr.json')).write_text(json.dumps(dict(
         measured=measured, physical_region=region, source_sha256=source_hash,
         analysis_sha256=analysis_hash, tsv_sha256=hashlib.sha256(tsv.read_bytes()).hexdigest(),
-        algorithm='Pillow grayscale then invert, exact owned physical crop, no resize',
+        algorithm='Pillow grayscale then invert, exact owned physical crop, fixed 2x observation',
+        ocr_scale=2,
         psm=psm), indent=2))
     return rows
 
@@ -221,6 +233,19 @@ def click(smoke, label, row, measured, scale, expected_rect, floating):
     if observe(smoke, label + '-postclick', scale, expected_rect, floating) != measured:
         raise RuntimeError('Geometry changed across pointer input')
     return target
+
+
+def park_settings_pointer(smoke, measured):
+    app, output = measured['app_rect'], measured['output_rect']
+    x, y = app['x'], app['y']
+    if not contains(output, dict(x=x, y=y, width=1, height=1)):
+        raise RuntimeError('Settings pointer corner outside verified output')
+    smoke.pointer.stdin.write(f"move {x-output['x']} {y-output['y']} {output['width']} {output['height']}\n")
+    smoke.pointer.stdin.flush()
+    smoke.pointer_ack('done')
+    (smoke.out / 'settings-pointer-park.json').write_text(json.dumps(
+        dict(measured=measured, position=dict(x=x,y=y), motion_only=True,
+             purpose='Clear background hover tooltips before opening Settings'), indent=2))
 
 
 def shares_row(a, b):

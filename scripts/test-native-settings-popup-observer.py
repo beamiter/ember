@@ -177,4 +177,15 @@ class SettingsTabAnchorTests(unittest.TestCase):
   with self.assertRaisesRegex(AssertionError,'Advanced tab'):
    d.settings_advanced_tab(rows,reference_shell_fixture=True)
 
+class SettingsScaleTests(unittest.TestCase):
+ def test_fixed_scale_maps_exact_and_odd_edges_to_covering_native_pixels(self):
+  row=word('Appearance',201,101,81,23)
+  mapped=d.settings_physical_word(row)
+  self.assertEqual(tuple(mapped[k] for k in ('left','top','width','height')),('100','50','41','12'))
+  self.assertEqual(mapped['text'],'Appearance')
+  self.assertEqual(row['left'],'201')
+ def test_invalid_scaled_geometry_is_rejected(self):
+  for row in (word('Font',-1,4,5,6),word('Font',1,4,0,6)):
+   with self.assertRaises(RuntimeError):d.settings_physical_word(row)
+
 if __name__=='__main__':unittest.main()

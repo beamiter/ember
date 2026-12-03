@@ -11,7 +11,7 @@ ROW={'text':'Save','left':'884','top':'666','width':'28','height':'10'}
 
 
 class SaveTests(unittest.TestCase):
-    def fixture(self,directory,passes,tsv=None,dimensions='1280 900',stale=False):
+    def fixture(self,directory,passes,tsv=None,dimensions='2560 1800',stale=False):
         calls=[];tree={'id':5,'app_id':'io.github.beamiter.ember','pid':42,'focused':True,'rect':{'x':0,'y':0,'width':1280,'height':900}}
         class Smoke:
             backend='wayland';app=SimpleNamespace(pid=42);out=Path(directory)
@@ -23,7 +23,7 @@ class SaveTests(unittest.TestCase):
                     if stale and len([x for x in calls if x[0]=='swaymsg'])==3:tree['rect']['x']=1
                     return SimpleNamespace(stdout=json.dumps(tree))
                 if args[0]=='identify':return SimpleNamespace(stdout=dimensions if '-gray-inverted.png' in args[-1] else '1280 900')
-                if args[0]=='tesseract':return SimpleNamespace(stdout=tsv or 'text\tleft\ttop\twidth\theight\nSave\t884\t666\t28\t10\n')
+                if args[0]=='tesseract':return SimpleNamespace(stdout=tsv or 'text\tleft\ttop\twidth\theight\nSave\t1768\t1332\t56\t20\n')
                 return SimpleNamespace(stdout='')
         return Smoke(),calls
 
@@ -50,7 +50,7 @@ class SaveTests(unittest.TestCase):
                 self.assertFalse(any(x[0]=='click' for x in calls))
 
     def test_absent_changed_dimensions_and_stale_geometry_fail(self):
-        for kwargs in [{'tsv':'text\tleft\ttop\twidth\theight\nOther\t884\t666\t28\t10\n'}, {'dimensions':'2560 1800'}, {'stale':True}]:
+        for kwargs in [{'tsv':'text\tleft\ttop\twidth\theight\nOther\t884\t666\t28\t10\n'}, {'dimensions':'1280 900'}, {'stale':True}]:
             with tempfile.TemporaryDirectory() as d:
                 smoke,calls=self.fixture(d,{11:[],6:[]},**kwargs)
                 with self.assertRaises(RuntimeError):save.click_save(smoke,'normal-mode-save')

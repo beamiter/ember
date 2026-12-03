@@ -49,6 +49,19 @@ def presentation_mode(value):
     raise RuntimeError('Unknown terminal presentation: ' + str(value))
 
 
+SETTINGS_OCR_SCALE = 2
+
+def settings_physical_word(row):
+    """Map the single fixed 2x OCR observation back to covering native pixels."""
+    x, y, width, height = (int(row[key]) for key in ('left', 'top', 'width', 'height'))
+    if min(x, y) < 0 or min(width, height) <= 0:
+        raise RuntimeError('Invalid scaled Settings OCR word')
+    scale = SETTINGS_OCR_SCALE
+    left, top = x // scale, y // scale
+    right, bottom = (x + width + scale - 1) // scale, (y + height + scale - 1) // scale
+    return dict(row, left=str(left), top=str(top), width=str(right-left), height=str(bottom-top))
+
+
 def settings_advanced_tab(words, *, reference_shell_fixture):
     """Find Advanced only on its unique, independently anchored Settings tab row."""
     def shares_row(row, anchor):
@@ -639,18 +652,27 @@ PS1='\[\e]133;A\a\]EMBER_SMOKE> \[\e]133;B\a\]'
         digest = hashlib.sha256(source.read_bytes()).hexdigest()
         analysis = self.out / (label + '-settings-gray-inverted.png')
         self.run(['convert',str(source),'-colorspace','Gray','-negate',str(analysis)])
-        reply=self.run(['tesseract',str(analysis),'stdout','--psm','11','tsv'],capture_output=True,text=True)
+        # One registered 2x observation resolves the authored 14px tab labels.
+        # Preserve the native analysis for the independently measured popup.
+        observation = self.out / (label + '-settings-ocr-2x.png')
+        self.run(['convert', str(analysis), '-resize', '200%', str(observation)])
+        observation_hash = hashlib.sha256(observation.read_bytes()).hexdigest()
+        reply=self.run(['tesseract',str(observation),'stdout','--psm','11','tsv'],capture_output=True,text=True)
         (self.out / (label + '-settings-gray-inverted.tsv')).write_text(reply.stdout)
         if owned()!=before or hashlib.sha256(source.read_bytes()).hexdigest()!=digest:
             raise RuntimeError('Settings ownership, geometry or source pixels changed')
-        rows=[r for r in csv.DictReader(io.StringIO(reply.stdout),delimiter='\t',quoting=csv.QUOTE_NONE) if r['text'].strip()]
+        rows=[settings_physical_word(r) for r in csv.DictReader(io.StringIO(reply.stdout),delimiter='\t',quoting=csv.QUOTE_NONE) if r['text'].strip()]
+        if hashlib.sha256(observation.read_bytes()).hexdigest() != observation_hash:
+            raise RuntimeError('Scaled Settings OCR observation changed')
         r=before['rect']
         rows=[word for word in rows if int(word['left'])>=r['x'] and int(word['top'])>=r['y']
               and int(word['left'])+int(word['width'])<=r['x']+r['width']
               and int(word['top'])+int(word['height'])<=r['y']+r['height']]
         metadata={'owned':before,'source_sha256':digest,
             'analysis_sha256':hashlib.sha256(analysis.read_bytes()).hexdigest(),'algorithm':'ImageMagick -colorspace Gray -negate','ocr_psm':11,
-            'native_ui_profile': self.native_ui_profile}
+            'native_ui_profile': self.native_ui_profile, 'ocr_scale': SETTINGS_OCR_SCALE,
+            'ocr_image': str(observation), 'ocr_image_sha256': observation_hash,
+            'ocr_algorithm': 'ImageMagick fixed 200% observation after grayscale inversion'}
         if popup_selector is not None:
             if not label.endswith('-mode-menu'):
                 raise RuntimeError('Popup ROI is limited to an observed Settings mode menu')

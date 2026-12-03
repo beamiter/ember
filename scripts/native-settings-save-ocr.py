@@ -39,10 +39,11 @@ def click_save(smoke, label):
         reply=smoke.run(['swaymsg','-t','get_tree','-r'],capture_output=True,text=True)
         (smoke.out/(label+suffix+'-tree.json')).write_text(reply.stdout)
         return owned_rect(json.loads(reply.stdout),smoke.app.pid)
-    def dimensions(path):
+    def dimensions(path, scale=1):
         result=smoke.run(['identify','-format','%w %h',str(path)],capture_output=True,text=True).stdout
-        if result!='1280 900':raise RuntimeError('Settings Save image dimensions changed')
-        return (1280,900)
+        expected=(1280*scale,900*scale)
+        if result!=f'{expected[0]} {expected[1]}':raise RuntimeError('Settings Save image dimensions changed')
+        return expected
     owned=geometry('-before')
     rows=smoke.words(label)
     original=smoke.out/(label+'.png');size=dimensions(original)
@@ -52,13 +53,21 @@ def click_save(smoke, label):
         row=exact_save(smoke.words(label,psm=6,capture=False),owned,size)
     if row is None:
         transformed=smoke.out/(label+'-gray-inverted.png')
-        command=['convert',str(original),'-colorspace','Gray','-negate',str(transformed)]
+        command=['convert',str(original),'-colorspace','Gray','-negate','-resize','200%',str(transformed)]
         smoke.run(command)
-        if dimensions(transformed)!=size:raise RuntimeError('Transformed Settings image dimensions changed')
+        dimensions(transformed,scale=2)
         reply=smoke.run(['tesseract',str(transformed),'stdout','--psm','11','tsv'],capture_output=True,text=True)
         (smoke.out/(label+'-gray-inverted.tsv')).write_text(reply.stdout)
-        rows=list(csv.DictReader(io.StringIO(reply.stdout),delimiter='\t',quoting=csv.QUOTE_NONE))
-        (smoke.out/(label+'-transform.json')).write_text(json.dumps({'algorithm':'ImageMagick -colorspace Gray -negate','command':command,'dimensions':size,'owned':owned},indent=2))
+        rows=[]
+        for word in csv.DictReader(io.StringIO(reply.stdout),delimiter='\t',quoting=csv.QUOTE_NONE):
+            if not word['text'].strip():continue
+            x,y,w,h=(int(word[k]) for k in ('left','top','width','height'))
+            if min(x,y)<0 or min(w,h)<=0 or x+w>size[0]*2 or y+h>size[1]*2:
+                raise RuntimeError('Scaled Settings Save OCR outside observation')
+            left,top=x//2,y//2
+            rows.append(dict(word,left=str(left),top=str(top),
+                             width=str((x+w+1)//2-left),height=str((y+h+1)//2-top)))
+        (smoke.out/(label+'-transform.json')).write_text(json.dumps({'algorithm':'ImageMagick -colorspace Gray -negate, fixed 2x observation','ocr_scale':2,'command':command,'dimensions':size,'owned':owned},indent=2))
         row=exact_save(rows,owned,size)
     if row is None:raise RuntimeError('Absent exact Settings Save')
     if geometry('-preclick')!=owned:raise RuntimeError('Settings geometry changed before click')
