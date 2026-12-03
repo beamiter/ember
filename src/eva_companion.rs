@@ -37,6 +37,7 @@ struct MemoryEditTarget {
     key: String,
     revision: u64,
     expires_at: Option<u64>,
+    kind: Option<host::MemoryManagementKind>,
 }
 
 type DraftScope = (String, Option<String>, Option<String>);
@@ -182,12 +183,20 @@ pub(crate) struct EvaHost {
     archive_scope_input: String,
     archive_scope_project: bool,
     memory_review: Option<(host::ContextRef, host::MemoryReview)>,
+    memory_kind: host::MemoryManagementKind,
+    memory_review_kind: Option<host::MemoryManagementKind>,
+    memory_typed_pending: Option<(
+        host::ContextRef,
+        host::MemoryChange,
+        host::MemoryManagementKind,
+    )>,
     memory_key: String,
     memory_value: String,
     memory_query: String,
     memory_confidence: String,
     memory_half_life_days: String,
     memory_global: bool,
+    memory_project: bool,
     memory_paused: bool,
     memory_next: Option<i64>,
     memory_edit_target: Option<MemoryEditTarget>,
@@ -296,12 +305,16 @@ impl Default for EvaHost {
             archive_scope_input: String::new(),
             archive_scope_project: false,
             memory_review: None,
+            memory_kind: host::MemoryManagementKind::Note,
+            memory_review_kind: None,
+            memory_typed_pending: None,
             memory_key: String::new(),
             memory_value: String::new(),
             memory_query: String::new(),
             memory_confidence: String::new(),
             memory_half_life_days: String::new(),
             memory_global: false,
+            memory_project: false,
             memory_paused: false,
             memory_next: None,
             memory_edit_target: None,
@@ -1010,6 +1023,8 @@ impl EvaHost {
                 self.memory_managed_scope = None;
                 self.memory_scope_review = None;
                 self.memory_review = None;
+                self.memory_typed_pending = None;
+                self.memory_review_kind = None;
                 self.selection_review = None;
                 self.approved_selection = None;
                 self.capture_requested = None;
@@ -1261,9 +1276,27 @@ impl EvaHost {
                 } if self.context.as_ref() == Some(&context) => {
                     self.memory_scope_review = Some((context, scope, review_id, digest));
                 }
-                host::Reply::MemoryReview { context, review }
-                    if self.context.as_ref() == Some(&context) =>
+                host::Reply::MemoryTypedReview {
+                    context,
+                    kind,
+                    review,
+                } if self.context.as_ref() == Some(&context)
+                    && self.memory_typed_pending.as_ref().is_some_and(|pending| {
+                        pending.0 == context && pending.1 == review.change && pending.2 == kind
+                    }) =>
                 {
+                    self.memory_typed_pending = None;
+                    self.memory_review_kind = Some(kind);
+                    self.memory_review = Some((context, review));
+                    self.memory_status =
+                        "Review the exact kind and change before approving.".into();
+                }
+                host::Reply::MemoryReview { context, review }
+                    if self.context.as_ref() == Some(&context)
+                        && self.memory_typed_pending.is_none() =>
+                {
+                    self.memory_typed_pending = None;
+                    self.memory_review_kind = None;
                     self.memory_review = Some((context, review));
                 }
                 host::Reply::MemoryResult { ref status, .. }
@@ -1284,6 +1317,8 @@ impl EvaHost {
                         .is_some_and(|(_, r)| Some(r.id) == review_id)
                     {
                         self.memory_review = None;
+                        self.memory_typed_pending = None;
+                        self.memory_review_kind = None;
                     }
                 }
                 reply => {
@@ -2651,6 +2686,8 @@ impl EvaHost {
             self.memory_retrieval.clear();
             self.memory_retrieval_until = None;
             self.memory_review = None;
+            self.memory_typed_pending = None;
+            self.memory_review_kind = None;
             self.memory_managed_scope = None;
             self.memory_scope_review = None;
             self.selection_review = None;
@@ -2742,7 +2779,12 @@ impl EvaHost {
     }
     fn current_memory_scope(&self) -> Option<host::MemoryScope> {
         self.memory_managed_scope.clone().or_else(|| {
-            if self.memory_global {
+            if self.memory_project {
+                self.context
+                    .as_ref()
+                    .and_then(|context| context.project_id.clone())
+                    .map(host::MemoryScope::Project)
+            } else if self.memory_global {
                 Some(host::MemoryScope::Global)
             } else {
                 self.context
@@ -2786,7 +2828,7 @@ impl EvaHost {
                 ui.label("Allows inspection/edit/deletion only. Does not adopt the task or allow model retrieval.");
                 if ui.add_enabled(origin==context,egui::Button::new("Approve exact management scope")).clicked(){
                     self.runtime.as_mut().unwrap().send(Request::MemoryScopeApprove{context:origin.clone(),review_id,digest});
-                    self.memory_managed_scope=Some(scope.clone());self.memory_scope_review=None;self.memory_entries.clear();self.memory_review=None;self.memory_edit_target=None;
+                    self.memory_managed_scope=Some(scope.clone());self.memory_scope_review=None;self.memory_entries.clear();self.memory_review=None;self.memory_typed_pending=None;self.memory_review_kind=None;self.memory_edit_target=None;
                     self.runtime.as_mut().unwrap().send(Request::MemoryList{context:origin,scope,query:String::new(),before_id:None});
                 }
                 if ui.button("Dismiss scope review").clicked(){self.memory_scope_review=None;}
@@ -2798,8 +2840,24 @@ impl EvaHost {
                 self.memory_managed_scope = None;
                 self.memory_entries.clear();
                 self.memory_review = None;
+                self.memory_typed_pending = None;
+                self.memory_review_kind = None;
                 self.memory_edit_target = None;
             }
+        }
+        if ui
+            .add_enabled(
+                self.memory_managed_scope.is_none() && context.project_id.is_some(),
+                egui::Checkbox::new(&mut self.memory_project, "Current project scope"),
+            )
+            .changed()
+        {
+            self.memory_global = false;
+            self.memory_entries.clear();
+            self.memory_review = None;
+            self.memory_typed_pending = None;
+            self.memory_review_kind = None;
+            self.memory_edit_target = None;
         }
         if ui
             .checkbox(
@@ -2808,8 +2866,11 @@ impl EvaHost {
             )
             .changed()
         {
+            self.memory_project = false;
             self.memory_entries.clear();
             self.memory_review = None;
+            self.memory_typed_pending = None;
+            self.memory_review_kind = None;
             self.memory_edit_target = None;
         }
         let scope = self.current_memory_scope();
@@ -2825,6 +2886,8 @@ impl EvaHost {
                 match self.dialogue_save.proposal(&turn, &context, scope) {
                     Ok(change) => {
                         self.memory_review = None;
+                        self.memory_typed_pending = None;
+                        self.memory_review_kind = None;
                         self.runtime.as_mut().unwrap().send(Request::MemoryPropose {
                             context: context.clone(),
                             change,
@@ -2867,6 +2930,8 @@ impl EvaHost {
         let result = if review_voice {
             scope.clone().map(|scope| {
                 self.memory_review = None;
+                self.memory_typed_pending = None;
+                self.memory_review_kind = None;
                 self.runtime
                     .as_mut()
                     .unwrap()
@@ -2895,6 +2960,8 @@ impl EvaHost {
         });
         ui.label(if self.memory_managed_scope.is_some() {
             "Archived management only: changes below use the exact reviewed scope above, never model retrieval."
+        } else if self.memory_project {
+            "Current project changes require explicit review below."
         } else if self.memory_global {
             "Global changes require explicit review below."
         } else {
@@ -2956,11 +3023,16 @@ impl EvaHost {
                 if ui.button("Edit draft").clicked() {
                     self.memory_key = entry.key.clone();
                     self.memory_value = entry.value.clone();
+                    self.memory_kind = row
+                        .metadata
+                        .as_ref()
+                        .map_or(host::MemoryManagementKind::Note, |metadata| metadata.kind);
                     self.memory_edit_target = Some(MemoryEditTarget {
                         scope: entry.scope.clone(),
                         key: entry.key.clone(),
                         revision: entry.revision,
                         expires_at: entry.expires_at,
+                        kind: row.metadata.as_ref().map(|metadata| metadata.kind),
                     });
                 }
                 if ui
@@ -2981,6 +3053,8 @@ impl EvaHost {
                     ) {
                         Ok(change) => {
                             self.memory_review = None;
+                            self.memory_typed_pending = None;
+                            self.memory_review_kind = None;
                             self.runtime.as_mut().unwrap().send(Request::MemoryPropose {
                                 context: context.clone(),
                                 change,
@@ -2990,6 +3064,9 @@ impl EvaHost {
                     }
                 }
                 if ui.button("Review deletion").clicked() {
+                    self.memory_review = None;
+                    self.memory_typed_pending = None;
+                    self.memory_review_kind = None;
                     self.runtime.as_mut().unwrap().send(Request::MemoryPropose {
                         context: context.clone(),
                         change: host::MemoryChange::Delete {
@@ -3004,11 +3081,34 @@ impl EvaHost {
             ui.label("Key");
             ui.text_edit_singleline(&mut self.memory_key);
         });
+        let memory_text_label = ui.label("Memory text");
         ui.add(
             egui::TextEdit::multiline(&mut self.memory_value)
                 .desired_rows(2)
                 .char_limit(4000),
-        );
+        )
+        .labelled_by(memory_text_label.id);
+        ui.label("Memory kind");
+        let typed_supported = self.runtime.as_ref().unwrap().gate.memory_typed_supported();
+        ui.add_enabled_ui(typed_supported && self.memory_edit_target.is_none(), |ui| {
+            egui::ComboBox::from_id_salt("eva-memory-kind")
+                .selected_text(work_card::memory_kind_label(self.memory_kind))
+                .show_ui(ui, |ui| {
+                    for kind in [
+                        host::MemoryManagementKind::Note,
+                        host::MemoryManagementKind::Preference,
+                        host::MemoryManagementKind::ProjectKnowledge,
+                        host::MemoryManagementKind::Experience,
+                        host::MemoryManagementKind::Procedure,
+                    ] {
+                        ui.selectable_value(
+                            &mut self.memory_kind,
+                            kind,
+                            work_card::memory_kind_label(kind),
+                        );
+                    }
+                });
+        });
         ui.horizontal_wrapped(|ui| {
             if ui.button("Review save").clicked() {
                 if let Some(scope) = scope.clone() {
@@ -3028,13 +3128,44 @@ impl EvaHost {
                         expected_revision: target.map(|entry| entry.revision),
                         expires_at: target.and_then(|entry| entry.expires_at),
                     };
-                    self.runtime.as_mut().unwrap().send(Request::MemoryPropose {
-                        context: context.clone(),
-                        change,
-                    });
+                    let kind = target
+                        .and_then(|entry| entry.kind)
+                        .unwrap_or(self.memory_kind);
+                    if target.is_some_and(|entry| entry.kind.is_none())
+                        && kind != host::MemoryManagementKind::Note
+                    {
+                        self.memory_status =
+                            "Refresh the memory metadata before editing its kind.".into();
+                        return;
+                    }
+                    self.memory_review = None;
+                    self.memory_typed_pending = None;
+                    self.memory_review_kind = None;
+                    if kind == host::MemoryManagementKind::Note {
+                        self.runtime.as_mut().unwrap().send(Request::MemoryPropose {
+                            context: context.clone(),
+                            change,
+                        });
+                    } else if typed_supported {
+                        self.memory_typed_pending = Some((context.clone(), change.clone(), kind));
+                        self.runtime
+                            .as_mut()
+                            .unwrap()
+                            .send(Request::MemoryProposeTyped {
+                                context: context.clone(),
+                                change,
+                                kind,
+                            });
+                    } else {
+                        self.memory_status =
+                            "Update the Eva coordinator to save typed memories.".into();
+                    }
                 }
             }
             if ui.button("Review clear scope").clicked() {
+                self.memory_review = None;
+                self.memory_typed_pending = None;
+                self.memory_review_kind = None;
                 if let Some(scope) = scope {
                     self.runtime.as_mut().unwrap().send(Request::MemoryPropose {
                         context: context.clone(),
@@ -3046,7 +3177,10 @@ impl EvaHost {
         if let Some((origin, review)) = self.memory_review.clone() {
             ui.separator();
             ui.label("Review exact change (not saved yet)");
-            ui.label(work_card::memory_review_text(&review));
+            ui.label(match self.memory_review_kind {
+                Some(kind) => work_card::typed_memory_review_text(kind, &review),
+                None => work_card::memory_review_text(&review),
+            });
             ui.small(format!("Digest {}", review.digest));
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -3062,12 +3196,16 @@ impl EvaHost {
                         digest: review.digest,
                     });
                     self.memory_review = None;
+                    self.memory_typed_pending = None;
+                    self.memory_review_kind = None;
                 }
                 if ui.button("Cancel change").clicked() {
                     self.runtime.as_mut().unwrap().send(Request::MemoryCancel {
                         review_id: review.id,
                     });
                     self.memory_review = None;
+                    self.memory_typed_pending = None;
+                    self.memory_review_kind = None;
                 }
             });
         }
@@ -3303,6 +3441,43 @@ fn agent_validation(status: jterm_core::agent_task::TaskValidationStatus) -> hos
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_memory_uses_only_the_current_project_and_preserves_reviewed_management() {
+        let mut eva = EvaHost {
+            context: Some(host::ContextRef {
+                host_id: "host".into(),
+                pane_id: "pane".into(),
+                task_id: Some("task".into()),
+                project_id: Some("alpha".into()),
+                revision: 1,
+            }),
+            memory_project: true,
+            ..EvaHost::default()
+        };
+        assert_eq!(
+            eva.current_memory_scope(),
+            Some(host::MemoryScope::Project("alpha".into()))
+        );
+        eva.context.as_mut().unwrap().project_id = Some("beta".into());
+        assert_eq!(
+            eva.current_memory_scope(),
+            Some(host::MemoryScope::Project("beta".into()))
+        );
+        eva.context.as_mut().unwrap().project_id = None;
+        assert_eq!(eva.current_memory_scope(), None);
+        eva.memory_managed_scope = Some(host::MemoryScope::Project("reviewed".into()));
+        assert_eq!(
+            eva.current_memory_scope(),
+            Some(host::MemoryScope::Project("reviewed".into()))
+        );
+        eva.memory_managed_scope = None;
+        eva.memory_project = false;
+        assert_eq!(
+            eva.current_memory_scope(),
+            Some(host::MemoryScope::Task("task".into()))
+        );
+    }
 
     #[test]
     fn retry_input_is_exact_and_scope_retirement_preserves_an_independent_draft() {
