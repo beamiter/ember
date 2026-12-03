@@ -184,6 +184,8 @@ pub(crate) struct EvaHost {
     memory_key: String,
     memory_value: String,
     memory_query: String,
+    memory_confidence: String,
+    memory_half_life_days: String,
     memory_global: bool,
     memory_paused: bool,
     memory_next: Option<i64>,
@@ -295,6 +297,8 @@ impl Default for EvaHost {
             memory_key: String::new(),
             memory_value: String::new(),
             memory_query: String::new(),
+            memory_confidence: String::new(),
+            memory_half_life_days: String::new(),
             memory_global: false,
             memory_paused: false,
             memory_next: None,
@@ -2872,6 +2876,12 @@ impl EvaHost {
                 }
             }
         });
+        let confidence_label = ui.label("Confidence 0–1000 (empty clears)");
+        ui.add(egui::TextEdit::singleline(&mut self.memory_confidence).char_limit(4))
+            .labelled_by(confidence_label.id);
+        let half_life_label = ui.label("Confidence half-life in days (optional)");
+        ui.add(egui::TextEdit::singleline(&mut self.memory_half_life_days).char_limit(12))
+            .labelled_by(half_life_label.id);
         for row in self.memory_entries.clone() {
             let entry = &row.entry;
             ui.label(format!("{} = {}", entry.key, entry.value));
@@ -2892,6 +2902,32 @@ impl EvaHost {
                         revision: entry.revision,
                         expires_at: entry.expires_at,
                     });
+                }
+                if ui
+                    .add_enabled(
+                        self.runtime
+                            .as_ref()
+                            .unwrap()
+                            .gate
+                            .memory_confidence_supported(),
+                        egui::Button::new("Review confidence"),
+                    )
+                    .clicked()
+                {
+                    match work_card::memory_confidence_change(
+                        entry,
+                        &self.memory_confidence,
+                        &self.memory_half_life_days,
+                    ) {
+                        Ok(change) => {
+                            self.memory_review = None;
+                            self.runtime.as_mut().unwrap().send(Request::MemoryPropose {
+                                context: context.clone(),
+                                change,
+                            });
+                        }
+                        Err(reason) => self.memory_status = reason.into(),
+                    }
                 }
                 if ui.button("Review deletion").clicked() {
                     self.runtime.as_mut().unwrap().send(Request::MemoryPropose {
@@ -2950,7 +2986,7 @@ impl EvaHost {
         if let Some((origin, review)) = self.memory_review.clone() {
             ui.separator();
             ui.label("Review exact change (not saved yet)");
-            ui.label(format!("{:?}", review.change));
+            ui.label(work_card::memory_review_text(&review));
             ui.small(format!("Digest {}", review.digest));
             ui.horizontal_wrapped(|ui| {
                 if ui

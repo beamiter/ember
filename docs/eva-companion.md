@@ -259,3 +259,13 @@ input ownership, then verifies confirmed GUI exit and termination of that job.
 With Eva enabled, it also cancels withdrawal and verifies that the next close
 requires fresh terminal-work approval before using **Close anyway** against an
 unavailable private coordinator. This does not certify compositor retirement.
+
+## Reviewed memory confidence
+
+The memory panel also supports an explicit confidence assessment when the
+coordinator negotiates `MemoryConfidenceV1`. View the entry, enter an integer
+from 0 to 1000 and optionally a positive whole number of half-life days, then
+request its confidence review. Leave both fields empty to clear the assessment.
+The review includes the exact memory body, revision, source and assessment.
+Approve that displayed change separately. The source details show the original
+assessment and the coordinator's decayed value when available.
