@@ -37,6 +37,7 @@ pub mod output_batch;
 pub mod pane_header;
 pub mod persistence_file;
 mod preview_navigation;
+mod preview_syntax;
 pub mod pty;
 pub mod remote_fs;
 pub mod remote_picker;

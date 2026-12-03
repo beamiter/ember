@@ -66,6 +66,7 @@ mod output_batch;
 mod pane_header;
 mod persistence_file;
 mod preview_navigation;
+mod preview_syntax;
 mod pty;
 mod reference_conversation_ui;
 mod reference_workspace;

@@ -1,9 +1,13 @@
 //! Read-only source-bound previews, with one worker and one current inspector page.
 use crate::preview_navigation::{match_background, ImageZoom, SourceMatches};
+use crate::preview_syntax::{
+    format_byte_size, parse_markdown_blocks, tokenize_single_line, Language, MdBlock,
+};
 use companion_host::{CancelKeyAction, CancelKeyLease};
 use jterm_core::link::SourceLocation;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 struct ReadTarget {
@@ -131,7 +135,6 @@ impl PreviewText {
 
 type PreviewResult = Result<LoadedPreview, String>;
 
-#[derive(Default)]
 pub struct LocalPreviewPanel {
     session_id: String,
     path: PathBuf,
@@ -142,6 +145,7 @@ pub struct LocalPreviewPanel {
     pending: Option<(u64, Receiver<PreviewResult>)>,
     text: Option<PreviewText>,
     texture: Option<egui::TextureHandle>,
+    texture_nearest: Option<egui::TextureHandle>,
     error: Option<String>,
     candidate: Option<ReadTarget>,
     last_request: Option<ReadTarget>,
@@ -155,7 +159,45 @@ pub struct LocalPreviewPanel {
     ignore_case: bool,
     matches: SourceMatches,
     zoom: ImageZoom,
+    wrap_enabled: bool,
+    markdown_rendered: bool,
+    checkerboard: bool,
+    copied_feedback: Option<(&'static str, Instant)>,
     content_revision: u64,
+}
+
+impl Default for LocalPreviewPanel {
+    fn default() -> Self {
+        Self {
+            session_id: String::new(),
+            path: PathBuf::new(),
+            visible: false,
+            owns_escape: false,
+            escape_key: CancelKeyLease::default(),
+            pending: None,
+            text: None,
+            texture: None,
+            texture_nearest: None,
+            error: None,
+            candidate: None,
+            last_request: None,
+            location: None,
+            seek_pending: false,
+            line_input: String::new(),
+            selected_line: None,
+            line_error: None,
+            find_open: false,
+            find_query: String::new(),
+            ignore_case: false,
+            matches: SourceMatches::default(),
+            zoom: ImageZoom::Fit,
+            wrap_enabled: false,
+            markdown_rendered: false,
+            checkerboard: true,
+            copied_feedback: None,
+            content_revision: 0,
+        }
+    }
 }
 
 impl LocalPreviewPanel {
@@ -345,6 +387,7 @@ impl LocalPreviewPanel {
         self.last_request = None;
         self.text = None;
         self.texture = None;
+        self.texture_nearest = None;
         self.error = None;
         self.location = None;
         self.seek_pending = false;
@@ -356,6 +399,8 @@ impl LocalPreviewPanel {
         self.ignore_case = false;
         self.matches = SourceMatches::default();
         self.zoom = ImageZoom::Fit;
+        self.markdown_rendered = false;
+        self.copied_feedback = None;
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
@@ -396,6 +441,7 @@ impl LocalPreviewPanel {
                             }
                         }
                         self.texture = None;
+                        self.texture_nearest = None;
                         self.matches
                             .update(&text, &self.find_query, !self.ignore_case);
                         if self
@@ -408,12 +454,19 @@ impl LocalPreviewPanel {
                     }
                     crate::local_preview::PreviewContent::Image(image) => {
                         self.text = None;
+                        self.markdown_rendered = false;
                         self.matches = SourceMatches::default();
+                        let nearest = ctx.load_texture(
+                            "local-file-preview-nearest",
+                            image.clone(),
+                            egui::TextureOptions::NEAREST,
+                        );
                         self.texture = Some(ctx.load_texture(
                             "local-file-preview",
                             image,
                             egui::TextureOptions::LINEAR,
                         ));
+                        self.texture_nearest = Some(nearest);
                     }
                 }
             }
@@ -427,45 +480,117 @@ impl LocalPreviewPanel {
         }
     }
 
+    fn is_copied_active(&mut self, key: &'static str) -> bool {
+        if let Some((active, at)) = self.copied_feedback {
+            if at.elapsed() < Duration::from_millis(1200) {
+                return active == key;
+            }
+            self.copied_feedback = None;
+        }
+        false
+    }
+
+    fn mark_copied(&mut self, ctx: &egui::Context, key: &'static str) {
+        self.copied_feedback = Some((key, Instant::now()));
+        ctx.request_repaint_after(Duration::from_millis(1250));
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui) -> bool {
+        let remote = self
+            .last_request
+            .as_ref()
+            .and_then(|target| target.remote.as_ref())
+            .cloned();
+        let path = display_path(&self.path);
+        let filename = self
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if remote.is_some() {
+                    "Remote file preview".into()
+                } else {
+                    "Local file preview".into()
+                }
+            });
+
+        // Header row: filename + source pill + right-aligned Close button.
         let close = ui
             .horizontal(|ui| {
-                let remote = self
-                    .last_request
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&filename)
+                            .strong()
+                            .size(12.5)
+                            .color(egui::Color32::from_rgb(236, 242, 252)),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(&path);
+                let pill_text = remote
                     .as_ref()
-                    .and_then(|target| target.remote.as_ref());
-                ui.strong(if remote.is_some() {
-                    "Remote file preview"
-                } else {
-                    "Local file preview"
-                });
-                let close = ui.button("Close");
-                crate::ui::remember_inspector_control(ui, &close);
-                close.clicked()
+                    .map(|r| format!("Remote · {}", crate::review_text::visible_bounded(&r.label, 18)))
+                    .unwrap_or_else(|| "Local".into());
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(28, 45, 74))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(56, 84, 130)))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(6, 1))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(pill_text)
+                                .size(9.5)
+                                .color(egui::Color32::from_rgb(168, 198, 255)),
+                        );
+                    });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let close = ui.button("Close").on_hover_text("Close preview (Esc)");
+                    crate::ui::remember_inspector_control(ui, &close);
+                    close.clicked()
+                })
+                .inner
             })
             .inner;
         if close {
             self.close();
             return true;
         }
-        if let Some(remote) = self
-            .last_request
-            .as_ref()
-            .and_then(|target| target.remote.as_ref())
-        {
+        if self.candidate.is_none() {
             ui.add(
-                egui::Label::new(format!(
-                    "Source: {}",
-                    crate::review_text::visible_bounded(&remote.label, 100)
-                ))
+                egui::Label::new(
+                    egui::RichText::new(&path)
+                        .monospace()
+                        .size(9.5)
+                        .color(egui::Color32::from_rgb(142, 160, 188)),
+                )
                 .truncate(),
             )
-            .on_hover_text(&remote.label);
+            .on_hover_text(&path);
         }
-        let path = display_path(&self.path);
-        if self.candidate.is_none() {
-            ui.add(egui::Label::new(&path).truncate())
-                .on_hover_text(&path);
+
+        let lang = Language::detect(&self.path);
+        let ready_text = self.text.is_some();
+        let ready_image = self.texture.is_some();
+        let ready = ready_text || ready_image;
+        if ready {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(text) = &self.text {
+                    draw_meta_chip(ui, lang.label(&self.path), true);
+                    draw_meta_chip(ui, &format_byte_size(text.source.len()), false);
+                    draw_meta_chip(ui, &format!("{} lines", text.starts.len()), false);
+                } else if let Some(texture) = &self.texture {
+                    let ext = self
+                        .path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.to_ascii_uppercase())
+                        .unwrap_or_else(|| "IMAGE".into());
+                    let size = texture.size();
+                    draw_meta_chip(ui, &ext, true);
+                    draw_meta_chip(ui, &format!("{} × {} px", size[0], size[1]), false);
+                }
+            });
         }
         ui.separator();
 
@@ -477,69 +602,135 @@ impl LocalPreviewPanel {
             let confirmed = egui::ScrollArea::vertical()
                 .id_salt(("local_preview_confirmation", self.content_revision))
                 .show(ui, |ui| {
-                    ui.label("Confirm that the terminal reference belongs to this computer before reading.");
-                    ui.label(&path);
-                    match &target.location {
-                        ReadLocation::Exact(location) => {
-                            ui.label(location_label(location));
-                        }
-                        ReadLocation::Fallback(fallback, location) => {
-                            ui.label(format!(
-                                "If this filename is missing, read {} ({})",
-                                display_path(fallback),
-                                location_label(location),
-                            ));
-                        }
-                        ReadLocation::None => {}
-                    }
-                    if let Some(error) = &self.error {
-                        ui.colored_label(ui.visuals().error_fg_color, error);
-                    }
-                    let confirm = ui.button("Preview local file");
-                    crate::ui::remember_inspector_control(ui, &confirm);
-                    confirm.clicked()
-                }).inner;
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgb(28, 36, 52))
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(98, 82, 48)))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.label("Confirm that the terminal reference belongs to this computer before reading.");
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new(&path).monospace().color(egui::Color32::from_rgb(220, 232, 248)));
+                            match &target.location {
+                                ReadLocation::Exact(location) => {
+                                    ui.label(location_label(location));
+                                }
+                                ReadLocation::Fallback(fallback, location) => {
+                                    ui.label(format!(
+                                        "If this filename is missing, read {} ({})",
+                                        display_path(fallback),
+                                        location_label(location),
+                                    ));
+                                }
+                                ReadLocation::None => {}
+                            }
+                            if let Some(error) = &self.error {
+                                ui.colored_label(ui.visuals().error_fg_color, error);
+                            }
+                            ui.add_space(6.0);
+                            let confirm = ui.button("Preview local file");
+                            crate::ui::remember_inspector_control(ui, &confirm);
+                            confirm.clicked()
+                        })
+                        .inner
+                })
+                .inner;
             if confirmed {
                 self.start_read();
                 ui.ctx().request_repaint();
             }
             return false;
         }
+
+        // Handle preview-local keyboard shortcuts when focus is in the preview UI.
+        let mut focus_find_shortcut = false;
+        let mut focus_line_shortcut = false;
+        let mut trigger_reload = false;
+        let mut step_shortcut: Option<bool> = None;
+        if ready && !reading {
+            let (ctrl_f, ctrl_g, ctrl_r, f3, shift) = ui.input(|i| {
+                let ctrl = i.modifiers.command || i.modifiers.ctrl;
+                (
+                    ctrl && i.key_pressed(egui::Key::F),
+                    ctrl && i.key_pressed(egui::Key::G),
+                    ctrl && i.key_pressed(egui::Key::R),
+                    i.key_pressed(egui::Key::F3),
+                    i.modifiers.shift,
+                )
+            });
+            if ctrl_f && ready_text {
+                self.markdown_rendered = false;
+                self.find_open = true;
+                focus_find_shortcut = true;
+            } else if ctrl_g && ready_text {
+                self.markdown_rendered = false;
+                focus_line_shortcut = true;
+            } else if ctrl_r {
+                trigger_reload = true;
+            } else if f3 && self.find_open {
+                step_shortcut = Some(shift);
+            }
+        }
+
         {
-            let ready = self.text.is_some() || self.texture.is_some();
+            let mut copy_clicked: Option<(&'static str, String)> = None;
+            let copied_path = self.is_copied_active("path");
+            let copied_text = self.is_copied_active("text");
+            let copied_line = self.is_copied_active("line");
             ui.horizontal_wrapped(|ui| {
                 let label = if ready || reading { "Reload" } else { "Retry" };
-                let reload = ui.add_enabled(!reading, egui::Button::new(label));
+                let reload = ui
+                    .add_enabled(!reading, egui::Button::new(label))
+                    .on_hover_text("Reload file (Ctrl+R)");
                 crate::ui::remember_inspector_control(ui, &reload);
-                if reload.clicked() {
+                if reload.clicked() || trigger_reload {
                     self.start_read();
                     ui.ctx().request_repaint();
                 }
                 if ready {
-                    let copy_path = ui.button("Copy path");
+                    if let Some(text) = &self.text {
+                        if !text.source.is_empty() {
+                            if lang.is_markdown() {
+                                let md_btn = ui
+                                    .toggle_value(&mut self.markdown_rendered, "Rendered")
+                                    .on_hover_text("Toggle inert rendered Markdown view");
+                                crate::ui::remember_inspector_control(ui, &md_btn);
+                            }
+                            if !self.markdown_rendered {
+                                let wrap_btn = ui
+                                    .toggle_value(&mut self.wrap_enabled, "Wrap")
+                                    .on_hover_text("Toggle soft line wrapping");
+                                crate::ui::remember_inspector_control(ui, &wrap_btn);
+                            }
+                        }
+                    }
+                    let copy_path = copy_action_button(ui, true, copied_path, "Copy path");
                     crate::ui::remember_inspector_control(ui, &copy_path);
                     if copy_path.clicked() {
-                        ui.ctx().copy_text(path);
+                        copy_clicked = Some(("path", path.clone()));
                     }
                     if let Some(text) = &self.text {
-                        let copy = ui.button("Copy text");
+                        let copy = copy_action_button(ui, true, copied_text, "Copy text");
                         crate::ui::remember_inspector_control(ui, &copy);
                         if copy.clicked() {
-                            ui.ctx().copy_text(text.source.clone());
+                            copy_clicked = Some(("text", text.source.clone()));
                         }
                         let line = self.selected_line.filter(|&line| {
                             !text.source.is_empty() && (1..=text.starts.len()).contains(&line)
                         });
-                        let copy_line = ui
-                            .add_enabled(line.is_some(), egui::Button::new("Copy line"))
+                        let copy_line = copy_action_button(ui, line.is_some(), copied_line, "Copy line")
                             .on_hover_text("Copy the highlighted line without its line number");
                         crate::ui::remember_inspector_control(ui, &copy_line);
                         if let Some(line) = line.filter(|_| copy_line.clicked()) {
-                            ui.ctx().copy_text(text.line(line - 1).to_owned());
+                            copy_clicked = Some(("line", text.line(line - 1).to_owned()));
                         }
                     }
                 }
             });
+            if let Some((key, payload)) = copy_clicked {
+                ui.ctx().copy_text(payload);
+                self.mark_copied(ui.ctx(), key);
+            }
         }
         if reading {
             ui.horizontal(|ui| {
@@ -552,15 +743,37 @@ impl LocalPreviewPanel {
             });
         }
         if let Some(error) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
+            egui::Frame::new()
+                .fill(egui::Color32::from_rgb(46, 24, 34))
+                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(122, 54, 74)))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.colored_label(egui::Color32::from_rgb(255, 180, 196), error);
+                });
         }
         if self.text.is_some() {
-            self.show_source(ui);
+            if self.markdown_rendered && lang.is_markdown() {
+                self.show_markdown(ui);
+            } else {
+                self.show_source(
+                    ui,
+                    lang,
+                    focus_find_shortcut,
+                    focus_line_shortcut,
+                    step_shortcut,
+                );
+            }
         }
-        if let Some(texture) = &self.texture {
+        if let Some(texture) = self.texture.clone() {
             let size = texture.size();
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("{} × {} pixels", size[0], size[1]));
+                let zoom_out = ui.button("−").on_hover_text("Zoom out");
+                crate::ui::remember_inspector_control(ui, &zoom_out);
+                if zoom_out.clicked() {
+                    self.zoom = self.zoom.zoom_out();
+                }
                 let zoom = egui::ComboBox::from_id_salt("local_preview_zoom")
                     .selected_text(self.zoom.to_string())
                     .show_ui(ui, |ui| {
@@ -572,13 +785,151 @@ impl LocalPreviewPanel {
                     ui,
                     &zoom.response.on_hover_text("Image zoom"),
                 );
+                let zoom_in = ui.button("+").on_hover_text("Zoom in");
+                crate::ui::remember_inspector_control(ui, &zoom_in);
+                if zoom_in.clicked() {
+                    self.zoom = self.zoom.zoom_in();
+                }
+                let grid = ui
+                    .toggle_value(&mut self.checkerboard, "Grid")
+                    .on_hover_text("Toggle transparency checkerboard");
+                crate::ui::remember_inspector_control(ui, &grid);
             });
-            self.show_image(ui, texture);
+            let active_tex = if matches!(self.zoom, ImageZoom::Percent(p) if p >= 200) {
+                self.texture_nearest.as_ref().unwrap_or(&texture)
+            } else {
+                &texture
+            };
+            self.show_image(ui, active_tex);
         }
         false
     }
 
-    fn show_source(&mut self, ui: &mut egui::Ui) {
+    fn show_markdown(&self, ui: &mut egui::Ui) {
+        let Some(text) = &self.text else {
+            return;
+        };
+        let blocks = parse_markdown_blocks(&text.source);
+        egui::Frame::new()
+            .fill(egui::Color32::from_rgb(11, 18, 30))
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(38, 54, 78)))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(("local_preview_markdown", self.content_revision))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for block in blocks {
+                            match block {
+                                MdBlock::Heading { level, text } => {
+                                    let size = match level {
+                                        1 => 16.0,
+                                        2 => 14.0,
+                                        _ => 12.5,
+                                    };
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(text)
+                                            .strong()
+                                            .size(size)
+                                            .color(egui::Color32::from_rgb(238, 244, 255)),
+                                    );
+                                    if level <= 2 {
+                                        ui.separator();
+                                    }
+                                }
+                                MdBlock::Paragraph(body) => {
+                                    ui.label(
+                                        egui::RichText::new(body)
+                                            .size(11.5)
+                                            .color(egui::Color32::from_rgb(204, 217, 236)),
+                                    );
+                                    ui.add_space(4.0);
+                                }
+                                MdBlock::Bullet(item) => {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            egui::RichText::new(format!("•  {item}"))
+                                                .size(11.5)
+                                                .color(egui::Color32::from_rgb(204, 217, 236)),
+                                        );
+                                    });
+                                }
+                                MdBlock::Ordered { marker, text } => {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            egui::RichText::new(format!("{marker}  {text}"))
+                                                .size(11.5)
+                                                .color(egui::Color32::from_rgb(204, 217, 236)),
+                                        );
+                                    });
+                                }
+                                MdBlock::Quote(quote) => {
+                                    egui::Frame::new()
+                                        .fill(egui::Color32::from_rgb(18, 30, 48))
+                                        .stroke(egui::Stroke::new(
+                                            1.0,
+                                            egui::Color32::from_rgb(76, 112, 186),
+                                        ))
+                                        .corner_radius(egui::CornerRadius::same(4))
+                                        .inner_margin(egui::Margin::symmetric(8, 5))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(quote)
+                                                    .size(11.0)
+                                                    .color(egui::Color32::from_rgb(168, 188, 214)),
+                                            );
+                                        });
+                                    ui.add_space(4.0);
+                                }
+                                MdBlock::Code { lang, code } => {
+                                    egui::Frame::new()
+                                        .fill(egui::Color32::from_rgb(8, 13, 22))
+                                        .stroke(egui::Stroke::new(
+                                            1.0,
+                                            egui::Color32::from_rgb(40, 56, 82),
+                                        ))
+                                        .corner_radius(egui::CornerRadius::same(6))
+                                        .inner_margin(egui::Margin::same(8))
+                                        .show(ui, |ui| {
+                                            if !lang.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new(&lang)
+                                                        .size(9.5)
+                                                        .color(egui::Color32::from_rgb(
+                                                            124, 148, 184,
+                                                        )),
+                                                );
+                                            }
+                                            ui.label(
+                                                egui::RichText::new(code)
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(egui::Color32::from_rgb(204, 222, 248)),
+                                            );
+                                        });
+                                    ui.add_space(4.0);
+                                }
+                                MdBlock::Rule => {
+                                    ui.separator();
+                                }
+                            }
+                        }
+                    });
+            });
+    }
+
+    fn show_source(
+        &mut self,
+        ui: &mut egui::Ui,
+        lang: Language,
+        focus_find_shortcut: bool,
+        focus_line_shortcut: bool,
+        step_shortcut: Option<bool>,
+    ) {
         let Some(text) = &self.text else {
             return;
         };
@@ -588,7 +939,7 @@ impl LocalPreviewPanel {
         }
         let count = text.starts.len();
         let mut jump = false;
-        let mut focus_find = false;
+        let mut focus_find = focus_find_shortcut;
         ui.horizontal_wrapped(|ui| {
             let input = ui.add(
                 egui::TextEdit::singleline(&mut self.line_input)
@@ -597,13 +948,16 @@ impl LocalPreviewPanel {
                     .desired_width(57.0),
             );
             crate::ui::remember_inspector_control(ui, &input);
+            if focus_line_shortcut {
+                input.request_focus();
+            }
             let button = ui.button("Go to line");
             crate::ui::remember_inspector_control(ui, &button);
             jump = button.clicked()
                 || (input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)));
             let find = ui.toggle_value(&mut self.find_open, "Find");
             crate::ui::remember_inspector_control(ui, &find);
-            focus_find = find.clicked() && self.find_open;
+            focus_find |= find.clicked() && self.find_open;
         });
         if jump {
             match self.line_input.trim().parse::<usize>() {
@@ -627,7 +981,7 @@ impl LocalPreviewPanel {
                                 .char_limit(256)
                                 .desired_width(96.0),
                         )
-                        .on_hover_text("Search for literal text in this file");
+                        .on_hover_text("Search literal text (Enter: next, Shift+Enter: prev)");
                     crate::ui::remember_inspector_control(ui, &input);
                     if focus_find {
                         input.request_focus();
@@ -644,22 +998,26 @@ impl LocalPreviewPanel {
                     let available = !self.matches.is_empty();
                     let previous = ui
                         .add_enabled(available, egui::Button::new("Prev"))
-                        .on_hover_text("Previous match");
+                        .on_hover_text("Previous match (Shift+F3)");
                     let next = ui
                         .add_enabled(available, egui::Button::new("Next"))
-                        .on_hover_text("Next match");
+                        .on_hover_text("Next match (F3)");
                     for control in [&previous, &next] {
                         crate::ui::remember_inspector_control(ui, control);
                     }
+                    let (enter, shift) = ui.input(|i| {
+                        (i.key_pressed(egui::Key::Enter), i.modifiers.shift)
+                    });
                     if previous.clicked() {
                         Some(true)
-                    } else if next.clicked()
-                        || (input.lost_focus()
-                            && ui.input(|input| input.key_pressed(egui::Key::Enter)))
-                    {
+                    } else if next.clicked() {
                         Some(false)
+                    } else if input.lost_focus() && enter {
+                        // Keep focus in Find box so repeated Enter steps smoothly through matches.
+                        input.request_focus();
+                        Some(shift)
                     } else {
-                        None
+                        step_shortcut
                     }
                 })
                 .inner;
@@ -691,74 +1049,117 @@ impl LocalPreviewPanel {
                 None => format!("{count} lines"),
             });
         }
-        let font =
-            egui::FontId::monospace(ui.style().text_styles[&egui::TextStyle::Monospace].size);
+        let font = egui::FontId::monospace(
+            ui.style().text_styles[&egui::TextStyle::Monospace]
+                .size
+                .max(11.5),
+        );
         let row_height = ui.fonts_mut(|fonts| fonts.row_height(&font));
+        let digits = count.to_string().len().max(2);
         let mut scroll = egui::ScrollArea::both()
             .id_salt(("local_preview_content", self.content_revision))
             .auto_shrink([false, false]);
         let active = self.find_open.then(|| self.matches.active()).flatten();
         if self.seek_pending {
             let index = target.unwrap_or(1) - 1;
-            let x = active
-                .filter(|hit| hit.line == index + 1)
-                .map_or(0.0, |hit| {
-                    let prefix = format!("{:>6}  {}", hit.line, &text.line(index)[..hit.start]);
-                    let width = ui.fonts_mut(|fonts| {
-                        fonts
-                            .layout_no_wrap(prefix, font.clone(), egui::Color32::WHITE)
-                            .size()
-                            .x
-                    });
-                    (width - ui.available_width() * 0.2).max(0.0)
-                });
+            let x = if self.wrap_enabled {
+                0.0
+            } else {
+                active
+                    .filter(|hit| hit.line == index + 1)
+                    .map_or(0.0, |hit| {
+                        let line_str = text.line(index);
+                        let safe_start = clamp_char_boundary(line_str, hit.start);
+                        let prefix =
+                            format!("{:>digits$} │ {}", hit.line, &line_str[..safe_start]);
+                        let width = ui.fonts_mut(|fonts| {
+                            fonts
+                                .layout_no_wrap(prefix, font.clone(), egui::Color32::WHITE)
+                                .size()
+                                .x
+                        });
+                        (width - ui.available_width() * 0.2).max(0.0)
+                    })
+            };
             scroll = scroll.horizontal_scroll_offset(x);
             let stride = row_height + ui.spacing().item_spacing.y;
             let context = (ui.available_height() - stride).max(0.0) / 2.0;
             scroll = scroll.vertical_scroll_offset((index as f32 * stride - context).max(0.0));
             self.seek_pending = false;
         }
-        scroll.show_rows(ui, row_height, count, |ui, range| {
-            for index in range {
-                let line = text.line(index);
-                let row = index + 1;
-                let hits = if self.find_open {
-                    self.matches.hits(Some(row))
-                } else {
-                    &[]
-                };
-                let format = egui::TextFormat {
-                    font_id: font.clone(),
-                    color: ui.visuals().text_color(),
-                    background: if target == Some(row) {
-                        ui.visuals().selection.bg_fill
-                    } else {
-                        egui::Color32::TRANSPARENT
-                    },
-                    ..Default::default()
-                };
-                let mut job = egui::text::LayoutJob::default();
-                job.append(&format!("{row:>6}  "), 0.0, format.clone());
-                let mut start = 0;
-                for hit in hits {
-                    job.append(&line[start..hit.start], 0.0, format.clone());
-                    let [red, green, blue] = match_background(active == Some(*hit));
-                    let marked = egui::TextFormat {
-                        background: egui::Color32::from_rgb(red, green, blue),
-                        color: egui::Color32::from_rgb(35, 23, 8),
-                        ..format.clone()
-                    };
-                    job.append(&line[hit.start..hit.end], 0.0, marked);
-                    start = hit.end;
-                }
-                job.append(&line[start..], 0.0, format);
-                ui.add(
-                    egui::Label::new(job)
-                        .selectable(true)
-                        .wrap_mode(egui::TextWrapMode::Extend),
-                );
-            }
-        });
+        let mut clicked_row: Option<usize> = None;
+        let wrap_mode = if self.wrap_enabled {
+            egui::TextWrapMode::Wrap
+        } else {
+            egui::TextWrapMode::Extend
+        };
+        let gutter_color = egui::Color32::from_rgb(104, 122, 148);
+        let selected_bg = egui::Color32::from_rgba_unmultiplied(64, 98, 168, 72);
+        egui::Frame::new()
+            .fill(egui::Color32::from_rgb(10, 17, 29))
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(38, 54, 78)))
+            .corner_radius(egui::CornerRadius::same(7))
+            .inner_margin(egui::Margin::symmetric(6, 4))
+            .show(ui, |ui| {
+                scroll.show_rows(ui, row_height, count, |ui, range| {
+                    for index in range {
+                        let line = text.line(index);
+                        let row = index + 1;
+                        let is_selected = target == Some(row);
+                        let row_bg = if is_selected {
+                            selected_bg
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        };
+                        let hits = if self.find_open {
+                            self.matches.hits(Some(row))
+                        } else {
+                            &[]
+                        };
+                        let base_format = egui::TextFormat {
+                            font_id: font.clone(),
+                            color: ui.visuals().text_color(),
+                            background: row_bg,
+                            ..Default::default()
+                        };
+                        let gutter_format = egui::TextFormat {
+                            font_id: font.clone(),
+                            color: if is_selected {
+                                egui::Color32::from_rgb(255, 209, 122)
+                            } else {
+                                gutter_color
+                            },
+                            background: row_bg,
+                            ..Default::default()
+                        };
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append(&format!("{row:>digits$} │ "), 0.0, gutter_format);
+                        append_highlighted_line(
+                            &mut job,
+                            line,
+                            lang,
+                            hits,
+                            active,
+                            &base_format,
+                        );
+                        let resp = ui.add(
+                            egui::Label::new(job)
+                                .selectable(true)
+                                .sense(egui::Sense::click())
+                                .wrap_mode(wrap_mode),
+                        );
+                        if resp.clicked() {
+                            clicked_row = Some(row);
+                        }
+                    }
+                });
+            });
+        if let Some(row) = clicked_row {
+            self.selected_line = Some(row);
+            self.line_input = row.to_string();
+            self.location = None;
+            self.line_error = None;
+        }
     }
 
     fn show_image(&self, ui: &mut egui::Ui, texture: &egui::TextureHandle) {
@@ -771,11 +1172,178 @@ impl LocalPreviewPanel {
                 .min(1.0)
         });
         let display = native * scale;
-        egui::ScrollArea::both()
-            .id_salt(("local_preview_image", self.content_revision, self.zoom))
+        egui::Frame::new()
+            .fill(egui::Color32::from_rgb(10, 16, 26))
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(38, 54, 78)))
+            .corner_radius(egui::CornerRadius::same(7))
+            .inner_margin(egui::Margin::same(4))
             .show(ui, |ui| {
-                ui.image((texture.id(), display));
+                egui::ScrollArea::both()
+                    .id_salt(("local_preview_image", self.content_revision))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let avail = ui.available_size();
+                        let desired = egui::vec2(display.x.max(avail.x), display.y.max(avail.y));
+                        let (outer, _) =
+                            ui.allocate_exact_size(desired, egui::Sense::hover());
+                        let offset = ((outer.size() - display) * 0.5).max(egui::Vec2::ZERO);
+                        let img_rect = egui::Rect::from_min_size(outer.min + offset, display);
+                        if self.checkerboard {
+                            paint_checkerboard(ui.painter(), img_rect);
+                        }
+                        ui.put(img_rect, egui::Image::new((texture.id(), display)));
+                    });
             });
+    }
+}
+
+fn draw_meta_chip(ui: &mut egui::Ui, text: &str, accent: bool) {
+    let (fill, stroke, fg) = if accent {
+        (
+            egui::Color32::from_rgb(28, 45, 74),
+            egui::Color32::from_rgb(68, 100, 156),
+            egui::Color32::from_rgb(162, 198, 255),
+        )
+    } else {
+        (
+            egui::Color32::from_rgb(23, 36, 56),
+            egui::Color32::from_rgb(45, 62, 89),
+            egui::Color32::from_rgb(169, 187, 214),
+        )
+    };
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, stroke))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).size(9.5).color(fg));
+        });
+}
+
+fn copy_action_button(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    copied: bool,
+    label: &str,
+) -> egui::Response {
+    if copied {
+        ui.add_enabled(
+            enabled,
+            egui::Button::new(
+                egui::RichText::new("Copied ✓").color(egui::Color32::from_rgb(154, 242, 198)),
+            )
+            .fill(egui::Color32::from_rgb(24, 58, 46))
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(72, 178, 130))),
+        )
+    } else {
+        ui.add_enabled(enabled, egui::Button::new(label))
+    }
+}
+
+fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn append_highlighted_line(
+    job: &mut egui::text::LayoutJob,
+    line: &str,
+    lang: Language,
+    hits: &[crate::preview_navigation::Occurrence],
+    active: Option<crate::preview_navigation::Occurrence>,
+    base: &egui::TextFormat,
+) {
+    if line.is_empty() {
+        return;
+    }
+    let tokens = tokenize_single_line(line, lang);
+    let mut cursor = 0usize;
+    let mut tok_idx = 0usize;
+    let mut hit_idx = 0usize;
+    let n = line.len();
+
+    while cursor < n {
+        while tok_idx < tokens.len() && tokens[tok_idx].range.end <= cursor {
+            tok_idx += 1;
+        }
+        while hit_idx < hits.len() && clamp_char_boundary(line, hits[hit_idx].end) <= cursor {
+            hit_idx += 1;
+        }
+        let active_hit = hits.get(hit_idx).and_then(|hit| {
+            let hs = clamp_char_boundary(line, hit.start);
+            let he = clamp_char_boundary(line, hit.end);
+            (hs < he).then_some((hs, he, *hit))
+        });
+        let cur_tok = tokens.get(tok_idx);
+
+        // Compute next segment boundary
+        let mut next = n;
+        if let Some((hs, he, _)) = active_hit {
+            if hs > cursor {
+                next = next.min(hs);
+            } else {
+                next = next.min(he);
+            }
+        }
+        if let Some(tok) = cur_tok {
+            if tok.range.start > cursor {
+                next = next.min(tok.range.start);
+            } else {
+                next = next.min(tok.range.end);
+            }
+        }
+        next = clamp_char_boundary(line, next);
+        if next <= cursor {
+            break;
+        }
+
+        let in_hit = active_hit.filter(|(hs, he, _)| cursor >= *hs && next <= *he);
+        let fmt = if let Some((_, _, hit)) = in_hit {
+            let [red, green, blue] = match_background(active == Some(hit));
+            egui::TextFormat {
+                background: egui::Color32::from_rgb(red, green, blue),
+                color: egui::Color32::from_rgb(35, 23, 8),
+                ..base.clone()
+            }
+        } else if let Some(tok) = cur_tok.filter(|t| cursor >= t.range.start && next <= t.range.end)
+        {
+            let [r, g, b] = tok.kind.rgb();
+            egui::TextFormat {
+                color: egui::Color32::from_rgb(r, g, b),
+                ..base.clone()
+            }
+        } else {
+            base.clone()
+        };
+        job.append(&line[cursor..next], 0.0, fmt);
+        cursor = next;
+    }
+}
+
+fn paint_checkerboard(painter: &egui::Painter, rect: egui::Rect) {
+    let cell = 10.0;
+    let light = egui::Color32::from_rgb(42, 54, 72);
+    let dark = egui::Color32::from_rgb(26, 35, 48);
+    painter.rect_filled(rect, 0.0, dark);
+    let cols = ((rect.width() / cell).ceil() as usize).min(200);
+    let rows = ((rect.height() / cell).ceil() as usize).min(200);
+    for r in 0..rows {
+        for c in 0..cols {
+            if (r + c) % 2 == 0 {
+                let min = rect.min + egui::vec2(c as f32 * cell, r as f32 * cell);
+                let max = egui::pos2(
+                    (min.x + cell).min(rect.max.x),
+                    (min.y + cell).min(rect.max.y),
+                );
+                if max.x > min.x && max.y > min.y {
+                    painter.rect_filled(egui::Rect::from_min_max(min, max), 0.0, light);
+                }
+            }
+        }
     }
 }
 
