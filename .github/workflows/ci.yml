@@ -689,3 +689,58 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Stage tested installed release executable
+        if: ${{ success() && steps.desktop-install.outcome == 'success' }}
+        id: release-artifact
+        run: |
+          python3 -B - <<'PY_RECEIPT'
+          import hashlib, json, os, shutil, stat, subprocess
+          from pathlib import Path
+
+          workspace = Path(os.environ['GITHUB_WORKSPACE'])
+          installed = Path(os.environ['RUNNER_TEMP']) / 'ember-installed/bin/ember'
+          built = workspace / 'target/release/ember'
+          output = Path(os.environ['RUNNER_TEMP']) / 'ember-tested-executable'
+          def digest(path):
+              value = hashlib.sha256()
+              with path.open('rb') as stream:
+                  for block in iter(lambda: stream.read(1024 * 1024), b''):
+                      value.update(block)
+              return value.hexdigest()
+          checksum = digest(installed)
+          assert checksum == digest(built), 'installed executable differs from release build'
+          assert installed.stat().st_mode & stat.S_IXUSR, 'installed executable is not executable'
+          identity = (workspace / 'native-smoke-artifacts/binary-identity.txt').read_text()
+          assert [line.split()[0] for line in identity.splitlines()] == [checksum, checksum]
+          source = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=workspace, text=True).strip()
+          assert source == os.environ['GITHUB_SHA']
+          output.mkdir()
+          shutil.copy2(installed, output / 'ember')
+          assert digest(output / 'ember') == checksum
+          shutil.copyfile(workspace / 'native-smoke-artifacts/binary-identity.txt', output / 'binary-identity.txt')
+          (output / 'SHA256SUMS').write_text(f'{checksum}  ember\n')
+          receipt = {
+              'schema': 'ember-tested-executable/v1',
+              'repository': os.environ['GITHUB_REPOSITORY'], 'source_commit': source,
+              'run_id': os.environ['GITHUB_RUN_ID'], 'run_attempt': os.environ['GITHUB_RUN_ATTEMPT'],
+              'run_url': f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
+              'build_command': 'cargo build -p ember --release --locked',
+              'build_profile': 'release', 'binary': 'ember', 'binary_sha256': checksum,
+              'installed_build_identity_verified': True,
+              'native_job_gates_before_export': 'success',
+              'native_evidence_artifact': f"ember-native-desktop-{source}",
+              'scope': 'The installed executable exercised by this native release job.',
+              'artifact_kind': 'standalone-executable',
+              'separate_requirements': ['prefix assets', 'configuration', 'desktop integration', 'system libraries'],
+              'download_note': 'After artifact extraction, restore execute permission with chmod +x ember if needed.',
+          }
+          (output / 'provenance.json').write_text(json.dumps(receipt, indent=2, sort_keys=True) + '\n')
+          PY_RECEIPT
+      - name: Preserve tested installed release executable
+        if: ${{ success() && steps.release-artifact.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ember-tested-executable-${{ github.sha }}
+          path: ${{ runner.temp }}/ember-tested-executable/
+          if-no-files-found: error
+          retention-days: 14
