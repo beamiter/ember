@@ -947,6 +947,10 @@ impl std::os::fd::AsFd for Pty {
 
 #[cfg(unix)]
 impl jterm_core::session_actor::SessionTransport for Pty {
+    fn output_event_capacity(&self) -> Option<std::num::NonZeroUsize> {
+        std::num::NonZeroUsize::new(4)
+    }
+
     fn track_reply_owners() -> bool {
         cfg!(target_os = "linux")
     }
