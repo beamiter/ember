@@ -11,10 +11,11 @@ ROW={'text':'Save','left':'884','top':'666','width':'28','height':'10'}
 
 
 class SaveTests(unittest.TestCase):
-    def fixture(self,directory,passes,tsv=None,dimensions='2560 1800',stale=False):
+    def fixture(self,directory,passes,tsv=None,dimensions='2560 1800',stale=False,backend='wayland',pid=42,focus='5'):
         calls=[];tree={'id':5,'app_id':'io.github.beamiter.ember','pid':42,'focused':True,'rect':{'x':0,'y':0,'width':1280,'height':900}}
         class Smoke:
-            backend='wayland';app=SimpleNamespace(pid=42);out=Path(directory)
+            app=SimpleNamespace(pid=42);out=Path(directory)
+            def app_window(self):return '5'
             def words(self,label,psm=11,capture=True):calls.append(('words',psm,capture));return passes[psm]
             def click(self,x,y):calls.append(('click',x,y))
             def run(self,args,**kwargs):
@@ -22,10 +23,31 @@ class SaveTests(unittest.TestCase):
                 if args[0]=='swaymsg':
                     if stale and len([x for x in calls if x[0]=='swaymsg'])==3:tree['rect']['x']=1
                     return SimpleNamespace(stdout=json.dumps(tree))
+                if args[:2]==['xdotool','getwindowpid']:return SimpleNamespace(stdout=str(pid))
+                if args[:2]==['xdotool','getwindowfocus']:return SimpleNamespace(stdout=focus)
+                if args[:2]==['xdotool','getwindowgeometry']:
+                    x=1 if stale and len([c for c in calls if c[:2]==('xdotool','getwindowgeometry')])==3 else 0
+                    return SimpleNamespace(stdout=f'WINDOW=5\nX={x}\nY=0\nWIDTH=1280\nHEIGHT=900\nSCREEN=0\n')
                 if args[0]=='identify':return SimpleNamespace(stdout=dimensions if '-gray-inverted.png' in args[-1] else '1280 900')
                 if args[0]=='tesseract':return SimpleNamespace(stdout=tsv or 'text\tleft\ttop\twidth\theight\nSave\t1768\t1332\t56\t20\n')
                 return SimpleNamespace(stdout='')
-        return Smoke(),calls
+        smoke=Smoke();smoke.backend=backend
+        return smoke,calls
+
+    def test_x11_save_transform_checks_owned_focused_window(self):
+        with tempfile.TemporaryDirectory() as d:
+            smoke,calls=self.fixture(d,{11:[],6:[]},backend='x11')
+            save.click_save(smoke,'chat-mode-save')
+            self.assertEqual([x for x in calls if x[0]=='click'],[('click',898,671)])
+            self.assertEqual(len([x for x in calls if x[:2]==('xdotool','getwindowpid')]),3)
+            self.assertFalse(any(x[0]=='swaymsg' for x in calls))
+
+    def test_x11_foreign_unfocused_or_changed_geometry_never_clicks(self):
+        for kwargs in ({'pid':43},{'focus':'6'},{'stale':True}):
+            with tempfile.TemporaryDirectory() as d:
+                smoke,calls=self.fixture(d,{11:[ROW],6:[]},backend='x11',**kwargs)
+                with self.assertRaises(RuntimeError):save.click_save(smoke,'chat-mode-save')
+                self.assertFalse(any(x[0]=='click' for x in calls))
 
     def test_original_exact_match_skips_transform_and_clicks_once(self):
         with tempfile.TemporaryDirectory() as d:

@@ -1,4 +1,4 @@
-"""Exact Settings Save OCR on unchanged captured pixels, owned Wayland surface."""
+"""Exact Settings Save OCR on unchanged captured pixels of one owned surface."""
 import csv
 import io
 import json
@@ -33,9 +33,27 @@ def exact_save(rows, owned, dimensions):
 
 
 def click_save(smoke, label):
-    if smoke.backend!='wayland' or not label.endswith('-mode-save'):
-        raise RuntimeError('Save fallback is limited to Wayland Settings mode save')
+    if smoke.backend not in ('x11', 'wayland') or not label.endswith('-mode-save'):
+        raise RuntimeError('Save fallback is limited to native Settings mode save')
     def geometry(suffix):
+        if smoke.backend == 'x11':
+            window = smoke.app_window()
+            if window is None:
+                raise RuntimeError('Settings native window is unavailable')
+            pid = smoke.run(['xdotool', 'getwindowpid', str(window)], capture_output=True, text=True).stdout.strip()
+            focus = smoke.run(['xdotool', 'getwindowfocus'], capture_output=True, text=True).stdout.strip()
+            reply = smoke.run(['xdotool', 'getwindowgeometry', '--shell', str(window)], capture_output=True, text=True)
+            values = dict(line.split('=', 1) for line in reply.stdout.splitlines() if '=' in line)
+            rect = {key: int(values[field]) for key, field in (
+                ('x', 'X'), ('y', 'Y'), ('width', 'WIDTH'), ('height', 'HEIGHT'))}
+            if pid != str(smoke.app.pid) or focus != str(window):
+                raise RuntimeError('Settings screenshot ownership/focus mismatch')
+            if (min(rect['x'], rect['y']) < 0 or min(rect['width'], rect['height']) <= 0
+                    or rect['x'] + rect['width'] > 1280 or rect['y'] + rect['height'] > 900):
+                raise RuntimeError('Invalid Settings owned rectangle')
+            owned = {'id': str(window), 'pid': smoke.app.pid, 'rect': rect}
+            (smoke.out / (label + suffix + '-tree.json')).write_text(json.dumps(owned, indent=2))
+            return owned
         reply=smoke.run(['swaymsg','-t','get_tree','-r'],capture_output=True,text=True)
         (smoke.out/(label+suffix+'-tree.json')).write_text(reply.stdout)
         return owned_rect(json.loads(reply.stdout),smoke.app.pid)

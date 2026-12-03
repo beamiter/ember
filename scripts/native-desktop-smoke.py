@@ -49,6 +49,15 @@ def presentation_mode(value):
     raise RuntimeError('Unknown terminal presentation: ' + str(value))
 
 
+def expected_sentinels(alternate_probe):
+    expected = ['normal-typed', 'normal-paste', 'chat-switched', 'chat-switched-paste',
+                'block-switched', 'block-switched-paste',
+                'split-right', 'split-left-return', 'split-right-return']
+    if alternate_probe:
+        expected[1:1] = ['alternate-before-peer', 'alternate-returned-peer']
+    return expected
+
+
 SETTINGS_OCR_SCALE = 2
 
 def settings_physical_word(row):
@@ -741,19 +750,10 @@ PS1='\[\e]133;A\a\]EMBER_SMOKE> \[\e]133;B\a\]'
             self.click(int(item['left'])+int(item['width'])//2,int(item['top'])+int(item['height'])//2)
         else:
             self.click_word(new.title(), new + '-mode-menu')
-        if self.backend == 'wayland':
-            spec = importlib.util.spec_from_file_location('settings_save', Path(__file__).with_name('native-settings-save-ocr.py'))
-            settings_save = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(settings_save)
-            settings_save.click_save(self, new + '-mode-save')
-        else:
-            rows = observe(new + '-mode-save')
-            save = [r for r in rows if r['text'] == 'Save']
-            if len(save) != 1:
-                raise RuntimeError('Missing or ambiguous native Settings Save')
-            row = save[0]
-            self.click(int(row['left']) + int(row['width']) // 2,
-                       int(row['top']) + int(row['height']) // 2)
+        spec = importlib.util.spec_from_file_location('settings_save', Path(__file__).with_name('native-settings-save-ocr.py'))
+        settings_save = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(settings_save)
+        settings_save.click_save(self, new + '-mode-save')
         wait_for(lambda: tomllib.loads(self.config.read_text()).get('terminal_mode') == new,
                  'Settings persisted mode ' + new)
         self.key('o', ('ctrl', 'shift'))
@@ -959,9 +959,7 @@ PS1='\[\e]133;A\a\]EMBER_SMOKE> \[\e]133;B\a\]'
         assert self.command('split-right-return') == second
         self.screenshot('panes-completed')
         lines = self.transcript.read_text().splitlines()
-        expected = ['normal-typed', 'normal-paste', 'chat-switched', 'chat-switched-paste',
-                    'block-switched', 'block-switched-paste',
-                    'split-right', 'split-left-return', 'split-right-return']
+        expected = expected_sentinels(alternate_probe)
         assert len(lines) == len(expected), lines
         assert [line.split(':', 1)[0] for line in lines] == expected
         assert app.poll() is None, 'Application exited unexpectedly'

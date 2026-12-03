@@ -18,6 +18,9 @@ HELPER = Path(__file__).with_name('native-alternate-receiver-ready.py')
 spec = importlib.util.spec_from_file_location('receiver_test', HELPER)
 receiver = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(receiver)
+spec = importlib.util.spec_from_file_location('desktop_smoke', Path(__file__).with_name('native-desktop-smoke.py'))
+desktop_smoke = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(desktop_smoke)
 PROBE = r'''
 import json,os,sys,termios,tty
 fd=os.open('/dev/tty',os.O_RDWR)
@@ -39,6 +42,14 @@ finally:
 
 
 class ReceiverReady(unittest.TestCase):
+    def test_native_transcript_accounts_for_both_alternate_peer_commands(self):
+        plain = desktop_smoke.expected_sentinels(None)
+        probed = desktop_smoke.expected_sentinels(Path('in_window.py'))
+        self.assertEqual(len(plain), 9)
+        self.assertEqual(len(probed), 11)
+        self.assertEqual(probed[1:3], ['alternate-before-peer', 'alternate-returned-peer'])
+        self.assertEqual([name for name in probed if name not in probed[1:3]], plain)
+
     def test_exact_marker_needs_one_contiguous_line(self):
         rows = [dict(text=text,left=str(i*40),page_num='1',block_num='1',par_num='1',line_num='1')
                 for i,text in enumerate(('EMBER','RECEIVER','READY'))]
