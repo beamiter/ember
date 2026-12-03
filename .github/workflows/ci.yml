@@ -442,7 +442,9 @@ jobs:
           tar -xzf packaging/jterm-core-src.tar.gz -C "$RUNNER_TEMP" tests/terminal-family/alternate
       - name: Gate X11 installed release interactions
         if: ${{ !cancelled() && steps.desktop-install.outcome == 'success' && steps.desktop-alternate-probe.outcome == 'success' }}
-        run: python3 scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/ember-installed/bin/ember" --backend x11 --output native-smoke-artifacts/x11 --alternate-probe "$RUNNER_TEMP/tests/terminal-family/alternate/in_window.py"
+        run: |
+          python3 -B scripts/test-native-alternate-receiver-ready.py
+          python3 scripts/native-desktop-smoke.py --binary "$RUNNER_TEMP/ember-installed/bin/ember" --backend x11 --output native-smoke-artifacts/x11 --alternate-probe "$RUNNER_TEMP/tests/terminal-family/alternate/in_window.py"
 
       - name: Gate X11 active and hidden PTY exit tails
         if: ${{ !cancelled() && steps.desktop-install.outcome == 'success' }}

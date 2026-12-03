@@ -878,12 +878,36 @@ PS1='\[\e]133;A\a\]EMBER_SMOKE> \[\e]133;B\a\]'
         report = self.out / 'alternate-screen.json'
         status = self.out / 'alternate-screen.exit'
         wrapper = Path(self.env['HOME']) / '.family-alt'
-        command = shlex.join(['python3', str(probe), '--host', 'ember', '--output', str(report)])
+        peer = self.command('alternate-before-peer')
+        state = self.out / 'alternate-receiver'
+        checksum = hashlib.sha256(probe.read_bytes()).hexdigest()
+        receiver = Path(__file__).with_name('native-alternate-receiver-ready.py').resolve()
+        command = shlex.join(['python3', str(receiver), '--probe', str(probe), '--sha256', checksum,
+                              '--state', str(state), '--output', str(report)])
         wrapper.write_text(command + '\nprintf "%s\\n" "$?" > ' + shlex.quote(str(status)) + '\n')
         self.text('bash ~/.family-alt')
         self.key('Return')
+        ready = wait_for(lambda: json.loads((state / 'ready.json').read_text())
+                        if (state / 'ready.json').exists() else None, 'alternate receiver setup')
+        assert ready['probe_sha256'] == checksum
+        assert ready['owner']['group'] == ready['owner']['foreground']
+        assert ready['owner']['tty'] == peer.split(':', 1)[1]
+        spec = importlib.util.spec_from_file_location('alternate_receiver_ready', receiver)
+        readiness = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(readiness)
+        paint_attempt = 0
+        def painted():
+            nonlocal paint_attempt
+            paint_attempt += 1
+            return readiness.painted_marker(self, f'alternate-receiver-ready-{paint_attempt:03d}')
+        wait_for(painted, 'native alternate receiver paint')
+        (state / 'release').touch()
         code = wait_for(lambda: status.read_text().strip() if status.exists() else '',
                         'alternate-screen real applications', timeout=240)
+        restored = json.loads((state / 'restored.json').read_text())
+        assert restored == {'termios_restored': True, 'receiver_identity_unchanged': True,
+                            'probe_sha256_unchanged': True}, restored
+        assert self.command('alternate-returned-peer') == peer
         if code != '0':
             raise RuntimeError(f'alternate-screen probe exit {code}; see {report}')
         result = json.loads(report.read_text())
