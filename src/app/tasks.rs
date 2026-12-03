@@ -60,6 +60,10 @@ pub enum TaskSidebarAction {
     Complete(TaskId),
     AcceptReviewed(TaskId),
     ReviewDiff(TaskId),
+    ReviewHostedRepair(TaskId, TaskId),
+    ApplyHostedRepair(TaskId, String),
+    ReviewHostedRepairResolution(TaskId),
+    ResolveHostedRepair(TaskId, String),
     Archive(TaskId),
     /// Return a hidden task to the lifecycle state it had when hidden.
     Restore(TaskId),
@@ -77,6 +81,10 @@ fn native_action_needs_prompt_poll(action: &TaskSidebarAction) -> bool {
             | TaskSidebarAction::FinishCodex(_)
             | TaskSidebarAction::Approve(..)
             | TaskSidebarAction::Deny(..)
+            | TaskSidebarAction::ReviewHostedRepair(..)
+            | TaskSidebarAction::ApplyHostedRepair(..)
+            | TaskSidebarAction::ReviewHostedRepairResolution(..)
+            | TaskSidebarAction::ResolveHostedRepair(..)
     )
 }
 
@@ -158,6 +166,7 @@ fn registration_may_autostart(
 
 #[derive(Default)]
 pub struct TaskSidebarState {
+    pub(super) repair_ui: super::hosted_repair::HostedRepairUi,
     pub(crate) attention_navigation: Option<(TaskId, ApprovalId)>,
     pub selected: Option<TaskId>,
     pub pending_action: Option<TaskSidebarAction>,
@@ -2896,6 +2905,7 @@ impl TerminalApp {
 
                     if selected {
                         ui.push_id(("selected_task_card", row.id), |ui| {
+                        self.render_hosted_repair(ui, row.id);
                         let task = self.task_manager.get(row.id);
                         let authored_task = task.is_some_and(|task| task.brief.is_some());
                         let manual_review = self.agent_runtime.hosted_manual_review(row.id).unwrap_or_else(|| task.is_some_and(|task| task.requires_manual_review()));
@@ -3391,7 +3401,23 @@ impl TerminalApp {
                 return;
             }
         }
+        let repair_result = match &action {
+            TaskSidebarAction::ReviewHostedRepair(target, source) => Some(self.agent_runtime.review_hosted_repair(*target, *source)),
+            TaskSidebarAction::ApplyHostedRepair(target, digest) => Some(self.agent_runtime.apply_hosted_repair(*target, digest)),
+            TaskSidebarAction::ReviewHostedRepairResolution(target) => Some(self.agent_runtime.review_hosted_repair_resolution(*target)),
+            TaskSidebarAction::ResolveHostedRepair(target, digest) => Some(self.agent_runtime.resolve_hosted_repair(*target, digest)),
+            _ => None,
+        };
+        if let Some(result) = repair_result {
+            if let Err(error) = result {
+                self.task_sidebar.repair_ui.error = Some(error.to_string());
+                self.set_status_for(error.to_string(), Duration::from_secs(6));
+            }
+            return;
+        }
         match action {
+            TaskSidebarAction::ReviewHostedRepair(..) | TaskSidebarAction::ApplyHostedRepair(..)
+                | TaskSidebarAction::ReviewHostedRepairResolution(..) | TaskSidebarAction::ResolveHostedRepair(..) => unreachable!("repair action dispatched above"),
             TaskSidebarAction::StartNative(task_id) => self.start_task_native_agent(task_id),
             TaskSidebarAction::LoadHistory(task_id, reset) => {
                 if self.task_sidebar.selected == Some(task_id) {
@@ -3866,7 +3892,10 @@ impl TerminalApp {
             None
         } else {
             self.agent_sessions.workspace_task.or_else(|| {
-                (self.sidebar.visible && self.sidebar.view == crate::sidebar::SidebarView::Tasks)
+                ((self.sidebar.visible && self.sidebar.view == crate::sidebar::SidebarView::Tasks)
+                    || (!self.active_file_preview_is_open()
+                        && self.reference_inspector_visible(ctx)
+                        && self.reference_selected_inspector_tab() == crate::app::state::ReferenceInspectorTab::Agent))
                     .then_some(self.task_sidebar.selected)
                     .flatten()
             })
@@ -3875,6 +3904,7 @@ impl TerminalApp {
         let report = self
             .agent_runtime
             .poll(&mut self.task_manager, current_policy);
+        self.sync_hosted_repair_ui(selected);
         #[cfg(feature = "eva-handoff-recovery")]
         for outcome in self.agent_runtime.take_eva_draft_outcomes() {
             if let Some(pending) = self.task_sidebar.resolve_eva_save(outcome) {
@@ -7000,6 +7030,10 @@ mod hidden_and_attention_tests {
             TaskSidebarAction::FinishCodex(task),
             TaskSidebarAction::Approve(task, approval),
             TaskSidebarAction::Deny(task, approval),
+            TaskSidebarAction::ReviewHostedRepair(task, TaskId::new()),
+            TaskSidebarAction::ApplyHostedRepair(task, "review".into()),
+            TaskSidebarAction::ReviewHostedRepairResolution(task),
+            TaskSidebarAction::ResolveHostedRepair(task, "resolution".into()),
         ] {
             assert!(native_action_needs_prompt_poll(&action), "{action:?}");
         }

@@ -490,6 +490,7 @@ mod tests {
         item.receipt_id = Some("workspace:saved:run:9".into());
         item.task = Some(task.clone());
         let result = WorkspaceResultReport {
+            can_review_repair: false,
             conversation: task.conversation,
             task_id,
             run_id: task.run_id,

@@ -70,6 +70,7 @@ impl TerminalApp {
             .workspace_task
             .and_then(|id| self.task_manager.get(id))
             .cloned();
+        if let Some(task) = &task { self.render_hosted_repair(ui, task.id); }
         match tab {
             ReferenceInspectorTab::Changes => {
                 if let Some(task) = task {
