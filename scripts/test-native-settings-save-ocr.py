@@ -60,6 +60,11 @@ class SaveTests(unittest.TestCase):
         owned={'rect':{'x':0,'y':0,'width':800,'height':900}}
         with self.assertRaisesRegex(RuntimeError,'outside'):save.exact_save([ROW],owned,(1280,900))
 
+    def test_contrast_observation_does_not_normalize_save_spelling_or_case(self):
+        owned={'rect':{'x':0,'y':0,'width':1280,'height':900}}
+        for text in ('save','SAVE','Sove'):
+            self.assertIsNone(save.exact_save([dict(ROW,text=text)],owned,(1280,900)))
+
     def test_wrong_settings_scope_rejected(self):
         with tempfile.TemporaryDirectory() as d:
             smoke,calls=self.fixture(d,{11:[ROW],6:[]})

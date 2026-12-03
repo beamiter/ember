@@ -53,7 +53,11 @@ def click_save(smoke, label):
         row=exact_save(smoke.words(label,psm=6,capture=False),owned,size)
     if row is None:
         transformed=smoke.out/(label+'-gray-inverted.png')
-        command=['convert',str(original),'-colorspace','Gray','-negate','-resize','200%',str(transformed)]
+        # Remove the glass-v1 blue fill's chroma before OCR. White glyph
+        # pixels remain unchanged; no text, case or character is repaired.
+        command=['convert',str(original),'-fx',
+                 '(u.b-u.r>60/255 && u.b-u.g>40/255)?0.08:u',
+                 '-colorspace','Gray','-negate','-resize','200%',str(transformed)]
         smoke.run(command)
         dimensions(transformed,scale=2)
         reply=smoke.run(['tesseract',str(transformed),'stdout','--psm','11','tsv'],capture_output=True,text=True)
@@ -67,7 +71,7 @@ def click_save(smoke, label):
             left,top=x//2,y//2
             rows.append(dict(word,left=str(left),top=str(top),
                              width=str((x+w+1)//2-left),height=str((y+h+1)//2-top)))
-        (smoke.out/(label+'-transform.json')).write_text(json.dumps({'algorithm':'ImageMagick -colorspace Gray -negate, fixed 2x observation','ocr_scale':2,'command':command,'dimensions':size,'owned':owned},indent=2))
+        (smoke.out/(label+'-transform.json')).write_text(json.dumps({'algorithm':'Fixed glass-v1 blue chroma suppression, grayscale inversion, fixed 2x observation','blue_minus_red_threshold':60,'blue_minus_green_threshold':40,'neutral_channel':0.08,'ocr_scale':2,'command':command,'dimensions':size,'owned':owned},indent=2))
         row=exact_save(rows,owned,size)
     if row is None:raise RuntimeError('Absent exact Settings Save')
     if geometry('-preclick')!=owned:raise RuntimeError('Settings geometry changed before click')
