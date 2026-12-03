@@ -177,7 +177,40 @@ def closed_picker(tree, owner, pid, profile='legacy-reference'):
         raise RuntimeError('Unregistered closed-picker observation profile')
 
 
+def go_live_node(tree, owner, pid, profile):
+    closed_picker(tree, owner, pid, profile)
+    windows = [n for n in tree['nodes'] if n['role'] == 23 and n['parent'] == tree['root']]
+    choices = [n for n in tree['nodes'] if n['role'] == 43 and n['name'] == 'Go live']
+    if len(windows) != 1 or len(choices) != 1:
+        raise RuntimeError('Missing or ambiguous owned Go live control')
+    node = choices[0]
+    if (base.public.public.COMPONENT not in node['interfaces']
+            or not all(base.public.public.state(node, value) for value in (8, 24, 25, 30))
+            or not base.public.public.inside(node.get('screen_extents', []), windows[0]['screen_extents'])):
+        raise RuntimeError('Go live control is not visibly bounded in the owned window')
+    base.public.public.click_index(node)
+    return node
+
+
 class PilotSmoke(base.SearchSmoke):
+    def return_to_live(self):
+        # One real public action, bracketed by owned native tree + screenshot.
+        # Its result must still pass the unchanged positive live pixel oracle.
+        label = f'{self.sequence + 1:04d}-return-to-live'
+        before = base.public.probe.discovery(self.app.pid, self.out / (label + '-before.json'), None)
+        node = go_live_node(before, self.public.owner, self.app.pid, self.native_ui_profile)
+        self.screenshot(label)
+        image = self.out / (label + '.png')
+        digest = hashlib.sha256(image.read_bytes()).hexdigest()
+        after = base.public.probe.discovery(self.app.pid, self.out / (label + '-after.json'), None)
+        fresh = go_live_node(after, self.public.owner, self.app.pid, self.native_ui_profile)
+        if (fresh != node or self.app.poll() is not None or self.app_window() != self.public.window
+                or hashlib.sha256(image.read_bytes()).hexdigest() != digest):
+            raise RuntimeError('Owned Go live control changed across screenshot')
+        x, y, width, height = fresh['screen_extents']
+        self.click(x + width // 2, y + height // 2)
+        self.events.append(dict(event='public-go-live', image_sha256=digest, invoked_once=True))
+
     def terminal_words(self, label):
         from PIL import Image, ImageOps
         source = self.out / (label + '.png')

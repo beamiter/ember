@@ -270,6 +270,9 @@ class SearchSmoke(native.Smoke):
             # Stop and a fresh screenshot, without replacing query or result.
             self.navigate('E03EARLYHIT', 16, pointer=True, raw=True, expected_claim=claim)
             assert self.command('stopped-hit-navigation') == self.identity
+            # The first activation intentionally reviews retained output. Return
+            # through the public control before demanding a fresh live baseline.
+            self.return_to_live()
             # Independent explicit flow retains Restart coverage after closure.
             self.open_find('E03EARLYHIT')
             self.click_phrase('Search this retained output', 'restart-flow-start')

@@ -120,6 +120,26 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'ambiguous'):
             p.terminal_rectangle(image, (100, 50, 1600, 900))
 
+    def test_go_live_requires_exact_owned_visible_control(self):
+        t=glass_tree();window=t['nodes'][1]
+        node=dict(path=window['path']+'/go-live',parent=window['path'],owner=t['owner'],pid=t['pid'],
+                  name='Go live',role=43,screen_extents=[704,157,45,24],children=[],
+                  states=[(1<<8)|(1<<24)|(1<<25)|(1<<30),0],
+                  interfaces=[p.base.public.public.COMPONENT,p.base.public.public.ACTION],
+                  actions=[['click','','']])
+        t['nodes'].append(node);window['children'].append(node['path'])
+        self.assertEqual(p.go_live_node(t,':1.2',42,p.glass_profile.NAME),node)
+        for change in ('foreign','duplicate','hidden','outside','no-action','picker-open'):
+            altered=copy.deepcopy(t);button=altered['nodes'][-1]
+            if change=='foreign': altered['owner']=':9.9'
+            elif change=='duplicate': altered['nodes'].append(copy.deepcopy(button))
+            elif change=='hidden': button['states']=[0,0]
+            elif change=='outside': button['screen_extents']=[0,0,45,24]
+            elif change=='no-action': button['actions']=[]
+            elif change=='picker-open': button['name']='Block Search'
+            with self.subTest(change=change),self.assertRaises(RuntimeError):
+                p.go_live_node(altered,':1.2',42,p.glass_profile.NAME)
+
     def test_live_baseline_waits_for_painted_output_before_single_search_action(self):
         smoke=object.__new__(p.PilotSmoke)
         smoke.app=SimpleNamespace(pid=42)
