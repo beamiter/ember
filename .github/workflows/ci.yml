@@ -447,7 +447,9 @@ jobs:
       - name: Gate X11 active and hidden PTY exit tails
         if: ${{ !cancelled() && steps.desktop-install.outcome == 'success' }}
         timeout-minutes: 3
-        run: python3 scripts/native-ordered-output-smoke.py --binary "$RUNNER_TEMP/ember-installed/bin/ember" --backend x11 --output native-smoke-artifacts/pty-tail-x11
+        run: |
+          python3 -B scripts/test-native-ordered-output-smoke.py
+          python3 scripts/native-ordered-output-smoke.py --binary "$RUNNER_TEMP/ember-installed/bin/ember" --backend x11 --output native-smoke-artifacts/pty-tail-x11
 
       - name: Gate native Mission create inspect and candidate freeze
         if: ${{ !cancelled() && steps.desktop-install.outcome == 'success' }}

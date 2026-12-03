@@ -55,6 +55,14 @@ def producer(root, lane):
 
     try:
         tty.setraw(terminal)
+        # The receiver-owner fence deliberately rejects a batch crossing this
+        # termios change. Emit no DSR until the native parser has consumed a
+        # small paused setup batch (the reader drains it through WouldBlock).
+        setup_token = f'ember-{lane}-receiver-ready'.encode()
+        write(b'\x1b]52;c;' + base64.b64encode(setup_token) + b'\x07')
+        publish(root, 'receiver', {'pid': os.getpid(), 'tty': os.ttyname(0),
+                                   'clipboard': setup_token.decode()})
+        wait_for('query')
         early = query(3, 4)
         publish(root, 'ready', {'pid': os.getpid(), 'tty': os.ttyname(0), 'reply': early})
         wait_for('emit')
@@ -131,6 +139,13 @@ def run(binary, output, backend):
             argv = [sys.executable, str(script), '--produce', str(root), '--lane', lane]
             smoke.text('exec ' + shlex.join(argv))
             smoke.key('Return')
+            receiver = open_receipt(root, 'receiver')
+            assert identity == f'{receiver["pid"]}:{receiver["tty"]}'
+            setup_token = f'ember-{lane}-receiver-ready'.encode()
+            assert receiver['clipboard'] == setup_token.decode()
+            runner.wait_for(lambda: clipboard_matches(setup_token),
+                            'native parser consumed the paused receiver setup batch')
+            (root / 'query').touch()
             ready = open_receipt(root, 'ready')
             assert identity == f'{ready["pid"]}:{ready["tty"]}'
             if lane == 'hidden':
@@ -152,7 +167,8 @@ def run(binary, output, backend):
                 assert smoke.command(lane + '-only-peer-left') == peer
             result['cases'][lane] = {'shell': identity, 'peer_shell': returned,
                                      'first_cursor_reply': ready['reply'], 'last_cursor_reply': parsed['reply'],
-                                     'processed_bytes': parsed['bytes'], 'clipboard': expected.decode()}
+                                     'processed_bytes': parsed['bytes'], 'clipboard': expected.decode(),
+                                     'receiver_ready_before_first_dsr': 'exact native clipboard setup marker'}
         result['status'] = 'pass'
     except Exception as error:
         result.update(status='fail', error=str(error))
