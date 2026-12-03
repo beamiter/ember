@@ -76,6 +76,25 @@ def button(words, phrase):
             return ((left+right)//4, (top+bottom)//4)
 
 
+def control_button(words, phrase):
+    """Select a unique control phrase, excluding its Escape keyboard hint."""
+    lines = {}
+    for row in words:
+        key = (row['block_num'], row['par_num'], row['line_num'])
+        lines.setdefault(key, []).append(row)
+    target = phrase.lower().split()
+    matches = []
+    for line in lines.values():
+        for index in range(len(line) - len(target) + 1):
+            chunk = line[index:index + len(target)]
+            if [row['text'].lower() for row in chunk] != target:
+                continue
+            if index and line[index - 1]['text'].lower() in ('esc', 'escape'):
+                continue
+            matches.append(button(chunk, phrase))
+    return matches[0] if len(matches) == 1 else None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo', type=Path, default=Path(__file__).resolve().parents[1])
@@ -125,7 +144,7 @@ def main():
         return [r for r in csv.DictReader(io.StringIO(text), delimiter='\t') if r['text'].strip()]
 
     def observe_button(label, phrase):
-        return wait(lambda: button(rows(label), phrase), label)
+        return wait(lambda: control_button(rows(label), phrase), label)
 
     def click(point):
         smoke.run(['xdotool', 'mousemove', '--sync', str(point[0]), str(point[1]), 'click', '1'])

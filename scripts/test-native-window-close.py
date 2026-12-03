@@ -72,6 +72,27 @@ class EvidenceGuardTests(unittest.TestCase):
         self.assertIsNone(fixture.button(sample, 'Close window'))
         self.assertIsNotNone(fixture.button(words('Close window'), 'Close window'))
 
+    def test_cancel_control_does_not_target_escape_keyboard_hint(self):
+        hint = words('Esc Cancel')
+        control = words('Cancel')
+        for row in control:
+            row.update(block_num='2', left='200')
+        self.assertEqual(fixture.control_button(hint + control, 'Cancel'), (105, 22))
+        self.assertIsNone(fixture.control_button(hint, 'Cancel'))
+        # Dialog absence evidence remains strict even for the keyboard hint.
+        with self.assertRaises(AssertionError):
+            fixture.assert_dialog_absent(hint)
+
+    def test_ambiguous_real_controls_are_not_click_targets(self):
+        first, second = words('Cancel'), words('Cancel')
+        second[0].update(block_num='2', left='200')
+        self.assertIsNone(fixture.control_button(first + second, 'Cancel'))
+
+    def test_adjacent_eva_controls_can_share_one_ocr_line(self):
+        sample = words('Keep window open Close anyway')
+        self.assertIsNotNone(fixture.control_button(sample, 'Keep window open'))
+        self.assertIsNotNone(fixture.control_button(sample, 'Close anyway'))
+
     def test_jobs_cannot_naturally_expire_during_bounded_scenario_and_exit_waits(self):
         self.assertGreater(fixture.JOB_SECONDS, fixture.SCENARIO_SECONDS + 15 + 10)
 
