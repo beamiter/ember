@@ -35,6 +35,7 @@ pub(crate) struct PlanPane {
     draft: Vec<DraftTask>,
     destination: String,
     claim_code: String,
+    recovery_code: String,
     error: Option<String>,
 }
 impl Default for PlanPane {
@@ -60,6 +61,7 @@ impl Default for PlanPane {
             draft: Vec::new(),
             destination: String::new(),
             claim_code: String::new(),
+            recovery_code: String::new(),
             error: None,
         }
     }
@@ -85,6 +87,13 @@ fn data(ui: &mut Ui, value: &impl serde::Serialize) {
             .wrap()
             .selectable(true),
     );
+}
+
+fn valid_recovery_code(code: &str) -> bool {
+    code.len() == 32
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 impl PlanPane {
     pub fn scope_changed(&mut self, current: Option<&ContextRef>) {
@@ -117,6 +126,7 @@ impl PlanPane {
         self.confirm_release = false;
         self.destination.clear();
         self.claim_code.clear();
+        self.recovery_code.clear();
         self.error = None;
     }
     pub fn outcome(&mut self, result: Result<(), String>) {
@@ -168,6 +178,9 @@ impl PlanPane {
     }
     pub fn show(&mut self, ui: &mut Ui, context: &ContextRef, view: &View) -> Option<Action> {
         self.scope_changed(Some(context));
+        if view.plan_recovery.is_none() {
+            self.recovery_code.clear();
+        }
         let retention_key = view
             .report_retention
             .as_ref()
@@ -656,6 +669,69 @@ impl PlanPane {
                         }
                     });
                 }
+                if let Some(recovery) = &view.plan_recovery {
+                    egui::CollapsingHeader::new("Plan recovery")
+                        .id_salt((
+                            "eva-plan-recovery",
+                            &context.host_id,
+                            &context.pane_id,
+                            &context.project_id,
+                            context.revision,
+                        ))
+                        .show(ui, |ui| {
+                            ui.label("Use this code after the owning pane disconnects.");
+                            let reviewed = view.review.as_ref().filter(|review| {
+                                self.selected_plan.as_ref() == Some(&review.plan_id)
+                            });
+                            if ui
+                                .add_enabled(
+                                    !view.pending && reviewed.is_some(),
+                                    egui::Button::new("Create recovery code"),
+                                )
+                                .clicked()
+                            {
+                                action = Some(Action::ExportRecovery {
+                                    plan_id: reviewed.expect("selected review").plan_id.clone(),
+                                });
+                            }
+                            if let Some(offer) = recovery.offer.as_ref().filter(|offer| {
+                                reviewed.is_some_and(|review| review.plan_id == offer.plan_id)
+                            }) {
+                                ui.label("Saved recovery code");
+                                ui.add(
+                                    egui::Label::new(RichText::new(&offer.code).monospace())
+                                        .selectable(true),
+                                );
+                                if ui
+                                    .add_enabled(
+                                        !view.pending,
+                                        egui::Button::new("Cancel recovery code"),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(Action::CancelRecovery {
+                                        plan_id: offer.plan_id.clone(),
+                                    });
+                                }
+                            }
+                            ui.add_enabled_ui(!view.pending, |ui| {
+                                input(ui, "Recovery code", &mut self.recovery_code, false, 32);
+                            });
+                            if ui
+                                .add_enabled(
+                                    !view.pending
+                                        && context.project_id.is_some()
+                                        && valid_recovery_code(&self.recovery_code),
+                                    egui::Button::new("Recover plan"),
+                                )
+                                .clicked()
+                            {
+                                action = Some(Action::ClaimRecovery {
+                                    code: self.recovery_code.clone(),
+                                });
+                            }
+                        });
+                }
                 ui.collapsing("Transfer plan control", |ui| {
                     ui.label("Plan receiver address");
                     if ui.button("Copy plan receiver address").clicked() {
@@ -807,6 +883,7 @@ mod tests {
         pane.confirm_retirement = true;
         pane.confirm_retention = true;
         pane.confirm_release = true;
+        pane.recovery_code = "a".repeat(32);
         pane.release_key = Some(("old plan".into(), "a".repeat(64), "b".repeat(64)));
         pane.retention_key = Some(("old plan".into(), "a".repeat(64), "b".repeat(64)));
         pane.destination = "old destination".into();
@@ -815,6 +892,7 @@ mod tests {
         assert!(!pane.confirm_retirement);
         assert!(!pane.confirm_retention && pane.retention_key.is_none());
         assert!(!pane.confirm_release && pane.release_key.is_none());
+        assert!(pane.recovery_code.is_empty());
         assert!(pane.destination.is_empty());
         pane.scope_changed(Some(&context("beta", 3)));
         assert!(pane.draft.is_empty());
