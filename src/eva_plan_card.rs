@@ -650,6 +650,9 @@ impl PlanPane {
                                     node.node_id, node.state
                                 ))
                                 .show(ui, |ui| data(ui, node));
+                                if let Some(label) = review.prepared_goal_label(node) {
+                                    ui.label(label);
+                                }
                             });
                         }
                     });
@@ -1213,6 +1216,7 @@ mod tests {
                 plan_id: "plan-one".into(),
                 graph: serde_json::json!({}),
                 nodes: vec![node],
+                prepared_goal_checks: vec![],
                 retirement_digest: None,
             }),
             proposals: vec![],

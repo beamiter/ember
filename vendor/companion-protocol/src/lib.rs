@@ -106,6 +106,8 @@ pub enum HostFeature {
     PlanReportRecoveryV1,
     /// Explicitly prepare one reviewed ready node, never start it. Requires delegation.
     PlanNodePreparationV1,
+    /// Saved-goal verdicts included in scoped plan proof pages. Requires delegation.
+    PlanPreparedGoalEvidenceV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -123,7 +125,9 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     if !features.starts_with(&required) {
         return false;
     }
-    if (features.contains(&PlanRecoveryV1) || features.contains(&PlanNodePreparationV1))
+    if (features.contains(&PlanRecoveryV1)
+        || features.contains(&PlanNodePreparationV1)
+        || features.contains(&PlanPreparedGoalEvidenceV1))
         && !features.contains(&CognitionDelegationV1)
     {
         return false;
@@ -197,6 +201,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         PlanRecoveryV1,
         PlanReportRecoveryV1,
         PlanNodePreparationV1,
+        PlanPreparedGoalEvidenceV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -1370,6 +1375,22 @@ pub struct PlanNodeView {
     pub proof: Option<PlanOperationProof>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PreparedGoalVerdict {
+    Awaiting,
+    Matched,
+    Mismatch,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedGoalCheck {
+    pub node_id: String,
+    pub operation_id: String,
+    pub verdict: PreparedGoalVerdict,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
@@ -1392,6 +1413,8 @@ pub enum Reply {
         offset: u32,
         nodes: Vec<PlanNodeView>,
         next_offset: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prepared_goal_checks: Option<Vec<PreparedGoalCheck>>,
     },
     PlanReportRecoveryOffer {
         request_id: String,
@@ -3865,5 +3888,76 @@ mod host_feature_tests {
         let mut unknown = serde_json::to_value(prepared).unwrap();
         unknown["operation_id"] = serde_json::json!("not-a-handoff-yet");
         assert!(serde_json::from_value::<PreparedPlanNode>(unknown).is_err());
+    }
+}
+
+#[cfg(test)]
+mod prepared_goal_evidence_tests {
+    use super::*;
+    #[test]
+    fn prepared_goal_evidence_feature_requires_delegation_in_the_negotiated_tail() {
+        use HostFeature::*;
+        let features = [
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            CognitionDelegationV1,
+            PlanNodePreparationV1,
+            PlanPreparedGoalEvidenceV1,
+        ];
+        assert!(valid_host_features(&features));
+        assert!(valid_host_features(&features[..7]));
+        assert_eq!(
+            serde_json::to_value(PlanPreparedGoalEvidenceV1).unwrap(),
+            "plan_prepared_goal_evidence_v1"
+        );
+        let mut unscoped = features.to_vec();
+        unscoped.remove(5);
+        assert!(!valid_host_features(&unscoped));
+        let mut out_of_order = features;
+        out_of_order.swap(6, 7);
+        assert!(!valid_host_features(&out_of_order));
+    }
+
+    #[test]
+    fn prepared_goal_proof_page_preserves_legacy_wire_shape_and_omits_goal_material() {
+        let legacy = serde_json::json!({
+            "type": "plan_proof_page",
+            "plan_id": "plan",
+            "context": {"host_id":"host","pane_id":"pane","project_id":"project","task_id":null,"revision":3},
+            "digest": "f".repeat(64),
+            "offset": 0,
+            "nodes": [{"node_id":"build","operation_id":"operation","state":"unknown"}],
+            "next_offset": null,
+        });
+        let page = serde_json::from_value::<Reply>(legacy.clone()).unwrap();
+        assert!(matches!(
+            page,
+            Reply::PlanProofPage {
+                prepared_goal_checks: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(page).unwrap(), legacy);
+
+        let mut current = legacy;
+        current["prepared_goal_checks"] = serde_json::json!([
+            {"node_id":"build","operation_id":"operation","verdict":"mismatch"}
+        ]);
+        let page = serde_json::from_value::<Reply>(current.clone()).unwrap();
+        assert!(matches!(
+            &page,
+            Reply::PlanProofPage { prepared_goal_checks: Some(checks), .. }
+                if checks.len() == 1 && checks[0].verdict == PreparedGoalVerdict::Mismatch
+        ));
+        assert_eq!(serde_json::to_value(page).unwrap(), current);
+
+        let mut invalid = current.clone();
+        invalid["prepared_goal_checks"][0]["saved_goal_digest"] = "digest".into();
+        assert!(serde_json::from_value::<Reply>(invalid).is_err());
+        current["prepared_goal_checks"][0]["verdict"] = "accepted".into();
+        assert!(serde_json::from_value::<Reply>(current).is_err());
     }
 }
