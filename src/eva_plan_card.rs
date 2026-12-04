@@ -219,6 +219,27 @@ impl PlanPane {
         })
     }
 
+    fn repair_action(&self, context: &ContextRef, view: &View, node_id: &str) -> Option<Action> {
+        if self.scope.as_ref() != Some(context)
+            || !view.loaded
+            || view.pending
+            || !view.repair_supported
+        {
+            return None;
+        }
+        let review = view
+            .review
+            .as_ref()
+            .filter(|review| self.selected_plan.as_ref() == Some(&review.plan_id))?;
+        let node = review.nodes.iter().find(|node| node.node_id == node_id)?;
+        review
+            .can_propose_repair(node)
+            .then(|| Action::ProposeRepair {
+                plan_id: review.plan_id.clone(),
+                node_id: node_id.into(),
+            })
+    }
+
     pub fn take_draft_goal(&mut self, context: &ContextRef) -> Option<String> {
         self.draft_request
             .take()
@@ -652,6 +673,18 @@ impl PlanPane {
                                 .show(ui, |ui| data(ui, node));
                                 if let Some(label) = review.prepared_goal_label(node) {
                                     ui.label(label);
+                                }
+                                if view.repair_supported && review.can_propose_repair(node) {
+                                    let repair = self.repair_action(context, view, &node.node_id);
+                                    if ui
+                                        .add_enabled(
+                                            repair.is_some(),
+                                            egui::Button::new("Prepare repair proposal"),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = repair;
+                                    }
                                 }
                             });
                         }
@@ -1210,6 +1243,7 @@ mod tests {
             loaded: true,
             pending: false,
             preparation_supported: true,
+            repair_supported: true,
             status: String::new(),
             saved_plan: None,
             review: Some(Review {
@@ -1258,5 +1292,75 @@ mod tests {
             !preparation_idle(true, true, true),
             "approval and replacement wait for confirmation"
         );
+    }
+    #[test]
+    fn repair_requires_current_review_capability_and_explicit_separate_action() {
+        use companion_host::plan_work_card::Review;
+        let context = context("alpha", 1);
+        let mut pane = PlanPane::default();
+        pane.scope_changed(Some(&context));
+        pane.selected_plan = Some("plan-one".into());
+        pane.selected_node = Some("inspect".into());
+        let node = serde_json::from_value(serde_json::json!({"node_id":"inspect","state":"ready",
+            "operation_id":null,"proof":null}))
+        .unwrap();
+        let mut view = View {
+            project_id: "alpha".into(),
+            rows: vec![],
+            loaded: true,
+            pending: false,
+            preparation_supported: true,
+            repair_supported: true,
+            status: String::new(),
+            saved_plan: None,
+            review: Some(Review {
+                plan_id: "plan-one".into(),
+                graph: serde_json::json!({}),
+                nodes: vec![node],
+                prepared_goal_checks: vec![],
+                retirement_digest: None,
+            }),
+            proposals: vec![],
+            binding: None,
+            receiver_address: String::new(),
+            transfer: None,
+            plan_recovery: None,
+            retained_reports: None,
+            report_retention: None,
+        };
+        assert!(pane.repair_action(&context, &view, "inspect").is_none());
+        let node = &mut view.review.as_mut().unwrap().nodes[0];
+        node.state = "failed".into();
+        node.operation_id = Some("operation".into());
+        node.proof = Some(companion_host::PlanOperationProof {
+            origin: context.clone(),
+            task_id: Some("task".into()),
+            owner_state: "running".into(),
+            report_revision: 1,
+            receipt: None,
+        });
+        assert!(
+            matches!(pane.repair_action(&context, &view, "inspect"), Some(Action::ProposeRepair { plan_id, node_id }) if plan_id == "plan-one" && node_id == "inspect")
+        );
+        assert!(pane.draft.is_empty() && pane.saved_seen.is_none() && view.binding.is_none());
+        assert!(pane
+            .repair_action(
+                &ContextRef {
+                    revision: 2,
+                    ..context.clone()
+                },
+                &view,
+                "inspect"
+            )
+            .is_none());
+        assert!(pane.repair_action(&context, &view, "other").is_none());
+        view.pending = true;
+        assert!(pane.repair_action(&context, &view, "inspect").is_none());
+        view.pending = false;
+        view.repair_supported = false;
+        assert!(pane.repair_action(&context, &view, "inspect").is_none());
+        view.repair_supported = true;
+        pane.selected_plan = Some("other-plan".into());
+        assert!(pane.repair_action(&context, &view, "inspect").is_none());
     }
 }
