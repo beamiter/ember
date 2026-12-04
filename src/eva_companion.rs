@@ -160,7 +160,7 @@ pub(crate) struct EvaHost {
     project_return: Option<host::ContextRef>,
     conversation_paused: bool,
     conversation_selection_until: Option<Instant>,
-    conversation_history: Option<(usize, Vec<host::HistorySource>)>,
+    conversation_history: Option<(usize, Vec<host::HistorySource>, Vec<String>)>,
     conversation_transfer: ConversationTransferView,
     provider_inspected: Option<u64>,
     provider_notice: Option<&'static str>,
@@ -1159,6 +1159,7 @@ impl EvaHost {
             turn_id,
             used_turn_ids,
             used_turns,
+            used_compacted_turn_ids,
             ..
         }) = runtime.take_conversation()
         {
@@ -1195,7 +1196,7 @@ impl EvaHost {
                         turn_id.as_ref() == Some(turn) && origin == &context
                     }) {
                         // SharedHost supplies text only after validating the negotiated turn IDs.
-                        *history = (used_turn_ids.len(), used_turns);
+                        *history = (used_turn_ids.len(), used_turns, used_compacted_turn_ids);
                     }
                 }
             }
@@ -1843,30 +1844,40 @@ impl EvaHost {
             });
     }
     fn history_sources_ui(&self, ui: &mut Ui) {
-        let Some((count, entries)) = self
+        let Some((count, entries, compacted)) = self
             .conversation_history
             .as_ref()
-            .filter(|(count, _)| *count > 0)
+            .filter(|(count, _, compacted)| *count > 0 || !compacted.is_empty())
         else {
             return;
         };
-        if entries.is_empty() {
+        if !compacted.is_empty() {
+            ui.label(format!("Earlier exchanges compacted: {}", compacted.len()));
+        }
+        if entries.is_empty() && compacted.is_empty() {
             ui.label(format!("Earlier exchanges used: {count}"));
         } else if let Some((turn, _)) = &self.dialogue_turn {
-            egui::CollapsingHeader::new(format!("Earlier exchanges used ({count})"))
-                .id_salt(("eva-earlier-exchanges", turn))
-                .show(ui, |ui| {
-                    for (index, entry) in entries.iter().enumerate() {
-                        if index != 0 {
-                            ui.separator();
-                        }
-                        ui.label(RichText::new(format!("Exchange {}", index + 1)).strong());
-                        ui.label("You");
-                        ui.add(egui::Label::new(entry.user.as_str()).selectable(true));
-                        ui.label("Eva");
-                        ui.add(egui::Label::new(entry.assistant.as_str()).selectable(true));
+            egui::CollapsingHeader::new(format!(
+                "Earlier exchanges used ({})",
+                count + compacted.len()
+            ))
+            .id_salt(("eva-earlier-exchanges", turn))
+            .show(ui, |ui| {
+                for id in compacted {
+                    ui.label("Compacted exchange");
+                    ui.add(egui::Label::new(id.as_str()).selectable(true));
+                }
+                for (index, entry) in entries.iter().enumerate() {
+                    if index != 0 {
+                        ui.separator();
                     }
-                });
+                    ui.label(RichText::new(format!("Exchange {}", index + 1)).strong());
+                    ui.label("You");
+                    ui.add(egui::Label::new(entry.user.as_str()).selectable(true));
+                    ui.label("Eva");
+                    ui.add(egui::Label::new(entry.assistant.as_str()).selectable(true));
+                }
+            });
         }
     }
 

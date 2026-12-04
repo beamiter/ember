@@ -25,6 +25,10 @@ Codex 任务提供受来源校验的 **Resume native** 和历史分页；Claude 
 选择 **Continue terminal here** 续接原终端。可用 **Detach terminal** 交还写入权。
 远端需运行支持项目续接的 `jterm-sessiond`。
 
+Eva 协调器支持对话压缩时，可在近期完整对话之外携带更早回合的有界摘录。
+工作卡显示压缩回合数，在 **Earlier exchanges used** 中列出原始 turn ID。
+会话清理、暂停及来源授权撤销会同步清除相关显示。
+
 ## Native Vim9 IDE
 
 Run `ember --ide /path/to/project` (or `ember --ide file.rs`) to open a real
