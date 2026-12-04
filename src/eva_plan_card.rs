@@ -1,5 +1,6 @@
 //! Native egui presentation over the shared project-plan authority.
 use companion_host::{
+    plan_draft::PlanDraftView,
     plan_work_card::{Action, DraftTask, View},
     ContextRef,
 };
@@ -33,6 +34,8 @@ pub(crate) struct PlanPane {
     goal: String,
     dependencies: String,
     draft: Vec<DraftTask>,
+    draft_goal: String,
+    draft_request: Option<(ContextRef, String)>,
     destination: String,
     claim_code: String,
     recovery_code: String,
@@ -60,6 +63,8 @@ impl Default for PlanPane {
             goal: String::new(),
             dependencies: String::new(),
             draft: Vec::new(),
+            draft_goal: String::new(),
+            draft_request: None,
             destination: String::new(),
             claim_code: String::new(),
             recovery_code: String::new(),
@@ -117,6 +122,7 @@ impl PlanPane {
     /// Keep the user's unsent draft in its pane, while review controls require
     /// fresh acknowledgement after a withdrawal or context revision change.
     pub fn withdrawn(&mut self) {
+        self.draft_request = None;
         self.selected_report = None;
         self.selected_node = None;
         self.selected_proposal = None;
@@ -179,7 +185,51 @@ impl PlanPane {
             self.confirm_release = false;
         }
     }
-    pub fn show(&mut self, ui: &mut Ui, context: &ContextRef, view: &View) -> Option<Action> {
+    pub fn take_draft_goal(&mut self, context: &ContextRef) -> Option<String> {
+        self.draft_request
+            .take()
+            .filter(|(scope, _)| scope == context)
+            .map(|(_, goal)| goal)
+    }
+    fn load_eva_draft(
+        &mut self,
+        context: &ContextRef,
+        preview: &PlanDraftView,
+    ) -> Result<(), String> {
+        if self.scope.as_ref() != Some(context) || preview.pending || preview.tasks.is_empty() {
+            return Err("Review the current completed Eva draft first.".into());
+        }
+        let mut combined = self.draft.clone();
+        combined.extend(preview.tasks.iter().cloned());
+        if combined.len() > 32
+            || combined
+                .iter()
+                .map(|task| &task.id)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != combined.len()
+        {
+            return Err("Loaded rows must keep unique task IDs and at most 32 tasks.".into());
+        }
+        let encoded =
+            serde_json::to_vec(&serde_json::json!({"schema_version":1,"tasks":&combined}))
+                .map_err(|_| "The combined unsaved plan cannot be encoded.")?;
+        if encoded.len() > 16 * 1024 {
+            return Err("The combined unsaved plan exceeds 16 KiB.".into());
+        }
+        // Preserve unfinished user-authored dependencies. Full graph validation
+        // belongs to the user's existing explicit Save action, not Load.
+        self.draft = combined;
+        Ok(())
+    }
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        context: &ContextRef,
+        view: &View,
+        preview: Option<&PlanDraftView>,
+        can_generate: bool,
+    ) -> Option<Action> {
         self.scope_changed(Some(context));
         if view
             .retained_reports
@@ -885,6 +935,40 @@ impl PlanPane {
                         }
                     });
                 });
+                ui.collapsing("Draft with Eva", |ui| {
+                    input(ui, "Plan goal", &mut self.draft_goal, true, 4096);
+                    if ui
+                        .add_enabled(
+                            idle && view.loaded
+                                && can_generate
+                                && !self.draft_goal.trim().is_empty(),
+                            egui::Button::new("Generate dependency draft"),
+                        )
+                        .clicked()
+                    {
+                        self.draft_request = Some((context.clone(), self.draft_goal.clone()));
+                    }
+                    if let Some(preview) = preview {
+                        ui.label(preview.status);
+                        for task in &preview.tasks {
+                            data(ui, task);
+                        }
+                        if ui
+                            .add_enabled(
+                                idle && !preview.pending && !preview.tasks.is_empty(),
+                                egui::Button::new("Load Eva draft into unsaved plan"),
+                            )
+                            .clicked()
+                        {
+                            self.error = self.load_eva_draft(context, preview).err();
+                        }
+                    }
+                    ui.label(if can_generate {
+                        "Generate a preview, Load task rows, then explicitly Save plan."
+                    } else {
+                        "Finish the current reply or stop sharing selected text before drafting."
+                    });
+                });
                 ui.collapsing("Author a plan", |ui| {
                     ui.add_enabled_ui(idle, |ui| {
                         input(ui, "Plan task ID", &mut self.task_id, false, 128);
@@ -996,5 +1080,62 @@ mod tests {
         pane.scope_changed(Some(&context("beta", 3)));
         assert!(pane.draft.is_empty());
         assert_eq!(pane.role, "coding");
+    }
+    #[test]
+    fn eva_dependency_preview_requires_explicit_scoped_load_and_preserves_user_rows() {
+        let context = context("project", 1);
+        let mut pane = PlanPane::default();
+        pane.scope_changed(Some(&context));
+        let mut generated =
+            companion_host::plan_draft::PlanDraft::pending(context.clone(), "draft-turn".into());
+        assert!(pane
+            .load_eva_draft(&context, generated.view(&context).unwrap())
+            .is_err());
+        let raw = r#"{"tasks":[{"id":"inspect","role":"research","description":"Inspect source evidence","dependencies":[]}]}"#;
+        generated.finish(
+            &context,
+            "draft-turn",
+            Some(raw),
+            jterm_core::review_input::contains_noncontrol_visual_spoofing,
+        );
+        assert!(
+            pane.draft.is_empty(),
+            "generation must not load or save rows"
+        );
+        pane.draft.push(DraftTask {
+            id: "manual".into(),
+            role: "coding".into(),
+            description: "Keep authored work".into(),
+            dependencies: vec!["future-manual-step".into()],
+        });
+        pane.task_id = "in-progress".into();
+        pane.goal = "Keep editing".into();
+        pane.dependencies = "manual".into();
+        pane.load_eva_draft(&context, generated.view(&context).unwrap())
+            .unwrap();
+        assert_eq!(pane.draft[0].id, "manual");
+        assert_eq!(pane.draft[0].dependencies, ["future-manual-step"]);
+        assert_eq!(pane.draft[1].id, "inspect");
+        assert_eq!(pane.task_id, "in-progress");
+        assert_eq!(pane.goal, "Keep editing");
+        assert_eq!(pane.dependencies, "manual");
+        assert!(pane.saved_seen.is_none());
+        assert!(pane.selected_plan.is_none());
+        assert!(
+            pane.load_eva_draft(&context, generated.view(&context).unwrap())
+                .is_err(),
+            "colliding IDs cannot be appended"
+        );
+        pane.draft_request = Some((context.clone(), "Goal".into()));
+        let changed = ContextRef {
+            revision: 2,
+            ..context.clone()
+        };
+        assert!(pane.take_draft_goal(&changed).is_none());
+        pane.scope_changed(Some(&changed));
+        assert!(generated.view(&changed).is_none());
+        assert!(pane
+            .load_eva_draft(&context, generated.view(&context).unwrap())
+            .is_err());
     }
 }

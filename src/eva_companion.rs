@@ -18,6 +18,52 @@ pub(crate) const CARD_LAYER_ID: &str = "eva-companion-card";
 pub(crate) const CONTEXT_EXCERPT_BYTES: usize = 4096;
 const FAILED_OUTPUT_SOURCE: &str = "failed-output";
 
+#[derive(Default)]
+struct SelectionGrantPending(Option<(host::ContextRef, Option<String>)>);
+impl SelectionGrantPending {
+    fn begin(&mut self, context: host::ContextRef) {
+        self.0 = Some((context, None));
+    }
+    fn ordinary_send(&mut self, context: &host::ContextRef, turn: &str) {
+        if let Some((scope, expected)) = self.0.as_mut().filter(|(scope, _)| scope == context) {
+            let _ = scope;
+            if expected.is_none() {
+                *expected = Some(turn.into());
+            }
+        }
+    }
+    fn observe(
+        &mut self,
+        context: &host::ContextRef,
+        turn: Option<&str>,
+        expires_ms: Option<u64>,
+    ) -> bool {
+        let Some((scope, expected)) = &self.0 else {
+            return true;
+        };
+        if scope == context
+            && expected
+                .as_deref()
+                .is_some_and(|expected| Some(expected) == turn)
+            && expires_ms.is_some_and(|milliseconds| milliseconds > 0)
+        {
+            self.0 = None;
+            return true;
+        }
+        false
+    }
+    fn pending(&self) -> bool {
+        self.0.is_some()
+    }
+    fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
+fn plan_draft_allowed(dialogue_pending: bool, selection_active: bool) -> bool {
+    !dialogue_pending && !selection_active
+}
+
 fn is_failed_output(source: &str) -> bool {
     source
         .strip_prefix(FAILED_OUTPUT_SOURCE)
@@ -124,6 +170,7 @@ pub(crate) struct EvaHost {
     admission_generation: u64,
     work_card_withdrawal: u64,
     plans: host::plan_work_card::PlanWorkCard,
+    plan_draft: Option<host::plan_draft::PlanDraft>,
     plan_pane: crate::eva_plan_card::PlanPane,
     task: Option<(String, u64, host::TaskStatus)>,
     anchor: Option<(String, String)>,
@@ -160,6 +207,7 @@ pub(crate) struct EvaHost {
     project_return: Option<host::ContextRef>,
     conversation_paused: bool,
     conversation_selection_until: Option<Instant>,
+    selection_grant_pending: SelectionGrantPending,
     conversation_history: Option<(usize, Vec<host::HistorySource>, Vec<String>)>,
     conversation_transfer: ConversationTransferView,
     provider_inspected: Option<u64>,
@@ -248,6 +296,7 @@ impl Default for EvaHost {
             admission_generation: 0,
             work_card_withdrawal: 0,
             plans: Default::default(),
+            plan_draft: None,
             plan_pane: Default::default(),
             task: None,
             anchor: None,
@@ -284,6 +333,7 @@ impl Default for EvaHost {
             project_return: None,
             conversation_paused: false,
             conversation_selection_until: None,
+            selection_grant_pending: Default::default(),
             conversation_history: None,
             conversation_transfer: Default::default(),
             provider_inspected: None,
@@ -1028,6 +1078,7 @@ impl EvaHost {
                 self.admission_generation = generation;
                 self.materials.cancel(self.runtime.as_mut().unwrap());
                 self.plans = Default::default();
+                self.selection_grant_pending.clear();
                 self.plan_pane.withdrawn();
                 self.geometry = None;
                 self.focus = None;
@@ -1047,6 +1098,7 @@ impl EvaHost {
                 self.memory_entries.clear();
                 self.memory_edit_target = None;
                 self.dialogue_turn = None;
+                self.plan_draft = None;
                 self.dialogue_save.clear();
                 self.dialogue_text.clear();
                 self.earlier_replies.clear();
@@ -1087,6 +1139,7 @@ impl EvaHost {
             self.work_card_withdrawal = withdrawal;
             self.materials.cancel(runtime);
             self.plans = Default::default();
+            self.selection_grant_pending.clear();
             self.plan_pane.withdrawn();
             self.selection_review = None;
             self.selection_request = None;
@@ -1104,6 +1157,7 @@ impl EvaHost {
             self.project_return = None;
             self.dialogue_editor_scope.retire(&mut self.dialogue_draft);
             self.dialogue_turn = None;
+            self.plan_draft = None;
             self.dialogue_save.clear();
             self.dialogue_text.clear();
             self.earlier_replies.clear();
@@ -1140,6 +1194,7 @@ impl EvaHost {
                 self.conversation_selection_until = None;
                 self.conversation_history = None;
                 self.dialogue_turn = None;
+                self.plan_draft = None;
                 self.dialogue_save.clear();
                 self.dialogue_text.clear();
                 self.earlier_replies.clear();
@@ -1185,6 +1240,7 @@ impl EvaHost {
                     self.dialogue_editor_scope.retire(&mut self.dialogue_draft);
                     self.dialogue_save.clear();
                     self.dialogue_turn = None;
+                    self.plan_draft = None;
                     self.dialogue_text.clear();
                     self.earlier_replies.clear();
                     self.dialogue_status = DialogueStatus::READY;
@@ -1197,10 +1253,16 @@ impl EvaHost {
                 self.project_switch.acknowledge(&context, &conversation_id);
                 self.conversation_id = Some(conversation_id);
                 self.conversation_paused = paused;
-                self.conversation_selection_until = selection_expires_in_ms
-                    .map(|ms| Instant::now() + std::time::Duration::from_millis(ms));
-                if self.conversation_selection_until.is_none() {
-                    self.conversation_source = None;
+                if self.selection_grant_pending.observe(
+                    &context,
+                    turn_id.as_deref(),
+                    selection_expires_in_ms,
+                ) {
+                    self.conversation_selection_until = selection_expires_in_ms
+                        .map(|ms| Instant::now() + std::time::Duration::from_millis(ms));
+                    if self.conversation_selection_until.is_none() {
+                        self.conversation_source = None;
+                    }
                 }
                 if let Some(history) = self.conversation_history.as_mut() {
                     if turn_id.is_none() || paused {
@@ -1238,8 +1300,12 @@ impl EvaHost {
                     .as_ref()
                     .is_some_and(|(id, origin)| id == &turn_id && origin == &context)
             {
-                self.dialogue_save
-                    .observe(&turn_id, &context, &status, reply.as_deref());
+                let plan_reply =
+                    self.observe_plan_draft_reply(&context, &turn_id, &status, reply.as_deref());
+                if !plan_reply {
+                    self.dialogue_save
+                        .observe(&turn_id, &context, &status, reply.as_deref());
+                }
                 self.dialogue_status = DialogueStatus::from_wire(&status);
                 if self.dialogue_status.state == work_card::DialogueState::Cancelled {
                     self.trace.arm(Metric::Cancel, 1);
@@ -1247,7 +1313,7 @@ impl EvaHost {
                 if reply.is_none() && !self.dialogue_status.pending() {
                     self.conversation_history = None;
                 }
-                if let Some(reply) = reply {
+                if let Some(reply) = reply.filter(|_| !plan_reply) {
                     self.dialogue_text = reply;
                     self.dialogue_displayed = false;
                 }
@@ -1807,7 +1873,10 @@ impl EvaHost {
                 )
                 .clicked()
             {
-                if let Some((turn_id, _)) = &self.dialogue_turn {
+                if let Some((turn_id, context)) = &self.dialogue_turn {
+                    if let Some(draft) = self.plan_draft.as_mut() {
+                        draft.cancel(context, turn_id);
+                    }
                     self.conversation_history = None;
                     self.runtime
                         .as_mut()
@@ -1822,8 +1891,12 @@ impl EvaHost {
     }
 
     fn dialogue_replies(&mut self, ui: &mut Ui, pass: u64) {
-        let latest = self.dialogue_turn.as_ref().filter(|(_, origin)| {
-            !self.dialogue_text.is_empty()
+        let latest = self.dialogue_turn.as_ref().filter(|(turn, origin)| {
+            !self
+                .plan_draft
+                .as_ref()
+                .is_some_and(|draft| draft.matches(origin, turn))
+                && !self.dialogue_text.is_empty()
                 && self
                     .context
                     .as_ref()
@@ -1933,6 +2006,8 @@ impl EvaHost {
                     || self.conversation_selection_until.is_some()
                     || !self.memory_retrieval.is_empty()
                     || !runtime.gate.conversation_supported();
+                self.selection_grant_pending
+                    .ordinary_send(&context, &turn_id);
                 runtime.send(Request::ContextObserved {
                     context: context.clone(),
                 });
@@ -2101,7 +2176,7 @@ impl EvaHost {
         source: &str,
         one_use: bool,
     ) {
-        if self.conversation_selection_until.is_some() {
+        if self.conversation_selection_until.is_some() || self.selection_grant_pending.pending() {
             self.conversation_control(host::ConversationAction::RevokeSelection);
         }
         let source_event_id = format!("{source}-{}", uuid::Uuid::new_v4());
@@ -2140,6 +2215,9 @@ impl EvaHost {
             self.conversation_transfer.clear();
             self.model_role = ModelRole::Work;
         }
+        if matches!(action, New | Clear | RevokeSelection) {
+            self.selection_grant_pending.clear();
+        }
         if matches!(action, New | Clear | Pause | RevokeSelection) {
             self.materials.cancel(self.runtime.as_mut().unwrap());
             self.selection_review = None;
@@ -2158,6 +2236,7 @@ impl EvaHost {
                 self.send_memory_retrieval(context, Vec::new());
             }
             self.dialogue_turn = None;
+            self.plan_draft = None;
             self.dialogue_save.clear();
             self.dialogue_text.clear();
             self.earlier_replies.clear();
@@ -2239,7 +2318,8 @@ impl EvaHost {
         let supported = self.runtime.as_ref().unwrap().gate.conversation_supported();
         let reuse_selection = self
             .conversation_selection_until
-            .is_some_and(|expires| expires > Instant::now());
+            .is_some_and(|expires| expires > Instant::now())
+            || self.selection_grant_pending.pending();
         ui.collapsing("Conversation sources", |ui| {
             if let Some(context) = &self.context {
                 if let Some(project) = &context.project_id {
@@ -2347,6 +2427,9 @@ impl EvaHost {
                         consent_id,
                     }
                 };
+                if ongoing {
+                    self.selection_grant_pending.begin(evidence.context.clone());
+                }
                 self.runtime.as_mut().unwrap().send(request);
                 if ongoing {
                     self.conversation_source = Some(evidence.clone());
@@ -2495,15 +2578,136 @@ impl EvaHost {
         let Some(view) = self.plans.view(runtime, &context) else {
             return;
         };
-        if let Some(action) = self.plan_pane.show(ui, &context, &view) {
+        let can_generate = plan_draft_allowed(
+            self.dialogue_status.pending(),
+            self.capture_requested.is_some()
+                || self.selection_request.is_some()
+                || self.selection_review.is_some()
+                || self.approved_selection.is_some()
+                || self.selection_grant_pending.pending()
+                || self.conversation_source.is_some()
+                || self
+                    .conversation_selection_until
+                    .is_some_and(|until| until > Instant::now()),
+        );
+        let preview = self
+            .plan_draft
+            .as_ref()
+            .and_then(|draft| draft.view(&context));
+        if let Some(action) = self
+            .plan_pane
+            .show(ui, &context, &view, preview, can_generate)
+        {
             let result = self.plans.begin(
                 self.runtime.as_mut().expect("plan runtime"),
-                context,
+                context.clone(),
                 action,
             );
             self.plan_pane.outcome(result);
             ui.ctx().request_repaint();
         }
+        if let Some(goal) = self.plan_pane.take_draft_goal(&context) {
+            let result = self.request_plan_draft(&context, &goal);
+            self.plan_pane.outcome(result);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn observe_plan_draft_reply(
+        &mut self,
+        context: &host::ContextRef,
+        turn: &str,
+        status: &str,
+        reply: Option<&str>,
+    ) -> bool {
+        if self.context.as_ref() != Some(context)
+            || !self
+                .dialogue_turn
+                .as_ref()
+                .is_some_and(|(id, scope)| id == turn && scope == context)
+            || !self
+                .plan_draft
+                .as_ref()
+                .is_some_and(|draft| draft.matches(context, turn))
+        {
+            return false;
+        }
+        self.dialogue_save.clear();
+        if !DialogueStatus::from_wire(status).pending() {
+            if let Some(draft) = self.plan_draft.as_mut() {
+                draft.finish(
+                    context,
+                    turn,
+                    reply,
+                    jterm_core::review_input::contains_noncontrol_visual_spoofing,
+                );
+                if let Some(view) = draft.view(context) {
+                    self.dialogue_text = view.status.into();
+                }
+            }
+        }
+        true
+    }
+
+    fn request_plan_draft(&mut self, context: &host::ContextRef, goal: &str) -> Result<(), String> {
+        if self.context.as_ref() != Some(context) || context.project_id.is_none() {
+            return Err("Choose the current project scope before drafting a plan.".into());
+        }
+        if !plan_draft_allowed(
+            self.dialogue_status.pending(),
+            self.capture_requested.is_some()
+                || self.selection_request.is_some()
+                || self.selection_review.is_some()
+                || self.approved_selection.is_some()
+                || self.selection_grant_pending.pending()
+                || self.conversation_source.is_some()
+                || self
+                    .conversation_selection_until
+                    .is_some_and(|until| until > Instant::now()),
+        ) {
+            return Err(
+                "Finish the current reply and revoke active selection reuse before drafting."
+                    .into(),
+            );
+        }
+        let prompt = host::plan_draft::prompt(
+            goal,
+            jterm_core::review_input::contains_noncontrol_visual_spoofing,
+        )?;
+        let turn = uuid::Uuid::new_v4().to_string();
+        let runtime = self.runtime.as_mut().ok_or("Eva is unavailable.")?;
+        if !runtime.gate.admits_work_card()
+            || !runtime.gate.conversation_supported()
+            || self
+                .plans
+                .view(runtime, context)
+                .is_none_or(|view| !view.loaded)
+        {
+            return Err("Load the current project plans before drafting.".into());
+        }
+        let request = runtime.provider_card.dialogue(
+            ModelRole::default(),
+            turn.clone(),
+            context.clone(),
+            prompt,
+            None,
+        )?;
+        self.materials.cancel(runtime);
+        self.plan_draft = Some(host::plan_draft::PlanDraft::pending(
+            context.clone(),
+            turn.clone(),
+        ));
+        self.dialogue_save.clear();
+        self.dialogue_turn = Some((turn, context.clone()));
+        self.dialogue_text.clear();
+        self.dialogue_displayed = false;
+        self.dialogue_status = DialogueStatus::PREPARING;
+        // Draft replies belong exclusively to the typed plan preview, not to
+        // ordinary dialogue Save/display receipts or earlier-reply retention.
+        self.dialogue_has_private_source = true;
+        self.dialogue_display_pending = None;
+        runtime.send(request);
+        Ok(())
     }
 
     fn memory_retrieval_ui(&mut self, ui: &mut Ui, context: &host::ContextRef) {
@@ -2676,6 +2880,7 @@ impl EvaHost {
             self.conversation_id = None;
             self.conversation_requested = None;
             self.dialogue_turn = None;
+            self.plan_draft = None;
             self.dialogue_save.clear();
             self.dialogue_text.clear();
             self.dialogue_display_pending = None;
@@ -2702,6 +2907,7 @@ impl EvaHost {
                 self.dialogue_draft = self.scoped_drafts.remove(&scope).unwrap_or_default();
             }
             self.plans = Default::default();
+            self.selection_grant_pending.clear();
             self.plan_pane.scope_changed(Some(&context));
             self.context = Some(context.clone());
             self.project_switch.observe_context(Some(&context));
@@ -3676,4 +3882,141 @@ mod tests {
     }
     // Native ordering is exercised by tools/native-feedback-harness and the
     // family X11 matrix; searching source text for a submit hook cannot prove it.
+    #[test]
+    fn dependency_draft_blocks_implicit_selection_and_pending_dialogue_before_runtime_access() {
+        let context = host::ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane".into(),
+            task_id: None,
+            project_id: Some("mission:reviewed".into()),
+            revision: 1,
+        };
+        let mut eva = EvaHost {
+            context: Some(context.clone()),
+            ..Default::default()
+        };
+        eva.conversation_selection_until =
+            Some(Instant::now() + std::time::Duration::from_secs(60));
+        assert!(eva
+            .request_plan_draft(&context, "Inspect the build")
+            .is_err());
+        assert!(eva.runtime.is_none());
+        eva.conversation_selection_until = None;
+        eva.dialogue_status = DialogueStatus::PREPARING;
+        assert!(eva
+            .request_plan_draft(&context, "Inspect the build")
+            .is_err());
+        assert!(eva.runtime.is_none());
+        assert!(!plan_draft_allowed(false, true));
+        assert!(!plan_draft_allowed(true, false));
+        assert!(plan_draft_allowed(false, false));
+    }
+    #[test]
+    fn dependency_draft_observer_binds_exact_context_turn_and_ignores_late_cancelled_results() {
+        let context = host::ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane".into(),
+            task_id: None,
+            project_id: Some("mission:reviewed".into()),
+            revision: 1,
+        };
+        let mut eva = EvaHost {
+            context: Some(context.clone()),
+            dialogue_turn: Some(("draft-turn".into(), context.clone())),
+            plan_draft: Some(host::plan_draft::PlanDraft::pending(
+                context.clone(),
+                "draft-turn".into(),
+            )),
+            ..Default::default()
+        };
+        let raw = r#"{"tasks":[{"id":"inspect","role":"research","description":"Inspect source evidence","dependencies":[]}]}"#;
+        let stale = host::ContextRef {
+            revision: 2,
+            ..context.clone()
+        };
+        eva.observe_plan_draft_reply(&stale, "draft-turn", "generated", Some(raw));
+        eva.observe_plan_draft_reply(&context, "other-turn", "generated", Some(raw));
+        eva.observe_plan_draft_reply(&context, "draft-turn", "generating", None);
+        assert!(
+            eva.plan_draft
+                .as_ref()
+                .unwrap()
+                .view(&context)
+                .unwrap()
+                .pending
+        );
+        eva.observe_plan_draft_reply(&context, "draft-turn", "generated", Some(raw));
+        assert_eq!(
+            eva.plan_draft
+                .as_ref()
+                .unwrap()
+                .view(&context)
+                .unwrap()
+                .tasks[0]
+                .id,
+            "inspect"
+        );
+        assert!(eva.plan_pane.take_draft_goal(&context).is_none());
+        assert!(!eva.dialogue_text.contains("\"tasks\""));
+        assert!(eva.dialogue_save.turn_id().is_none());
+        eva.plan_draft = Some(host::plan_draft::PlanDraft::pending(
+            context.clone(),
+            "draft-turn".into(),
+        ));
+        eva.plan_draft
+            .as_mut()
+            .unwrap()
+            .cancel(&context, "draft-turn");
+        eva.observe_plan_draft_reply(&context, "draft-turn", "generated", Some(raw));
+        assert!(eva
+            .plan_draft
+            .as_ref()
+            .unwrap()
+            .view(&context)
+            .unwrap()
+            .tasks
+            .is_empty());
+        assert!(
+            eva.runtime.is_none(),
+            "observing a draft cannot dispatch or save anything"
+        );
+    }
+    #[test]
+    fn dependency_draft_selection_pending_survives_delayed_unrelated_acknowledgements() {
+        let context = host::ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane".into(),
+            task_id: None,
+            project_id: Some("project".into()),
+            revision: 1,
+        };
+        let mut pending = SelectionGrantPending::default();
+        pending.begin(context.clone());
+        assert!(!pending.observe(&context, None, Some(500)));
+        assert!(!pending.observe(&context, Some("older"), None));
+        pending.ordinary_send(&context, "first-ordinary");
+        pending.ordinary_send(&context, "later-ordinary");
+        for (turn, expiry) in [
+            (None, None),
+            (Some("older"), Some(500)),
+            (Some("later-ordinary"), Some(500)),
+            (Some("first-ordinary"), None),
+        ] {
+            assert!(!pending.observe(&context, turn, expiry));
+            assert!(pending.pending());
+        }
+        let other = host::ContextRef {
+            revision: 2,
+            ..context.clone()
+        };
+        assert!(!pending.observe(&other, Some("first-ordinary"), Some(500)));
+        assert!(pending.observe(&context, Some("first-ordinary"), Some(500)));
+        assert!(!pending.pending());
+        pending.begin(context.clone());
+        pending.clear();
+        assert!(
+            !pending.pending(),
+            "explicit FIFO revocation retires the pending grant"
+        );
+    }
 }
