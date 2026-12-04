@@ -173,6 +173,7 @@ pub struct HostGate {
     plan_node_preparation_supported: bool,
     plan_prepared_goal_evidence_supported: bool,
     plan_repair_evidence_supported: bool,
+    plan_report_procedure_supported: bool,
     workspace_context_supported: bool,
     owner_diagnostics_supported: bool,
     #[cfg(target_os = "linux")]
@@ -238,6 +239,7 @@ impl HostGate {
             plan_node_preparation_supported: false,
             plan_prepared_goal_evidence_supported: false,
             plan_repair_evidence_supported: false,
+            plan_report_procedure_supported: false,
             workspace_context_supported: false,
             owner_diagnostics_supported: false,
             #[cfg(target_os = "linux")]
@@ -306,6 +308,9 @@ impl HostGate {
         self.memory_typed_supported
     }
     /// Attempt-bound repair proof is available on this negotiated connection.
+    pub fn plan_report_procedure_supported(&self) -> bool {
+        self.plan_report_procedure_supported
+    }
     pub fn plan_repair_evidence_supported(&self) -> bool {
         self.plan_repair_evidence_supported
     }
@@ -523,6 +528,7 @@ impl HostGate {
         self.plan_node_preparation_supported = false;
         self.plan_prepared_goal_evidence_supported = false;
         self.plan_repair_evidence_supported = false;
+        self.plan_report_procedure_supported = false;
         self.agent_task_progress_supported = false;
         self.project_notices_supported = false;
         self.terminal_host_notices_supported = false;
@@ -622,6 +628,8 @@ impl HostGate {
                 self.plan_repair_supported = features.contains(&HostFeature::PlanRepairV1);
                 self.plan_node_preparation_supported =
                     features.contains(&HostFeature::PlanNodePreparationV1);
+                self.plan_report_procedure_supported =
+                    features.contains(&HostFeature::PlanReportProcedureV1);
                 self.plan_repair_evidence_supported =
                     features.contains(&HostFeature::PlanRepairEvidenceV1);
                 self.plan_prepared_goal_evidence_supported =
@@ -1190,6 +1198,7 @@ fn worker_features(level: usize, delegates: bool, native_x11: bool) -> Vec<HostF
         .chain(delegates.then_some(HostFeature::PlanNodePreparationV1))
         .chain(delegates.then_some(HostFeature::PlanPreparedGoalEvidenceV1))
         .chain(delegates.then_some(HostFeature::PlanRepairEvidenceV1))
+        .chain(delegates.then_some(HostFeature::PlanReportProcedureV1))
         .take(level.max(1))
         .collect()
 }
@@ -2108,6 +2117,8 @@ impl SharedHost {
                 request,
                 Request::PlanRepairProofRead { .. } | Request::PlanRepairProposeReviewed { .. }
             ) && !self.gate.plan_repair_evidence_supported())
+            || (matches!(request, Request::PlanReportProcedureReview { .. })
+                && !self.gate.plan_report_procedure_supported())
             || (matches!(request, Request::AgentTaskProgress { .. })
                 && !self.gate.agent_task_progress_supported())
             || (matches!(request, Request::MemoryProposeTyped { .. })
@@ -3169,8 +3180,33 @@ mod modern_admission_tests {
     }
 
     #[test]
-    fn repair_evidence_is_last_delegating_feature_and_resets() {
+    fn report_procedure_capability_is_last_optional_and_resets() {
         let features = worker_features(usize::MAX, true, false);
+        assert_eq!(features.last(), Some(&HostFeature::PlanReportProcedureV1));
+        assert_eq!(
+            worker_features(features.len() - 1, true, false).last(),
+            Some(&HostFeature::PlanRepairEvidenceV1)
+        );
+        assert!(!worker_features(usize::MAX, false, false)
+            .contains(&HostFeature::PlanReportProcedureV1));
+        let mut gate = HostGate::new_modern(host());
+        let mut reply = accepted("new", "boot");
+        if let Reply::HostAccepted {
+            features: actual, ..
+        } = &mut reply
+        {
+            *actual = features;
+        }
+        gate.receive(reply);
+        assert!(gate.plan_report_procedure_supported());
+        gate.disconnect();
+        assert!(!gate.plan_report_procedure_supported());
+    }
+
+    #[test]
+    fn repair_evidence_is_last_delegating_feature_and_resets() {
+        let latest = worker_features(usize::MAX, true, false);
+        let features = worker_features(latest.len() - 1, true, false);
         assert_eq!(features.last(), Some(&HostFeature::PlanRepairEvidenceV1));
         assert_eq!(
             worker_features(features.len() - 1, true, false).last(),
@@ -3779,7 +3815,7 @@ mod modern_admission_tests {
                 assert_eq!(
                     all.last(),
                     Some(if delegates {
-                        &HostFeature::PlanRepairEvidenceV1
+                        &HostFeature::PlanReportProcedureV1
                     } else {
                         &HostFeature::TransferredDialogueHistoryV1
                     })

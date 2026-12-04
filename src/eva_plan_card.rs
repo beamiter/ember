@@ -601,6 +601,26 @@ impl PlanPane {
                                 ui.label(&reports.status);
                             }
                             if let Some(report) = &reports.report {
+                                if let Some(digest) = &report.procedure_digest {
+                                    if ui
+                                        .add_enabled(
+                                            !view.pending
+                                                && self.selected_report.as_ref()
+                                                    == Some(&report.plan_id)
+                                                && reports.rows.iter().any(|row| {
+                                                    row.plan_id == report.plan_id && row.available
+                                                }),
+                                            egui::Button::new("Review as Procedure"),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = Some(Action::ReviewReportProcedure {
+                                            plan_id: report.plan_id.clone(),
+                                            report_digest: digest.clone(),
+                                        });
+                                    }
+                                    ui.label("Review first; Remember separately.");
+                                }
                                 let title = ui.label(format!("Report {}", report.plan_id));
                                 egui::ScrollArea::vertical()
                                     .id_salt(("eva-retained-report-text", &report.plan_id))
