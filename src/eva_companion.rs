@@ -3249,6 +3249,35 @@ impl EvaHost {
             for line in work_card::memory_detail_lines(&row) {
                 ui.small(line);
             }
+            let runtime = self.runtime.as_mut().expect("memory card runtime");
+            if self
+                .plans
+                .can_open_memory_report_source(runtime, &context, &row)
+                && ui.button("Open report source").clicked()
+            {
+                if let Err(reason) =
+                    self.plans
+                        .open_memory_report_source(runtime, &context, &row, Instant::now())
+                {
+                    self.memory_status = reason;
+                }
+            }
+            if let Some(source) = self
+                .plans
+                .memory_report_source_view(runtime, &context, &row)
+            {
+                if !source.status.is_empty() {
+                    ui.small(&source.status);
+                }
+                if let Some(text) = source.text.as_deref() {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("eva-memory-report-source", entry.id))
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            ui.monospace(text);
+                        });
+                }
+            }
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Edit draft").clicked() {
                     self.memory_key = entry.key.clone();
