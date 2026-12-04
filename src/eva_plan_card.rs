@@ -1,10 +1,26 @@
 //! Native egui presentation over the shared project-plan authority.
 use companion_host::{
     plan_draft::PlanDraftView,
-    plan_work_card::{Action, DraftTask, View},
+    plan_work_card::{Action, DraftTask, Review, View},
     ContextRef,
 };
 use egui::{RichText, Ui};
+
+fn repair_button(
+    ui: &mut Ui,
+    context: &ContextRef,
+    review: &Review,
+    enabled: bool,
+) -> egui::Response {
+    ui.push_id(
+        (
+            "plan-repair",
+            serde_json::to_string(&(context, review)).expect("plan repair review"),
+        ),
+        |ui| ui.add_enabled(enabled, egui::Button::new("Prepare repair proposal")),
+    )
+    .inner
+}
 
 const ROLES: [(&str, &str); 6] = [
     ("architect", "Architect"),
@@ -674,13 +690,15 @@ impl PlanPane {
                                 if let Some(label) = review.prepared_goal_label(node) {
                                     ui.label(label);
                                 }
+                                if let Some(failure) = review.repair_failure(node) {
+                                    ui.label(format!(
+                                        "Validation attempt {} failed (exit {})",
+                                        failure.validation_attempt, failure.exit_code
+                                    ));
+                                }
                                 if view.repair_supported && review.can_propose_repair(node) {
                                     let repair = self.repair_action(context, view, &node.node_id);
-                                    if ui
-                                        .add_enabled(
-                                            repair.is_some(),
-                                            egui::Button::new("Prepare repair proposal"),
-                                        )
+                                    if repair_button(ui, context, review, repair.is_some())
                                         .clicked()
                                     {
                                         action = repair;
@@ -1251,6 +1269,7 @@ mod tests {
                 graph: serde_json::json!({}),
                 nodes: vec![node],
                 prepared_goal_checks: vec![],
+                repair_failures: None,
                 retirement_digest: None,
             }),
             proposals: vec![],
@@ -1318,6 +1337,7 @@ mod tests {
                 graph: serde_json::json!({}),
                 nodes: vec![node],
                 prepared_goal_checks: vec![],
+                repair_failures: None,
                 retirement_digest: None,
             }),
             proposals: vec![],
@@ -1362,5 +1382,71 @@ mod tests {
         view.repair_supported = true;
         pane.selected_plan = Some("other-plan".into());
         assert!(pane.repair_action(&context, &view, "inspect").is_none());
+    }
+    #[test]
+    fn repair_pointer_release_cannot_retarget_a_new_validation_attempt() {
+        let context = context("project", 1);
+        let node = companion_host::PlanNodeView {
+            node_id: "verify".into(),
+            operation_id: Some("operation".into()),
+            state: "failed".into(),
+            proof: Some(companion_host::PlanOperationProof {
+                origin: context.clone(),
+                task_id: Some("task".into()),
+                owner_state: "running".into(),
+                report_revision: 1,
+                receipt: None,
+            }),
+        };
+        let mut first = Review { plan_id: "plan".into(), graph: serde_json::json!({}), nodes: vec![node], prepared_goal_checks: vec![], retirement_digest: None,
+            repair_failures: Some(serde_json::from_value(serde_json::json!([{
+                "node_id":"verify","operation_id":"operation","repair_digest":"a".repeat(64),"validation_attempt":1,"exit_code":7
+            }])).unwrap()),
+        };
+        assert!(first.can_propose_repair(&first.nodes[0]));
+        let second = {
+            let mut next = first.clone();
+            let failure = &mut next.repair_failures.as_mut().unwrap()[0];
+            failure.validation_attempt = 2;
+            failure.repair_digest = "b".repeat(64);
+            next
+        };
+        let ctx = egui::Context::default();
+        let frame = |review: &Review, events| {
+            let mut response = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    response = Some(repair_button(ui, &context, review, true));
+                },
+            );
+            output.textures_delta.clear();
+            response.unwrap()
+        };
+        let position = frame(&first, vec![]).rect.center();
+        let pointer = |pressed| {
+            vec![
+                egui::Event::PointerMoved(position),
+                egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        assert!(!frame(&first, pointer(true)).clicked());
+        assert!(!frame(&second, pointer(false)).clicked());
+        assert!(!frame(&second, pointer(true)).clicked());
+        assert!(frame(&second, pointer(false)).clicked());
+        first.repair_failures = None;
+        assert!(!frame(&second, pointer(true)).clicked());
+        assert!(
+            !frame(&first, pointer(false)).clicked(),
+            "capability fallback cannot inherit a pressed stronger control"
+        );
     }
 }
