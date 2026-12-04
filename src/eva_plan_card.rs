@@ -96,6 +96,10 @@ fn data(ui: &mut Ui, value: &impl serde::Serialize) {
     );
 }
 
+fn preparation_idle(pending: bool, binding_present: bool, binding_prepared: bool) -> bool {
+    !pending && (!binding_present || binding_prepared)
+}
+
 fn valid_recovery_code(code: &str) -> bool {
     code.len() == 32
         && code
@@ -185,6 +189,36 @@ impl PlanPane {
             self.confirm_release = false;
         }
     }
+    fn prepare_node_action(&self, context: &ContextRef, view: &View) -> Option<Action> {
+        if self.scope.as_ref() != Some(context)
+            || !view.preparation_supported
+            || !view.loaded
+            || !preparation_idle(
+                view.pending,
+                view.binding.is_some(),
+                view.binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.prepared),
+            )
+        {
+            return None;
+        }
+        let review = view
+            .review
+            .as_ref()
+            .filter(|review| self.selected_plan.as_ref() == Some(&review.plan_id))?;
+        let node = self.selected_node.as_ref().filter(|id| {
+            review
+                .nodes
+                .iter()
+                .any(|node| &node.node_id == *id && node.state == "ready")
+        })?;
+        Some(Action::PrepareNode {
+            plan_id: review.plan_id.clone(),
+            node_id: node.clone(),
+        })
+    }
+
     pub fn take_draft_goal(&mut self, context: &ContextRef) -> Option<String> {
         self.draft_request
             .take()
@@ -639,7 +673,14 @@ impl PlanPane {
                     }) {
                         self.selected_proposal = None;
                     }
-                    ui.add_enabled_ui(idle, |ui| {
+                    let prepare_idle = preparation_idle(
+                        view.pending,
+                        view.binding.is_some(),
+                        view.binding
+                            .as_ref()
+                            .is_some_and(|binding| binding.prepared),
+                    );
+                    ui.add_enabled_ui(prepare_idle, |ui| {
                         egui::ComboBox::from_label("Ready plan node")
                             .selected_text(
                                 self.selected_node
@@ -660,22 +701,33 @@ impl PlanPane {
                                 .iter()
                                 .find(|proposal| &proposal.proposal_id == id)
                         });
-                        egui::ComboBox::from_label("Eva task suggestion")
-                            .selected_text(
-                                selected.map_or("Choose a task suggestion", |proposal| {
-                                    proposal.title.as_str()
-                                }),
-                            )
-                            .show_ui(ui, |ui| {
-                                for proposal in &view.proposals {
-                                    ui.selectable_value(
-                                        &mut self.selected_proposal,
-                                        Some(proposal.proposal_id.clone()),
-                                        &proposal.title,
-                                    );
-                                }
-                            });
+                        ui.add_enabled_ui(idle, |ui| {
+                            egui::ComboBox::from_label("Eva task suggestion")
+                                .selected_text(
+                                    selected.map_or("Choose a task suggestion", |proposal| {
+                                        proposal.title.as_str()
+                                    }),
+                                )
+                                .show_ui(ui, |ui| {
+                                    for proposal in &view.proposals {
+                                        ui.selectable_value(
+                                            &mut self.selected_proposal,
+                                            Some(proposal.proposal_id.clone()),
+                                            &proposal.title,
+                                        );
+                                    }
+                                });
+                        });
                     });
+                    if view.preparation_supported {
+                        let prepare = self.prepare_node_action(context, view);
+                        if ui
+                            .add_enabled(prepare.is_some(), egui::Button::new("Prepare task draft"))
+                            .clicked()
+                        {
+                            action = prepare;
+                        }
+                    }
                     let proposal = self.selected_proposal.as_ref().and_then(|id| {
                         view.proposals
                             .iter()
@@ -1137,5 +1189,70 @@ mod tests {
         assert!(pane
             .load_eva_draft(&context, generated.view(&context).unwrap())
             .is_err());
+    }
+    #[test]
+    fn ready_node_preparation_emits_only_the_capability_gated_scoped_request() {
+        use companion_host::plan_work_card::Review;
+        let context = context("alpha", 1);
+        let mut pane = PlanPane::default();
+        pane.scope_changed(Some(&context));
+        pane.selected_plan = Some("plan-one".into());
+        pane.selected_node = Some("inspect".into());
+        let node = serde_json::from_value(serde_json::json!({"node_id":"inspect","state":"ready",
+            "operation_id":null,"proof":null}))
+        .unwrap();
+        let mut view = View {
+            project_id: "alpha".into(),
+            rows: vec![],
+            loaded: true,
+            pending: false,
+            preparation_supported: true,
+            status: String::new(),
+            saved_plan: None,
+            review: Some(Review {
+                plan_id: "plan-one".into(),
+                graph: serde_json::json!({}),
+                nodes: vec![node],
+                retirement_digest: None,
+            }),
+            proposals: vec![],
+            binding: None,
+            receiver_address: String::new(),
+            transfer: None,
+            plan_recovery: None,
+            retained_reports: None,
+            report_retention: None,
+        };
+        assert!(
+            matches!(pane.prepare_node_action(&context, &view), Some(Action::PrepareNode { plan_id, node_id })
+            if plan_id == "plan-one" && node_id == "inspect")
+        );
+        assert!(pane.draft.is_empty());
+        assert!(pane.saved_seen.is_none());
+        view.pending = true;
+        assert!(pane.prepare_node_action(&context, &view).is_none());
+        view.pending = false;
+        view.preparation_supported = false;
+        assert!(pane.prepare_node_action(&context, &view).is_none());
+        view.preparation_supported = true;
+        let stale = ContextRef {
+            revision: 2,
+            ..context.clone()
+        };
+        assert!(pane.prepare_node_action(&stale, &view).is_none());
+        view.review.as_mut().unwrap().nodes[0].state = "blocked".into();
+        assert!(pane.prepare_node_action(&context, &view).is_none());
+        assert!(
+            preparation_idle(false, true, true),
+            "only private prepared drafts may be replaced"
+        );
+        assert!(
+            !preparation_idle(false, true, false),
+            "ordinary reviewed bindings stay intact"
+        );
+        assert!(
+            !preparation_idle(true, true, true),
+            "approval and replacement wait for confirmation"
+        );
     }
 }
