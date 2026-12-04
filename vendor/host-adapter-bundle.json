@@ -46,7 +46,7 @@
     "vendor/companion-protocol/src/x11_loss.rs": "2dce7f184a9b8439d188b50d4e76972dcabadfa1fb175fce7a523d99f2e6b1cf",
     "vendor/companion-protocol/upstream-Cargo.toml": "89c06787e200d75685facc835f0bb000186549b1b35eb62768d876e10eea6428"
   },
-  "frontend_core_revision": "7544df5fa6def7fbb8e0b342793096bd06c562a8",
+  "frontend_core_revision": "46e5b4ca4bae0fe796a73b2e3834742ccfe703ee",
   "plan_validation_notices_source": {
     "repository": "https://github.com/beamiter/jcompanion.git",
     "revision": "3f7b02b7b33e46d9aed3d8db93fbf9f0be3701d3"
