@@ -17,6 +17,7 @@ const ROLES: [(&str, &str); 6] = [
 pub(crate) struct PlanPane {
     scope: Option<ContextRef>,
     selected_plan: Option<String>,
+    selected_report: Option<String>,
     selected_node: Option<String>,
     selected_proposal: Option<String>,
     saved_seen: Option<String>,
@@ -37,6 +38,7 @@ impl Default for PlanPane {
         Self {
             scope: None,
             selected_plan: None,
+            selected_report: None,
             selected_node: None,
             selected_proposal: None,
             saved_seen: None,
@@ -96,6 +98,7 @@ impl PlanPane {
     /// Keep the user's unsent draft in its pane, while review controls require
     /// fresh acknowledgement after a withdrawal or context revision change.
     pub fn withdrawn(&mut self) {
+        self.selected_report = None;
         self.selected_node = None;
         self.selected_proposal = None;
         self.retirement_key = None;
@@ -126,6 +129,15 @@ impl PlanPane {
     }
     pub fn show(&mut self, ui: &mut Ui, context: &ContextRef, view: &View) -> Option<Action> {
         self.scope_changed(Some(context));
+        if view.retained_reports.as_ref().is_none_or(|reports| {
+            reports.loaded
+                && self
+                    .selected_report
+                    .as_ref()
+                    .is_some_and(|id| !reports.rows.iter().any(|row| &row.plan_id == id))
+        }) {
+            self.selected_report = None;
+        }
         if view.status == "Plan claimed. Review it in this pane." && self.last_status != view.status
         {
             self.claim_code.clear();
@@ -160,6 +172,103 @@ impl PlanPane {
                 }
                 if let Some(error) = &self.error {
                     ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                if let Some(reports) = &view.retained_reports {
+                    egui::CollapsingHeader::new("Retained reports")
+                        .id_salt((
+                            "eva-retained-reports",
+                            &context.host_id,
+                            &context.pane_id,
+                            &context.project_id,
+                            &context.task_id,
+                            context.revision,
+                        ))
+                        .show(ui, |ui| {
+                            if ui
+                                .add_enabled(
+                                    !view.pending,
+                                    egui::Button::new("Load retained reports"),
+                                )
+                                .clicked()
+                            {
+                                action = Some(Action::ListReports);
+                            }
+                            let selected = self
+                                .selected_report
+                                .as_ref()
+                                .and_then(|id| reports.rows.iter().find(|row| &row.plan_id == id));
+                            let selected_label = selected.map_or_else(
+                                || "Choose a retained report".into(),
+                                |row| {
+                                    if row.available {
+                                        row.plan_id.clone()
+                                    } else {
+                                        format!("{} · unavailable", row.plan_id)
+                                    }
+                                },
+                            );
+                            ui.add_enabled_ui(!view.pending && reports.loaded, |ui| {
+                                egui::ComboBox::from_label("Retained plan report")
+                                    .selected_text(selected_label)
+                                    .width(240.)
+                                    .show_ui(ui, |ui| {
+                                        for row in &reports.rows {
+                                            ui.selectable_value(
+                                                &mut self.selected_report,
+                                                Some(row.plan_id.clone()),
+                                                if row.available {
+                                                    row.plan_id.clone()
+                                                } else {
+                                                    format!("{} · unavailable", row.plan_id)
+                                                },
+                                            );
+                                        }
+                                    });
+                            });
+                            let readable = self.selected_report.as_ref().filter(|id| {
+                                reports
+                                    .rows
+                                    .iter()
+                                    .any(|row| &row.plan_id == *id && row.available)
+                            });
+                            if ui
+                                .add_enabled(
+                                    !view.pending && reports.loaded && readable.is_some(),
+                                    egui::Button::new("Read retained report"),
+                                )
+                                .clicked()
+                            {
+                                action = Some(Action::ReadReport {
+                                    plan_id: readable.expect("available report").clone(),
+                                });
+                            }
+                            if reports.loaded
+                                && reports.rows.is_empty()
+                                && reports.status.is_empty()
+                            {
+                                ui.label("No retained reports in this pane.");
+                            } else if !reports.status.is_empty() {
+                                ui.label(&reports.status);
+                            }
+                            if let Some(report) = &reports.report {
+                                let title = ui.label(format!("Report {}", report.plan_id));
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("eva-retained-report-text", &report.plan_id))
+                                    .max_height(320.)
+                                    .show(ui, |ui| {
+                                        // An immutable &str is egui's read-only TextBuffer.
+                                        let mut text = report.text.as_ref();
+                                        ui.add_enabled(
+                                            !view.pending,
+                                            egui::TextEdit::multiline(&mut text)
+                                                .font(egui::TextStyle::Monospace)
+                                                .desired_rows(10)
+                                                .desired_width(f32::INFINITY),
+                                        )
+                                        .labelled_by(title.id);
+                                    });
+                            }
+                        });
                 }
                 let selected_label = self
                     .selected_plan
