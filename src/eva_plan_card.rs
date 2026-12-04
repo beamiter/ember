@@ -26,6 +26,8 @@ pub(crate) struct PlanPane {
     confirm_retirement: bool,
     retention_key: Option<(String, String, String)>,
     confirm_retention: bool,
+    release_key: Option<(String, String, String)>,
+    confirm_release: bool,
     task_id: String,
     role: String,
     goal: String,
@@ -49,6 +51,8 @@ impl Default for PlanPane {
             confirm_retirement: false,
             retention_key: None,
             confirm_retention: false,
+            release_key: None,
+            confirm_release: false,
             task_id: String::new(),
             role: "coding".into(),
             goal: String::new(),
@@ -109,6 +113,8 @@ impl PlanPane {
         self.confirm_retirement = false;
         self.retention_key = None;
         self.confirm_retention = false;
+        self.release_key = None;
+        self.confirm_release = false;
         self.destination.clear();
         self.claim_code.clear();
         self.error = None;
@@ -132,6 +138,33 @@ impl PlanPane {
         self.goal.clear();
         self.dependencies.clear();
         self.role = "coding".into();
+    }
+
+    fn sync_release_consent(&mut self, view: &View) {
+        let key = view
+            .retained_reports
+            .as_ref()
+            .filter(|reports| reports.release_supported && reports.loaded)
+            .and_then(|reports| {
+                reports.release_approval.as_ref().filter(|approval| {
+                    self.selected_report.as_ref() == Some(&approval.plan_id)
+                        && reports.rows.iter().any(|row| {
+                            row.plan_id == approval.plan_id
+                                && row.report_digest == approval.report_digest
+                        })
+                })
+            })
+            .map(|approval| {
+                (
+                    approval.plan_id.clone(),
+                    approval.report_digest.clone(),
+                    approval.release_digest.clone(),
+                )
+            });
+        if self.release_key != key {
+            self.release_key = key;
+            self.confirm_release = false;
+        }
     }
     pub fn show(&mut self, ui: &mut Ui, context: &ContextRef, view: &View) -> Option<Action> {
         self.scope_changed(Some(context));
@@ -168,6 +201,7 @@ impl PlanPane {
         }) {
             self.selected_report = None;
         }
+        self.sync_release_consent(view);
         if view.status == "Plan claimed. Review it in this pane." && self.last_status != view.status
         {
             self.claim_code.clear();
@@ -255,6 +289,7 @@ impl PlanPane {
                                         }
                                     });
                             });
+                            self.sync_release_consent(view);
                             let readable = self.selected_report.as_ref().filter(|id| {
                                 reports
                                     .rows
@@ -271,6 +306,60 @@ impl PlanPane {
                                 action = Some(Action::ReadReport {
                                     plan_id: readable.expect("available report").clone(),
                                 });
+                            }
+                            if reports.release_supported {
+                                let selected = self.selected_report.as_ref().filter(|id| {
+                                    reports.rows.iter().any(|row| &row.plan_id == *id)
+                                });
+                                if ui
+                                    .add_enabled(
+                                        !view.pending && reports.loaded && selected.is_some(),
+                                        egui::Button::new("Preview access release"),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(Action::PreviewReportRelease {
+                                        plan_id: selected.expect("selected report").clone(),
+                                    });
+                                }
+                                if let Some(approval) =
+                                    reports.release_approval.as_ref().filter(|approval| {
+                                        self.release_key.as_ref()
+                                            == Some(&(
+                                                approval.plan_id.clone(),
+                                                approval.report_digest.clone(),
+                                                approval.release_digest.clone(),
+                                            ))
+                                    })
+                                {
+                                    ui.label("Report SHA-256");
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&approval.report_digest).monospace(),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                    ui.add_enabled_ui(!view.pending, |ui| {
+                                        ui.checkbox(
+                                            &mut self.confirm_release,
+                                            "Confirm release of report access",
+                                        );
+                                    });
+                                    if ui
+                                        .add_enabled(
+                                            !view.pending && self.confirm_release,
+                                            egui::Button::new("Release access"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.confirm_release = false;
+                                        action = Some(Action::ReleaseReport {
+                                            plan_id: approval.plan_id.clone(),
+                                            release_digest: approval.release_digest.clone(),
+                                        });
+                                    }
+                                }
                             }
                             if reports.loaded
                                 && reports.rows.is_empty()
@@ -717,12 +806,15 @@ mod tests {
         assert_eq!(pane.draft[0].dependencies, ["prepare", "prepare"]);
         pane.confirm_retirement = true;
         pane.confirm_retention = true;
+        pane.confirm_release = true;
+        pane.release_key = Some(("old plan".into(), "a".repeat(64), "b".repeat(64)));
         pane.retention_key = Some(("old plan".into(), "a".repeat(64), "b".repeat(64)));
         pane.destination = "old destination".into();
         pane.scope_changed(Some(&context("alpha", 2)));
         assert_eq!(pane.draft.len(), 1);
         assert!(!pane.confirm_retirement);
         assert!(!pane.confirm_retention && pane.retention_key.is_none());
+        assert!(!pane.confirm_release && pane.release_key.is_none());
         assert!(pane.destination.is_empty());
         pane.scope_changed(Some(&context("beta", 3)));
         assert!(pane.draft.is_empty());
