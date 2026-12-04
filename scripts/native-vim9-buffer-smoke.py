@@ -492,7 +492,16 @@ def main():
         wait_for(lambda: state().get("windows") == 1, "return from command palette split", app)
         xdo("key", "ctrl+shift+p")
         xdo("type", "--clearmodifiers", "--delay", "0", ">save")
+        # Escape owns the entire cancelling input frame, including any queued
+        # suffix. Observe the displayed modal and its native editor handoff
+        # before generating a new, independent editing gesture.
+        wait_for(lambda: color_count("palette-before-escape") == 0,
+                 "palette owns the displayed editor", app)
         xdo("key", "Escape")
+        wait_for(lambda: color_count("palette-after-escape") > 30
+                 and state().get("text") == original.splitlines()[0]
+                 and state().get("modified") == 0,
+                 "palette cancellation returns the painted native editor", app)
         xdo("key", "g", "g", "0", "i")
         xdo("type", "--clearmodifiers", "--delay", "0", "palette-focus:")
         xdo("key", "Escape")
