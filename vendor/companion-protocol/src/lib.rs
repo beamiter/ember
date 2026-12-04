@@ -2393,8 +2393,6 @@ mod host_feature_tests {
         assert!(!valid_host_features(&features));
     }
 
-
-
     #[test]
     fn compaction_requires_context_and_sources_in_negotiated_order() {
         use HostFeature::*;
