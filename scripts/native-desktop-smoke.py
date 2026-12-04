@@ -391,14 +391,14 @@ PS1='\[\e]133;A\a\]EMBER_SMOKE> \[\e]133;B\a\]'
         self.transcript = out / 'shell-sentinels.txt'
         self.env['EMBER_SMOKE_SENTINELS'] = str(self.transcript)
 
-    def run(self, args, **kwargs):
+    def run(self, args, *, timeout=30, **kwargs):
         # Pin OCR CPU concurrency on small hosted runners. OpenMP workers must
         # not compete with the real software-rendered application/compositor.
         # This changes no OCR input, PSM, output predicate or 30-second bound.
         env = dict(self.env)
         if args and Path(args[0]).name == 'tesseract':
             env['OMP_THREAD_LIMIT'] = '1'
-        return subprocess.run(args, env=env, check=True, timeout=30, **kwargs)
+        return subprocess.run(args, env=env, check=True, timeout=timeout, **kwargs)
 
     def spawn(self, args, label, **options):
         log = open(self.out / (label + '.log'), 'w')
@@ -495,24 +495,7 @@ PS1='\[\e]133;A\a\]EMBER_SMOKE> \[\e]133;B\a\]'
     def command(self, sentinel, paste=False):
         command = sentinel_command(sentinel)
         if paste:
-            if self.backend == 'x11':
-                # Keep the owner as a tracked child instead of daemonizing.
-                log = open(self.out / ('clipboard-' + sentinel + '.log'), 'w')
-                self.logs.append(log)
-                owner = subprocess.Popen(['xclip', '-selection', 'clipboard', '-quiet'], env=self.env,
-                                         stdin=subprocess.PIPE, stdout=log, stderr=log)
-            else:
-                log = open(self.out / ('clipboard-' + sentinel + '.log'), 'w')
-                self.logs.append(log)
-                owner = subprocess.Popen(['wl-copy', '--foreground'], env=self.env,
-                                         stdin=subprocess.PIPE, stdout=log, stderr=log)
-            self.processes.append(owner)
-            owner.stdin.write(command.encode())
-            owner.stdin.close()
-            time.sleep(0.5)
-            reader = ['xclip', '-selection', 'clipboard', '-o'] if self.backend == 'x11' else ['wl-paste', '--no-newline']
-            observed = self.run(reader, capture_output=True).stdout
-            assert observed == command.encode(), 'Synthetic platform clipboard readback mismatch'
+            self.own_clipboard(command, sentinel)
             self.key('v', ('ctrl', 'shift'))
         else:
             self.text(command)
@@ -760,28 +743,59 @@ PS1='\[\e]133;A\a\]EMBER_SMOKE> \[\e]133;B\a\]'
         time.sleep(0.5)
         self.screenshot(new + '-live-switch')
 
+    def wait_for_wayland_clipboard(self, owner, expected, deadline):
+        observed = b''
+        missing = None
+        while owner.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                observed = self.read_clipboard(timeout=min(remaining, 1.0))
+            except subprocess.CalledProcessError as error:
+                # wl-paste can run before the compositor sees the new selection.
+                # Other failures describe a broken reader rather than readiness.
+                if (error.returncode != 1 or error.stdout or
+                        (error.stderr or b'').rstrip(b'\r\n') not in (b'No selection', b'Nothing is copied')):
+                    raise
+                missing = error
+            else:
+                missing = None
+                if observed == expected:
+                    return observed
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(remaining, 0.05))
+        if missing is not None:
+            raise missing
+        return observed
+
     def own_clipboard(self, payload, case):
         log = open(self.out / ('clipboard-' + case + '.log'), 'w')
         self.logs.append(log)
         args = ['xclip', '-selection', 'clipboard', '-quiet'] if self.backend == 'x11' else ['wl-copy', '--foreground']
         owner = subprocess.Popen(args, env=self.env, stdin=subprocess.PIPE, stdout=log, stderr=log)
         self.processes.append(owner)
-        owner.stdin.write(payload.encode())
+        expected = payload.encode()
+        owner.stdin.write(expected)
         owner.stdin.close()
+        deadline = time.monotonic() + 3
         time.sleep(0.5)
         try:
-            observed = self.read_clipboard()
+            observed = (self.wait_for_wayland_clipboard(owner, expected, deadline)
+                        if self.backend == 'wayland' else self.read_clipboard())
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
             self.record_clipboard_readback_failure(owner, error=error)
             raise
-        if observed != payload.encode():
+        owner_closed = self.backend == 'wayland' and owner.poll() is not None
+        if observed != expected or owner_closed:
             self.record_clipboard_readback_failure(owner, observed=observed)
-        assert observed == payload.encode(), 'Clipboard owner readback mismatch'
+        assert not owner_closed, 'Clipboard owner exited before exact readback'
+        assert observed == expected, 'Clipboard owner readback mismatch'
 
     def record_clipboard_readback_failure(self, owner, error=None, observed=None):
-        # Passive, bounded metadata only: never persist clipboard bytes, command
-        # arguments, stderr, environment or a new retry. Preserve the original
-        # 0.5-second wait and exact-payload gate even if evidence cannot be saved.
+        # Record bounded metadata. Clipboard bytes, arguments, stderr and
+        # environment stay private, and diagnostic failure cannot hide the gate.
         evidence = {
             'phase': 'fixture-clipboard-owner-readback',
             'backend': self.backend,
@@ -797,9 +811,9 @@ PS1='\[\e]133;A\a\]EMBER_SMOKE> \[\e]133;B\a\]'
         except OSError:
             pass
 
-    def read_clipboard(self):
+    def read_clipboard(self, *, timeout=30):
         reader = ['xclip', '-selection', 'clipboard', '-o'] if self.backend == 'x11' else ['wl-paste', '--no-newline']
-        return self.run(reader, capture_output=True).stdout
+        return self.run(reader, capture_output=True, timeout=timeout).stdout
 
     def raw_start(self, case):
         self.text('rawcheck ' + case)
