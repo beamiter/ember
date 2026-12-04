@@ -24,6 +24,8 @@ pub(crate) struct PlanPane {
     last_status: String,
     retirement_key: Option<(String, String)>,
     confirm_retirement: bool,
+    retention_key: Option<(String, String, String)>,
+    confirm_retention: bool,
     task_id: String,
     role: String,
     goal: String,
@@ -45,6 +47,8 @@ impl Default for PlanPane {
             last_status: String::new(),
             retirement_key: None,
             confirm_retirement: false,
+            retention_key: None,
+            confirm_retention: false,
             task_id: String::new(),
             role: "coding".into(),
             goal: String::new(),
@@ -103,6 +107,8 @@ impl PlanPane {
         self.selected_proposal = None;
         self.retirement_key = None;
         self.confirm_retirement = false;
+        self.retention_key = None;
+        self.confirm_retention = false;
         self.destination.clear();
         self.claim_code.clear();
         self.error = None;
@@ -129,6 +135,30 @@ impl PlanPane {
     }
     pub fn show(&mut self, ui: &mut Ui, context: &ContextRef, view: &View) -> Option<Action> {
         self.scope_changed(Some(context));
+        let retention_key = view
+            .report_retention
+            .as_ref()
+            .filter(|retention| {
+                retention.can_preview
+                    && self.selected_plan.as_ref() == Some(&retention.plan_id)
+                    && view
+                        .review
+                        .as_ref()
+                        .is_some_and(|review| review.plan_id == retention.plan_id)
+            })
+            .and_then(|retention| {
+                retention.approval.as_ref().map(|approval| {
+                    (
+                        retention.plan_id.clone(),
+                        approval.report_digest.clone(),
+                        approval.retention_digest.clone(),
+                    )
+                })
+            });
+        if self.retention_key != retention_key {
+            self.retention_key = retention_key;
+            self.confirm_retention = false;
+        }
         if view.retained_reports.as_ref().is_none_or(|reports| {
             reports.loaded
                 && self
@@ -295,6 +325,7 @@ impl PlanPane {
                     self.selected_node = None;
                     self.selected_proposal = None;
                     self.confirm_retirement = false;
+                    self.confirm_retention = false;
                 }
                 if let Some(row) = self
                     .selected_plan
@@ -446,6 +477,73 @@ impl PlanPane {
                                 plan_id: review.plan_id.clone(),
                                 digest: digest.clone(),
                             });
+                        }
+                    }
+                    if let Some(retention) = view
+                        .report_retention
+                        .as_ref()
+                        .filter(|retention| retention.plan_id == review.plan_id)
+                    {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(
+                                    idle && retention.can_seal,
+                                    egui::Button::new("Seal report"),
+                                )
+                                .clicked()
+                            {
+                                action = Some(Action::SealReport {
+                                    plan_id: retention.plan_id.clone(),
+                                });
+                            }
+                            if ui
+                                .add_enabled(
+                                    idle && retention.can_preview,
+                                    egui::Button::new("Preview report retention"),
+                                )
+                                .clicked()
+                            {
+                                action = Some(Action::PreviewReportRetention {
+                                    plan_id: retention.plan_id.clone(),
+                                });
+                            }
+                        });
+                        if let Some(approval) = &retention.approval {
+                            ui.label("Report SHA-256");
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&approval.report_digest).monospace(),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                            ui.add_enabled_ui(idle && retention.can_preview, |ui| {
+                                ui.checkbox(
+                                    &mut self.confirm_retention,
+                                    "Confirm report retention",
+                                );
+                            });
+                            let current = self.retention_key.as_ref()
+                                == Some(&(
+                                    retention.plan_id.clone(),
+                                    approval.report_digest.clone(),
+                                    approval.retention_digest.clone(),
+                                ));
+                            if ui
+                                .add_enabled(
+                                    idle && retention.can_preview
+                                        && current
+                                        && self.confirm_retention,
+                                    egui::Button::new("Retire and retain report"),
+                                )
+                                .clicked()
+                            {
+                                self.confirm_retention = false;
+                                action = Some(Action::RetireRetainingReport {
+                                    plan_id: retention.plan_id.clone(),
+                                    retention_digest: approval.retention_digest.clone(),
+                                });
+                            }
                         }
                     }
                 }
@@ -618,10 +716,13 @@ mod tests {
         pane.add_task();
         assert_eq!(pane.draft[0].dependencies, ["prepare", "prepare"]);
         pane.confirm_retirement = true;
+        pane.confirm_retention = true;
+        pane.retention_key = Some(("old plan".into(), "a".repeat(64), "b".repeat(64)));
         pane.destination = "old destination".into();
         pane.scope_changed(Some(&context("alpha", 2)));
         assert_eq!(pane.draft.len(), 1);
         assert!(!pane.confirm_retirement);
+        assert!(!pane.confirm_retention && pane.retention_key.is_none());
         assert!(pane.destination.is_empty());
         pane.scope_changed(Some(&context("beta", 3)));
         assert!(pane.draft.is_empty());
