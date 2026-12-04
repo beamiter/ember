@@ -5,12 +5,16 @@ exact Git revision in `Cargo.toml` and `Cargo.lock`.
 `scripts/materialize-shared-core.sh` fetches the locked dependencies for current
 builds without creating a sibling checkout or extracting this archive.
 
-The SHA-256-verified archive retains a source snapshot of the same release,
+The SHA-256-verified archive retains a historical source snapshot,
 including `crates/` so offline/path-based consumers have the engine source too.
 `jterm-core-revision` and `jterm-core-origin.json` record its exact Git provenance.
+`jterm-core-production.json` records the frontend's current published Git
+revision, source tree and complete-export NAR hash. Its revision matches the
+production manifest and lockfile.
 
-When shared core changes, first update the application's manifests and lockfile,
-then run `scripts/package-shared-core.sh /path/to/core-git-repository` with Python
+When shared core changes, update the application's manifests, lockfile and
+production receipt together. To refresh the historical archive explicitly, run
+`scripts/package-shared-core.sh /path/to/core-git-repository` with Python
 3.11 or newer and Git. The repository must contain the pinned commit. The helper
 exports immutable Git objects, ignoring local edits, and rejects mismatched core
 and engine pins or lockfile sources. It checks every exported blob and executable

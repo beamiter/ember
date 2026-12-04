@@ -598,19 +598,32 @@ impl EvaHost {
         })
     }
     /// Report the lifecycle of tasks created from Eva handoffs, as the task
-    /// runtime has them. Only linked tasks are sent, and only when they change.
-    pub(crate) fn report_agent_tasks(&mut self, tasks: &[jterm_core::agent_task::AgentTask]) {
+    /// runtime has them. Linked lifecycle changes and fresh native cursors are
+    /// sent through the host's coalesced progress channel.
+    pub(crate) fn report_agent_tasks(
+        &mut self,
+        tasks: &jterm_core::agent_task::TaskManager,
+        runtime: &jterm_core::agent_task::AgentRuntimeManager,
+    ) {
         let Some(r) = self.runtime.as_mut() else {
             return;
         };
         let linked: Vec<String> = r.handoffs.linked_tasks().map(str::to_owned).collect();
         for id in linked {
-            if let Some(task) = tasks.iter().find(|t| t.id.to_string() == id) {
+            if let Some(task) = tasks.tasks().iter().find(|t| t.id.to_string() == id) {
                 r.agent_task_status(
                     &id,
                     agent_state(task.status),
                     agent_validation(task.validation.status),
                 );
+                if let Some(progress) = runtime.hosted_native_task_progress(task.id) {
+                    r.agent_task_progress(
+                        &id,
+                        &progress.runtime_epoch.to_string(),
+                        progress.cursor.epoch.get(),
+                        progress.cursor.sequence,
+                    );
+                }
             }
         }
     }

@@ -2970,7 +2970,7 @@ impl crate::TerminalApp {
             self.settle_eva_composer();
             self.organism
                 .eva
-                .report_agent_tasks(self.task_manager.tasks());
+                .report_agent_tasks(&self.task_manager, &self.agent_runtime);
             if let Some(one_use) = self.organism.eva.take_capture_request() {
                 let selected = self
                     .session_manager
