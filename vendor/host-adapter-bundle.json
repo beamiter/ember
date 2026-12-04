@@ -19,8 +19,8 @@
     "vendor/companion-host/src/dialogue_save.rs": "a2dc9a3deffa52667f0d28bc323a1f889b031ce28cb093a39c69d4fc62c8dd37",
     "vendor/companion-host/src/handoff.rs": "2dce5318152f989e0e1159e8194e4520ff17dc1302922af7e33b4a7743ad5bc7",
     "vendor/companion-host/src/history.rs": "f55aaf31ed9edbc5f90a093fdee902e4b721d43061e03f31db336dcfa70fd49b",
-    "vendor/companion-host/src/lib.rs": "0332c274310afe1d94f95b466a6897317bf6e57913bdc28c0658e9afccf9bb15",
-    "vendor/companion-host/src/notice.rs": "69593465a4c5640b9bfce41ea2e79d3ec660944b795c9905d7cc4db75013a234",
+    "vendor/companion-host/src/lib.rs": "c82bb017d19a6cf8229b0f3cd325037ad1613890b6ee4e7772eec9c2648faf5d",
+    "vendor/companion-host/src/notice.rs": "ff5ffce3b5bb5aeeede3ac86f30af9536834a03385472052a25e691fb3220ec4",
     "vendor/companion-host/src/owner_diagnostics.rs": "6ff6c68bbdcd5692829c8343f293ff16fc6ef732c0368a72e65baae6497a3ac8",
     "vendor/companion-host/src/plan_messages.rs": "16e829967fb22b55c0ea7be46b3bdf67fa934a7636dd55c408be8b4aef45ef1a",
     "vendor/companion-host/src/plan_work_card.rs": "3e75ab3d6d2893130567a27de21dbe4dff95458252434c373b71b03bb514d579",
@@ -36,7 +36,7 @@
     "vendor/companion-protocol/Cargo.toml": "3c577f5143a2f8cc3ccb514bba17440c2bdcf37dcc4668d16cd788990767f01b",
     "vendor/companion-protocol/LICENSE": "df864a86870c22b4a37004850372cd147b82495362f64676fecbe28f27f58d42",
     "vendor/companion-protocol/src/history.rs": "24ca55278873aa35e1c57125da4eb166dc33fb25913985f00ee8c7c4d1a4b746",
-    "vendor/companion-protocol/src/lib.rs": "21ef0d135483a19bb01535fb82118af341dcb34b5f0a49a97c7a15bbc962765b",
+    "vendor/companion-protocol/src/lib.rs": "a005e3a94adae7d06283df85a7c59de9b215d2df4ca6c6ffd9256629b684459d",
     "vendor/companion-protocol/src/proactivity.rs": "26c157edee95a4f1afb23ce0f61ae8dbb51ff528a83afacde14aefc2dcdf99d9",
     "vendor/companion-protocol/src/provider.rs": "c7f974a0f437a59fe982450ca458754029187902f18a55de6a6b237878810f78",
     "vendor/companion-protocol/src/strict_json.rs": "164ee7f85ea1922492afb845f2ec56311511a8950985546ed2785be8f98504a1",
@@ -46,6 +46,10 @@
     "vendor/companion-protocol/upstream-Cargo.toml": "89c06787e200d75685facc835f0bb000186549b1b35eb62768d876e10eea6428"
   },
   "frontend_core_revision": "d2a77fac61f33ea7d4bd414644613e3bcc032dae",
+  "plan_validation_notices_source": {
+    "repository": "https://github.com/beamiter/jcompanion.git",
+    "revision": "3f7b02b7b33e46d9aed3d8db93fbf9f0be3701d3"
+  },
   "public_companion_base": "240fe5ac33f34d86906e40ad5baa64fc2a9d90d9",
   "public_core_base": "c4bcdb73b27e21deaf4d7d4a608384e20e8963d7",
   "schema": 1,
