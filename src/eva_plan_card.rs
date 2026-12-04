@@ -36,6 +36,7 @@ pub(crate) struct PlanPane {
     destination: String,
     claim_code: String,
     recovery_code: String,
+    report_recovery_code: String,
     error: Option<String>,
 }
 impl Default for PlanPane {
@@ -62,6 +63,7 @@ impl Default for PlanPane {
             destination: String::new(),
             claim_code: String::new(),
             recovery_code: String::new(),
+            report_recovery_code: String::new(),
             error: None,
         }
     }
@@ -127,6 +129,7 @@ impl PlanPane {
         self.destination.clear();
         self.claim_code.clear();
         self.recovery_code.clear();
+        self.report_recovery_code.clear();
         self.error = None;
     }
     pub fn outcome(&mut self, result: Result<(), String>) {
@@ -178,6 +181,13 @@ impl PlanPane {
     }
     pub fn show(&mut self, ui: &mut Ui, context: &ContextRef, view: &View) -> Option<Action> {
         self.scope_changed(Some(context));
+        if view
+            .retained_reports
+            .as_ref()
+            .is_none_or(|reports| !reports.recovery_supported)
+        {
+            self.report_recovery_code.clear();
+        }
         if view.plan_recovery.is_none() {
             self.recovery_code.clear();
         }
@@ -373,6 +383,93 @@ impl PlanPane {
                                         });
                                     }
                                 }
+                            }
+                            if reports.recovery_supported {
+                                egui::CollapsingHeader::new("Report access recovery")
+                                    .id_salt((
+                                        "eva-report-access-recovery",
+                                        &context.host_id,
+                                        &context.pane_id,
+                                        &context.project_id,
+                                        context.revision,
+                                    ))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            "Use this code after the original window disconnects.",
+                                        );
+                                        let selected = self.selected_report.as_ref().filter(|id| {
+                                            reports.rows.iter().any(|row| &row.plan_id == *id)
+                                        });
+                                        if ui
+                                            .add_enabled(
+                                                !view.pending
+                                                    && reports.loaded
+                                                    && selected.is_some(),
+                                                egui::Button::new("Create report recovery code"),
+                                            )
+                                            .clicked()
+                                        {
+                                            action = Some(Action::ExportReportRecovery {
+                                                plan_id: selected.expect("selected report").clone(),
+                                            });
+                                        }
+                                        if let Some(offer) =
+                                            reports.recovery_offer.as_ref().filter(|offer| {
+                                                self.selected_report.as_ref()
+                                                    == Some(&offer.plan_id)
+                                                    && reports.rows.iter().any(|row| {
+                                                        row.plan_id == offer.plan_id
+                                                            && row.report_digest
+                                                                == offer.report_digest
+                                                    })
+                                            })
+                                        {
+                                            ui.label("Saved report access recovery code");
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&offer.code).monospace(),
+                                                )
+                                                .selectable(true),
+                                            );
+                                            if ui
+                                                .add_enabled(
+                                                    !view.pending,
+                                                    egui::Button::new(
+                                                        "Cancel report recovery code",
+                                                    ),
+                                                )
+                                                .clicked()
+                                            {
+                                                action = Some(Action::CancelReportRecovery {
+                                                    plan_id: offer.plan_id.clone(),
+                                                });
+                                            }
+                                        }
+                                        ui.add_enabled_ui(!view.pending, |ui| {
+                                            input(
+                                                ui,
+                                                "Report access recovery code",
+                                                &mut self.report_recovery_code,
+                                                false,
+                                                32,
+                                            );
+                                        });
+                                        if ui
+                                            .add_enabled(
+                                                !view.pending
+                                                    && context.project_id.is_some()
+                                                    && valid_recovery_code(
+                                                        &self.report_recovery_code,
+                                                    ),
+                                                egui::Button::new("Recover report access"),
+                                            )
+                                            .clicked()
+                                        {
+                                            action = Some(Action::ClaimReportRecovery {
+                                                code: self.report_recovery_code.clone(),
+                                            });
+                                        }
+                                    });
                             }
                             if reports.loaded
                                 && reports.rows.is_empty()
@@ -884,6 +981,7 @@ mod tests {
         pane.confirm_retention = true;
         pane.confirm_release = true;
         pane.recovery_code = "a".repeat(32);
+        pane.report_recovery_code = "b".repeat(32);
         pane.release_key = Some(("old plan".into(), "a".repeat(64), "b".repeat(64)));
         pane.retention_key = Some(("old plan".into(), "a".repeat(64), "b".repeat(64)));
         pane.destination = "old destination".into();
@@ -893,6 +991,7 @@ mod tests {
         assert!(!pane.confirm_retention && pane.retention_key.is_none());
         assert!(!pane.confirm_release && pane.release_key.is_none());
         assert!(pane.recovery_code.is_empty());
+        assert!(pane.report_recovery_code.is_empty());
         assert!(pane.destination.is_empty());
         pane.scope_changed(Some(&context("beta", 3)));
         assert!(pane.draft.is_empty());
