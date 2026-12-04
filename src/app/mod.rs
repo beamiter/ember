@@ -2,13 +2,13 @@
 
 pub(crate) mod agent_sessions;
 pub(crate) mod block_review;
-pub(crate) mod hosted_repair;
-mod repair_consent;
 pub mod commands;
 pub mod events;
+pub(crate) mod hosted_repair;
 pub mod input;
 pub(crate) mod mouse;
 pub mod rendering;
+mod repair_consent;
 pub mod state;
 pub mod tabs;
 pub mod tasks;

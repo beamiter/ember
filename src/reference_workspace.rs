@@ -2249,7 +2249,9 @@ impl TerminalApp {
             remember_inspector_control(ui, &response.response);
         }
         let selected = self.task_sidebar.selected;
-        if let Some(id) = selected { self.render_hosted_repair(ui, id); }
+        if let Some(id) = selected {
+            self.render_hosted_repair(ui, id);
+        }
         if let Some(id) = selected {
             let task = self.task_manager.get(id);
             let terminal = task

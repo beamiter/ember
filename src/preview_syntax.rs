@@ -167,64 +167,305 @@ fn is_keyword(lang: Language, word: &str) -> bool {
     match lang {
         Language::Rust => matches!(
             word,
-            "as" | "async" | "await" | "break" | "const" | "continue" | "crate" | "dyn"
-                | "else" | "enum" | "extern" | "false" | "fn" | "for" | "if" | "impl" | "in"
-                | "let" | "loop" | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "return"
-                | "self" | "Self" | "static" | "struct" | "super" | "trait" | "true" | "type"
-                | "unsafe" | "use" | "where" | "while"
+            "as" | "async"
+                | "await"
+                | "break"
+                | "const"
+                | "continue"
+                | "crate"
+                | "dyn"
+                | "else"
+                | "enum"
+                | "extern"
+                | "false"
+                | "fn"
+                | "for"
+                | "if"
+                | "impl"
+                | "in"
+                | "let"
+                | "loop"
+                | "match"
+                | "mod"
+                | "move"
+                | "mut"
+                | "pub"
+                | "ref"
+                | "return"
+                | "self"
+                | "Self"
+                | "static"
+                | "struct"
+                | "super"
+                | "trait"
+                | "true"
+                | "type"
+                | "unsafe"
+                | "use"
+                | "where"
+                | "while"
         ),
         Language::JavaScript | Language::TypeScript => matches!(
             word,
-            "as" | "async" | "await" | "break" | "case" | "catch" | "class" | "const"
-                | "continue" | "default" | "delete" | "do" | "else" | "enum" | "export"
-                | "extends" | "false" | "finally" | "for" | "from" | "function" | "if"
-                | "implements" | "import" | "in" | "instanceof" | "interface" | "let" | "new"
-                | "null" | "of" | "private" | "protected" | "public" | "readonly" | "return"
-                | "static" | "super" | "switch" | "this" | "throw" | "true" | "try" | "type"
-                | "typeof" | "undefined" | "var" | "void" | "while" | "yield"
+            "as" | "async"
+                | "await"
+                | "break"
+                | "case"
+                | "catch"
+                | "class"
+                | "const"
+                | "continue"
+                | "default"
+                | "delete"
+                | "do"
+                | "else"
+                | "enum"
+                | "export"
+                | "extends"
+                | "false"
+                | "finally"
+                | "for"
+                | "from"
+                | "function"
+                | "if"
+                | "implements"
+                | "import"
+                | "in"
+                | "instanceof"
+                | "interface"
+                | "let"
+                | "new"
+                | "null"
+                | "of"
+                | "private"
+                | "protected"
+                | "public"
+                | "readonly"
+                | "return"
+                | "static"
+                | "super"
+                | "switch"
+                | "this"
+                | "throw"
+                | "true"
+                | "try"
+                | "type"
+                | "typeof"
+                | "undefined"
+                | "var"
+                | "void"
+                | "while"
+                | "yield"
         ),
         Language::Python => matches!(
             word,
-            "and" | "as" | "assert" | "async" | "await" | "break" | "class" | "continue"
-                | "def" | "del" | "elif" | "else" | "except" | "False" | "finally" | "for"
-                | "from" | "global" | "if" | "import" | "in" | "is" | "lambda" | "None"
-                | "nonlocal" | "not" | "or" | "pass" | "raise" | "return" | "True" | "try"
-                | "while" | "with" | "yield" | "match" | "case"
+            "and"
+                | "as"
+                | "assert"
+                | "async"
+                | "await"
+                | "break"
+                | "class"
+                | "continue"
+                | "def"
+                | "del"
+                | "elif"
+                | "else"
+                | "except"
+                | "False"
+                | "finally"
+                | "for"
+                | "from"
+                | "global"
+                | "if"
+                | "import"
+                | "in"
+                | "is"
+                | "lambda"
+                | "None"
+                | "nonlocal"
+                | "not"
+                | "or"
+                | "pass"
+                | "raise"
+                | "return"
+                | "True"
+                | "try"
+                | "while"
+                | "with"
+                | "yield"
+                | "match"
+                | "case"
         ),
         Language::Go => matches!(
             word,
-            "break" | "case" | "chan" | "const" | "continue" | "default" | "defer" | "else"
-                | "fallthrough" | "false" | "for" | "func" | "go" | "goto" | "if" | "import"
-                | "interface" | "iota" | "map" | "nil" | "package" | "range" | "return"
-                | "select" | "struct" | "switch" | "true" | "type" | "var"
+            "break"
+                | "case"
+                | "chan"
+                | "const"
+                | "continue"
+                | "default"
+                | "defer"
+                | "else"
+                | "fallthrough"
+                | "false"
+                | "for"
+                | "func"
+                | "go"
+                | "goto"
+                | "if"
+                | "import"
+                | "interface"
+                | "iota"
+                | "map"
+                | "nil"
+                | "package"
+                | "range"
+                | "return"
+                | "select"
+                | "struct"
+                | "switch"
+                | "true"
+                | "type"
+                | "var"
         ),
         Language::C => matches!(
             word,
-            "auto" | "bool" | "break" | "case" | "catch" | "char" | "class" | "const"
-                | "constexpr" | "continue" | "default" | "delete" | "do" | "double" | "else"
-                | "enum" | "explicit" | "extern" | "false" | "float" | "for" | "friend" | "goto"
-                | "if" | "inline" | "int" | "long" | "mutable" | "namespace" | "new" | "nullptr"
-                | "operator" | "private" | "protected" | "public" | "return" | "short" | "signed"
-                | "sizeof" | "static" | "struct" | "switch" | "template" | "this" | "throw"
-                | "true" | "try" | "typedef" | "typename" | "union" | "unsigned" | "using"
-                | "virtual" | "void" | "volatile" | "while"
+            "auto"
+                | "bool"
+                | "break"
+                | "case"
+                | "catch"
+                | "char"
+                | "class"
+                | "const"
+                | "constexpr"
+                | "continue"
+                | "default"
+                | "delete"
+                | "do"
+                | "double"
+                | "else"
+                | "enum"
+                | "explicit"
+                | "extern"
+                | "false"
+                | "float"
+                | "for"
+                | "friend"
+                | "goto"
+                | "if"
+                | "inline"
+                | "int"
+                | "long"
+                | "mutable"
+                | "namespace"
+                | "new"
+                | "nullptr"
+                | "operator"
+                | "private"
+                | "protected"
+                | "public"
+                | "return"
+                | "short"
+                | "signed"
+                | "sizeof"
+                | "static"
+                | "struct"
+                | "switch"
+                | "template"
+                | "this"
+                | "throw"
+                | "true"
+                | "try"
+                | "typedef"
+                | "typename"
+                | "union"
+                | "unsigned"
+                | "using"
+                | "virtual"
+                | "void"
+                | "volatile"
+                | "while"
         ),
         Language::Shell => matches!(
             word,
-            "case" | "do" | "done" | "elif" | "else" | "esac" | "export" | "fi" | "for"
-                | "function" | "if" | "in" | "local" | "readonly" | "return" | "select" | "then"
-                | "until" | "while" | "true" | "false" | "let" | "with" | "inherit"
+            "case"
+                | "do"
+                | "done"
+                | "elif"
+                | "else"
+                | "esac"
+                | "export"
+                | "fi"
+                | "for"
+                | "function"
+                | "if"
+                | "in"
+                | "local"
+                | "readonly"
+                | "return"
+                | "select"
+                | "then"
+                | "until"
+                | "while"
+                | "true"
+                | "false"
+                | "let"
+                | "with"
+                | "inherit"
         ),
         Language::Sql => {
             let lower = word.to_ascii_lowercase();
             matches!(
                 lower.as_str(),
-                "select" | "from" | "where" | "insert" | "into" | "values" | "update" | "set"
-                    | "delete" | "create" | "table" | "drop" | "alter" | "index" | "join"
-                    | "left" | "right" | "inner" | "outer" | "on" | "as" | "and" | "or" | "not"
-                    | "null" | "is" | "in" | "order" | "by" | "group" | "having" | "limit"
-                    | "offset" | "distinct" | "union" | "all" | "case" | "when" | "then" | "else"
-                    | "end" | "primary" | "key" | "foreign" | "references" | "default" | "true"
+                "select"
+                    | "from"
+                    | "where"
+                    | "insert"
+                    | "into"
+                    | "values"
+                    | "update"
+                    | "set"
+                    | "delete"
+                    | "create"
+                    | "table"
+                    | "drop"
+                    | "alter"
+                    | "index"
+                    | "join"
+                    | "left"
+                    | "right"
+                    | "inner"
+                    | "outer"
+                    | "on"
+                    | "as"
+                    | "and"
+                    | "or"
+                    | "not"
+                    | "null"
+                    | "is"
+                    | "in"
+                    | "order"
+                    | "by"
+                    | "group"
+                    | "having"
+                    | "limit"
+                    | "offset"
+                    | "distinct"
+                    | "union"
+                    | "all"
+                    | "case"
+                    | "when"
+                    | "then"
+                    | "else"
+                    | "end"
+                    | "primary"
+                    | "key"
+                    | "foreign"
+                    | "references"
+                    | "default"
+                    | "true"
                     | "false"
             )
         }
@@ -245,11 +486,7 @@ pub(crate) fn tokenize_single_line(line: &str, lang: Language) -> Vec<Token> {
     tokenize_line(line, lang, &mut in_block)
 }
 
-pub(crate) fn tokenize_line(
-    line: &str,
-    lang: Language,
-    in_block_comment: &mut bool,
-) -> Vec<Token> {
+pub(crate) fn tokenize_line(line: &str, lang: Language, in_block_comment: &mut bool) -> Vec<Token> {
     let mut out = Vec::new();
     if line.is_empty() || matches!(lang, Language::Plain) {
         return out;
@@ -359,8 +596,7 @@ pub(crate) fn tokenize_line(
             return out;
         }
     }
-    if (matches!(lang, Language::Rust)
-        && (trimmed.starts_with("#[") || trimmed.starts_with("#![")))
+    if (matches!(lang, Language::Rust) && (trimmed.starts_with("#[") || trimmed.starts_with("#![")))
         || (matches!(lang, Language::Python) && trimmed.starts_with('@'))
         || (matches!(lang, Language::C) && trimmed.starts_with('#'))
     {
@@ -383,8 +619,8 @@ pub(crate) fn tokenize_line(
             }
         }
         if let Some((open, close)) = block_comment {
-            if rest.starts_with(open) {
-                if let Some(pos) = rest[open.len()..].find(close) {
+            if let Some(after_open) = rest.strip_prefix(open) {
+                if let Some(pos) = after_open.find(close) {
                     let end = i + open.len() + pos + close.len();
                     out.push(Token {
                         range: i..end,
@@ -562,8 +798,7 @@ fn tokenize_markup_line(
                 end += 1;
             }
             while end < n
-                && (bytes[end].is_ascii_alphanumeric()
-                    || matches!(bytes[end], b'-' | b'_' | b':'))
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_' | b':'))
             {
                 end += 1;
             }
@@ -624,7 +859,9 @@ fn markdown_list_prefix(line: &str) -> Option<usize> {
         return None;
     }
     let bytes = trimmed.as_bytes();
-    if bytes.len() >= 2 && matches!(bytes[0], b'-' | b'+' | b'*') && matches!(bytes[1], b' ' | b'\t')
+    if bytes.len() >= 2
+        && matches!(bytes[0], b'-' | b'+' | b'*')
+        && matches!(bytes[1], b' ' | b'\t')
     {
         return Some(indent + 2);
     }
@@ -715,7 +952,9 @@ fn parse_md_bullet(line: &str) -> Option<&str> {
         return None;
     }
     let bytes = trimmed.as_bytes();
-    if bytes.len() >= 2 && matches!(bytes[0], b'-' | b'+' | b'*') && matches!(bytes[1], b' ' | b'\t')
+    if bytes.len() >= 2
+        && matches!(bytes[0], b'-' | b'+' | b'*')
+        && matches!(bytes[1], b' ' | b'\t')
     {
         Some(trimmed[2..].trim())
     } else {
@@ -864,7 +1103,8 @@ mod tests {
 
     #[test]
     fn tokenizes_rust_and_parses_markdown() {
-        let tokens = tokenize_single_line("pub fn demo() -> String { let x = 42; }", Language::Rust);
+        let tokens =
+            tokenize_single_line("pub fn demo() -> String { let x = 42; }", Language::Rust);
         assert!(tokens.iter().any(|t| t.kind == TokenKind::Keyword));
         assert!(tokens.iter().any(|t| t.kind == TokenKind::Type));
         assert!(tokens.iter().any(|t| t.kind == TokenKind::Number));

@@ -67,9 +67,11 @@ mod tests {
     }
     #[test]
     fn absent_evidence_cannot_carry_checked_state() {
-        let mut c = RepairConsent::default();
-        c.apply_checked = true;
-        c.recovery_checked = true;
+        let mut c = RepairConsent {
+            apply_checked: true,
+            recovery_checked: true,
+            ..RepairConsent::default()
+        };
         c.observe(None, None, None);
         assert!(!c.apply_checked && !c.recovery_checked);
     }

@@ -530,7 +530,12 @@ impl LocalPreviewPanel {
                 .on_hover_text(&path);
                 let pill_text = remote
                     .as_ref()
-                    .map(|r| format!("Remote · {}", crate::review_text::visible_bounded(&r.label, 18)))
+                    .map(|r| {
+                        format!(
+                            "Remote · {}",
+                            crate::review_text::visible_bounded(&r.label, 18)
+                        )
+                    })
                     .unwrap_or_else(|| "Local".into());
                 egui::Frame::new()
                     .fill(egui::Color32::from_rgb(28, 45, 74))
@@ -718,8 +723,9 @@ impl LocalPreviewPanel {
                         let line = self.selected_line.filter(|&line| {
                             !text.source.is_empty() && (1..=text.starts.len()).contains(&line)
                         });
-                        let copy_line = copy_action_button(ui, line.is_some(), copied_line, "Copy line")
-                            .on_hover_text("Copy the highlighted line without its line number");
+                        let copy_line =
+                            copy_action_button(ui, line.is_some(), copied_line, "Copy line")
+                                .on_hover_text("Copy the highlighted line without its line number");
                         crate::ui::remember_inspector_control(ui, &copy_line);
                         if let Some(line) = line.filter(|_| copy_line.clicked()) {
                             copy_clicked = Some(("line", text.line(line - 1).to_owned()));
@@ -897,11 +903,9 @@ impl LocalPreviewPanel {
                                         .show(ui, |ui| {
                                             if !lang.is_empty() {
                                                 ui.label(
-                                                    egui::RichText::new(&lang)
-                                                        .size(9.5)
-                                                        .color(egui::Color32::from_rgb(
-                                                            124, 148, 184,
-                                                        )),
+                                                    egui::RichText::new(&lang).size(9.5).color(
+                                                        egui::Color32::from_rgb(124, 148, 184),
+                                                    ),
                                                 );
                                             }
                                             ui.label(
@@ -1005,9 +1009,8 @@ impl LocalPreviewPanel {
                     for control in [&previous, &next] {
                         crate::ui::remember_inspector_control(ui, control);
                     }
-                    let (enter, shift) = ui.input(|i| {
-                        (i.key_pressed(egui::Key::Enter), i.modifiers.shift)
-                    });
+                    let (enter, shift) =
+                        ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.shift));
                     if previous.clicked() {
                         Some(true)
                     } else if next.clicked() {
@@ -1070,8 +1073,7 @@ impl LocalPreviewPanel {
                     .map_or(0.0, |hit| {
                         let line_str = text.line(index);
                         let safe_start = clamp_char_boundary(line_str, hit.start);
-                        let prefix =
-                            format!("{:>digits$} │ {}", hit.line, &line_str[..safe_start]);
+                        let prefix = format!("{:>digits$} │ {}", hit.line, &line_str[..safe_start]);
                         let width = ui.fonts_mut(|fonts| {
                             fonts
                                 .layout_no_wrap(prefix, font.clone(), egui::Color32::WHITE)
@@ -1134,14 +1136,7 @@ impl LocalPreviewPanel {
                         };
                         let mut job = egui::text::LayoutJob::default();
                         job.append(&format!("{row:>digits$} │ "), 0.0, gutter_format);
-                        append_highlighted_line(
-                            &mut job,
-                            line,
-                            lang,
-                            hits,
-                            active,
-                            &base_format,
-                        );
+                        append_highlighted_line(&mut job, line, lang, hits, active, &base_format);
                         let resp = ui.add(
                             egui::Label::new(job)
                                 .selectable(true)
@@ -1184,8 +1179,7 @@ impl LocalPreviewPanel {
                     .show(ui, |ui| {
                         let avail = ui.available_size();
                         let desired = egui::vec2(display.x.max(avail.x), display.y.max(avail.y));
-                        let (outer, _) =
-                            ui.allocate_exact_size(desired, egui::Sense::hover());
+                        let (outer, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
                         let offset = ((outer.size() - display) * 0.5).max(egui::Vec2::ZERO);
                         let img_rect = egui::Rect::from_min_size(outer.min + offset, display);
                         if self.checkerboard {
@@ -1234,7 +1228,10 @@ fn copy_action_button(
                 egui::RichText::new("Copied ✓").color(egui::Color32::from_rgb(154, 242, 198)),
             )
             .fill(egui::Color32::from_rgb(24, 58, 46))
-            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(72, 178, 130))),
+            .stroke(egui::Stroke::new(
+                1.0,
+                egui::Color32::from_rgb(72, 178, 130),
+            )),
         )
     } else {
         ui.add_enabled(enabled, egui::Button::new(label))

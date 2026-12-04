@@ -117,7 +117,7 @@ impl TerminalApp {
                 }
                 if state.resolution_requested {
                     if let Some(review) = view.resolution.as_ref().filter(|review| view.pending_operation.as_deref() == Some(review.receipt.operation.as_str())) {
-                        let outcome = serde_json::to_value(&review.outcome).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+                        let outcome = serde_json::to_value(review.outcome).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
                         match outcome.as_str() {
                             "applied" => { ui.label("Verified repair postimage is present."); }
                             "not_applied" => { ui.label("Verified original worktree is untouched."); }

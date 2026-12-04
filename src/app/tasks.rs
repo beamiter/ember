@@ -3402,10 +3402,18 @@ impl TerminalApp {
             }
         }
         let repair_result = match &action {
-            TaskSidebarAction::ReviewHostedRepair(target, source) => Some(self.agent_runtime.review_hosted_repair(*target, *source)),
-            TaskSidebarAction::ApplyHostedRepair(target, digest) => Some(self.agent_runtime.apply_hosted_repair(*target, digest)),
-            TaskSidebarAction::ReviewHostedRepairResolution(target) => Some(self.agent_runtime.review_hosted_repair_resolution(*target)),
-            TaskSidebarAction::ResolveHostedRepair(target, digest) => Some(self.agent_runtime.resolve_hosted_repair(*target, digest)),
+            TaskSidebarAction::ReviewHostedRepair(target, source) => {
+                Some(self.agent_runtime.review_hosted_repair(*target, *source))
+            }
+            TaskSidebarAction::ApplyHostedRepair(target, digest) => {
+                Some(self.agent_runtime.apply_hosted_repair(*target, digest))
+            }
+            TaskSidebarAction::ReviewHostedRepairResolution(target) => {
+                Some(self.agent_runtime.review_hosted_repair_resolution(*target))
+            }
+            TaskSidebarAction::ResolveHostedRepair(target, digest) => {
+                Some(self.agent_runtime.resolve_hosted_repair(*target, digest))
+            }
             _ => None,
         };
         if let Some(result) = repair_result {
@@ -3416,8 +3424,12 @@ impl TerminalApp {
             return;
         }
         match action {
-            TaskSidebarAction::ReviewHostedRepair(..) | TaskSidebarAction::ApplyHostedRepair(..)
-                | TaskSidebarAction::ReviewHostedRepairResolution(..) | TaskSidebarAction::ResolveHostedRepair(..) => unreachable!("repair action dispatched above"),
+            TaskSidebarAction::ReviewHostedRepair(..)
+            | TaskSidebarAction::ApplyHostedRepair(..)
+            | TaskSidebarAction::ReviewHostedRepairResolution(..)
+            | TaskSidebarAction::ResolveHostedRepair(..) => {
+                unreachable!("repair action dispatched above")
+            }
             TaskSidebarAction::StartNative(task_id) => self.start_task_native_agent(task_id),
             TaskSidebarAction::LoadHistory(task_id, reset) => {
                 if self.task_sidebar.selected == Some(task_id) {
@@ -3895,7 +3907,8 @@ impl TerminalApp {
                 ((self.sidebar.visible && self.sidebar.view == crate::sidebar::SidebarView::Tasks)
                     || (!self.active_file_preview_is_open()
                         && self.reference_inspector_visible(ctx)
-                        && self.reference_selected_inspector_tab() == crate::app::state::ReferenceInspectorTab::Agent))
+                        && self.reference_selected_inspector_tab()
+                            == crate::app::state::ReferenceInspectorTab::Agent))
                     .then_some(self.task_sidebar.selected)
                     .flatten()
             })
