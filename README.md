@@ -20,6 +20,11 @@ claimed.
 
 Codex 任务提供受来源校验的 **Resume native** 和历史分页；Claude 原生任务支持同一 provider session 的多轮继续。原生任务仍由当前 app 进程管理，终端 fallback 不声明转移同一原生会话。完整边界、冲突处理与验证方法见 [Agent Workspace guide](docs/agent-workspace.md)。
 
+在会话侧栏打开远端工作区，连接已验证的 SSH 主机后，在 **Project working set** 输入
+远端项目的绝对路径。选择 **View terminal screen** 查看当前画面，或在原端释放写入权后
+选择 **Continue terminal here** 续接原终端。可用 **Detach terminal** 交还写入权。
+远端需运行支持项目续接的 `jterm-sessiond`。
+
 ## Native Vim9 IDE
 
 Run `ember --ide /path/to/project` (or `ember --ide file.rs`) to open a real

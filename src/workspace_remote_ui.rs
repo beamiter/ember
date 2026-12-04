@@ -1,4 +1,6 @@
-//! Explicit SSH read-only viewer; no local conversation actions are exposed.
+//! Verified SSH catalog and explicitly reviewed project terminal views.
+#[path = "workspace_project_ui.rs"]
+mod project;
 #[derive(Default)]
 pub(crate) struct RemotePanel {
     pub(crate) open: bool,
@@ -9,18 +11,22 @@ pub(crate) struct RemotePanel {
     pub(crate) generation: u64,
     pub(crate) target: String,
     pub(crate) reader: crate::workspace_remote::RemoteWorkspace,
+    project: project::ProjectPanel,
 }
 impl crate::app::state::TerminalApp {
     pub(crate) fn render_workspace_remote(&mut self, ctx: &egui::Context) {
         if !self.agent_sessions.remote.open {
+            self.agent_sessions.remote.project.disconnect();
             return;
         }
         let panel = &mut self.agent_sessions.remote;
         let mut open = panel.open;
         let size = ctx.viewport_rect().size();
-        egui::Window::new("Remote workspace · read-only").open(&mut open)
+        panel.project.sync(panel.reader.project_host());
+        egui::Window::new("Remote Workspace").open(&mut open)
             .id(egui::Id::new("remote-workspace-viewer"))
             .default_width((size.x - 40.0).clamp(220.0, 720.0))
+            .default_height((size.y * 0.7).clamp(300.0, 820.0))
             .max_size(egui::vec2((size.x - 24.0).max(200.0), (size.y - 60.0).max(180.0)))
             .vscroll(true).show(ctx, |ui| {
                 ui.label("Connect to an already running workspace host. SSH identity and protocol are checked before reading its catalog.");
@@ -45,7 +51,7 @@ impl crate::app::state::TerminalApp {
                 if !panel.reader.connected { return; }
                 ui.separator();
                 ui.strong(format!("Verified remote · {}", panel.target));
-                ui.small("Read-only: viewing does not resume a session or launch work. Context saves, queue writes, SSH task execution and DLC execution are unavailable here.");
+                panel.project.render(ui);
                 if ui.add(egui::TextEdit::singleline(&mut panel.query).hint_text("Search remote saved evidence").desired_width(f32::INFINITY)).changed() {
                     panel.reader.set_search(&panel.query, panel.reader.conversation().cloned());
                     ctx.request_repaint_after(std::time::Duration::from_millis(180));
@@ -82,5 +88,8 @@ impl crate::app::state::TerminalApp {
                 });
             });
         panel.open = open;
+        if !open {
+            panel.project.disconnect();
+        }
     }
 }

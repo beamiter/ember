@@ -1477,7 +1477,7 @@ impl TerminalApp {
                     self.open_agent_sessions();
                     ui.close();
                 }
-                if ui.button("Remote workspace (read-only)").clicked() {
+                if ui.button("Remote Workspace").clicked() {
                     self.agent_sessions.remote.open = true;
                     ui.close();
                 }
