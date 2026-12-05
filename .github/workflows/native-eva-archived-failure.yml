@@ -65,19 +65,23 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/eva-archived-evidence"
+          sources="$RUNNER_TEMP/eva-archived-sources"
+          mkdir -p "$sources"
+          # Keep checkout paths for action cleanup, but compile outside the Ember Cargo workspace.
+          cp -a -- "$GITHUB_WORKSPACE/fixture/." "$sources/"
           {
             printf 'ember '; git rev-parse HEAD
             for repo in jterm_core jcompanion jsh jwm; do
-              printf '%s ' "$repo"; git -C "fixture/$repo" rev-parse HEAD
+              printf '%s ' "$repo"; git -C "$sources/$repo" rev-parse HEAD
             done
             rustc -Vv
           } > "$RUNNER_TEMP/eva-archived-evidence/source.txt"
           /usr/bin/python3 -m py_compile scripts/test-eva-archived-failure-native.py
           export CARGO_TARGET_DIR="$RUNNER_TEMP/eva-archived-target"
           cargo build --locked --bin ember
-          cargo build --locked --manifest-path fixture/jcompanion/Cargo.toml --bin jcompaniond
-          cargo build --locked --manifest-path fixture/jsh/Cargo.toml --bin jsh --no-default-features
-          cargo build --locked --manifest-path fixture/jwm/Cargo.toml --bin jwm --no-default-features --features backend-x11rb
+          cargo build --locked --manifest-path "$sources/jcompanion/Cargo.toml" --bin jcompaniond
+          cargo build --locked --manifest-path "$sources/jsh/Cargo.toml" --bin jsh --no-default-features
+          cargo build --locked --manifest-path "$sources/jwm/Cargo.toml" --bin jwm --no-default-features --features backend-x11rb
           sha256sum "$CARGO_TARGET_DIR"/debug/{ember,jcompaniond,jsh,jwm} scripts/test-eva-archived-failure-native.py \
             > "$RUNNER_TEMP/eva-archived-evidence/executables.sha256"
       - name: Prove archive review only sends after explicit consent
@@ -86,9 +90,10 @@ jobs:
           set -euo pipefail
           bin="$RUNNER_TEMP/eva-archived-target/debug"
           dir="$RUNNER_TEMP/eva-archived-evidence"
+          sources="$RUNNER_TEMP/eva-archived-sources"
           /usr/bin/python3 scripts/test-eva-archived-failure-native.py \
             --binary "$bin/ember" --daemon "$bin/jcompaniond" --wm "$bin/jwm" --jsh "$bin/jsh" \
-            --core-source "$PWD/fixture/jterm_core" --coordinator-source "$PWD/fixture/jcompanion" \
+            --core-source "$sources/jterm_core" --coordinator-source "$sources/jcompanion" \
             --output "$dir/result" 2>&1 | tee "$dir/native-driver.log"
           /usr/bin/python3 - "$dir/result/report.json" <<'PY'
           import json
