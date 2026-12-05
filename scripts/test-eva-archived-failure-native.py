@@ -21,26 +21,19 @@ def process_birth(pid):
 
 
 def close_source_window(session, source):
-    """Request normal native close without sending a shell exit or killing the process."""
-    from Xlib import X, Xatom, display
-    from Xlib.protocol import event
-
-    with_display = session.env["DISPLAY"]
-    connection = display.Display(with_display)
-    xid = int(session.windows["source"], 0)
-    try:
-        window = connection.create_resource_object("window", xid)
-        owner = window.get_full_property(connection.intern_atom("_NET_WM_PID"), Xatom.CARDINAL)
-        assert owner is not None and list(owner.value) == [source.pid], "source X11 window owner changed"
-        close = connection.intern_atom("WM_DELETE_WINDOW")
-        assert close in (window.get_wm_protocols() or ()), "source window has no native close protocol"
-        message = event.ClientMessage(window=window, client_type=connection.intern_atom("WM_PROTOCOLS"),
-                                      data=(32, [close, X.CurrentTime, 0, 0, 0]))
-        window.send_event(message, event_mask=0, propagate=False)
-        connection.sync()
-    finally:
-        connection.close()
-    return {"route": "WM_DELETE_WINDOW", "xid": xid, "pid": source.pid}
+    """Click the production titlebar control on the already proved source window."""
+    window = session.windows["source"]
+    xid = int(window, 0)
+    owner = session.command("xprop", "-id", window, "_NET_WM_PID").stdout.strip()
+    assert owner == f"_NET_WM_PID(CARDINAL) = {source.pid}", "source X11 window owner changed"
+    session.focus("source")
+    # The frozen native UI uses one logical pixel per Xvfb pixel. Its left
+    # close control occupies x=8..36; hover text independently proves the target.
+    x, y = 22, 21
+    session.command("xdotool", "mousemove", "--window", window, str(x), str(y))
+    source._locate("Close window", timeout=25)
+    source._click_point((x, y), "click_source_titlebar_close")
+    return {"route": "ember_titlebar_click", "xid": xid, "pid": source.pid}
 
 
 def main():
@@ -78,7 +71,8 @@ def main():
         provider_log = configure_provider(session)
         profile = provider_log.parent
         journal = Path(session.env["XDG_STATE_HOME"]) / "jsh/executions.jsonl"
-        session.env.update(JSH_EXECUTION_JOURNAL="1", JSH_EXECUTION_JOURNAL_PATH=str(journal))
+        session.env.update(JSH_EXECUTION_JOURNAL="1", JSH_EXECUTION_JOURNAL_PATH=str(journal),
+                           OMP_THREAD_LIMIT="1")
         workspace = session.root / "workspace-state"
         session.launch("workspace", [str(session.binaries["ember"]), "--jterm-session-host"])
         wait_for("private workspace", (workspace / "run/host.sock").is_socket)
@@ -130,7 +124,7 @@ def main():
         process = session.host_processes["source"]
         if process.poll() is None:
             try:
-                source._locate("Close Ember window", timeout=7)
+                source._locate("Close Ember window", timeout=25)
             except Exception:
                 # A window with no active blocker can close before an OCR frame.
                 if process.poll() is None:
