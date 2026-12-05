@@ -797,7 +797,11 @@ impl Painter {
         }
 
         let feedback_pass = native_feedback_pass.filter(|pass| {
-            window.begin_native_frame_feedback(*pass, surface_state.width, surface_state.height)
+            let began =
+                window.begin_native_frame_feedback(*pass, surface_state.width, surface_state.height);
+            log::debug!(target: "eva_native_publication",
+                "native frame begin pass={pass} armed={began}");
+            began
         });
         window.pre_present_notify();
 
@@ -819,6 +823,8 @@ impl Painter {
             #[cfg(not(target_os = "linux"))]
             let published = { render_state.queue.present(output_frame); false };
             if let Some(pass) = feedback_pass {
+                log::debug!(target: "eva_native_publication",
+                    "native frame finish pass={pass} producer_published={published}");
                 window.finish_native_frame_feedback(pass, published);
             }
             self.last_presented_viewport = Some(viewport_id);

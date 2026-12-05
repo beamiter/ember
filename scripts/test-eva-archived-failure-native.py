@@ -129,13 +129,23 @@ def main():
             wait_for("private passive withdrawal observer", (session.root / "relay-ready").is_file)
             assert relay.poll() is None
             original_socket = session.env["EVA_COMPANION_SOCKET"]
+            original_log = session.env.get("RUST_LOG")
             session.env.update(EVA_COMPANION_SOCKET=str(session.root / "relay-source.sock"),
-                               EVA_EMBER_CLOSE_TRACE="1")
+                               EVA_EMBER_CLOSE_TRACE="1",
+                               RUST_LOG="warn,eva_native_publication=debug")
             try:
                 session.launch_host(0, instance="source")
             finally:
                 session.env["EVA_COMPANION_SOCKET"] = original_socket
                 session.env.pop("EVA_EMBER_CLOSE_TRACE")
+                if original_log is None:
+                    session.env.pop("RUST_LOG", None)
+                else:
+                    session.env["RUST_LOG"] = original_log
+            window = session.windows["source"]
+            props = session.command("xprop", "-id", window, "_NET_WM_PID",
+                                    "_NET_WM_SYNC_REQUEST_COUNTER", "WM_PROTOCOLS").stdout
+            (args.output / "source-frame-properties.txt").write_text(props)
         else:
             session.launch_host(0, instance="source")
         source = RustCreationUI(session, "ember", instance="source")

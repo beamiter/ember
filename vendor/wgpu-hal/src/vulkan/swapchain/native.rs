@@ -621,6 +621,10 @@ impl Swapchain for NativeSwapchain {
                 .device
                 .enabled_extensions
                 .contains(&khr::present_id::NAME);
+        if requested {
+            log::debug!(target: "eva_native_publication",
+                "Vulkan native present requested: present_id_and_wait={wait_supported}");
+        }
         let publication_id = if requested && wait_supported {
             self.publication_id = self
                 .publication_id
@@ -661,7 +665,8 @@ impl Swapchain for NativeSwapchain {
                     log::debug!(target: "eva_native_publication", "Vulkan publication completed swapchain={:?} id={publication_id}", self.raw);
                     crate::vulkan::publication::completed();
                 }
-                Err(error) => log::debug!("native publication wait unknown: {error:?}"),
+                Err(error) => log::debug!(target: "eva_native_publication",
+                    "Vulkan native publication wait unknown: {error:?}"),
             }
         }
         if suboptimal {
