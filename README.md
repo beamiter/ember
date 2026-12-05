@@ -4,6 +4,8 @@
 
 Eva 的 Chat 工作卡提供原生 **Project plans**。先在 **Continue in another window** 为当前 pane 设置共享项目 scope，再刷新计划目录。可以编写节点、角色和依赖，审阅图与执行证据，绑定当前 Eva 建议后单独批准，并确认退休所审阅的计划。**Transfer plan control** 展示精确接收地址与一次性代码，供同项目的已连接窗格明确移交控制。任务创建、启动、权限审批和验证继续使用现有任务界面。
 
+原终端关闭后，可在 Mission 仓库内打开本地终端，从 `jsh context search` 取得失败记录的 review reference，在 Eva 的 **Review a captured failure from an earlier terminal** 中选择 **Review archived failure**。核对脱敏日志及来源，再输入问题并选择 **Send reviewed materials**。发送前会重新检查原记录、当前目录、Eva 对话及 Mission 修订。
+
 ember is a Linux terminal emulator written in Rust. It combines an egui
 desktop shell with a WGPU text pipeline, a built-in VTE/ANSI parser, tabs,
 split panes, searchable scrollback and Kitty protocol extensions.

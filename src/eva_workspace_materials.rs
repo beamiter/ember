@@ -3,12 +3,65 @@ use companion_host::{self as host, ContextRef, Request, SharedHost, WorkspaceCon
 use jterm_core::agent_workspace::{
     ConversationId, WorkspaceClient, WorkspaceCommand as Command, WorkspaceEvent, WorkspaceReply,
 };
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant};
+
+#[derive(Clone, PartialEq, Eq)]
+struct LocalDirectory {
+    pane: String,
+    pid: i32,
+    started: u64,
+    cwd: PathBuf,
+}
+
+impl LocalDirectory {
+    fn observe(pane: &str, pid: i32) -> Option<Self> {
+        let started = process_start(pid)?;
+        let cwd = PathBuf::from(jterm_core::process::process_cwd(pid)?);
+        (cwd.is_absolute()
+            && cwd.canonicalize().ok().as_ref() == Some(&cwd)
+            && process_start(pid) == Some(started))
+        .then(|| Self {
+            pane: pane.into(),
+            pid,
+            started,
+            cwd,
+        })
+    }
+
+    fn current(&self) -> bool {
+        Self::observe(&self.pane, self.pid).as_ref() == Some(self)
+    }
+}
+
+fn process_start(pid: i32) -> Option<u64> {
+    use std::io::Read;
+    if pid <= 1 {
+        return None;
+    }
+    let mut stat = String::new();
+    std::fs::File::open(format!("/proc/{pid}/stat"))
+        .ok()?
+        .take(16 * 1024 + 1)
+        .read_to_string(&mut stat)
+        .ok()?;
+    if stat.len() > 16 * 1024 {
+        return None;
+    }
+    let fields = stat.get(stat.rfind(')')? + 1..)?;
+    fields.split_whitespace().nth(19)?.parse().ok()
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ArchivedSource {
+    reference: String,
+    owner: LocalDirectory,
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Source {
@@ -18,6 +71,7 @@ pub(crate) struct Source {
     pub project: String,
     pub incarnation: String,
     pub mission_revision: u64,
+    archived: Option<ArchivedSource>,
 }
 
 struct Checked {
@@ -40,8 +94,35 @@ pub(crate) struct Materials {
     pending: Option<Pending>,
     question: String,
     pub notice: String,
+    archived_reference: String,
+    local: Option<(String, i32)>,
+    archive_ui_open: bool,
 }
 impl Materials {
+    pub fn observe_local(&mut self, local: Option<(String, i32)>) {
+        self.local = local;
+    }
+
+    pub fn needs_local_observation(&self) -> bool {
+        self.archive_ui_open
+            || self
+                .source
+                .as_ref()
+                .is_some_and(|source| source.archived.is_some())
+            || self.pending.is_some()
+    }
+
+    fn source_current(&self, source: &Source, conversation: Option<&str>) -> bool {
+        match &source.archived {
+            Some(archive) => {
+                self.local.as_ref() == Some(&(archive.owner.pane.clone(), archive.owner.pid))
+                    && archive.owner.current()
+                    && conversation == Some(source.id.0.as_str())
+            }
+            None => self.selected.as_ref() == Some(&source.id),
+        }
+    }
+
     pub fn selected(&mut self, selected: Option<ConversationId>, host: &mut SharedHost) {
         if self.selected != selected {
             self.cancel(host);
@@ -95,6 +176,7 @@ impl Materials {
                 project,
                 incarnation: String::new(),
                 mission_revision: 0,
+                archived: None,
             },
             false,
             ctx,
@@ -122,6 +204,7 @@ impl Materials {
     pub fn poll(
         &mut self,
         context: Option<&ContextRef>,
+        conversation: Option<&str>,
         host: &mut SharedHost,
     ) -> Option<(String, Request)> {
         if !host.gate.admits_work_card()
@@ -129,6 +212,10 @@ impl Materials {
                 .review
                 .as_ref()
                 .is_some_and(|r| Some(r.context()) != context || Instant::now() >= r.deadline())
+            || self
+                .source
+                .as_ref()
+                .is_some_and(|source| !self.source_current(source, conversation))
         {
             self.cancel(host);
         }
@@ -152,7 +239,7 @@ impl Materials {
                 return None;
             }
             match result {
-                Ok(checked) if self.selected.as_ref() == Some(&checked.source.id) => {
+                Ok(checked) if self.source_current(&checked.source, conversation) => {
                     if submit {
                         let valid = self.source.as_ref() == Some(&checked.source)
                             && self
@@ -217,9 +304,45 @@ impl Materials {
         &mut self,
         ui: &mut egui::Ui,
         context: Option<&ContextRef>,
+        conversation: Option<&str>,
         blocked: bool,
         host: &mut SharedHost,
     ) {
+        let archive_ui = ui.collapsing("Review a captured failure from an earlier terminal", |ui| {
+            ui.label("Use the review reference from jsh context search. Open a local shell inside the saved Mission first.");
+            ui.add(egui::TextEdit::singleline(&mut self.archived_reference)
+                .hint_text("jsh-exec-v1/…").char_limit(1024));
+            let available = !blocked && !self.in_flight.load(Ordering::Acquire)
+                && host.gate.workspace_context_supported()
+                && context.is_some_and(|context| context.project_id.is_some()
+                    && self.local.as_ref().is_some_and(|(pane, _)| pane == &context.pane_id))
+                && conversation.is_some()
+                && jterm_core::execution_journal::ExecutionReviewRef::parse(self.archived_reference.trim()).is_some();
+            if ui.add_enabled(available, egui::Button::new("Review archived failure")).clicked() {
+                let context = context.unwrap().clone();
+                let (pane, pid) = self.local.as_ref().unwrap();
+                let Some(owner) = LocalDirectory::observe(pane, *pid) else {
+                    self.notice = "The local shell directory could not be verified.".into();
+                    return;
+                };
+                let source = Source {
+                    id: ConversationId(conversation.unwrap().into()),
+                    cwd: owner.cwd.to_string_lossy().into_owned(),
+                    revision: context.revision,
+                    project: context.project_id.clone().unwrap(),
+                    incarnation: String::new(),
+                    mission_revision: 0,
+                    archived: Some(ArchivedSource {
+                        reference: self.archived_reference.trim().into(),
+                        owner,
+                    }),
+                };
+                self.cancel(host);
+                self.start(context, source, false, ui.ctx());
+                self.notice = "Checking the exact archived failure and saved Mission…".into();
+            }
+        });
+        self.archive_ui_open = archive_ui.body_response.is_some();
         if !self.notice.is_empty() {
             ui.label(&self.notice);
         }
@@ -299,6 +422,25 @@ fn request(client: &mut WorkspaceClient, command: Command) -> Result<WorkspaceRe
     Err("Workspace did not confirm the materials. Review again.".into())
 }
 fn checked(mut source: Source) -> Result<Checked, String> {
+    if let Some(archive) = &source.archived {
+        if !archive.owner.current() {
+            return Err("The active local shell or directory changed. Review again.".into());
+        }
+        let reviewed = jterm_core::agent_workspace::review_archived_failure(
+            &source.project,
+            source.id.clone(),
+            source.revision,
+            &archive.owner.cwd,
+            &archive.reference,
+            (source.mission_revision > 0).then_some(source.mission_revision),
+        )?;
+        if !archive.owner.current() {
+            return Err("The active local shell or directory changed. Review again.".into());
+        }
+        source.mission_revision = reviewed.mission_revision;
+        let packet = project_packet(reviewed.context, &source.project)?;
+        return Ok(Checked { source, packet });
+    }
     let mut client = WorkspaceClient::new();
     let WorkspaceReply::Native { snapshot, .. } = request(
         &mut client,
@@ -366,6 +508,39 @@ mod tests {
     use jterm_core::agent_workspace::{
         MaterialKind, WorkspaceContext, WorkspaceMaterial, WorkspaceMaterialSource,
     };
+
+    #[test]
+    fn archived_source_stays_bound_to_its_local_shell_and_dialogue() {
+        let pid = std::process::id() as i32;
+        let owner = LocalDirectory::observe("current-pane", pid).unwrap();
+        let source = Source {
+            id: ConversationId("current-dialogue".into()),
+            cwd: owner.cwd.to_string_lossy().into_owned(),
+            revision: 4,
+            project: "mission:fixture".into(),
+            incarnation: String::new(),
+            mission_revision: 2,
+            archived: Some(ArchivedSource {
+                reference: "review-reference".into(),
+                owner: owner.clone(),
+            }),
+        };
+        let mut materials = Materials {
+            local: Some((owner.pane.clone(), owner.pid)),
+            ..Default::default()
+        };
+        assert!(materials.source_current(&source, Some("current-dialogue")));
+        assert!(!materials.source_current(&source, Some("other-dialogue")));
+        materials.local.as_mut().unwrap().0 = "replacement-pane".into();
+        assert!(!materials.source_current(&source, Some("current-dialogue")));
+        materials.local = None;
+        assert!(!materials.source_current(&source, Some("current-dialogue")));
+        let replaced = LocalDirectory {
+            started: owner.started + 1,
+            ..owner
+        };
+        assert!(!replaced.current());
+    }
     #[test]
     fn projection_preserves_full_saved_packet_and_opaque_source_identifiers() {
         let conversation =

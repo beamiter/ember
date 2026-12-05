@@ -1276,10 +1276,11 @@ impl EvaHost {
                 }
             }
         }
-        if let Some((turn, request)) = self
-            .materials
-            .poll(self.context.as_ref(), self.runtime.as_mut().unwrap())
-        {
+        if let Some((turn, request)) = self.materials.poll(
+            self.context.as_ref(),
+            self.conversation_id.as_deref(),
+            self.runtime.as_mut().unwrap(),
+        ) {
             self.dialogue_turn = self.context.clone().map(|context| (turn, context));
             self.dialogue_text.clear();
             self.dialogue_status = DialogueStatus::PREPARING;
@@ -1679,6 +1680,7 @@ impl EvaHost {
         self.materials.ui(
             ui,
             self.context.as_ref(),
+            self.conversation_id.as_deref(),
             self.dialogue_status.pending(),
             self.runtime.as_mut().unwrap(),
         );
@@ -2933,6 +2935,14 @@ impl EvaHost {
             self.memory_entries.clear();
             self.runtime(ctx).send(Request::ContextObserved { context });
         }
+    }
+
+    pub(crate) fn needs_local_material_observation(&self) -> bool {
+        self.card && self.materials.needs_local_observation()
+    }
+
+    pub(crate) fn observe_local_material_directory(&mut self, local: Option<(String, i32)>) {
+        self.materials.observe_local(local);
     }
     /// Static, explicitly requested history. No avatar; loading never moves focus.
     fn history_ui(&mut self, ui: &mut Ui) {

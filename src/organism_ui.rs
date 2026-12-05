@@ -2877,6 +2877,7 @@ impl crate::TerminalApp {
                 .eva
                 .reduced_motion(self.organism.system_motion.reduced());
             let host_id = self.organism.eva.host_id(ui.ctx());
+            let mut material_owner = None;
             if let Some(session) = self
                 .session_manager
                 .sessions()
@@ -2900,7 +2901,29 @@ impl crate::TerminalApp {
                     task.as_ref().map(|(id, _)| id.clone()),
                     task.map(|(_, rev)| rev).unwrap_or(1),
                 );
+                if self.organism.eva.needs_local_material_observation()
+                    && session.purpose == crate::session::SessionPurpose::Interactive
+                    && session.shell_owns_foreground_pty()
+                    && matches!(
+                        crate::ssh_files_follow::observe_session(session),
+                        crate::ssh_files_follow::Observation::None
+                    )
+                    && !matches!(
+                        crate::session_manager::get_foreground_command(session.get_shell_pid())
+                            .as_deref(),
+                        Some("ssh" | "mosh" | "telnet")
+                    )
+                    && session.terminal.try_lock().is_some_and(|terminal| {
+                        !terminal.is_alt_buffer_active() && terminal.shell_is_prompt_ready()
+                    })
+                {
+                    material_owner =
+                        Some((session.metadata.session_id.clone(), session.get_shell_pid()));
+                }
             }
+            self.organism
+                .eva
+                .observe_local_material_directory(material_owner);
             if self.organism.eva.card_owns_input() {
                 let rows = if self.config.experimental_task_sidebar {
                     self.workspace_task_rows()
