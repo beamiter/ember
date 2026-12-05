@@ -84,6 +84,17 @@ jobs:
           cargo build --locked --manifest-path "$sources/jwm/Cargo.toml" --bin jwm --no-default-features --features backend-x11rb
           sha256sum "$CARGO_TARGET_DIR"/debug/{ember,jcompaniond,jsh,jwm} scripts/test-eva-archived-failure-native.py \
             > "$RUNNER_TEMP/eva-archived-evidence/executables.sha256"
+      - name: Trace the ordinary native close before trying archive review
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/eva-archived-target/debug"
+          dir="$RUNNER_TEMP/eva-archived-evidence"
+          sources="$RUNNER_TEMP/eva-archived-sources"
+          /usr/bin/python3 scripts/test-eva-archived-failure-native.py \
+            --binary "$bin/ember" --daemon "$bin/jcompaniond" --wm "$bin/jwm" --jsh "$bin/jsh" \
+            --core-source "$sources/jterm_core" --coordinator-source "$sources/jcompanion" \
+            --close-diagnostic --output "$dir/close" 2>&1 | tee "$dir/native-close.log"
       - name: Prove archive review only sends after explicit consent
         timeout-minutes: 7
         run: |

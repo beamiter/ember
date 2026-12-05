@@ -857,11 +857,21 @@ impl EvaHost {
             self.close_ui_revision = self.close_ui_revision.saturating_add(1);
             self.close_requested = true;
             runtime.send(Request::Withdraw);
+            if std::env::var_os("EVA_EMBER_CLOSE_TRACE").is_some() {
+                eprintln!(
+                    "EVA_CLOSE_TRACE withdraw_queued has_body={}",
+                    runtime.gate.token().is_some()
+                );
+            }
             return false;
         }
         // The negotiated gate binds the current intent to its authoritative
         // retirement token, including any grant that was already in flight.
-        runtime.gate.withdrawal_accepted()
+        let accepted = runtime.gate.withdrawal_accepted();
+        if accepted && std::env::var_os("EVA_EMBER_CLOSE_TRACE").is_some() {
+            eprintln!("EVA_CLOSE_TRACE withdrawal_accepted");
+        }
+        accepted
     }
     pub fn close_in_progress(&self) -> bool {
         self.close_requested
@@ -931,6 +941,9 @@ impl EvaHost {
             .flatten();
         let needs_body = body.is_some() && body != self.confirmed_body;
         let clear = r.gate.pending_retirement() && r.gate.token().is_none();
+        if clear && std::env::var_os("EVA_EMBER_CLOSE_TRACE").is_some() {
+            eprintln!("EVA_CLOSE_TRACE clear_frame_requested pass={pass}");
+        }
         let dialogue = self
             .dialogue_display_pending
             .as_ref()
@@ -1036,6 +1049,9 @@ impl EvaHost {
                 r.frame_presented(pass);
                 self.confirmed_body = Some(token);
             } else if candidate.clear && r.gate.token().is_none() {
+                if std::env::var_os("EVA_EMBER_CLOSE_TRACE").is_some() {
+                    eprintln!("EVA_CLOSE_TRACE clear_frame_presented pass={pass}");
+                }
                 r.frame_presented(pass);
             }
             if let Some(turn_id) = candidate.dialogue {
