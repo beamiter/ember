@@ -1,4 +1,4 @@
-name: Native Eva archived failure
+name: Native Eva withdrawal control
 on:
   push:
     branches: [ci/eva-archived-failure-native]
@@ -16,6 +16,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
+      EVA_DIAGNOSTIC_MODE: wayland
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -60,8 +61,9 @@ jobs:
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev \
             libxfixes-dev libxi-dev libxrandr-dev libxrender-dev libvulkan1 mesa-vulkan-drivers \
             libssl-dev dbus-x11 xvfb xauth xdotool x11-utils xclip imagemagick tesseract-ocr \
-            fonts-dejavu python3-pil
+            fonts-dejavu python3-pil sway
       - name: Build the native host, coordinator, shell and compositor
+        id: native_binaries
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/eva-archived-evidence"
@@ -85,6 +87,7 @@ jobs:
           sha256sum "$CARGO_TARGET_DIR"/debug/{ember,jcompaniond,jsh,jwm} scripts/test-eva-archived-failure-native.py \
             > "$RUNNER_TEMP/eva-archived-evidence/executables.sha256"
       - name: Trace the ordinary native close before trying archive review
+        if: env.EVA_DIAGNOSTIC_MODE != 'wayland'
         timeout-minutes: 4
         run: |
           set -euo pipefail
@@ -96,6 +99,7 @@ jobs:
             --core-source "$sources/jterm_core" --coordinator-source "$sources/jcompanion" \
             --close-diagnostic --output "$dir/close" 2>&1 | tee "$dir/native-close.log"
       - name: Prove archive review only sends after explicit consent
+        if: env.EVA_DIAGNOSTIC_MODE != 'wayland'
         timeout-minutes: 7
         run: |
           set -euo pipefail
@@ -127,6 +131,18 @@ jobs:
               raise SystemExit("Live fixture binaries differ from the frozen build")
           print("Native archive consent and continuity passed")
           PY
+      - name: Try an independent native Wayland withdrawal positive control
+        if: always() && steps.native_binaries.outcome == 'success'
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/eva-archived-target/debug"
+          dir="$RUNNER_TEMP/eva-archived-evidence"
+          sources="$RUNNER_TEMP/eva-archived-sources"
+          /usr/bin/python3 scripts/test-eva-wayland-withdrawal-control.py \
+            --binary "$bin/ember" --daemon "$bin/jcompaniond" --jsh "$bin/jsh" \
+            --coordinator-source "$sources/jcompanion" --output "$dir/wayland-close" \
+            2>&1 | tee "$dir/wayland-close.log"
       - name: Preserve native evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
