@@ -112,6 +112,22 @@ use jterm_core::agent_workspace::controllers::scope as workspace_scope;
 use jterm_core::agent_workspace::controllers::tools as workspace_tools;
 mod workspace_visibility;
 
+#[cfg(target_os = "linux")]
+fn x11_producer_can_confirm(device: &wgpu::Device) -> bool {
+    // SAFETY: wgpu owns the live device. The guard is only used to read
+    // immutable extension names; no raw handle escapes or is destroyed.
+    let vulkan = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() };
+    vulkan.is_some_and(|device| {
+        let enabled = device.enabled_device_extensions();
+        enabled
+            .iter()
+            .any(|name| name.to_bytes() == b"VK_KHR_present_id")
+            && enabled
+                .iter()
+                .any(|name| name.to_bytes() == b"VK_KHR_present_wait")
+    })
+}
+
 // Xlib window IDs use c_ulong, which is u32 on some targets and u64 on others.
 fn widen_native_window_id(value: impl Into<u64>) -> u64 {
     value.into()
@@ -920,9 +936,22 @@ fn main() -> Result<(), eframe::Error> {
                         _ => None,
                     });
                 #[cfg(target_os = "linux")]
-                app.organism
-                    .eva
-                    .configure_native_x11_owner(native, cc.winit_window());
+                {
+                    if native.is_some() {
+                        let can_confirm = cc
+                            .wgpu_render_state
+                            .as_ref()
+                            .is_some_and(|state| x11_producer_can_confirm(&state.device));
+                        app.organism.eva.configure_x11_body_publication(can_confirm);
+                        log::debug!(
+                            target: "eva_native_publication",
+                            "X11 initial producer capabilities: precise_present={can_confirm}"
+                        );
+                    }
+                    app.organism
+                        .eva
+                        .configure_native_x11_owner(native, cc.winit_window());
+                }
                 app.init_desktop_sessions(native, &cc.egui_ctx);
                 Box::new(app) as Box<dyn eframe::App>
             })

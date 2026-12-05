@@ -67,7 +67,10 @@ def main():
     for name in ("binary", "daemon", "wm", "jsh", "core-source", "coordinator-source", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--close-diagnostic", action="store_true")
+    parser.add_argument("--unsupported-x11-control", action="store_true")
     args = parser.parse_args()
+    if args.unsupported_x11_control and not args.close_diagnostic:
+        parser.error("the unsupported control needs --close-diagnostic")
     args.output.mkdir(mode=0o700, parents=True, exist_ok=False)
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(args.coordinator_source / "tests"))
@@ -172,6 +175,15 @@ def main():
         assert reference == "jsh-exec-v1/{session_id}/{id}/{seq}/{started_at_ms}".format(**old)
         shell = next(item for item in source.source["receipt"]["ancestors"]
                      if Path(item["executable"]) == session.binaries["jsh"])
+        if args.unsupported_x11_control:
+            try:
+                source.open_work_card()
+            except (AssertionError, TimeoutError, subprocess.TimeoutExpired) as error:
+                report["native_work_card_opened"] = False
+                report["work_card_error"] = repr(error)
+            else:
+                report["native_work_card_opened"] = True
+                source._keys("Escape")
         close = close_source_window(session, source)
         report["source_close"] = close
         process = session.host_processes["source"]
@@ -203,6 +215,18 @@ def main():
         wait_for("original Jsh generation closed", lambda: process_birth(shell["pid"]) != shell["start_ticks"])
         close["shell_generation_closed"] = True
         if args.close_diagnostic:
+            if args.unsupported_x11_control:
+                source_log = (session.root / "source.log").read_text(errors="replace")
+                assert "X11 initial producer capabilities: precise_present=false" in source_log
+                assert "EVA_CLOSE_TRACE withdrawal_accepted" in source_log
+                events = [json.loads(line) for line in
+                          (session.root / "relay-events.jsonl").read_text().splitlines()]
+                kinds = [event["kind"] for event in events]
+                assert "withdraw_intent" in kinds and "withdrawal_ready" in kinds
+                assert kinds.index("withdraw_intent") < kinds.index("withdrawal_ready")
+                assert not {"grant", "presented", "revoke", "retired"}.intersection(kinds)
+                report.update(unsupported_x11=True, grant_absent=True, normal_exit_without_retirement=True)
+                assert report['native_work_card_opened'], 'native work card did not open'
             report.update(passed=True, close_diagnostic=True, source_closed=True)
             return
         digest = hashlib.sha256(journal.read_bytes()).hexdigest()

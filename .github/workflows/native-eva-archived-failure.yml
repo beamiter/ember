@@ -1,7 +1,7 @@
-name: Native Eva withdrawal control
+name: Native Eva unsupported X11 capability control
 on:
   push:
-    branches: [ci/eva-archived-failure-native]
+    branches: [ci/eva-x11-unsupported-control]
   pull_request:
     branches: [master]
     paths:
@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
-      EVA_DIAGNOSTIC_MODE: wayland
+      EVA_DIAGNOSTIC_MODE: x11-negative
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -62,6 +62,8 @@ jobs:
             libxfixes-dev libxi-dev libxrandr-dev libxrender-dev libvulkan1 mesa-vulkan-drivers \
             libssl-dev dbus-x11 xvfb xauth xdotool x11-utils xclip imagemagick tesseract-ocr \
             fonts-dejavu python3-pil sway
+      - name: Check the native control fixture syntax
+        run: python3 -m py_compile scripts/test-eva-archived-failure-native.py
       - name: Build the native host, coordinator, shell and compositor
         id: native_binaries
         run: |
@@ -86,8 +88,8 @@ jobs:
           cargo build --locked --manifest-path "$sources/jwm/Cargo.toml" --bin jwm --no-default-features --features backend-x11rb
           sha256sum "$CARGO_TARGET_DIR"/debug/{ember,jcompaniond,jsh,jwm} scripts/test-eva-archived-failure-native.py \
             > "$RUNNER_TEMP/eva-archived-evidence/executables.sha256"
-      - name: Trace the ordinary native close before trying archive review
-        if: env.EVA_DIAGNOSTIC_MODE != 'wayland'
+      - name: Prove unsupported Vulkan does not acquire a body and closes normally
+        if: env.EVA_DIAGNOSTIC_MODE == 'x11-negative'
         timeout-minutes: 4
         run: |
           set -euo pipefail
@@ -97,9 +99,9 @@ jobs:
           /usr/bin/python3 scripts/test-eva-archived-failure-native.py \
             --binary "$bin/ember" --daemon "$bin/jcompaniond" --wm "$bin/jwm" --jsh "$bin/jsh" \
             --core-source "$sources/jterm_core" --coordinator-source "$sources/jcompanion" \
-            --close-diagnostic --output "$dir/close" 2>&1 | tee "$dir/native-close.log"
+            --close-diagnostic --unsupported-x11-control --output "$dir/close" 2>&1 | tee "$dir/native-close.log"
       - name: Prove archive review only sends after explicit consent
-        if: env.EVA_DIAGNOSTIC_MODE != 'wayland'
+        if: env.EVA_DIAGNOSTIC_MODE == 'full'
         timeout-minutes: 7
         run: |
           set -euo pipefail
@@ -132,7 +134,7 @@ jobs:
           print("Native archive consent and continuity passed")
           PY
       - name: Try an independent native Wayland withdrawal positive control
-        if: always() && steps.native_binaries.outcome == 'success'
+        if: always() && steps.native_binaries.outcome == 'success' && env.EVA_DIAGNOSTIC_MODE == 'wayland'
         timeout-minutes: 4
         run: |
           set -euo pipefail

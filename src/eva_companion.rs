@@ -130,6 +130,7 @@ struct X11OwnerRegistration {
 
 pub(crate) struct EvaHost {
     runtime: Option<SharedHost>,
+    retirement_capability: RetirementCapability,
     materials: crate::eva_workspace_materials::Materials,
     #[cfg(target_os = "linux")]
     wayland_owner: Option<WaylandOwnerRegistration>,
@@ -256,6 +257,7 @@ impl Default for EvaHost {
     fn default() -> Self {
         Self {
             runtime: None,
+            retirement_capability: RetirementCapability::NativePresented,
             materials: Default::default(),
             #[cfg(target_os = "linux")]
             wayland_owner: None,
@@ -694,7 +696,20 @@ impl EvaHost {
     pub fn enabled(&self) -> bool {
         self.enabled.unwrap_or_else(host::shared_mode_requested)
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn configure_x11_body_publication(&mut self, can_confirm_native_present: bool) {
+        // Keep the declaration fixed once a runtime may own a body token.
+        if self.runtime.is_none() {
+            self.retirement_capability = if can_confirm_native_present {
+                RetirementCapability::NativePresented
+            } else {
+                RetirementCapability::None
+            };
+        }
+    }
+
     fn runtime(&mut self, ctx: &egui::Context) -> &mut SharedHost {
+        let retirement_capability = self.retirement_capability;
         #[cfg(target_os = "linux")]
         let x11_owner = self.x11_owner.as_mut();
         self.runtime.get_or_insert_with(|| {
@@ -705,14 +720,14 @@ impl EvaHost {
                 if owner.mapped {
                     return SharedHost::from_env_delegating_with_x11(
                         "ember",
-                        RetirementCapability::NativePresented,
+                        retirement_capability,
                         Some(owner.xid),
                         move || ctx.request_repaint(),
                     );
                 }
                 let (host, startup) = SharedHost::from_env_delegating_pending_x11(
                     "ember",
-                    RetirementCapability::NativePresented,
+                    retirement_capability,
                     move || ctx.request_repaint(),
                 );
                 owner.startup = Some(startup);
@@ -720,7 +735,7 @@ impl EvaHost {
             }
             SharedHost::from_env_delegating(
                 "ember",
-                RetirementCapability::NativePresented,
+                retirement_capability,
                 move || ctx.request_repaint(),
             )
         })
