@@ -127,8 +127,19 @@ def main():
                      if Path(item["executable"]) == session.binaries["jsh"])
         close = close_source_window(session, source)
         report["source_close"] = close
-        wait_for("native source window owner exited", lambda: session.host_processes["source"].poll() is not None)
-        close["exit_code"] = session.host_processes["source"].returncode
+        process = session.host_processes["source"]
+        if process.poll() is None:
+            try:
+                source._locate("Close Ember window", timeout=7)
+            except Exception:
+                # A window with no active blocker can close before an OCR frame.
+                if process.poll() is None:
+                    raise
+            else:
+                source._click_label("Close window", "confirm_normal_source_close")
+                close["native_confirmation_clicked"] = True
+        wait_for("native source window owner exited", lambda: process.poll() is not None)
+        close["exit_code"] = process.returncode
         assert close["exit_code"] == 0
         wait_for("original Jsh generation closed", lambda: process_birth(shell["pid"]) != shell["start_ticks"])
         close["shell_generation_closed"] = True
