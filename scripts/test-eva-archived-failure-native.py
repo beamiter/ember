@@ -20,6 +20,29 @@ def process_birth(pid):
         return None
 
 
+def close_source_window(session, source):
+    """Request normal native close without sending a shell exit or killing the process."""
+    from Xlib import X, Xatom, display
+    from Xlib.protocol import event
+
+    with_display = session.env["DISPLAY"]
+    connection = display.Display(with_display)
+    xid = int(session.windows["source"], 0)
+    try:
+        window = connection.create_resource_object("window", xid)
+        owner = window.get_full_property(connection.intern_atom("_NET_WM_PID"), Xatom.CARDINAL)
+        assert owner is not None and list(owner.value) == [source.pid], "source X11 window owner changed"
+        close = connection.intern_atom("WM_DELETE_WINDOW")
+        assert close in (window.get_wm_protocols() or ()), "source window has no native close protocol"
+        message = event.ClientMessage(window=window, client_type=connection.intern_atom("WM_PROTOCOLS"),
+                                      data=(32, [close, X.CurrentTime, 0, 0, 0]))
+        window.send_event(message, event_mask=0, propagate=False)
+        connection.sync()
+    finally:
+        connection.close()
+    return {"route": "WM_DELETE_WINDOW", "xid": xid, "pid": source.pid}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("binary", "daemon", "wm", "jsh", "core-source", "coordinator-source", "output"):
@@ -102,10 +125,13 @@ def main():
         assert reference == "jsh-exec-v1/{session_id}/{id}/{seq}/{started_at_ms}".format(**old)
         shell = next(item for item in source.source["receipt"]["ancestors"]
                      if Path(item["executable"]) == session.binaries["jsh"])
-        source._submit_source_command("exit 0")
-        wait_for("source window exited cleanly", lambda: session.host_processes["source"].poll() is not None)
-        assert session.host_processes["source"].returncode == 0
+        close = close_source_window(session, source)
+        report["source_close"] = close
+        wait_for("native source window owner exited", lambda: session.host_processes["source"].poll() is not None)
+        close["exit_code"] = session.host_processes["source"].returncode
+        assert close["exit_code"] == 0
         wait_for("original Jsh generation closed", lambda: process_birth(shell["pid"]) != shell["start_ticks"])
+        close["shell_generation_closed"] = True
         digest = hashlib.sha256(journal.read_bytes()).hexdigest()
         reopened = session.command(str(session.binaries["jsh"]), "context", "show", old["id"], "--json")
         assert json.loads(reopened.stdout)["execution"] == old
