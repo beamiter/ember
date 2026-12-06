@@ -223,10 +223,10 @@ def main():
         assert live_frost.resolve() == session.binaries["frost"]
         report["reviewer"] = {"adapter": "frost", "pid": reviewer.pid,
                               "sha256": session.binary_hashes["frost"]}
-        reviewer._locate("Eva")
+        # The full Frost window can legitimately show multiple Eva labels.
+        # Open only the unique toolbar control in its observed native crop.
         reviewer.open_work_card()
-        left, top, right, _ = reviewer._locate("Assign named project", scroll=True)
-        reviewer._click_point((round((left + right) / 2), round(top - 21)), "focus_project_scope")
+        reviewer._editor("Plan project ID", "focus_project_scope")
         reviewer._keys("ctrl+a")
         reviewer._type(mission_id)
         assert reviewer._copied_text() == mission_id
@@ -234,8 +234,7 @@ def main():
         reviewer._locate("Review a captured failure", scroll=True)
 
         def review_reference(value, action):
-            left, top, right, _ = reviewer._locate("Review archived failure", scroll=True)
-            reviewer._click_point((round((left + right) / 2), round(top - 19)), "focus_archive_reference")
+            reviewer._editor("Review a captured failure", "focus_archive_reference")
             reviewer._keys("ctrl+a")
             reviewer._type(value)
             assert reviewer._copied_text() == value
@@ -250,7 +249,8 @@ def main():
         assert not provider_log.exists() or not provider_log.read_text().strip()
         assert hashlib.sha256(journal.read_bytes()).hexdigest() == digest
         reviewer.screenshot("review-before-send")
-        reviewer._editor("Question about these materials", "focus_review_question")
+        # This text is the native input placeholder, not an adjacent caption.
+        reviewer._click_label("Question about these materials", "focus_review_question", scroll=True)
         question = "Explain why the reviewed command failed."
         reviewer._type(question)
         assert reviewer._copied_text() == question
