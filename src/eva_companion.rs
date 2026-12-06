@@ -733,11 +733,9 @@ impl EvaHost {
                 owner.startup = Some(startup);
                 return host;
             }
-            SharedHost::from_env_delegating(
-                "ember",
-                retirement_capability,
-                move || ctx.request_repaint(),
-            )
+            SharedHost::from_env_delegating("ember", retirement_capability, move || {
+                ctx.request_repaint()
+            })
         })
     }
     pub fn host_id(&mut self, ctx: &egui::Context) -> String {
