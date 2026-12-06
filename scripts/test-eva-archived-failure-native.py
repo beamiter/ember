@@ -68,7 +68,7 @@ def passive_relay(root, coordinator):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("binary", "daemon", "wm", "jsh", "core-source", "coordinator-source", "output"):
+    for name in ("binary", "receiver", "daemon", "wm", "jsh", "core-source", "coordinator-source", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--close-diagnostic", action="store_true")
     args = parser.parse_args()
@@ -92,12 +92,13 @@ def main():
                 kwargs["cwd"] = self.repository
             return super().launch(name, argv, **kwargs)
 
-    session = Session(SimpleNamespace(host=[("ember", args.binary)], daemon=args.daemon,
+    session = Session(SimpleNamespace(host=[("ember", args.binary), ("frost", args.receiver)], daemon=args.daemon,
         wm=args.wm, shell=args.jsh, renderer="cairo", compositor="glx", screen="1600x1050",
         frame_sync=True, task_canvas=False, performance_run=True))
     report = dict(passed=False, binaries=session.binary_hashes)
     views = []
     try:
+        configure_session(session, "frost")
         configure_session(session, "ember")
         provider_log = configure_provider(session)
         profile = provider_log.parent
@@ -213,23 +214,28 @@ def main():
         reopened = session.command(str(session.binaries["jsh"]), "context", "show", old["id"], "--json")
         assert json.loads(reopened.stdout)["execution"] == old
 
-        session.launch_host(0, instance="reviewer")
-        reviewer = RustCreationUI(session, "ember", instance="reviewer")
+        session.launch_host(1, instance="reviewer")
+        reviewer = RustCreationUI(session, "frost", instance="reviewer")
         views.append(reviewer)
         assert reviewer.pid != source.pid
+        live_frost = Path(f"/proc/{reviewer.pid}/exe")
+        assert hashlib.sha256(live_frost.read_bytes()).hexdigest() == session.binary_hashes["frost"]
+        assert live_frost.resolve() == session.binaries["frost"]
+        report["reviewer"] = {"adapter": "frost", "pid": reviewer.pid,
+                              "sha256": session.binary_hashes["frost"]}
         reviewer._locate("Eva")
         reviewer.open_work_card()
-        reviewer._click_label("Continue in another window", "open_project_scope", scroll=True)
-        reviewer._click_label("Shared project ID", "focus_project_scope", scroll=True)
+        left, top, right, _ = reviewer._locate("Assign named project", scroll=True)
+        reviewer._click_point((round((left + right) / 2), round(top - 21)), "focus_project_scope")
+        reviewer._keys("ctrl+a")
         reviewer._type(mission_id)
         assert reviewer._copied_text() == mission_id
-        reviewer._click_label("Use project scope", "bind_saved_mission", scroll=True)
-        reviewer._click_label("Continue in another window", "close_project_scope", scroll=True)
-        reviewer._click_label("Review a captured failure", "open_archive_review", scroll=True)
+        reviewer._click_label("Assign named project", "bind_saved_mission", scroll=True)
+        reviewer._locate("Review a captured failure", scroll=True)
 
         def review_reference(value, action):
             left, top, right, _ = reviewer._locate("Review archived failure", scroll=True)
-            reviewer._click_point((round((left + right) / 2), round(top - 17)), "focus_archive_reference")
+            reviewer._click_point((round((left + right) / 2), round(top - 19)), "focus_archive_reference")
             reviewer._keys("ctrl+a")
             reviewer._type(value)
             assert reviewer._copied_text() == value

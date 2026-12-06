@@ -1,14 +1,14 @@
-name: Ember real archive review and consent
+name: Ember to Frost native archive and consent
 on:
   push:
-    branches: [ci/eva-archive-consent-clean-draft-dec6]
+    branches: [ci/ember-to-frost-native-archive-dec6]
 permissions:
   contents: read
 
 jobs:
   archived-failure:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 40
     env:
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
@@ -41,6 +41,12 @@ jobs:
           ref: '9c7295dfede12dd9b562493fb836ee60ab2f89af'
           path: fixture/jwm
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: beamiter/frost
+          ref: 'ba1f79cf76d883d8dda6589d00114cb0cccb1835'
+          path: fixture/frost
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
       - name: Install isolated native dependencies
         run: |
@@ -66,7 +72,7 @@ jobs:
           cp -a -- "$GITHUB_WORKSPACE/fixture/." "$sources/"
           {
             printf 'ember '; git rev-parse HEAD
-            for repo in jterm_core jcompanion jsh jwm; do
+            for repo in jterm_core jcompanion jsh jwm frost; do
               printf '%s ' "$repo"; git -C "$sources/$repo" rev-parse HEAD
             done
             rustc -Vv
@@ -77,7 +83,31 @@ jobs:
           cargo build --locked --manifest-path "$sources/jcompanion/Cargo.toml" --bin jcompaniond
           cargo build --locked --manifest-path "$sources/jsh/Cargo.toml" --bin jsh --no-default-features
           cargo build --locked --manifest-path "$sources/jwm/Cargo.toml" --bin jwm --no-default-features --features backend-x11rb
-          sha256sum "$CARGO_TARGET_DIR"/debug/{ember,jcompaniond,jsh,jwm} scripts/test-eva-archived-failure-native.py \
+          python3 - "$sources/frost" <<'PIN'
+          import sys
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          for name, expected in [("Cargo.toml",4),("Cargo.lock",12)]:
+              p=root/name
+              s=p.read_text()
+              assert s.count("aeecbb58f3a06b6686af983256e443bb0e6c200a")==expected
+              p.write_text(s.replace("aeecbb58f3a06b6686af983256e443bb0e6c200a","57254ae4adbccbd466e14ec159071a8396a09163"))
+          PIN
+          cargo metadata --locked --manifest-path "$sources/frost/Cargo.toml" --format-version 1 \
+            > "$RUNNER_TEMP/frost-effective-metadata.json"
+          python3 - "$RUNNER_TEMP/frost-effective-metadata.json" <<'LOCK'
+          import json, sys
+          from pathlib import Path
+          d=json.loads(Path(sys.argv[1]).read_text())
+          names={"jterm_core","jterm_engine","jterm_protocol"}
+          rows=[(p["name"],p["source"]) for p in d["packages"] if p["name"] in names]
+          assert len(rows)==3 and set(n for n,_ in rows)==names
+          assert all(s.endswith("#57254ae4adbccbd466e14ec159071a8396a09163") for _,s in rows)
+          print("Frost effective core pins:", sorted(rows))
+          LOCK
+          sha256sum "$sources/frost"/{Cargo.toml,Cargo.lock} > "$RUNNER_TEMP/eva-archived-evidence/frost-effective-cargo.sha256"
+          cargo build --locked --manifest-path "$sources/frost/Cargo.toml" --bin frost
+          sha256sum "$CARGO_TARGET_DIR"/debug/{ember,jcompaniond,jsh,jwm,frost} scripts/test-eva-archived-failure-native.py \
             > "$RUNNER_TEMP/eva-archived-evidence/executables.sha256"
       - name: Prove archive review only sends after explicit consent
         timeout-minutes: 7
@@ -87,7 +117,7 @@ jobs:
           dir="$RUNNER_TEMP/eva-archived-evidence"
           sources="$RUNNER_TEMP/eva-archived-sources"
           /usr/bin/python3 scripts/test-eva-archived-failure-native.py \
-            --binary "$bin/ember" --daemon "$bin/jcompaniond" --wm "$bin/jwm" --jsh "$bin/jsh" \
+            --binary "$bin/ember" --receiver "$bin/frost" --daemon "$bin/jcompaniond" --wm "$bin/jwm" --jsh "$bin/jsh" \
             --core-source "$sources/jterm_core" --coordinator-source "$sources/jcompanion" \
             --output "$dir/result" 2>&1 | tee "$dir/native-driver.log"
           /usr/bin/python3 - "$dir/result/report.json" <<'PY'
@@ -105,17 +135,19 @@ jobs:
           for line in (Path(sys.argv[1]).parents[1] / "executables.sha256").read_text().splitlines():
               digest, source = line.split(maxsplit=1)
               name = Path(source).name
-              if name in ("ember", "jcompaniond", "jsh", "jwm"):
+              if name in ("ember", "jcompaniond", "jsh", "jwm", "frost"):
                   digests[name] = digest
-          if result.get("binaries") != digests or len(digests) != 4:
+          if result.get("binaries") != digests or len(digests) != 5:
               raise SystemExit("Live fixture binaries differ from the frozen build")
-          print("Native archive consent and continuity passed")
+          if result.get("reviewer", {}).get("adapter") != "frost" or result["reviewer"]["sha256"] != digests["frost"]:
+              raise SystemExit("Unexpected archive reviewer")
+          print("Native Ember-to-Frost archive consent and continuity passed")
           PY
       - name: Preserve native evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ember-native-archive-consent-${{ github.sha }}
+          name: ember-frost-native-archive-consent-${{ github.sha }}
           path: ${{ runner.temp }}/eva-archived-evidence
           if-no-files-found: warn
           retention-days: 14
