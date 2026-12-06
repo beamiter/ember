@@ -106,10 +106,37 @@ def main():
         report["window"] = {"pid": host.pid, "id": window["id"], "shell": window["shell"]}
         report["compositor"] = {"pid": compositor.pid, "display": display.name,
                                "outputs": [o["name"] for o in wm("-t", "get_outputs") if o["active"]]}
-        await_value("no actual initial presented Eva body", lambda: any(
-            e["kind"] == "presented" and e.get("direction") == "client" for e in events()), timeout=22)
+        # The no-input control had zero keyboard capability and no enter.
+        # Attach a private virtual keyboard without typing or switching focus elsewhere.
+        keyboard = session.launch("wayland-keyboard", ["wtype", "-s", "45000"])
+        def private_keyboard():
+            assert keyboard.poll() is None, "virtual keyboard exited before measurement"
+            return next((row for row in wm("-t", "get_inputs")
+                         if row.get("type") == "keyboard"), None)
+        keyboard_row = await_value("private virtual keyboard not registered", private_keyboard)
+        report["keyboard"] = keyboard_row["identifier"]
+        [focused] = wm(f'[con_id={window["id"]}] focus')
+        assert focused["success"]
+        await_value("owned Ember container did not become focused", lambda: any(
+            row["id"] == window["id"] and row.get("focused")
+            for row in find(wm("-t", "get_tree"), host.pid)))
+        report["owned_container_focused"] = True
+
+        def observed(predicate):
+            return next((event for event in events() if predicate(event)), None)
+
+        focused_event = await_value("no client Focus true on the wire", lambda: observed(
+            lambda e: e["kind"] == "focus" and e.get("direction") == "client"
+            and e.get("focused") is True))
+        report["focus_true_index"] = focused_event["index"]
+        grant = await_value("no body grant after verified focus", lambda: observed(
+            lambda e: e["kind"] == "grant" and e.get("direction") == "server"))
+        report["grant_index"] = grant["index"]
+        present = await_value("no actual initial presented Eva body", lambda: observed(
+            lambda e: e["kind"] == "presented" and e.get("direction") == "client"
+            and e["index"] > grant["index"]), timeout=22)
+        report["presentation_index"] = present["index"]
         before = events()
-        assert any(e["kind"] == "grant" and e.get("direction") == "server" for e in before)
         report["initial_grant_presented"] = True
         # Sway 'kill' here is an ordinary xdg_toplevel.close request to the
         # owned view, not a Unix signal or permission to bypass an app guard.
@@ -136,7 +163,7 @@ def main():
         raise
     finally:
         session.close()
-        for name in ("ember.log", "daemon.log", "relay.log", "sway.log", "relay-events.jsonl"):
+        for name in ("ember.log", "daemon.log", "relay.log", "sway.log", "wayland-keyboard.log", "relay-events.jsonl"):
             src = session.root / name
             if src.is_file():
                 shutil.copyfile(src, args.output / name)

@@ -52,6 +52,10 @@ def passive_relay(root, coordinator):
         def classify(self, label, generation, direction, frame, packet):
             body = packet["body"] if direction == "client" else packet
             kind = body.get("type")
+            metadata = body.get("metadata", {}) if kind == "host_metadata" else body
+            if direction == "client" and metadata.get("type") == "focus":
+                self.event(label=label, connection=generation, direction=direction, kind="focus",
+                           focused=metadata.get("focused"), action="forward")
             if kind in CLOSE_EVENTS:
                 safe = {key: body[key] for key in ("intent", "token", "previous_token",
                     "retired_token", "presentation_serial") if key in body}
