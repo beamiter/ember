@@ -261,8 +261,38 @@ def main():
         review_reference(stale_reference, "try_wrong_execution_generation")
         reviewer._locate("no available", scroll=True)
         assert not provider_log.exists() or not provider_log.read_text().strip()
+        report["receiver_stale_ref_rendered"] = True
+        report["zero_provider_after_stale_ref"] = True
         review_reference(reference, "open_exact_failure")
-        reviewer._locate("Archived failed command output", scroll=True)
+        assert not provider_log.exists() or not provider_log.read_text().strip()
+        # Frost renders the packet inside its own 260px scroller, above the
+        # consent input. Scroll that pane, not the surrounding work card.
+        caption = "Review saved project materials"
+        left, top, right, bottom = reviewer._locate(caption, scroll=True)
+        report["receiver_review_card_rendered"] = True
+        reviewer.screenshot("review-card-before-material-scroll")
+        inside = (round((left + right) / 2), min(round(bottom + 105), reviewer._height - 20))
+        assert 0 <= inside[0] < reviewer._width and bottom + 30 < inside[1]
+        from rust_ui import phrase_boxes, unique_box
+        matched = False
+        for depth in range(8):
+            reviewer._scan(psm=11)
+            current_caption = unique_box(phrase_boxes(reviewer._tsv, caption),
+                                         reviewer._width, reviewer._height)
+            assert current_caption is not None and abs(current_caption[1] - top) <= 16, (
+                "the parent work card moved instead of the material scroller")
+            archived = unique_box(phrase_boxes(reviewer._tsv, "Archived failed command output"),
+                                  reviewer._width, reviewer._height)
+            if archived and bottom <= archived[1] <= bottom + 270:
+                matched = True
+                report["receiver_archive_label_visible"] = True
+                break
+            if depth < 7:
+                session.command("xdotool", "mousemove", "--window", str(reviewer.window),
+                                str(inside[0]), str(inside[1]),
+                                "click", "--repeat", "2", "--delay", "55", "5")
+                time.sleep(.16)
+        assert matched, "the reviewed archive did not become visible in the material scroller"
         assert not provider_log.exists() or not provider_log.read_text().strip()
         assert hashlib.sha256(journal.read_bytes()).hexdigest() == digest
         reviewer.screenshot("review-before-send")
