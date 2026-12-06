@@ -223,9 +223,26 @@ def main():
         assert live_frost.resolve() == session.binaries["frost"]
         report["reviewer"] = {"adapter": "frost", "pid": reviewer.pid,
                               "sha256": session.binary_hashes["frost"]}
-        # The full Frost window can legitimately show multiple Eva labels.
-        # Open only the unique toolbar control in its observed native crop.
-        reviewer.open_work_card()
+        # WM mapping can precede the Iced client paint. Wait for the unique
+        # native toolbar label, but never retry after a click or other error.
+        session.focus("reviewer")
+        def open_visible_frost_toolbar():
+            try:
+                reviewer._open_native_eva_toolbar()
+            except RuntimeError as error:
+                if str(error) != "the owned native toolbar has no unique Eva entry":
+                    raise
+                missed = report.get("receiver_prepaint_checks", 0)
+                if missed == 0:
+                    shutil.copyfile(reviewer.directory / "eva-toolbar-full-frame.png",
+                                    reviewer.directory / "before-toolbar-paint.png")
+                report["receiver_prepaint_checks"] = missed + 1
+                return False
+            return True
+        wait_for("Frost's unique rendered native toolbar", open_visible_frost_toolbar, timeout=25)
+        reviewer._scroll_point = None
+        reviewer._locate("Ask Eva Enter to send", scroll=True)
+        reviewer.screenshot("eva-work-card")
         reviewer._editor("Plan project ID", "focus_project_scope")
         reviewer._keys("ctrl+a")
         reviewer._type(mission_id)
