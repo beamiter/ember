@@ -14,7 +14,7 @@ path = "lib.rs"
 jterm_engine = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "a0c9eef143adf6b90891ac20b440257b886dc0a3" }
 shared_core = { package = "jterm_core", version = "0.2.0", git = "https://github.com/beamiter/jterm_core.git", rev = "a0c9eef143adf6b90891ac20b440257b886dc0a3" }
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.151"
+serde_json = "=1.0.157"
 toml = "=1.1.4"
 once_cell = "=1.21.4"
 uuid = { version = "=1.26.0", features = ["v4"] }
