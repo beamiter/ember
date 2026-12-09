@@ -133,6 +133,93 @@ impl PreviewText {
     }
 }
 
+#[derive(PartialEq)]
+struct WrappedSourceStyle {
+    width: f32,
+    font: egui::FontId,
+    row_spacing: f32,
+    pixels_per_point: f32,
+}
+
+struct WrappedSourceRows {
+    style: WrappedSourceStyle,
+    /// Start of each logical line followed by the end of the final row.
+    offsets: Vec<f32>,
+}
+
+impl WrappedSourceRows {
+    fn measure(
+        ui: &egui::Ui,
+        text: &PreviewText,
+        digits: usize,
+        style: WrappedSourceStyle,
+    ) -> Self {
+        let offsets = ui.fonts_mut(|fonts| {
+            let gutter = fonts
+                .layout_no_wrap(
+                    source_gutter(0, digits),
+                    style.font.clone(),
+                    egui::Color32::WHITE,
+                )
+                .size();
+            let ascii_width = (b' '..=b'~')
+                .map(|byte| fonts.glyph_width(&style.font, char::from(byte)))
+                .fold(0.0_f32, f32::max);
+            let mut offsets = Vec::with_capacity(text.starts.len() + 1);
+            offsets.push(0.0);
+            let mut offset = 0.0;
+            for index in 0..text.starts.len() {
+                let line = text.line(index);
+                // Most source lines fit without shaping. Measure longer rows
+                // and font fallback using the same wrap width as their labels.
+                let fits_ascii = gutter.x + line.len() as f32 * ascii_width + 2.0 <= style.width
+                    && line.bytes().all(|byte| (b' '..=b'~').contains(&byte));
+                let height = if fits_ascii {
+                    gutter.y
+                } else {
+                    fonts
+                        .layout_job(wrapped_source_job(line, index + 1, digits, &style))
+                        .size()
+                        .y
+                };
+                offset += height + style.row_spacing;
+                offsets.push(offset);
+            }
+            offsets
+        });
+        Self { style, offsets }
+    }
+
+    fn visible(&self, viewport: egui::Rect) -> std::ops::Range<usize> {
+        let count = self.offsets.len() - 1;
+        let start = self
+            .offsets
+            .partition_point(|&offset| offset <= viewport.min.y)
+            .saturating_sub(1)
+            .min(count - 1);
+        let end = self
+            .offsets
+            .partition_point(|&offset| offset < viewport.max.y)
+            .clamp(start + 1, count);
+        start..end
+    }
+}
+
+fn source_gutter(line: usize, digits: usize) -> String {
+    format!("{line:>digits$} │ ")
+}
+
+fn wrapped_source_job(
+    line: &str,
+    row: usize,
+    digits: usize,
+    style: &WrappedSourceStyle,
+) -> egui::text::LayoutJob {
+    let mut text = source_gutter(row, digits);
+    text.push_str(line);
+    egui::text::LayoutJob::simple(text, style.font.clone(), egui::Color32::WHITE, style.width)
+}
+
 type PreviewResult = Result<LoadedPreview, String>;
 
 #[derive(Clone, Copy)]
@@ -153,6 +240,7 @@ pub struct LocalPreviewPanel {
     pending_shortcut: Option<(u64, PreviewShortcut)>,
     pending: Option<(u64, Receiver<PreviewResult>)>,
     text: Option<PreviewText>,
+    wrapped_source_rows: Option<WrappedSourceRows>,
     texture: Option<egui::TextureHandle>,
     texture_nearest: Option<egui::TextureHandle>,
     error: Option<String>,
@@ -186,6 +274,7 @@ impl Default for LocalPreviewPanel {
             pending_shortcut: None,
             pending: None,
             text: None,
+            wrapped_source_rows: None,
             texture: None,
             texture_nearest: None,
             error: None,
@@ -442,6 +531,7 @@ impl LocalPreviewPanel {
         self.candidate = None;
         self.last_request = None;
         self.text = None;
+        self.wrapped_source_rows = None;
         self.texture = None;
         self.texture_nearest = None;
         self.error = None;
@@ -506,10 +596,12 @@ impl LocalPreviewPanel {
                             .is_none_or(|previous| previous.source != text)
                         {
                             self.text = Some(PreviewText::new(text));
+                            self.wrapped_source_rows = None;
                         }
                     }
                     crate::local_preview::PreviewContent::Image(image) => {
                         self.text = None;
+                        self.wrapped_source_rows = None;
                         self.markdown_rendered = false;
                         self.matches = SourceMatches::default();
                         let nearest = ctx.load_texture(
@@ -747,6 +839,9 @@ impl LocalPreviewPanel {
                                     .toggle_value(&mut self.wrap_enabled, "Wrap")
                                     .on_hover_text("Toggle soft line wrapping");
                                 crate::ui::remember_inspector_control(ui, &wrap_btn);
+                                if wrap_btn.changed() && self.selected_line.is_some() {
+                                    self.seek_pending = true;
+                                }
                             }
                         }
                     }
@@ -1100,95 +1195,163 @@ impl LocalPreviewPanel {
         );
         let row_height = ui.fonts_mut(|fonts| fonts.row_height(&font));
         let digits = count.to_string().len().max(2);
-        let mut scroll = egui::ScrollArea::both()
-            .id_salt(("local_preview_content", self.content_revision))
-            .auto_shrink([false, false]);
+        let wrap = self.wrap_enabled;
+        let mut scroll = if wrap {
+            egui::ScrollArea::vertical()
+        } else {
+            egui::ScrollArea::both()
+        }
+        .id_salt(("local_preview_content", self.content_revision, wrap))
+        .auto_shrink([false, false]);
         let active = self.find_open.then(|| self.matches.active()).flatten();
-        if self.seek_pending {
-            let index = target.unwrap_or(1) - 1;
-            let x = if self.wrap_enabled {
-                0.0
-            } else {
-                active
-                    .filter(|hit| hit.line == index + 1)
-                    .map_or(0.0, |hit| {
-                        let line_str = text.line(index);
-                        let safe_start = clamp_char_boundary(line_str, hit.start);
-                        let prefix = format!("{:>digits$} │ {}", hit.line, &line_str[..safe_start]);
-                        let width = ui.fonts_mut(|fonts| {
-                            fonts
-                                .layout_no_wrap(prefix, font.clone(), egui::Color32::WHITE)
-                                .size()
-                                .x
-                        });
-                        (width - ui.available_width() * 0.2).max(0.0)
-                    })
-            };
-            scroll = scroll.horizontal_scroll_offset(x);
+        let seek = std::mem::take(&mut self.seek_pending).then_some(target.unwrap_or(1) - 1);
+        if let Some(index) = seek.filter(|_| !wrap) {
+            let x = active
+                .filter(|hit| hit.line == index + 1)
+                .map_or(0.0, |hit| {
+                    let line = text.line(index);
+                    let start = clamp_char_boundary(line, hit.start);
+                    let prefix = source_gutter(hit.line, digits) + &line[..start];
+                    let width = ui.fonts_mut(|fonts| {
+                        fonts
+                            .layout_no_wrap(prefix, font.clone(), egui::Color32::WHITE)
+                            .size()
+                            .x
+                    });
+                    (width - ui.available_width() * 0.2).max(0.0)
+                });
             let stride = row_height + ui.spacing().item_spacing.y;
             let context = (ui.available_height() - stride).max(0.0) / 2.0;
-            scroll = scroll.vertical_scroll_offset((index as f32 * stride - context).max(0.0));
-            self.seek_pending = false;
+            scroll = scroll
+                .horizontal_scroll_offset(x)
+                .vertical_scroll_offset((index as f32 * stride - context).max(0.0));
         }
-        let mut clicked_row: Option<usize> = None;
-        let wrap_mode = if self.wrap_enabled {
-            egui::TextWrapMode::Wrap
-        } else {
-            egui::TextWrapMode::Extend
-        };
+        let mut clicked_row = None;
         let gutter_color = egui::Color32::from_rgb(104, 122, 148);
         let selected_bg = egui::Color32::from_rgba_unmultiplied(64, 98, 168, 72);
+        let mut draw_row = |ui: &mut egui::Ui, index: usize| {
+            let row = index + 1;
+            let is_selected = target == Some(row);
+            let background = if is_selected {
+                selected_bg
+            } else {
+                egui::Color32::TRANSPARENT
+            };
+            let hits = if self.find_open {
+                self.matches.hits(Some(row))
+            } else {
+                &[]
+            };
+            let base = egui::TextFormat {
+                font_id: font.clone(),
+                color: ui.visuals().text_color(),
+                background,
+                ..Default::default()
+            };
+            let gutter = egui::TextFormat {
+                color: if is_selected {
+                    egui::Color32::from_rgb(255, 209, 122)
+                } else {
+                    gutter_color
+                },
+                ..base.clone()
+            };
+            let mut job = egui::text::LayoutJob::default();
+            job.append(&source_gutter(row, digits), 0.0, gutter);
+            append_highlighted_line(&mut job, text.line(index), lang, hits, active, &base);
+            let response = ui.add(
+                egui::Label::new(job)
+                    .selectable(true)
+                    .sense(egui::Sense::click())
+                    .wrap_mode(if wrap {
+                        egui::TextWrapMode::Wrap
+                    } else {
+                        egui::TextWrapMode::Extend
+                    }),
+            );
+            if response.clicked() {
+                clicked_row = Some(row);
+            }
+        };
         egui::Frame::new()
             .fill(egui::Color32::from_rgb(10, 17, 29))
             .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(38, 54, 78)))
             .corner_radius(egui::CornerRadius::same(7))
             .inner_margin(egui::Margin::symmetric(6, 4))
             .show(ui, |ui| {
-                scroll.show_rows(ui, row_height, count, |ui, range| {
-                    for index in range {
-                        let line = text.line(index);
-                        let row = index + 1;
-                        let is_selected = target == Some(row);
-                        let row_bg = if is_selected {
-                            selected_bg
-                        } else {
-                            egui::Color32::TRANSPARENT
+                if wrap {
+                    scroll.show_viewport(ui, |ui, viewport| {
+                        let style = WrappedSourceStyle {
+                            width: ui.available_width(),
+                            font: font.clone(),
+                            row_spacing: ui.spacing().item_spacing.y,
+                            pixels_per_point: ui.pixels_per_point(),
                         };
-                        let hits = if self.find_open {
-                            self.matches.hits(Some(row))
-                        } else {
-                            &[]
-                        };
-                        let base_format = egui::TextFormat {
-                            font_id: font.clone(),
-                            color: ui.visuals().text_color(),
-                            background: row_bg,
-                            ..Default::default()
-                        };
-                        let gutter_format = egui::TextFormat {
-                            font_id: font.clone(),
-                            color: if is_selected {
-                                egui::Color32::from_rgb(255, 209, 122)
-                            } else {
-                                gutter_color
-                            },
-                            background: row_bg,
-                            ..Default::default()
-                        };
-                        let mut job = egui::text::LayoutJob::default();
-                        job.append(&format!("{row:>digits$} │ "), 0.0, gutter_format);
-                        append_highlighted_line(&mut job, line, lang, hits, active, &base_format);
-                        let resp = ui.add(
-                            egui::Label::new(job)
-                                .selectable(true)
-                                .sense(egui::Sense::click())
-                                .wrap_mode(wrap_mode),
-                        );
-                        if resp.clicked() {
-                            clicked_row = Some(row);
+                        if self
+                            .wrapped_source_rows
+                            .as_ref()
+                            .is_none_or(|rows| rows.style != style)
+                        {
+                            self.wrapped_source_rows =
+                                Some(WrappedSourceRows::measure(ui, text, digits, style));
                         }
-                    }
-                });
+                        let rows = self.wrapped_source_rows.as_ref().unwrap();
+                        ui.set_height((rows.offsets[count] - rows.style.row_spacing).max(0.0));
+                        let content = ui.max_rect();
+                        if let Some(index) = seek {
+                            let mut target_y = content.top() + rows.offsets[index];
+                            if let Some(hit) = active.filter(|hit| hit.line == index + 1) {
+                                let line = text.line(index);
+                                let start = clamp_char_boundary(line, hit.start);
+                                let cursor = egui::text::CCursor {
+                                    index: egui::text::CharIndex(
+                                        source_gutter(hit.line, digits).chars().count()
+                                            + line[..start].chars().count(),
+                                    ),
+                                    prefer_next_row: true,
+                                };
+                                target_y += ui.fonts_mut(|fonts| {
+                                    fonts
+                                        .layout_job(wrapped_source_job(
+                                            line,
+                                            hit.line,
+                                            digits,
+                                            &rows.style,
+                                        ))
+                                        .pos_from_cursor(cursor)
+                                        .min
+                                        .y
+                                });
+                            }
+                            ui.scroll_to_rect_animation(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(content.left(), target_y),
+                                    egui::vec2(1.0, row_height),
+                                ),
+                                Some(egui::Align::Center),
+                                egui::style::ScrollAnimation::none(),
+                            );
+                        }
+                        for index in rows.visible(viewport) {
+                            let top = content.top() + rows.offsets[index];
+                            let bottom =
+                                content.top() + rows.offsets[index + 1] - rows.style.row_spacing;
+                            let row = egui::Rect::from_x_y_ranges(content.x_range(), top..=bottom);
+                            ui.scope_builder(
+                                egui::UiBuilder::new().id_salt(index).max_rect(row),
+                                |ui| {
+                                    draw_row(ui, index);
+                                },
+                            );
+                        }
+                    });
+                } else {
+                    scroll.show_rows(ui, row_height, count, |ui, range| {
+                        for index in range {
+                            draw_row(ui, index);
+                        }
+                    });
+                }
             });
         if let Some(row) = clicked_row {
             self.selected_line = Some(row);
@@ -1610,6 +1773,73 @@ mod tests {
         assert!(copied.platform_output.commands.iter().any(|command| {
             matches!(command, egui::OutputCommand::CopyText(text) if text == &line)
         }));
+    }
+
+    #[test]
+    fn wrapped_source_reveals_logical_lines_and_matches_inside_tall_lines() {
+        fn marker_visible(output: &egui::FullOutput, marker: &str) -> bool {
+            fn visible(shape: &egui::Shape, clip: egui::Rect, marker: &str) -> bool {
+                match shape {
+                    egui::Shape::Text(text) => {
+                        let source = &text.galley.job.text;
+                        source.find(marker).is_some_and(|byte| {
+                            let cursor = egui::text::CCursor {
+                                index: egui::text::CharIndex(source[..byte].chars().count()),
+                                prefer_next_row: true,
+                            };
+                            let position = text.galley.pos_from_cursor(cursor).center();
+                            clip.contains(text.pos + position.to_vec2())
+                        })
+                    }
+                    egui::Shape::Vec(shapes) => {
+                        shapes.iter().any(|shape| visible(shape, clip, marker))
+                    }
+                    _ => false,
+                }
+            }
+            output
+                .shapes
+                .iter()
+                .any(|shape| visible(&shape.shape, shape.clip_rect, marker))
+        }
+
+        let prose = "alpha beta 漢 gamma ";
+        let source = format!(
+            "{}go to this source line\n{}{}deep match in a wrapped line\nend\n",
+            format!("{}\n", prose.repeat(50)).repeat(30),
+            format!("{}\n", prose.repeat(40)).repeat(10),
+            prose.repeat(425),
+        );
+        let mut panel = LocalPreviewPanel {
+            session_id: "owner".into(),
+            visible: true,
+            path: PathBuf::from("/tmp/wrapped-preview.txt"),
+            wrap_enabled: true,
+            selected_line: Some(31),
+            seek_pending: true,
+            text: Some(PreviewText::new(source)),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        // Egui samples ScrollArea's queued target on the following frame.
+        frame(&mut panel, &ctx, "owner", vec![]);
+        frame(&mut panel, &ctx, "owner", vec![]);
+        let output = frame(&mut panel, &ctx, "owner", vec![]);
+        assert!(marker_visible(&output, "go to this source line"));
+
+        let query = "deep match in a wrapped line";
+        panel.find_open = true;
+        panel.find_query = query.into();
+        panel
+            .matches
+            .update(&panel.text.as_ref().unwrap().source, query, true);
+        let hit = panel.matches.step(panel.selected_line, false).unwrap();
+        panel.selected_line = Some(hit.line);
+        panel.seek_pending = true;
+        frame(&mut panel, &ctx, "owner", vec![]);
+        frame(&mut panel, &ctx, "owner", vec![]);
+        let output = frame(&mut panel, &ctx, "owner", vec![]);
+        assert!(marker_visible(&output, query));
     }
 
     #[test]
