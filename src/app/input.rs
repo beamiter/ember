@@ -438,7 +438,7 @@ fn block_search_key_route(
 /// Enter in the same raw event batch, the previous frame's focus snapshot is
 /// stale and Enter must be left for egui to deliver to the newly focused
 /// control.
-fn block_search_event_may_change_focus(event: &egui::Event) -> bool {
+fn overlay_event_may_change_focus(event: &egui::Event) -> bool {
     match event {
         egui::Event::Key {
             key: egui::Key::Tab,
@@ -485,12 +485,24 @@ pub(crate) fn should_block_terminal_input(
 fn dispatch_search_panel_keys(
     events: &[egui::Event],
     open: bool,
+    mut query_owns_navigation: bool,
     mut dispatch: impl FnMut(egui::Key, egui::Modifiers),
 ) {
     if !open {
         return;
     }
     for event in events {
+        // A focus transfer earlier in this batch resolves when egui draws the
+        // widgets. Leave its subsequent keys to the native controls.
+        query_owns_navigation &= !overlay_event_may_change_focus(event)
+            && !matches!(
+                event,
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                }
+            );
         if let egui::Event::Key {
             key,
             modifiers,
@@ -498,9 +510,17 @@ fn dispatch_search_panel_keys(
             ..
         } = event
         {
-            dispatch(*key, *modifiers);
-            if *key == egui::Key::Escape {
-                break;
+            match key {
+                egui::Key::Escape => {
+                    dispatch(*key, *modifiers);
+                    break;
+                }
+                egui::Key::Enter | egui::Key::ArrowUp | egui::Key::ArrowDown
+                    if query_owns_navigation =>
+                {
+                    dispatch(*key, *modifiers);
+                }
+                _ => {}
             }
         }
     }
@@ -720,6 +740,7 @@ fn ordered_key_presses_with_releases(
         match event {
             egui::Event::Key {
                 key,
+                physical_key,
                 modifiers,
                 pressed: true,
                 ..
@@ -727,8 +748,22 @@ fn ordered_key_presses_with_releases(
                 // If the previous printable press emitted no Text event, a new
                 // press ends that possible pairing.
                 printable_press_awaiting_text = is_printable_key(*key);
-                let command = build_keybinding_string(*key, *modifiers)
-                    .and_then(|chord| bindings.get_command(&chord));
+                let lookup = |key| {
+                    build_keybinding_string(key, *modifiers)
+                        .and_then(|chord| bindings.get_command(&chord))
+                };
+                let command = lookup(*key).or_else(|| {
+                    // On layouts such as US X11, Shift+/ reports `?` on the
+                    // physical Slash key. An explicit logical binding wins.
+                    if *key == egui::Key::Questionmark
+                        && *physical_key == Some(egui::Key::Slash)
+                        && modifiers.shift
+                    {
+                        lookup(egui::Key::Slash)
+                    } else {
+                        None
+                    }
+                });
                 batch.presses.push(OrderedKeyPress {
                     event_index,
                     event: event.clone(),
@@ -778,6 +813,59 @@ fn ordered_key_presses(
     bindings: &keybindings::KeyBindings,
 ) -> OrderedKeyBatch {
     ordered_key_presses_with_releases(events, bindings, &[])
+}
+
+#[cfg(test)]
+#[test]
+fn help_shortcut_accepts_shifted_slash_without_overriding_a_logical_binding() {
+    use keybindings::Command;
+
+    let modifiers = egui::Modifiers {
+        ctrl: true,
+        shift: true,
+        command: true,
+        ..Default::default()
+    };
+    let questionmark = |physical_key| egui::Event::Key {
+        key: egui::Key::Questionmark,
+        physical_key,
+        modifiers,
+        pressed: true,
+        repeat: false,
+    };
+    let mut bindings = keybindings::KeyBindings::default_bindings();
+    let mut events = vec![
+        questionmark(Some(egui::Key::Slash)),
+        egui::Event::Text("?".into()),
+    ];
+    assert_eq!(
+        ordered_key_presses(&events, &bindings).presses[0].command,
+        Some(Command::HelpToggle)
+    );
+    consume_bound_key_event(&mut events, egui::Key::Questionmark, modifiers);
+    assert!(events.is_empty());
+
+    let unrelated = [questionmark(Some(egui::Key::Period))];
+    assert_eq!(
+        ordered_key_presses(&unrelated, &bindings).presses[0].command,
+        None
+    );
+    let shifted_slash = [questionmark(Some(egui::Key::Slash))];
+    bindings.bindings.remove("ctrl+shift+/");
+    assert_eq!(
+        ordered_key_presses(&shifted_slash, &bindings).presses[0].command,
+        None
+    );
+    bindings
+        .bindings
+        .insert("ctrl+shift+/".into(), Command::HelpToggle.to_string());
+    bindings
+        .bindings
+        .insert("ctrl+shift+?".into(), Command::ConfigToggle.to_string());
+    assert_eq!(
+        ordered_key_presses(&shifted_slash, &bindings).presses[0].command,
+        Some(Command::ConfigToggle)
+    );
 }
 
 #[cfg(test)]
@@ -900,6 +988,7 @@ fn is_printable_key(key: egui::Key) -> bool {
             | egui::Key::Plus
             | egui::Key::Minus
             | egui::Key::Slash
+            | egui::Key::Questionmark
             | egui::Key::Backslash
             | egui::Key::Semicolon
             | egui::Key::Quote
@@ -1139,6 +1228,24 @@ fn command_palette_owns_key(event: &egui::Event) -> bool {
         && matches!(key, Key::P | Key::N | Key::Home | Key::End))
 }
 
+fn workspace_navigation_shortcut(
+    command: &keybindings::Command,
+    modifiers: egui::Modifiers,
+) -> bool {
+    (modifiers.ctrl || modifiers.alt || modifiers.command)
+        && matches!(
+            command,
+            keybindings::Command::SessionNext
+                | keybindings::Command::SessionPrev
+                | keybindings::Command::PaneFocusNext
+                | keybindings::Command::PaneFocusPrev
+                | keybindings::Command::PaneFocusLeft
+                | keybindings::Command::PaneFocusRight
+                | keybindings::Command::PaneFocusUp
+                | keybindings::Command::PaneFocusDown
+        )
+}
+
 impl TerminalApp {
     fn current_terminal_ime_owner(&self) -> Option<crate::terminal_ime::Owner> {
         self.session_manager
@@ -1234,6 +1341,28 @@ impl TerminalApp {
         interaction
     }
 
+    /// Renderer slots are reused across tabs and pane reorders. A wheel can
+    /// focus only the session whose live terminal content occupies the hit.
+    pub(crate) fn split_terminal_wheel_pane_at(&self, pos: egui::Pos2) -> Option<usize> {
+        let layout = self.layout();
+        if layout.panes().len() < 2 || layout.divider_at(pos).is_some() {
+            return None;
+        }
+        layout
+            .panes()
+            .iter()
+            .zip(&self.pane_renderers)
+            .find_map(|(pane, renderer)| {
+                if !pane.rect.contains(pos) {
+                    return None;
+                }
+                let session = self.session_manager.sessions().get(pane.session_idx)?;
+                (session.shell.view_attached()
+                    && renderer.live_content_contains(session.terminal.data_ptr() as usize, pos))
+                .then_some(pane.session_idx)
+            })
+    }
+
     /// Run before egui sees this batch, including before modal Enter handlers.
     /// Lifecycle and candidate Enter retain event order; later delivery also
     /// checks this batch's original session rather than trusting active focus.
@@ -1256,21 +1385,23 @@ impl TerminalApp {
         let mut pointer_candidate_pending = false;
         // Match the main input path's wheel-to-pane routing. Scrolling the
         // current pane is not an ownership change and preserves composition.
-        let interaction_pos = Self::ime_batch_interaction_pos(
-            ctx.input(|input| input.pointer.latest_pos()),
-            &raw.events,
-        );
-        let wheel_changes_pane = interaction_pos.is_some_and(|pos| {
-            self.layout().panes().len() > 1
-                && !self
+        let wheel_in_batch = raw
+            .events
+            .iter()
+            .any(|event| matches!(event, egui::Event::MouseWheel { .. }));
+        let wheel_changes_pane = wheel_in_batch
+            && Self::ime_batch_interaction_pos(
+                ctx.input(|input| input.pointer.latest_pos()),
+                &raw.events,
+            )
+            .is_some_and(|pos| {
+                !self
                     .reference_inspector_drawer_rect(ctx)
                     .is_some_and(|rect| rect.contains(pos))
-                && self.layout().divider_at(pos).is_none()
-                && self.layout().panes().iter().any(|pane| {
-                    pane.rect.contains(pos)
-                        && pane.session_idx != self.session_manager.active_index()
-                })
-        });
+                    && self
+                        .split_terminal_wheel_pane_at(pos)
+                        .is_some_and(|index| index != self.session_manager.active_index())
+            });
         raw.events.retain(|event| {
             let pointer_boundary =
                 matches!(event, egui::Event::PointerButton { pressed: true, .. })
@@ -1440,15 +1571,22 @@ impl TerminalApp {
     }
 
     pub(crate) fn terminal_input_blocked(&self, ctx: &egui::Context) -> bool {
-        self.terminal_input_blocked_by_ui(ctx, false)
+        self.terminal_input_blocked_by_ui(ctx, false, false)
     }
 
-    fn terminal_input_blocked_by_ui(&self, ctx: &egui::Context, ignore_eva_card: bool) -> bool {
+    fn terminal_input_blocked_by_ui(
+        &self,
+        ctx: &egui::Context,
+        ignore_eva_card: bool,
+        ignore_focused_find_query: bool,
+    ) -> bool {
         #[cfg(unix)]
         if self.notebook_panel.is_open() {
             return true;
         }
-        self.window_close_confirmation.is_some()
+        self.terminal_close_confirmation_pending()
+            || self.sidebar_name_dialog.is_some()
+            || self.sidebar_delete_dialog.is_some()
             || self.organism.eva.close_dialog_owns_input()
             || self.remote_desktop.is_some()
             || self.remote_picker.is_open
@@ -1466,6 +1604,11 @@ impl TerminalApp {
             || self.agent_sessions.workspace_task.is_some()
             || self.ai_chat_panel.is_open
             || self.sidebar.view == crate::sidebar::SidebarView::Tasks
+            || (self.sidebar.view == crate::sidebar::SidebarView::Files
+                && self.sidebar.path_entry_open
+                && self.reference_inspector_visible(ctx)
+                && !self.active_file_preview_is_open()
+                && ctx.memory(|memory| memory.has_focus(egui::Id::new(crate::FILES_PATH_ENTRY_ID))))
             || self.vim9_dialog_is_open()
             || (egui::Popup::is_any_open(ctx)
                 && self
@@ -1476,7 +1619,7 @@ impl TerminalApp {
                         self.vim9_editors.contains_key(&session.metadata.session_id)
                     }))
             || should_block_terminal_input(
-                self.search_state.is_open,
+                self.search_state.is_open && !ignore_focused_find_query,
                 self.config_panel.is_open,
                 self.search_replace_panel.is_open,
                 self.pending_paste_confirm.is_some(),
@@ -1485,6 +1628,7 @@ impl TerminalApp {
                 self.history_picker.is_some(),
                 self.workflow_picker.is_some() || self.workflow_args.is_some(),
                 ctx.text_edit_focused()
+                    && !ignore_focused_find_query
                     && (!ignore_eva_card || !self.eva_card_has_keyboard_focus(ctx)),
             )
     }
@@ -1721,9 +1865,7 @@ impl TerminalApp {
             keybindings::Command::SessionClose => {
                 // 关 tab 连带关掉它所有的分屏窗格。
                 let active_tab = self.tabs.active_index();
-                if self.close_tab_synced(active_tab) {
-                    self.schedule_session_save();
-                } else {
+                if !self.request_tab_close(active_tab, ctx) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     return true;
                 }
@@ -1861,7 +2003,7 @@ impl TerminalApp {
             keybindings::Command::OpacityDecrease => self.adjust_opacity_from_command(ctx, -0.025),
             keybindings::Command::TerminalSplitVertical => self.split_terminal(false),
             keybindings::Command::TerminalSplitHorizontal => self.split_terminal(true),
-            keybindings::Command::TerminalClosePane => self.close_focused_pane_or_session(),
+            keybindings::Command::TerminalClosePane => self.close_focused_pane_or_session(ctx),
             keybindings::Command::PaneFocusNext => {
                 if !self.layout_mut().focus_pane(layout::PaneDirection::Next) {
                     self.set_status("Only one pane is open");
@@ -1937,10 +2079,8 @@ impl TerminalApp {
             keybindings::Command::CommandPaletteToggle => {
                 if self.command_palette.is_open {
                     self.command_palette.close();
-                    self.set_status("Command palette closed");
                 } else {
                     self.open_command_palette(ctx);
-                    self.set_status("Command palette open — type to search commands");
                 }
             }
             keybindings::Command::EvaAsk
@@ -2012,11 +2152,10 @@ impl TerminalApp {
             }
             keybindings::Command::HelpToggle => {
                 self.help_panel.toggle();
-                self.set_status(if self.help_panel.is_open {
-                    "Shortcut help is open; press Ctrl+Shift+/ to close"
-                } else {
-                    "Shortcut help closed"
-                });
+                if !self.help_panel.is_open {
+                    self.return_focus_to_terminal(ctx);
+                    self.set_status("Shortcut help closed");
+                }
             }
             keybindings::Command::ConfigOpen => {
                 self.config_panel.open(&self.config);
@@ -2286,45 +2425,30 @@ impl TerminalApp {
             return;
         };
         self.search_state.clear_projection_diagnostic();
-        let block_mode = self.config.command_cards_enabled();
+        let panes = self.layout().panes();
+        let renderer = if panes.len() > 1 {
+            panes
+                .iter()
+                .position(|pane| pane.focused)
+                .and_then(|index| self.pane_renderers.get(index))
+                .unwrap_or(&self.renderer)
+        } else {
+            &self.renderer
+        };
         let (location, policy_revision) = {
             let session = self.session_manager.get_active_session_mut();
             let terminal_arc = std::sync::Arc::clone(&session.terminal);
             let policy = &session.projection_policy;
-            let policy_revision = policy.revision();
-            let view_state = &mut session.projection_view_state;
             let mut terminal = terminal_arc.lock();
-            let viewport = terminal.projected_viewport_with_state(
-                crate::terminal::HistoryProjection::identity(),
-                block_mode,
-                policy,
-                view_state,
-            );
-            if !viewport.is_available() {
-                (
-                    crate::terminal::ProjectedBufferAnchorLocation::Unmapped,
-                    policy_revision,
-                )
-            } else if viewport.is_transformed() {
-                (
-                    terminal.reveal_buffer_anchor_in_projection(
-                        policy,
-                        view_state,
-                        search_match.anchor(),
-                    ),
-                    policy_revision,
-                )
-            } else if terminal.scroll_to_buffer_anchor(search_match.anchor()) {
-                (
-                    crate::terminal::ProjectedBufferAnchorLocation::Identity,
-                    policy_revision,
-                )
-            } else {
-                (
-                    crate::terminal::ProjectedBufferAnchorLocation::Unmapped,
-                    policy_revision,
-                )
-            }
+            (
+                renderer.reveal_find_match(
+                    &mut terminal,
+                    policy,
+                    &mut session.projection_view_state,
+                    search_match.anchor(),
+                ),
+                policy.revision(),
+            )
         };
         match location {
             crate::terminal::ProjectedBufferAnchorLocation::Hidden { zone_id } => {
@@ -2584,33 +2708,33 @@ impl TerminalApp {
     /// 在拼接已有 session。
     ///
     /// 关掉 tab 里最后一个窗格,就等于关掉这个 tab。
-    fn close_focused_pane_or_session(&mut self) {
+    fn close_focused_pane_or_session(&mut self, ctx: &egui::Context) {
         if self.layout().pane_count() > 1 {
             let Some(closing_session_idx) = self.layout().focused_session_idx() else {
                 self.set_status("No focused pane to close");
                 return;
             };
-            if let Err(error) = self.layout_mut().close_focused_pane() {
-                self.set_status(error);
-                return;
+            if let Some(session) = self.session_manager.sessions().get(closing_session_idx) {
+                if super::window::split_pane_has_foreground_work(session) {
+                    self.pane_close_confirmation = Some(session.metadata.session_id.clone());
+                    ctx.request_repaint();
+                    return;
+                }
             }
-
-            // 先激活折叠后留下的 pane，再删除原 session。这样 SessionManager
-            // 删除索引时会继续跟踪同一个 PTY，close_session_synced 也只需做
-            // 常规的索引平移，不会用隐藏 tab 替换当前可见 pane。
-            self.sync_active_session_to_focused_pane();
-            if self.close_session_synced(closing_session_idx) {
-                self.set_status("Closed pane and session");
-                self.schedule_session_save();
-            }
+            self.close_split_pane(closing_session_idx);
             return;
         }
 
         let active_tab = self.tabs.active_index();
-        if self.close_tab_synced(active_tab) {
-            self.schedule_session_save();
-        } else {
+        if !self.request_tab_close(active_tab, ctx) {
             self.set_status("Cannot close the last pane");
+        }
+    }
+
+    pub(super) fn close_split_pane(&mut self, session_idx: usize) {
+        if self.close_session_or_owning_tab(session_idx) {
+            self.set_status("Closed pane and session");
+            self.schedule_session_save();
         }
     }
 
@@ -2668,32 +2792,51 @@ impl TerminalApp {
     }
 
     /// 处理搜索面板打开时的键盘事件（Esc 关闭、Enter 跳转、上下键浏览历史）。
-    pub fn handle_search_panel_input(&mut self) {
+    pub fn handle_search_panel_input(&mut self, ctx: &egui::Context) {
         if !self.search_state.is_open {
             return;
         }
         let events = self.frame_events.clone();
-        dispatch_search_panel_keys(&events, true, |key, modifiers| match key {
-            egui::Key::Escape => {
-                self.search_state.close();
-                self.save_ui_history();
-            }
-            egui::Key::Enter => {
-                if modifiers.shift {
-                    self.select_prev_search_match();
-                } else {
-                    self.select_next_search_match();
+        let escape_in_batch = events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::Escape,
+                    pressed: true,
+                    ..
                 }
+            )
+        });
+        let query_owns_navigation = self.search_state.search_focused
+            || self.find_query_focus_id.is_some_and(|id| {
+                ctx.memory(|memory| {
+                    memory.has_focus(id)
+                        // egui clears focus up front on Escape. A query that
+                        // owned the start still owns the keys before Escape.
+                        || (escape_in_batch
+                            && memory.focused().is_none()
+                            && memory.had_focus_last_frame(id))
+                })
+            });
+        dispatch_search_panel_keys(&events, true, query_owns_navigation, |key, modifiers| {
+            ctx.input_mut(|input| consume_bound_key_event(&mut input.events, key, modifiers));
+            match key {
+                egui::Key::Escape => {
+                    self.search_state.close();
+                    self.save_ui_history();
+                }
+                egui::Key::Enter if modifiers.shift => self.select_prev_search_match(),
+                egui::Key::Enter => self.select_next_search_match(),
+                egui::Key::ArrowUp => {
+                    self.search_state.history_prev();
+                    self.refresh_search_matches();
+                }
+                egui::Key::ArrowDown => {
+                    self.search_state.history_next();
+                    self.refresh_search_matches();
+                }
+                _ => {}
             }
-            egui::Key::ArrowUp => {
-                self.search_state.history_prev();
-                self.refresh_search_matches();
-            }
-            egui::Key::ArrowDown => {
-                self.search_state.history_next();
-                self.refresh_search_matches();
-            }
-            _ => {}
         });
     }
 
@@ -2875,7 +3018,7 @@ impl TerminalApp {
         let mut confirm = None;
         let mut focus_may_have_changed = false;
         for evt in &events_copy {
-            focus_may_have_changed |= block_search_event_may_change_focus(evt);
+            focus_may_have_changed |= overlay_event_may_change_focus(evt);
             let egui::Event::Key {
                 key,
                 pressed: true,
@@ -3027,6 +3170,7 @@ impl TerminalApp {
                 self.config_panel.is_open
             }
             keybindings::Command::CommandPaletteToggle => self.command_palette.is_open,
+            keybindings::Command::HelpToggle => self.help_panel.is_open,
             keybindings::Command::AgentSessions => self.agent_sessions.is_open,
             keybindings::Command::BlockSearchToggle => self.block_search.is_open,
             keybindings::Command::HistoryPickerToggle => self.history_picker.is_some(),
@@ -3034,22 +3178,9 @@ impl TerminalApp {
                 self.workflow_picker.is_some() || self.workflow_args.is_some()
             }
             keybindings::Command::RemotePicker => self.remote_picker.is_open,
-            keybindings::Command::SessionNext
-            | keybindings::Command::SessionPrev
-            | keybindings::Command::PaneFocusNext
-            | keybindings::Command::PaneFocusPrev
-            | keybindings::Command::PaneFocusLeft
-            | keybindings::Command::PaneFocusRight
-            | keybindings::Command::PaneFocusUp
-            | keybindings::Command::PaneFocusDown => {
-                // Explicit terminal navigation is safe while filling a
-                // workflow. Ordinary Tab, text, Enter and IME remain owned by
-                // the form, even when a user rebinds an app shortcut.
-                self.workflow_args.is_some()
-                    && (modifiers.ctrl || modifiers.alt || modifiers.command)
-            }
             keybindings::Command::SearchReplaceToggle => self.search_replace_panel.is_open,
-            _ => false,
+            // A workflow form keeps plain Tab, text, Enter and IME.
+            _ => self.workflow_args.is_some() && workspace_navigation_shortcut(command, modifiers),
         }
     }
 
@@ -3095,10 +3226,19 @@ impl TerminalApp {
         overlay_owned_input: bool,
         frame_keyboard: &crate::native_keypad::FrameKeyboard,
     ) -> (bool, bool, bool) {
-        if self.window_close_confirmation.is_some() {
+        if self.terminal_close_confirmation_pending() {
             self.claim_enter_for_prompt_recall();
             return (false, false, false);
         }
+        let find_open_at_start = self.search_state.is_open;
+        let workspace_navigation_from_find = find_open_at_start
+            && !overlay_owned_input
+            && self
+                .find_query_focus_id
+                .is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)))
+            && !egui::Popup::is_any_open(ctx)
+            && !self.block_chrome_owns_keyboard(ctx)
+            && !self.terminal_input_blocked_by_ui(ctx, false, true);
         let closing_owned = self.organism.eva.close_dialog_owns_input();
         if closing_owned {
             // A held dialog Enter stays owned when Escape or a pointer keeps
@@ -3128,6 +3268,27 @@ impl TerminalApp {
         };
         let mut escape_claimed = false;
         let mut preview_closed = false;
+        let mut settings_closed = false;
+        let mut preview_focused = preview_rect.is_some_and(|rect| {
+            ctx.memory(|memory| memory.focused())
+                .and_then(|id| ctx.read_response(id))
+                .is_some_and(|response| rect.contains(response.rect.center()))
+        });
+        let mut preview_shortcuts = Vec::new();
+        let local_dialog_available = (self.config_panel.is_open || preview_rect.is_some())
+            && !overlay_owned_input
+            && !closing_owned
+            && self.pending_paste_confirm.is_none()
+            && self.sidebar_name_dialog.is_none()
+            && self.sidebar_delete_dialog.is_none()
+            && !self.help_panel.is_open
+            && !egui::Popup::is_any_open(ctx);
+        // Let the closest dropdown or higher-priority dialog handle Escape first.
+        let settings_can_close = self.config_panel.is_open && local_dialog_available;
+        let preview_can_route = focused
+            && !self.config_panel.is_open
+            && !self.search_replace_panel.is_open
+            && local_dialog_available;
         self.frame_events.retain(|event| {
             if self.organism.eva.route_close_escape(event, ctx, focused) {
                 escape_claimed = true;
@@ -3141,7 +3302,8 @@ impl TerminalApp {
                 },
             ) = (preview_rect, event)
             {
-                if rect.contains(*pos) {
+                preview_focused = rect.contains(*pos);
+                if preview_focused {
                     preview.set_escape_owner(true);
                 } else if terminal_hit(*pos) {
                     preview.set_escape_owner(false);
@@ -3156,11 +3318,38 @@ impl TerminalApp {
                 preview.close();
                 preview_closed = true;
             }
+            if preview_can_route
+                && preview_focused
+                && !preview_closed
+                && preview.route_shortcut(event, ctx.cumulative_frame_nr())
+            {
+                preview_shortcuts.push(event.clone());
+                return false;
+            }
+            let route = if route == companion_host::CancelKeyAction::Pass {
+                let settings_route =
+                    self.config_panel
+                        .route_escape(event, settings_can_close, focused);
+                if settings_route == companion_host::CancelKeyAction::Cancel {
+                    self.config_panel.close();
+                    settings_closed = true;
+                }
+                settings_route
+            } else {
+                route
+            };
             let claimed = route != companion_host::CancelKeyAction::Pass;
             escape_claimed |= claimed;
             !claimed
         });
-        if preview_closed {
+        if !preview_shortcuts.is_empty() {
+            ctx.input_mut(|input| {
+                input
+                    .events
+                    .retain(|event| !preview_shortcuts.contains(event))
+            });
+        }
+        if preview_closed || settings_closed {
             self.return_focus_to_terminal(ctx);
             ctx.request_repaint();
         }
@@ -3280,6 +3469,17 @@ impl TerminalApp {
                     build_keybinding_string(press.key, press.modifiers).unwrap_or_default(),
                     command
                 );
+                if workspace_navigation_from_find
+                    && workspace_navigation_shortcut(&command, press.modifiers)
+                {
+                    // Only the search target changes. Leave the editor's
+                    // pending text, composition and selection with Find.
+                    self.dispatch_command(ctx, command);
+                    ctx.input_mut(|input| {
+                        consume_bound_key_event(&mut input.events, press.key, press.modifiers)
+                    });
+                    return OrderedPressOutcome::Consumed;
+                }
                 if ui_input_blocked
                     && !self.command_belongs_to_open_modal(&command, press.modifiers)
                     // Allow only the configured, explicit launcher chord to
@@ -3291,12 +3491,17 @@ impl TerminalApp {
                         && self.eva_card_owns_terminal_input(ctx)
                         && !self.organism.eva.card_has_preedit()
                         && !egui::Popup::is_any_open(ctx)
-                        && !self.terminal_input_blocked_by_ui(ctx, true)
+                        && !self.terminal_input_blocked_by_ui(ctx, true, false)
                         && !ctx.input(|input| input.events.iter().any(|event| {
                             matches!(event, egui::Event::Ime(_))
                         })))
                 {
                     return OrderedPressOutcome::Ignored;
+                }
+                if command == keybindings::Command::HelpToggle
+                    && matches!(press.event, egui::Event::Key { repeat: true, .. })
+                {
+                    return OrderedPressOutcome::Consumed;
                 }
                 if crate::vim9_ide::is_editor_command(&command)
                     && self.active_vim9_editor().is_some()
@@ -3472,6 +3677,10 @@ impl TerminalApp {
         }
         for (key, modifiers) in dispatch.consumed {
             consume_bound_key_event(&mut self.frame_events, key, modifiers);
+            if find_open_at_start && key == egui::Key::Enter {
+                // A configured Find shortcut already handled this press.
+                ctx.input_mut(|input| consume_bound_key_event(&mut input.events, key, modifiers));
+            }
         }
         let menu_requested =
             self.renderer
@@ -3694,6 +3903,33 @@ impl TerminalApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_navigation_keeps_plain_editor_keys_with_the_editor() {
+        use keybindings::Command;
+
+        for command in [Command::PaneFocusLeft, Command::SessionNext] {
+            assert!(!workspace_navigation_shortcut(
+                &command,
+                egui::Modifiers::NONE,
+            ));
+            assert!(!workspace_navigation_shortcut(
+                &command,
+                egui::Modifiers::SHIFT,
+            ));
+            for modifiers in [
+                egui::Modifiers::CTRL,
+                egui::Modifiers::ALT,
+                egui::Modifiers::COMMAND,
+            ] {
+                assert!(workspace_navigation_shortcut(&command, modifiers));
+            }
+        }
+        assert!(!workspace_navigation_shortcut(
+            &Command::TerminalClosePane,
+            egui::Modifiers::CTRL,
+        ));
+    }
 
     #[test]
     fn palette_owns_action_presses_without_retaining_editor_text() {
@@ -4892,7 +5128,7 @@ mod tests {
         let mut routes = Vec::new();
         let mut focus_may_have_changed = false;
         for event in events {
-            focus_may_have_changed |= block_search_event_may_change_focus(event);
+            focus_may_have_changed |= overlay_event_may_change_focus(event);
             let egui::Event::Key {
                 key,
                 modifiers,
@@ -6022,7 +6258,7 @@ mod tests {
                 let open_at_start = state.is_open;
                 // The exact production dispatcher owns ordering. These adapters
                 // use the real search model without creating a window or shell.
-                dispatch_search_panel_keys(&events, open_at_start, |key, modifiers| {
+                dispatch_search_panel_keys(&events, open_at_start, true, |key, modifiers| {
                     actions.push(key);
                     match key {
                         egui::Key::Escape => state.close(),
@@ -6064,6 +6300,37 @@ mod tests {
         state.open();
         state.refresh_for_terminal(&terminal, 0, "search-event-test", 0);
         (state, terminal)
+    }
+
+    #[test]
+    fn find_control_focus_retains_native_enter_and_escape_still_closes() {
+        let events = [
+            search_key(egui::Key::Enter, true),
+            search_key(egui::Key::ArrowUp, true),
+            search_key(egui::Key::Escape, true),
+        ];
+        let mut dispatched = Vec::new();
+        dispatch_search_panel_keys(&events, true, false, |key, _| dispatched.push(key));
+        assert_eq!(dispatched, [egui::Key::Escape]);
+    }
+
+    #[test]
+    fn find_query_enter_is_consumed_before_tab_gives_controls_the_remaining_keys() {
+        let events = vec![
+            search_key(egui::Key::Enter, true),
+            search_key(egui::Key::Tab, true),
+            search_key(egui::Key::Enter, true),
+            search_key(egui::Key::ArrowDown, true),
+            search_key(egui::Key::Escape, true),
+        ];
+        let mut widget_events = events.clone();
+        let mut dispatched = Vec::new();
+        dispatch_search_panel_keys(&events, true, true, |key, modifiers| {
+            dispatched.push(key);
+            consume_bound_key_event(&mut widget_events, key, modifiers);
+        });
+        assert_eq!(dispatched, [egui::Key::Enter, egui::Key::Escape]);
+        assert_eq!(widget_events, events[1..4]);
     }
 
     #[test]

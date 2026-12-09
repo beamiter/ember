@@ -55,16 +55,33 @@ fn save_resolved_session_snapshot(
 const SESSION_SAVE_FAILURE_STATUS: &str =
     "Session layout was not saved; check the storage path and permissions.";
 
+fn session_foreground_group(session: &crate::session::Session) -> Option<i32> {
+    session
+        .shell
+        .foreground_pgid()
+        .or_else(|| jterm_core::process::foreground_pgid_via_stat(session.get_shell_pid()))
+}
+
+pub(super) fn split_pane_has_foreground_work(session: &crate::session::Session) -> bool {
+    use crate::session::SessionPurpose;
+    if session.purpose == SessionPurpose::RetainedCommand {
+        return false;
+    }
+    let child = session.get_shell_pid();
+    session_foreground_group(session).is_some_and(|group| {
+        group != child
+            || session.purpose == SessionPurpose::EphemeralCommand
+            || !session.shell.matches_interactive_shell_program()
+    })
+}
+
 fn session_window_close_blocker(session: &crate::session::Session) -> Option<&'static str> {
     use crate::session::SessionPurpose;
     if session.purpose == SessionPurpose::RetainedCommand {
         return None;
     }
     let child = session.get_shell_pid();
-    let foreground = session
-        .shell
-        .foreground_pgid()
-        .or_else(|| jterm_core::process::foreground_pgid_via_stat(child));
+    let foreground = session_foreground_group(session);
     match foreground {
         Some(group) if group != child => return Some("A foreground process is still running."),
         _ => {}
@@ -231,6 +248,121 @@ fn sessions_snapshot_for_persistence(
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseChoice {
+    Pending,
+    Cancel,
+    Confirm,
+}
+
+pub(super) fn confirmation_footer_layout(
+    ui: &egui::Ui,
+    width: f32,
+    cancel: &egui::WidgetText,
+    confirm: &egui::WidgetText,
+) -> (bool, f32) {
+    let padding = ui.spacing().button_padding * 2.0;
+    let action_width = |text: &egui::WidgetText| {
+        text.clone()
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                width,
+                egui::TextStyle::Button,
+            )
+            .size()
+            .x
+            + padding.x
+    };
+    let gap = ui.spacing().item_spacing;
+    let stacked = action_width(cancel) + action_width(confirm) + gap.x > width;
+    let action_height = |text: &egui::WidgetText| {
+        let size = text
+            .clone()
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Wrap),
+                (width - padding.x).max(1.0),
+                egui::TextStyle::Button,
+            )
+            .size();
+        (size.y + padding.y).max(ui.spacing().interact_size.y)
+    };
+    let cancel_height = action_height(cancel);
+    let confirm_height = action_height(confirm);
+    let height = if stacked {
+        cancel_height + gap.y + confirm_height
+    } else {
+        cancel_height.max(confirm_height)
+    };
+    (stacked, height)
+}
+
+fn terminal_close_dialog(
+    ctx: &egui::Context,
+    id: egui::Id,
+    title: &str,
+    reason: &str,
+    detail: &str,
+    approve_label: &str,
+) -> CloseChoice {
+    let mut confirm = false;
+    let mut cancel = false;
+    let frame = crate::theme::workspace_frame(14);
+    let available = ctx.content_rect().size() - frame.total_margin().sum() - egui::vec2(16.0, 16.0);
+    let modal = egui::Modal::new(id).frame(frame).show(ctx, |ui| {
+        let width = available.x.clamp(1.0, 420.0);
+        ui.set_width(width);
+        let cancel_text = egui::WidgetText::from("Cancel");
+        let close_text = egui::WidgetText::from(
+            egui::RichText::new(approve_label)
+                .strong()
+                .color(egui::Color32::from_rgb(255, 224, 224)),
+        );
+        let (stacked, footer_height) =
+            confirmation_footer_layout(ui, width, &cancel_text, &close_text);
+        let dim = crate::glass_shell::rgba(crate::glass_shell::token::MUTED_TEXT);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, true])
+            .min_scrolled_height(1.0)
+            .max_height((available.y - footer_height - ui.spacing().item_spacing.y - 8.0).max(1.0))
+            .show(ui, |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(title).heading()).wrap());
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(egui::RichText::new(reason).strong()).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(detail).color(dim)).wrap());
+            });
+        ui.add_space(8.0);
+        let cancel_button = egui::Button::new(cancel_text).wrap();
+        let close_button = egui::Button::new(close_text)
+            .wrap()
+            .fill(egui::Color32::from_rgb(176, 46, 56))
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(220, 82, 92)));
+        if stacked {
+            ui.with_layout(
+                egui::Layout::top_down_justified(egui::Align::Center),
+                |ui| {
+                    cancel = ui.add(cancel_button).on_hover_text("Esc").clicked();
+                    confirm = ui.add(close_button).clicked();
+                },
+            );
+        } else {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                confirm = ui.add(close_button).clicked();
+                cancel = ui.add(cancel_button).on_hover_text("Esc").clicked();
+            });
+        }
+    });
+    // Escape and backdrop clicks cancel. A repeated close chord cannot approve.
+    if cancel || modal.should_close() {
+        CloseChoice::Cancel
+    } else if confirm {
+        CloseChoice::Confirm
+    } else {
+        CloseChoice::Pending
+    }
+}
+
 impl TerminalApp {
     /// Confirm terminal work in every pane before shared withdrawal.
     /// A pending confirmation never closes automatically when a job ends.
@@ -245,7 +377,7 @@ impl TerminalApp {
         if !self.vim9_editors.is_empty() {
             return;
         }
-        if self.window_close_confirmation.is_some() {
+        if self.terminal_close_confirmation_pending() {
             ctx.send_viewport_cmd(eframe::egui::ViewportCommand::CancelClose);
             return;
         }
@@ -272,63 +404,101 @@ impl TerminalApp {
         self.organism.eva.guard_close(ctx, requested);
     }
 
-    pub(crate) fn render_window_close_confirmation(&mut self, ctx: &eframe::egui::Context) {
-        let Some(reason) = self.window_close_confirmation else {
+    pub(crate) fn terminal_close_confirmation_pending(&self) -> bool {
+        self.window_close_confirmation.is_some()
+            || self.pane_close_confirmation.is_some()
+            || self.tab_close_confirmation.is_some()
+    }
+
+    pub(crate) fn render_terminal_close_confirmation(&mut self, ctx: &egui::Context) {
+        if let Some(reason) = self.window_close_confirmation {
+            match terminal_close_dialog(
+                ctx,
+                egui::Id::new("window-close-confirmation"),
+                "Close Ember window?",
+                reason,
+                "Closing this window will terminate work in all tabs and panes.",
+                "Close window",
+            ) {
+                CloseChoice::Cancel => {
+                    self.window_close_confirmation = None;
+                    self.vim9_window_close_pending = false;
+                    self.organism.eva.keep_window_open(ctx);
+                }
+                CloseChoice::Confirm => {
+                    self.window_close_confirmation = None;
+                    self.organism.eva.confirm_terminal_close();
+                    self.vim9_window_close_pending = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    ctx.request_repaint();
+                }
+                CloseChoice::Pending => {}
+            }
+            return;
+        }
+        if let Some(request) = self.tab_close_confirmation.as_ref() {
+            let Some(targets) = self.resolve_tab_close(request) else {
+                self.tab_close_confirmation = None;
+                self.return_focus_to_terminal(ctx);
+                return;
+            };
+            let single_tab = request.tab_count() == 1;
+            let title = if single_tab {
+                "Close this tab?".to_owned()
+            } else {
+                format!("Close {} tabs?", request.tab_count())
+            };
+            let choice = terminal_close_dialog(
+                ctx,
+                egui::Id::new("tab-close-confirmation"),
+                &title,
+                "A foreground process is still running.",
+                if single_tab {
+                    "Closing this tab will terminate work in all its panes."
+                } else {
+                    "Closing these tabs will terminate work in all their panes."
+                },
+                if single_tab {
+                    "Close tab"
+                } else {
+                    "Close tabs"
+                },
+            );
+            if choice != CloseChoice::Pending {
+                if let Some(request) = self
+                    .tab_close_confirmation
+                    .take()
+                    .filter(|_| choice == CloseChoice::Confirm)
+                {
+                    self.apply_tab_close(request, targets);
+                }
+                self.return_focus_to_terminal(ctx);
+            }
+            return;
+        }
+        let Some(session_id) = self.pane_close_confirmation.as_deref() else {
             return;
         };
-        let mut confirm = false;
-        let mut cancel = false;
-        let modal = egui::Modal::new(egui::Id::new("window-close-confirmation"))
-            .frame(crate::theme::workspace_frame(14))
-            .show(ctx, |ui| {
-                ui.set_max_width(420.0);
-                let dim = crate::glass_shell::rgba(crate::glass_shell::token::MUTED_TEXT);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("⚠")
-                            .size(16.0)
-                            .color(egui::Color32::from_rgb(245, 188, 108)),
-                    );
-                    ui.heading("Close Ember window?");
-                });
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new(reason).strong());
-                ui.label(
-                    egui::RichText::new(
-                        "Closing this window will terminate work in all tabs and panes.",
-                    )
-                    .color(dim),
-                );
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Esc Cancel").small().color(dim));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let danger_btn = egui::Button::new(
-                            egui::RichText::new("Close window")
-                                .strong()
-                                .color(egui::Color32::from_rgb(255, 224, 224)),
-                        )
-                        .fill(egui::Color32::from_rgb(176, 46, 56))
-                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(220, 82, 92)));
-                        confirm = ui.add(danger_btn).clicked();
-                        cancel = ui.button("Cancel").clicked();
-                    });
-                });
-            });
-        // Closing the modal (including Escape) cancels; a repeated close
-        // shortcut cannot approve termination of terminal work.
-        if cancel || modal.should_close() {
-            self.window_close_confirmation = None;
-            self.vim9_window_close_pending = false;
-            self.organism.eva.keep_window_open(ctx);
-        } else if confirm {
-            self.window_close_confirmation = None;
-            self.organism.eva.confirm_terminal_close();
-            self.vim9_window_close_pending = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            ctx.request_repaint();
+        let Some(index) = self.session_manager.index_of(session_id).filter(|&index| {
+            self.layout().contains_session(index) && self.layout().pane_count() > 1
+        }) else {
+            self.pane_close_confirmation = None;
+            return;
+        };
+        let choice = terminal_close_dialog(
+            ctx,
+            egui::Id::new(("pane-close-confirmation", session_id)),
+            "Close this pane?",
+            "A foreground process is still running.",
+            "Closing this pane will terminate work in this terminal.",
+            "Close pane",
+        );
+        if choice != CloseChoice::Pending {
+            self.pane_close_confirmation = None;
+            if choice == CloseChoice::Confirm {
+                self.close_split_pane(index);
+            }
+            self.return_focus_to_terminal(ctx);
         }
     }
 

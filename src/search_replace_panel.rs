@@ -90,156 +90,183 @@ impl SearchReplacePanel {
     }
 
     /// 渲染面板。返回调用方需要执行的动作（若用户点击了某个按钮）。
-    #[allow(deprecated)]
     pub fn show(&mut self, ctx: &egui::Context, _theme: &Theme) -> Option<SearchReplaceAction> {
         if !self.is_open {
             return None;
         }
 
-        let mut action = None;
-
-        let accent = crate::glass_shell::paint_color(crate::glass_shell::color::ACCENT);
-        let text_color = crate::glass_shell::rgba(crate::glass_shell::token::TEXT);
-        let dim_color = crate::glass_shell::rgba(crate::glass_shell::token::MUTED_TEXT);
-
-        let modal_response = egui::Modal::new(egui::Id::new("find_replace_modal"))
-            .frame(crate::theme::workspace_frame(12))
+        let screen = ctx.content_rect();
+        let bounds = screen.shrink(8.0_f32.min(screen.size().min_elem() * 0.25));
+        let frame = crate::theme::workspace_frame(8);
+        let body = bounds.size() - frame.total_margin().sum();
+        let id = egui::Id::new("find_replace_modal");
+        let modal = egui::Modal::new(id)
+            .area(egui::Modal::default_area(id).constrain_to(bounds))
+            .frame(frame)
             .show(ctx, |ui| {
-                ui.set_width(370.0_f32.min((ctx.viewport_rect().width() - 32.0).max(240.0)));
+                ui.set_width(body.x.clamp(1.0, 370.0));
                 if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                     self.is_open = false;
                 }
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("⇄").color(accent));
-                    ui.label(
-                        egui::RichText::new("Find & Replace")
-                            .strong()
-                            .color(text_color),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .button("✕")
-                            .on_hover_text("Close Find & Replace (Esc)")
-                            .clicked()
-                        {
-                            self.is_open = false;
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-
-                egui::Grid::new("find_replace_grid")
-                    .num_columns(2)
-                    .spacing([8.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label(egui::RichText::new("Find:").color(dim_color));
-                        self.search_input = bound_field(
-                            std::mem::take(&mut self.search_input),
-                            MAX_SEARCH_QUERY_BYTES,
-                        );
-                        let find_resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.search_input)
-                                .hint_text("Pattern to match…")
-                                .desired_width(f32::INFINITY),
-                        );
-                        if find_resp.changed() {
-                            self.search_input = bound_field(
-                                std::mem::take(&mut self.search_input),
-                                MAX_SEARCH_QUERY_BYTES,
-                            );
-                        }
-                        if self.needs_focus {
-                            ui.memory_mut(|m| m.request_focus(find_resp.id));
-                            self.needs_focus = false;
-                        }
-                        ui.end_row();
-
-                        ui.label(egui::RichText::new("Replace:").color(dim_color));
-                        self.replace_input = bound_field(
-                            std::mem::take(&mut self.replace_input),
-                            crate::review_text::MAX_PROMPT_INSERT_BYTES,
-                        );
-                        let replace_resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.replace_input)
-                                .hint_text("Replacement text…")
-                                .desired_width(f32::INFINITY),
-                        );
-                        if replace_resp.changed() {
-                            self.replace_input = bound_field(
-                                std::mem::take(&mut self.replace_input),
-                                crate::review_text::MAX_PROMPT_INSERT_BYTES,
-                            );
-                        }
-                        ui.end_row();
-                    });
-
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.config.use_regex, "Regex");
-                    ui.checkbox(&mut self.config.case_sensitive, "Case");
-                    ui.checkbox(&mut self.options.replace_all, "All");
-                });
-
-                ui.separator();
-
-                let can_apply = !self.search_input.is_empty();
-                ui.horizontal(|ui| {
-                    let clip_btn = if can_apply {
-                        egui::Button::new(
-                            egui::RichText::new("Replace → Clipboard")
-                                .strong()
-                                .color(egui::Color32::WHITE),
-                        )
-                        .fill(accent)
-                        .stroke(egui::Stroke::new(1.0, accent))
-                    } else {
-                        egui::Button::new("Replace → Clipboard")
-                    };
-                    if ui
-                        .add_enabled(can_apply, clip_btn)
-                        .on_hover_text(
-                            "Replace within the current selection and copy the result to clipboard",
-                        )
-                        .clicked()
-                    {
-                        action = Some(SearchReplaceAction::ReplaceToClipboard);
-                    }
-                    if ui
-                        .add_enabled(can_apply, egui::Button::new("Type into terminal"))
-                        .on_hover_text("Insert replaced text at the prompt for review (no newline)")
-                        .clicked()
-                    {
-                        action = Some(SearchReplaceAction::TypeIntoTerminal);
-                    }
-                });
-
-                if !self.status.is_empty() {
-                    ui.add_space(2.0);
-                    let status_color = if self.status.ends_with("replacement(s)") {
-                        egui::Color32::from_rgb(132, 232, 168)
-                    } else if self.status == "No selection" {
-                        egui::Color32::from_rgb(245, 198, 108)
-                    } else {
-                        egui::Color32::from_rgb(252, 148, 148)
-                    };
-                    ui.label(
-                        egui::RichText::new(&self.status)
-                            .size(crate::theme::workspace_font_size(ui))
-                            .color(status_color),
-                    );
+                let mut scroll = egui::ScrollArea::vertical()
+                    .auto_shrink([false, true])
+                    .min_scrolled_height(1.0)
+                    .max_height(body.y.max(1.0));
+                if self.needs_focus {
+                    scroll = scroll.vertical_scroll_offset(0.0);
                 }
-
-                ui.add_space(2.0);
-                ui.label(
-                    egui::RichText::new("Runs on current selection · Esc close")
-                        .size((crate::theme::workspace_font_size(ui) - 0.5).max(9.0))
-                        .color(dim_color),
-                );
+                scroll.show(ui, |ui| self.show_form(ui)).inner
             });
-        if modal_response.should_close() {
+        if modal.should_close() {
             self.is_open = false;
         }
+        modal.inner
+    }
 
+    fn show_form(&mut self, ui: &mut egui::Ui) -> Option<SearchReplaceAction> {
+        let accent = crate::glass_shell::paint_color(crate::glass_shell::color::ACCENT);
+        let text_color = crate::glass_shell::rgba(crate::glass_shell::token::TEXT);
+        let dim_color = crate::glass_shell::rgba(crate::glass_shell::token::MUTED_TEXT);
+        let font_size = crate::theme::workspace_font_size(ui);
+        let stack_fields = ui.available_width() < 12.0 * font_size;
+        let stack_actions = ui.available_width() < 23.0 * font_size;
+
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                if ui
+                    .button("✕")
+                    .on_hover_text("Close Find & Replace (Esc)")
+                    .clicked()
+                {
+                    self.is_open = false;
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new("Find & Replace")
+                                .strong()
+                                .color(text_color),
+                        )
+                        .wrap(),
+                    );
+                });
+            },
+        );
+        ui.add_space(4.0);
+
+        let focus_find = std::mem::take(&mut self.needs_focus);
+        for (name, label, hint, value, max_bytes, focus) in [
+            (
+                "find",
+                "Find:",
+                "Pattern to match…",
+                &mut self.search_input,
+                MAX_SEARCH_QUERY_BYTES,
+                focus_find,
+            ),
+            (
+                "replace",
+                "Replace:",
+                "Replacement text…",
+                &mut self.replace_input,
+                crate::review_text::MAX_PROMPT_INSERT_BYTES,
+                false,
+            ),
+        ] {
+            let id = ui.make_persistent_id(name);
+            let label = egui::Label::new(egui::RichText::new(label).color(dim_color)).wrap();
+            *value = bound_field(std::mem::take(value), max_bytes);
+            let edit = egui::TextEdit::singleline(value)
+                .id(id)
+                .hint_text(hint)
+                .desired_width(f32::INFINITY);
+
+            let response = if stack_fields {
+                ui.add(label);
+                ui.add(edit)
+            } else {
+                ui.horizontal(|ui| {
+                    ui.add_sized([4.8 * font_size, ui.spacing().interact_size.y], label);
+                    ui.add(edit)
+                })
+                .inner
+            };
+            if response.changed() {
+                *value = bound_field(std::mem::take(value), max_bytes);
+            }
+            if focus {
+                response.request_focus();
+            }
+        }
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.config.use_regex, "Regex");
+            ui.checkbox(&mut self.config.case_sensitive, "Case");
+            ui.checkbox(&mut self.options.replace_all, "All");
+        });
+        ui.separator();
+
+        let can_apply = !self.search_input.is_empty();
+        let mut action = None;
+        let mut show_actions = |ui: &mut egui::Ui| {
+            let copy = if can_apply {
+                egui::Button::new(
+                    egui::RichText::new("Replace → Clipboard")
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                )
+                .fill(accent)
+                .stroke(egui::Stroke::new(1.0, accent))
+            } else {
+                egui::Button::new("Replace → Clipboard")
+            };
+            if ui
+                .add_enabled(can_apply, copy.wrap())
+                .on_hover_text(
+                    "Replace within the current selection and copy the result to clipboard",
+                )
+                .clicked()
+            {
+                action = Some(SearchReplaceAction::ReplaceToClipboard);
+            }
+            if ui
+                .add_enabled(can_apply, egui::Button::new("Type into terminal").wrap())
+                .on_hover_text("Insert replaced text at the prompt for review (no newline)")
+                .clicked()
+            {
+                action = Some(SearchReplaceAction::TypeIntoTerminal);
+            }
+        };
+        if stack_actions {
+            show_actions(ui);
+        } else {
+            ui.horizontal_wrapped(show_actions);
+        }
+
+        if !self.status.is_empty() {
+            ui.add_space(2.0);
+            let status_color = if self.status.ends_with("replacement(s)") {
+                egui::Color32::from_rgb(132, 232, 168)
+            } else if self.status == "No selection" {
+                egui::Color32::from_rgb(245, 198, 108)
+            } else {
+                egui::Color32::from_rgb(252, 148, 148)
+            };
+            ui.add(egui::Label::new(egui::RichText::new(&self.status).color(status_color)).wrap());
+        }
+
+        ui.add_space(2.0);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new("Runs on current selection · Esc close")
+                    .size((font_size - 0.5).max(9.0))
+                    .color(dim_color),
+            )
+            .wrap(),
+        );
         action
     }
 

@@ -2269,6 +2269,7 @@ pub(super) struct OriginSpan {
     pub display_start: DisplayPoint,
     pub raw_start: RawCellAnchor,
     pub len: usize,
+    pub source_line_id: Option<u64>,
 }
 
 pub(super) struct MaterializedProjection {
@@ -2577,6 +2578,12 @@ impl ProjectedViewport {
 
     pub fn rows(&self) -> usize {
         self.cells.len()
+    }
+
+    /// Physical search source lines visible in a transformed frame, including
+    /// secondary origins of reflowed rows and the separately docked prompt.
+    pub(crate) fn visible_search_line_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.origins_by_display.iter().filter_map(|span| span.source_line_id)
     }
 
     pub fn columns(&self) -> usize {

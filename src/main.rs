@@ -168,10 +168,10 @@ const KITTY_BASE64_CHUNK_BYTES: usize = 4096;
 
 fn workspace_drag_pointer_cancelled(
     primary_down: bool,
-    any_released: bool,
+    primary_released: bool,
     has_pointer: bool,
 ) -> bool {
-    (!primary_down || !has_pointer) && !any_released
+    (!primary_down || !has_pointer) && !primary_released
 }
 
 /// 设置信号处理器，确保收到SIGINT/SIGTERM时能正常退出
@@ -2729,6 +2729,147 @@ enum FsSelectMode {
     Range,
 }
 
+pub(crate) struct FilesTreeKeyboardScope {
+    panel: egui::Rect,
+    rows: Vec<egui::Id>,
+}
+
+const FILES_PATH_ENTRY_ID: &str = "files-path-entry";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FilesTreeKey {
+    Refresh,
+    Parent,
+    Home,
+    Back,
+    Forward,
+    Path,
+    Up,
+    Down,
+    ExtendUp,
+    ExtendDown,
+    Left,
+    Right,
+    Enter,
+    Delete,
+    Rename,
+}
+
+fn files_tree_key(event: &egui::Event) -> Option<FilesTreeKey> {
+    use egui::{Key, Modifiers};
+    let egui::Event::Key {
+        key,
+        modifiers,
+        pressed: true,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    [
+        (Key::F5, Modifiers::NONE, FilesTreeKey::Refresh),
+        (Key::ArrowUp, Modifiers::ALT, FilesTreeKey::Parent),
+        (Key::Home, Modifiers::ALT, FilesTreeKey::Home),
+        (Key::ArrowLeft, Modifiers::ALT, FilesTreeKey::Back),
+        (Key::ArrowRight, Modifiers::ALT, FilesTreeKey::Forward),
+        (Key::L, Modifiers::CTRL, FilesTreeKey::Path),
+        (Key::ArrowUp, Modifiers::NONE, FilesTreeKey::Up),
+        (Key::ArrowDown, Modifiers::NONE, FilesTreeKey::Down),
+        (Key::ArrowUp, Modifiers::SHIFT, FilesTreeKey::ExtendUp),
+        (Key::ArrowDown, Modifiers::SHIFT, FilesTreeKey::ExtendDown),
+        (Key::ArrowLeft, Modifiers::NONE, FilesTreeKey::Left),
+        (Key::ArrowRight, Modifiers::NONE, FilesTreeKey::Right),
+        (Key::Enter, Modifiers::NONE, FilesTreeKey::Enter),
+        (Key::Delete, Modifiers::NONE, FilesTreeKey::Delete),
+        (Key::F2, Modifiers::NONE, FilesTreeKey::Rename),
+    ]
+    .into_iter()
+    .find_map(|(binding, required_modifiers, action)| {
+        (binding == *key && modifiers.matches_exact(required_modifiers)).then_some(action)
+    })
+}
+
+impl FilesTreeKey {
+    fn moves_selection(self) -> bool {
+        matches!(
+            self,
+            Self::Up | Self::Down | Self::ExtendUp | Self::ExtendDown
+        )
+    }
+}
+
+#[derive(Default)]
+struct FilesTreeKeyClaims {
+    actions: smallvec::SmallVec<[FilesTreeKey; 4]>,
+    clear_arrow_focus: bool,
+}
+
+fn route_files_tree_keys(
+    events: &mut Vec<egui::Event>,
+    clicked_row: bool,
+    previously_focused: bool,
+) -> FilesTreeKeyClaims {
+    let click = clicked_row
+        .then(|| {
+            events.iter().rposition(|event| {
+                matches!(
+                    event,
+                    egui::Event::PointerButton {
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        ..
+                    }
+                )
+            })
+        })
+        .flatten();
+    let mut claims = FilesTreeKeyClaims::default();
+    let mut keep_focus_shortcuts = false;
+    let mut index = 0;
+    events.retain(|event| {
+        let after_click = click.is_some_and(|release| index > release);
+        let before_click = click.is_some_and(|release| index < release);
+        index += 1;
+        let owned = files_tree_key(event).filter(|_| previously_focused || after_click);
+
+        if let egui::Event::Key {
+            key,
+            modifiers,
+            pressed: true,
+            ..
+        } = event
+        {
+            match key {
+                egui::Key::ArrowUp
+                | egui::Key::ArrowDown
+                | egui::Key::ArrowLeft
+                | egui::Key::ArrowRight
+                    if !modifiers.any() =>
+                {
+                    // A later click also supersedes egui's queued focus move
+                    // from an arrow that belonged to the previous control.
+                    claims.clear_arrow_focus = owned.is_some() || before_click;
+                }
+                egui::Key::Tab if !modifiers.any() || modifiers.shift_only() => {
+                    keep_focus_shortcuts = true;
+                }
+                _ => {}
+            }
+        }
+        if let Some(action) = owned {
+            // A later click supersedes selection movement on the old row.
+            if !action.moves_selection() || click.is_none() || after_click {
+                claims.actions.push(action);
+            }
+            false
+        } else {
+            true
+        }
+    });
+    claims.clear_arrow_focus &= !keep_focus_shortcuts;
+    claims
+}
+
 /// 粘贴菜单项的状态：空剪贴板禁用；同位置直接粘贴（copy/rename 探针）；
 /// 跨位置走流式传输（下载/上传/中转）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2773,6 +2914,7 @@ struct FsNameDialog {
     base: std::path::PathBuf,
     input: String,
     error: Option<String>,
+    needs_focus: bool,
     /// Exact Files root/location that produced this delayed intent.
     context: sidebar::FilesIntentContext,
 }
@@ -2790,8 +2932,24 @@ struct FsDeleteDialog {
     paths: Vec<std::path::PathBuf>,
     /// 其中目录的数量（递归删除警告）。
     dir_count: usize,
+    needs_focus: bool,
     /// Exact Files root/location that produced this delayed intent.
     context: sidebar::FilesIntentContext,
+}
+
+fn focus_files_name_field(ui: &egui::Ui, id: egui::Id, pending: &mut bool, name: &str) {
+    // A window's hidden sizing pass must leave the first focus request pending.
+    if ui.is_visible() && ui.is_enabled() && std::mem::take(pending) {
+        ui.memory_mut(|memory| memory.request_focus(id));
+        let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(name.chars().count()),
+            )));
+        state.store(ui.ctx(), id);
+    }
 }
 
 impl TerminalApp {
@@ -3374,6 +3532,8 @@ impl TerminalApp {
             vim9_editors,
             vim9_window_close_pending: false,
             window_close_confirmation: None,
+            pane_close_confirmation: None,
+            tab_close_confirmation: None,
             vim9_pending_tab_closes: Vec::new(),
             vim9_shell_entry_session,
             vim9_shell_tabs: Default::default(),
@@ -3404,10 +3564,12 @@ impl TerminalApp {
             tab_drag_origin_active_session_id: None,
             drag_start_pos: None,
             tab_drag_origin: None,
+            sidebar_drag_escape_held: false,
             current_mouse_x: 0.0,
             tab_scroll_offset: 0.0,
             renaming_tab: None,
             search_state,
+            find_query_focus_id: None,
             sidebar: {
                 let mut sb = sidebar::Sidebar::new();
                 sb.visible = true; // The reference workspace navigation is visible by default.
@@ -3428,6 +3590,8 @@ impl TerminalApp {
             sidebar_name_dialog: None,
             sidebar_delete_dialog: None,
             sidebar_drop_rect: None,
+            files_tree_keyboard_scope: None,
+            files_tree_keys: Default::default(),
             last_pointer_pos: None,
             ssh_files_follow: Default::default(),
             active_session_epoch: 1,
@@ -4059,6 +4223,7 @@ impl TerminalApp {
     /// 否则中央区域不会正确收缩。
     #[allow(deprecated)]
     fn render_sidebar(&mut self, root_ui: &mut egui::Ui, preview_was_open: bool) {
+        self.files_tree_keyboard_scope = None;
         // Configuration can change while the sidebar is hidden (and a Files
         // dialog can still be open). Reconcile before the visibility early
         // return so stale remote paths never retain a live dispatch context.
@@ -4189,6 +4354,7 @@ impl TerminalApp {
         let mut filter_has_focus = false;
         let mut path_entry_has_focus = false;
         let mut tree_has_focus = false;
+        let mut tree_row_ids = Vec::new();
         let mut show_hidden_changed: Option<bool> = None;
         let mut follow_toggled = false;
         let mut files_popup_open = false;
@@ -4570,7 +4736,14 @@ impl TerminalApp {
                                 ui.label("Path:");
                                 let response = ui.add(
                                     egui::TextEdit::singleline(&mut self.sidebar.path_entry)
-                                        .id_salt("files-path-entry")
+                                        .id(egui::Id::new(FILES_PATH_ENTRY_ID))
+                                        .event_filter(egui::EventFilter {
+                                            horizontal_arrows: true,
+                                            vertical_arrows: true,
+                                            escape: true,
+                                            ..Default::default()
+                                        })
+                                        .return_key(None)
                                         .hint_text("/absolute/path")
                                         .desired_width(f32::INFINITY),
                                 );
@@ -4714,7 +4887,8 @@ impl TerminalApp {
                                         "{}{snapshot_hint}",
                                         root_dir.display()
                                     ));
-                                tree_has_focus |= root_resp.has_focus();
+                                tree_has_focus |=
+                                    Self::remember_files_tree_row(&root_resp, &mut tree_row_ids);
                                 tree_row_rects.push((root_resp.rect, root_dir.clone(), true));
                                 if root_resp.clicked() {
                                     select_action =
@@ -4829,6 +5003,7 @@ impl TerminalApp {
                                         &mut selection_apply,
                                         &mut files_popup_open,
                                         &mut tree_has_focus,
+                                        &mut tree_row_ids,
                                     );
                                 }
                                 let remaining = root.remaining_children();
@@ -4936,6 +5111,12 @@ impl TerminalApp {
             .ctx()
             .pointer_hover_pos()
             .is_some_and(|pointer| panel_response.response.rect.contains(pointer));
+        if files_inspector {
+            self.files_tree_keyboard_scope = Some(FilesTreeKeyboardScope {
+                panel: panel_response.response.rect,
+                rows: tree_row_ids,
+            });
+        }
         let files_keyboard_enabled = Self::files_tree_keyboard_enabled(
             self.sidebar.view,
             pointer_over_files,
@@ -4943,38 +5124,30 @@ impl TerminalApp {
             filter_has_focus || path_entry_has_focus,
             files_popup_open,
         );
-        let files_f5_pressed = if files_keyboard_enabled {
-            root_ui
-                .ctx()
-                .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F5))
-        } else {
-            false
-        };
+        let files_keys = std::mem::take(&mut self.files_tree_keys);
+        let pressed = |key| files_keys.contains(&key);
+        let mut pointer_selection_applied = false;
+        if files_keyboard_enabled && files_keys.iter().any(|key| key.moves_selection()) {
+            if let Some(action) = select_action.take() {
+                self.apply_files_tree_selection(action, &tree_row_rects);
+                pointer_selection_applied = true;
+            }
+        }
         if Self::files_panel_refresh_shortcut(
             self.sidebar.view,
             pointer_over_files,
             tree_has_focus,
             filter_has_focus || path_entry_has_focus,
             files_popup_open,
-            files_f5_pressed,
+            pressed(FilesTreeKey::Refresh),
         ) {
             do_refresh = true;
         }
         if self.sidebar.view == sidebar::SidebarView::Files && files_keyboard_enabled {
-            let (alt_up, alt_home, alt_left, alt_right, ctrl_l) =
-                root_ui.ctx().input_mut(|input| {
-                    (
-                        input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp),
-                        input.consume_key(egui::Modifiers::ALT, egui::Key::Home),
-                        input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft),
-                        input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowRight),
-                        input.consume_key(egui::Modifiers::CTRL, egui::Key::L),
-                    )
-                });
-            if alt_up && cd_path.is_none() {
+            if pressed(FilesTreeKey::Parent) && cd_path.is_none() {
                 cd_path = self.sidebar.parent_dir();
             }
-            if alt_home && cd_path.is_none() {
+            if pressed(FilesTreeKey::Home) && cd_path.is_none() {
                 cd_path = if self.sidebar.location().is_remote() {
                     self.sidebar.home_dir().map(std::path::Path::to_path_buf)
                 } else {
@@ -4984,31 +5157,26 @@ impl TerminalApp {
                         .or_else(|| self.sidebar.home_dir().map(std::path::Path::to_path_buf))
                 };
             }
-            if alt_left {
+            if pressed(FilesTreeKey::Back) {
                 navigate_back = true;
             }
-            if alt_right {
+            if pressed(FilesTreeKey::Forward) {
                 navigate_forward = true;
             }
-            if ctrl_l {
+            if pressed(FilesTreeKey::Path) {
                 open_path_entry = true;
             }
         }
         if files_keyboard_enabled {
-            let (up, down, shift_up, shift_down, left, right, enter, delete, f2) =
-                root_ui.ctx().input_mut(|input| {
-                    (
-                        input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                        input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
-                        input.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowUp),
-                        input.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowDown),
-                        input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft),
-                        input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight),
-                        input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-                        input.consume_key(egui::Modifiers::NONE, egui::Key::Delete),
-                        input.consume_key(egui::Modifiers::NONE, egui::Key::F2),
-                    )
-                });
+            let up = pressed(FilesTreeKey::Up);
+            let down = pressed(FilesTreeKey::Down);
+            let shift_up = pressed(FilesTreeKey::ExtendUp);
+            let shift_down = pressed(FilesTreeKey::ExtendDown);
+            let left = pressed(FilesTreeKey::Left);
+            let right = pressed(FilesTreeKey::Right);
+            let enter = pressed(FilesTreeKey::Enter);
+            let delete = pressed(FilesTreeKey::Delete);
+            let f2 = pressed(FilesTreeKey::Rename);
             let selected_index = self.sidebar.selected_path.as_ref().and_then(|selected| {
                 tree_row_rects
                     .iter()
@@ -5103,6 +5271,7 @@ impl TerminalApp {
             || cancel_path_entry
             || selection_apply.is_some()
             || select_action.is_some()
+            || pointer_selection_applied
             || cd_path.is_some()
             || open_file_path.is_some()
             || follow_toggled
@@ -5125,7 +5294,8 @@ impl TerminalApp {
             self.sidebar.open_path_entry();
             root_ui
                 .ctx()
-                .memory_mut(|memory| memory.request_focus(egui::Id::new("files-path-entry")));
+                .memory_mut(|memory| memory.request_focus(egui::Id::new(FILES_PATH_ENTRY_ID)));
+            root_ui.ctx().request_repaint();
         }
         if cancel_path_entry {
             self.sidebar.cancel_path_entry();
@@ -5182,19 +5352,8 @@ impl TerminalApp {
             self.sidebar.selection = selection;
             self.sidebar.selected_path = self.sidebar.selection.keys().next().cloned();
         }
-        if let Some((p, is_dir, mode)) = select_action {
-            match mode {
-                FsSelectMode::Single => self.sidebar.select_single(&p, is_dir),
-                FsSelectMode::Toggle => self.sidebar.select_toggle(&p, is_dir),
-                FsSelectMode::Range => {
-                    // 范围选择的"可见行序"就是本帧渲染出的行（含根目录行）。
-                    let row_order: Vec<(std::path::PathBuf, bool)> = tree_row_rects
-                        .iter()
-                        .map(|(_, path, is_dir)| (path.clone(), *is_dir))
-                        .collect();
-                    self.sidebar.select_range(&row_order, &p, is_dir);
-                }
-            }
+        if let Some(action) = select_action {
+            self.apply_files_tree_selection(action, &tree_row_rects);
         }
         if let Some(p) = cd_path.take() {
             self.sidebar.pause_local_cwd_follow();
@@ -5406,6 +5565,95 @@ impl TerminalApp {
             && !popup_open
     }
 
+    fn remember_files_tree_row(response: &egui::Response, rows: &mut Vec<egui::Id>) -> bool {
+        rows.push(response.id);
+        if response.clicked() {
+            response.request_focus();
+        }
+        let focused = response.has_focus();
+        if focused {
+            response.ctx.memory_mut(|memory| {
+                memory.set_focus_lock_filter(
+                    response.id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                );
+            });
+        }
+        focused
+    }
+
+    fn apply_files_tree_selection(
+        &mut self,
+        (path, is_dir, mode): (std::path::PathBuf, bool, FsSelectMode),
+        rows: &[(egui::Rect, std::path::PathBuf, bool)],
+    ) {
+        match mode {
+            FsSelectMode::Single => self.sidebar.select_single(&path, is_dir),
+            FsSelectMode::Toggle => self.sidebar.select_toggle(&path, is_dir),
+            FsSelectMode::Range => {
+                let row_order = rows
+                    .iter()
+                    .map(|(_, path, is_dir)| (path.clone(), *is_dir))
+                    .collect::<Vec<_>>();
+                self.sidebar.select_range(&row_order, &path, is_dir);
+            }
+        }
+    }
+
+    fn claim_files_tree_keys(&mut self, ctx: &egui::Context, terminal_input_blocked: bool) {
+        self.files_tree_keys.clear();
+        let Some(scope) = &self.files_tree_keyboard_scope else {
+            return;
+        };
+        if terminal_input_blocked
+            || self.active_file_preview_is_open()
+            || !self.reference_inspector_visible(ctx)
+        {
+            return;
+        }
+        let primary_clicked =
+            ctx.input(|input| input.pointer.button_clicked(egui::PointerButton::Primary));
+        let focused_row = ctx.memory(|memory| memory.focused());
+        let previously_focused = focused_row.is_some_and(|id| scope.rows.contains(&id));
+        let row = if primary_clicked {
+            ctx.interaction_snapshot(|interaction| interaction.clicked)
+        } else {
+            focused_row
+        };
+        if !Self::files_tree_keyboard_enabled(
+            self.sidebar.view,
+            ctx.pointer_hover_pos()
+                .is_some_and(|position| scope.panel.contains(position)),
+            row.is_some_and(|id| scope.rows.contains(&id)),
+            ctx.text_edit_focused(),
+            egui::Popup::is_any_open(ctx),
+        ) {
+            return;
+        }
+
+        // Terminal commands are dispatched before the Files panel is drawn.
+        // Keep the pointer edge in both streams. The click establishes tree
+        // ownership only for keys that follow it.
+        let event_count = self.frame_events.len();
+        let claims =
+            route_files_tree_keys(&mut self.frame_events, primary_clicked, previously_focused);
+        if self.frame_events.len() != event_count || claims.clear_arrow_focus {
+            let ui_claims = ctx.input_mut(|input| {
+                route_files_tree_keys(&mut input.events, primary_clicked, previously_focused)
+            });
+            // egui derives focus navigation before the UI gets its filtered
+            // events. An arrow claimed by Files must not move widget focus.
+            if claims.clear_arrow_focus && ui_claims.clear_arrow_focus {
+                ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+            }
+        }
+        self.files_tree_keys = claims.actions;
+    }
+
     fn resolve_drop_target(
         pointer: egui::Pos2,
         panel_rect: egui::Rect,
@@ -5506,6 +5754,7 @@ impl TerminalApp {
         selection_apply: &mut Option<std::collections::BTreeMap<std::path::PathBuf, bool>>,
         files_popup_open: &mut bool,
         tree_has_focus: &mut bool,
+        tree_row_ids: &mut Vec<egui::Id>,
     ) {
         let is_selected = selection.contains_key(&node.path);
         let modifiers = ui.input(|input| input.modifiers);
@@ -5545,7 +5794,7 @@ impl TerminalApp {
             }
             let icon = if node.is_dir { "📁" } else { "📄" };
             let resp = ui.selectable_label(is_selected, format!("{icon} {}", node.name));
-            *tree_has_focus |= resp.has_focus();
+            *tree_has_focus |= Self::remember_files_tree_row(&resp, tree_row_ids);
             rows.push((resp.rect, node.path.clone(), node.is_dir));
             if resp.clicked() {
                 *select = Some((node.path.clone(), node.is_dir, select_mode));
@@ -5676,6 +5925,7 @@ impl TerminalApp {
                     selection_apply,
                     files_popup_open,
                     tree_has_focus,
+                    tree_row_ids,
                 );
             }
             let remaining = node.remaining_children();
@@ -5860,6 +6110,7 @@ impl TerminalApp {
                     base: dir,
                     input: String::new(),
                     error: None,
+                    needs_focus: true,
                     context,
                 });
             }
@@ -5869,6 +6120,7 @@ impl TerminalApp {
                     base: dir,
                     input: String::new(),
                     error: None,
+                    needs_focus: true,
                     context,
                 });
             }
@@ -5883,6 +6135,7 @@ impl TerminalApp {
                     base: src,
                     input,
                     error: None,
+                    needs_focus: true,
                     context,
                 });
             }
@@ -5891,6 +6144,7 @@ impl TerminalApp {
                 self.sidebar_delete_dialog = Some(FsDeleteDialog {
                     paths: paths.into_iter().map(|(path, _)| path).collect(),
                     dir_count,
+                    needs_focus: true,
                     context,
                 });
             }
@@ -6182,7 +6436,13 @@ impl TerminalApp {
                             ));
                         }
                     }
-                    let response = ui.text_edit_singleline(&mut dialog.input);
+                    let id = ui.make_persistent_id("files-dialog-name");
+                    focus_files_name_field(ui, id, &mut dialog.needs_focus, &dialog.input);
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut dialog.input)
+                            .id(id)
+                            .return_key(None),
+                    );
                     if response.changed() {
                         files_dialog_interacted = true;
                         dialog.input = remote_fs::bound_new_name(std::mem::take(&mut dialog.input));
@@ -6191,7 +6451,7 @@ impl TerminalApp {
                     if let Some(error) = &dialog.error {
                         ui.colored_label(ui.visuals().error_fg_color, error.as_str());
                     }
-                    let mut submitted = response.lost_focus()
+                    let mut submitted = response.has_focus()
                         && ui.input(|input| input.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
                         if ui.button("OK").clicked() {
@@ -6222,7 +6482,7 @@ impl TerminalApp {
         }
 
         let mut confirmed_delete: Option<FsDeleteDialog> = None;
-        if let Some(dialog) = &self.sidebar_delete_dialog {
+        if let Some(dialog) = &mut self.sidebar_delete_dialog {
             let mut open = true;
             let mut cancel = false;
             egui::Window::new("Delete")
@@ -6262,7 +6522,12 @@ impl TerminalApp {
                             files_dialog_interacted = true;
                             confirmed_delete = Some(dialog.clone());
                         }
-                        if ui.button("Cancel").clicked() {
+                        let cancel_button = ui.button("Cancel");
+                        if ui.is_visible() && ui.is_enabled() && std::mem::take(&mut dialog.needs_focus)
+                        {
+                            cancel_button.request_focus();
+                        }
+                        if cancel_button.clicked() {
                             files_dialog_interacted = true;
                             cancel = true;
                         }
@@ -6345,9 +6610,10 @@ impl TerminalApp {
         let workspace_drag_in_flight =
             self.dragging_tab_session_id.is_some() || self.pane_drag.is_some();
         let (escape_pressed, pointer_cancelled, window_focused) = ctx.input(|input| {
-            let released = input.pointer.any_released();
+            let released = input.pointer.button_released(egui::PointerButton::Primary);
             (
-                input.key_pressed(egui::Key::Escape),
+                self.tab_drag_origin != Some(app::state::TabDragOrigin::Sidebar)
+                    && input.key_pressed(egui::Key::Escape),
                 workspace_drag_pointer_cancelled(
                     input.pointer.primary_down(),
                     released,
@@ -6465,7 +6731,7 @@ impl TerminalApp {
         self.notebook_panel.show(ctx);
         self.render_vim9_dialog(ctx);
         self.render_workspace_cli_delete_confirmation(ctx);
-        self.render_window_close_confirmation(ctx);
+        self.render_terminal_close_confirmation(ctx);
         self.handle_font_zoom(ctx);
     }
 
@@ -6560,6 +6826,13 @@ impl eframe::App for TerminalApp {
             raw_input
                 .events
                 .retain(|event| !matches!(event, egui::Event::WindowFocused(true)));
+        }
+        if app::tabs::consume_sidebar_drag_escape(
+            &mut raw_input.events,
+            self.tab_drag_origin == Some(app::state::TabDragOrigin::Sidebar),
+            &mut self.sidebar_drag_escape_held,
+        ) {
+            self.clear_workspace_drag();
         }
         for event in &raw_input.events {
             if let egui::Event::WindowFocused(focused) = event {
@@ -6858,7 +7131,7 @@ impl eframe::App for TerminalApp {
             // receive priority, while hidden tabs rotate fairly. Background
             // parsing consumes at most half of the global adaptive byte budget;
             // whatever it does not use remains available to the active session.
-            let visible_sessions: Vec<usize> = self.layout().session_indices();
+            let visible_sessions = self.layout().visible_session_indices();
             let background_budget = if self.session_manager.len() > 1 {
                 self.adaptive_frame_budget / 2
             } else {
@@ -6932,6 +7205,7 @@ impl eframe::App for TerminalApp {
             );
 
             let mut ui_input_blocked = self.terminal_input_blocked(ctx);
+            self.claim_files_tree_keys(ctx, ui_input_blocked);
             let terminal_input_blocked_at_frame_start =
                 ui_input_blocked || self.active_terminal_is_read_only();
             let mut terminal_input_blocked = terminal_input_blocked_at_frame_start;
@@ -7079,14 +7353,16 @@ impl eframe::App for TerminalApp {
                     }));
             let session_before_pointer_focus = self.session_manager.active_index();
             if pointer_targets_terminal && self.layout().panes().len() > 1 {
-                let target_pointer = terminal_mouse_press.map(|(_, position, _)| position);
-                if let Some(pos) = target_pointer.or_else(|| {
+                let pane_focused = if let Some((_, pos, _)) = terminal_mouse_press {
+                    self.layout().divider_at(pos).is_none()
+                        && self.layout_mut().focus_pane_at(pos).is_some()
+                } else {
                     ctx.input(|input| input.pointer.interact_pos().or(input.pointer.hover_pos()))
-                }) {
-                    let on_divider = self.layout().divider_at(pos).is_some();
-                    if !on_divider && self.layout_mut().focus_pane_at(pos).is_some() {
-                        self.sync_active_session_to_focused_pane();
-                    }
+                        .and_then(|pos| self.split_terminal_wheel_pane_at(pos))
+                        .is_some_and(|index| self.layout_mut().focus_session(index))
+                };
+                if pane_focused {
+                    self.sync_active_session_to_focused_pane();
                 }
             }
 
@@ -7132,7 +7408,7 @@ impl eframe::App for TerminalApp {
 
             // Step 2.5: 搜索面板事件处理
             if self.pending_paste_confirm.is_none() && !self.search_replace_panel.is_open {
-                self.handle_search_panel_input();
+                self.handle_search_panel_input(ctx);
             }
 
             if let Some(Err(error)) = self
@@ -9538,24 +9814,21 @@ impl eframe::App for TerminalApp {
                 );
                 if retain_exited_terminal {
                     crate::debug_log!("[SHELL EXIT] retaining terminal for review");
-                } else if session_count_before > 1 {
-                    // Close the current session if there are multiple sessions.
-                    // If it was its tab's only pane, the tab goes with it.
-                    self.close_session_or_owning_tab(active_session_idx);
-                    self.schedule_session_save();
-                    crate::debug_log!(
-                        "[SHELL EXIT] closed session, remaining: {}",
-                        self.session_manager.len()
-                    );
-                } else if shell_startup_failed {
-                    // The last shell never reached a prompt. Closing here would
-                    // make the window vanish before the user can read why, so keep
-                    // it open with the failure message on screen instead.
-                    crate::debug_log!("[SHELL EXIT] startup failure, keeping window open");
-                } else {
-                    // Close the window if this is the only session
-                    crate::debug_log!("[SHELL EXIT] closing window");
-                    if self.organism.eva.can_close_now() {
+                } else if let Some(index) = self.session_manager.index_of(&active_session_id) {
+                    // A close confirmation may change tab membership after
+                    // this frame has observed the exit.
+                    if self.session_manager.len() > 1 {
+                        self.close_session_or_owning_tab(index);
+                        self.schedule_session_save();
+                        crate::debug_log!(
+                            "[SHELL EXIT] closed session, remaining: {}",
+                            self.session_manager.len()
+                        );
+                    } else if shell_startup_failed {
+                        // Leave a failed startup visible so the user can read why.
+                        crate::debug_log!("[SHELL EXIT] startup failure, keeping window open");
+                    } else if self.organism.eva.can_close_now() {
+                        crate::debug_log!("[SHELL EXIT] closing window");
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     } else {
                         ctx.request_repaint();
@@ -9700,6 +9973,118 @@ mod tests {
     use parking_lot::Mutex as ParkingMutex;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn files_row_acquires_only_keys_after_its_click() {
+        use super::{route_files_tree_keys, FilesTreeKey};
+
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let release = egui::Event::PointerButton {
+            pos: egui::pos2(75.0, 48.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let up = key(egui::Key::ArrowUp);
+        let down = key(egui::Key::ArrowDown);
+        let mut events = vec![up.clone(), release.clone(), down.clone()];
+        let claims = route_files_tree_keys(&mut events, true, false);
+        assert_eq!(events, [up.clone(), release.clone()]);
+        assert_eq!(claims.actions.as_slice(), [FilesTreeKey::Down]);
+        assert!(claims.clear_arrow_focus);
+
+        let mut events = vec![up.clone(), release.clone()];
+        let claims = route_files_tree_keys(&mut events, true, false);
+        assert_eq!(events, [up.clone(), release.clone()]);
+        assert!(claims.actions.is_empty());
+        assert!(claims.clear_arrow_focus);
+
+        let mut events = vec![up, release.clone(), down.clone(), key(egui::Key::Tab)];
+        let claims = route_files_tree_keys(&mut events, true, true);
+        assert_eq!(events, [release, key(egui::Key::Tab)]);
+        assert_eq!(claims.actions.as_slice(), [FilesTreeKey::Down]);
+        assert!(!claims.clear_arrow_focus);
+
+        let mut events = vec![down];
+        let claims = route_files_tree_keys(&mut events, false, true);
+        assert!(events.is_empty());
+        assert_eq!(claims.actions.as_slice(), [FilesTreeKey::Down]);
+    }
+
+    #[test]
+    fn files_click_and_arrow_in_one_egui_pass_keep_the_file_row_focused() {
+        use super::{route_files_tree_keys, FilesTreeKey};
+
+        let ctx = egui::Context::default();
+        let mut ids = [egui::Id::NULL; 3];
+        let file_pos = egui::pos2(75.0, 48.0);
+        let primary = |pressed| egui::Event::PointerButton {
+            pos: file_pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let down = egui::Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: Some(egui::Key::ArrowDown),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (pass, events) in [
+            vec![],
+            vec![egui::Event::PointerMoved(file_pos), primary(true)],
+            vec![primary(false), down],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ids = std::array::from_fn(|index| ui.id().with(("file-row-fixture", index)));
+                    if pass == 2 {
+                        assert_eq!(
+                            ctx.interaction_snapshot(|interaction| interaction.clicked),
+                            Some(ids[1])
+                        );
+                        let claims = ui.input_mut(|input| {
+                            route_files_tree_keys(&mut input.events, true, false)
+                        });
+                        assert_eq!(claims.actions.as_slice(), [FilesTreeKey::Down]);
+                        if claims.clear_arrow_focus {
+                            ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+                        }
+                    }
+                    for (index, id) in ids.into_iter().enumerate() {
+                        let point = egui::pos2(75.0, 14.0 + 34.0 * index as f32);
+                        let response = ui.interact(
+                            egui::Rect::from_center_size(point, egui::vec2(75.0, 28.0)),
+                            id,
+                            egui::Sense::click(),
+                        );
+                        if index == 1 {
+                            crate::TerminalApp::remember_files_tree_row(&response, &mut Vec::new());
+                        }
+                    }
+                },
+            );
+            output.textures_delta.clear();
+            if pass == 0 {
+                ctx.memory_mut(|memory| memory.request_focus(ids[0]));
+            }
+        }
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(ids[1]));
+    }
 
     #[test]
     fn files_panel_f5_refresh_requires_tree_focus_and_rejects_text_or_popup_focus() {

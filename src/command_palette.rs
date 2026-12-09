@@ -1023,6 +1023,7 @@ impl CommandPalette {
         let response = ui.add(
             egui::TextEdit::singleline(&mut self.search_query)
                 .hint_text("Search commands... (? asks AI)")
+                .desired_width(ui.available_width())
                 .return_key(None),
         );
         self.query_widget_id = Some(response.id);

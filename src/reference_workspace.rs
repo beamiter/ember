@@ -867,6 +867,9 @@ impl TerminalApp {
                     }
                     self.reference_save_sidebar_view(previous);
                 }
+                ReferenceInspectorRequest::RevealPaneDirectory(session_id) => {
+                    self.reveal_files_at_session_cwd(&session_id, root.ctx());
+                }
                 ReferenceInspectorRequest::RevealSessionDirectory {
                     session_id,
                     directory,
@@ -1937,7 +1940,7 @@ impl TerminalApp {
                         record.command_exact,
                     )
                 }),
-                latest.and_then(|record| terminal.command_output_text(&record.id, 8192)),
+                latest.and_then(|record| terminal.command_output_preview(record, 8192)),
             )
         };
         let local_process_cwd = (session.purpose == crate::session::SessionPurpose::Interactive
@@ -2118,7 +2121,12 @@ impl TerminalApp {
                                 );
                             });
                     });
-                if retained.as_ref().is_some_and(|output| output.truncated) {
+                if retained
+                    .as_ref()
+                    .is_some_and(|output| output.recent_rows_only)
+                {
+                    ui.label(RichText::new("Showing recent output").small().weak());
+                } else if retained.as_ref().is_some_and(|output| output.truncated) {
                     ui.label(
                         RichText::new("Output preview is truncated to 8 KiB")
                             .small()
@@ -2329,10 +2337,14 @@ impl TerminalApp {
                 .iter()
                 .rev()
                 .find(|record| record.start_mark_seen || record.complete)
-                .and_then(|record| terminal.command_output_text(&record.id, 8192))
+                .and_then(|record| terminal.command_output_preview(record, 8192))
                 .filter(|output| !output.text.trim().is_empty())
             {
-                model.output.push_str("\n\nAgent terminal preview\n");
+                model.output.push_str(if output.recent_rows_only {
+                    "\n\nRecent agent terminal output\n"
+                } else {
+                    "\n\nAgent terminal preview\n"
+                });
                 model.output.push_str(&output.text);
                 if output.truncated {
                     model.output.push_str("\n[Output preview truncated]");

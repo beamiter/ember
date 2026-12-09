@@ -28,7 +28,7 @@
     "vendor/companion-host/src/plan_work_card.rs": "061aa6ae3bd23fed3d465eacbbd5fee591d5caacf5702465721cdac6434cdb63",
     "vendor/companion-host/src/proposal.rs": "1c2b9eef6d37053033366aa5ea703c928e9e4f368a9bdc86225ff41530847f97",
     "vendor/companion-host/src/provider_card.rs": "b374d71014172639cf4418b24600159002f113042d605ae447068c66dc6f7701",
-    "vendor/companion-host/src/pty_session.rs": "268969144c489596e42fd33ec6c7f9c5e2dc52900fffadb927b883a1f2c86957",
+    "vendor/companion-host/src/pty_session.rs": "b4519364f137a111bd08fe3d2bf3ef33a0334c183f754a061ca7efb006b31948",
     "vendor/companion-host/src/shell_identity.rs": "19c9d4aaba33215546398bd8b3319bc3c625bdd896cffd444928b5d3fe85e116",
     "vendor/companion-host/src/voice_text.rs": "d20266a40437aeab448a915e4d974bc2bab5d3c2ace272608e3b0dee0e2e84cf",
     "vendor/companion-host/src/wayland_owner.rs": "7b6fd41824d40eb7e4aca5ee64aadd52093a64e3671650425ee34b16c80325e5",

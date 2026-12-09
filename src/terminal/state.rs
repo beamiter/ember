@@ -3753,6 +3753,14 @@ impl super::TerminalState {
             .saturating_sub(self.scroll_offset as u64)
     }
 
+    pub(crate) fn search_projection_source_is_current(&self, viewport: &ProjectedViewport) -> bool {
+        let key = viewport.key();
+        key.grid_version == self.grid_version
+            && key.total_lines_scrolled == self.total_lines_scrolled
+            && key.scrollback_len == self.scrollback.len()
+            && key.row_identity_revision == self.row_identity_revision
+    }
+
     /// Whether raw scrollback rows and the currently rendered visual rows have
     /// a one-to-one coordinate mapping. Historical lines are reflowed lazily
     /// after a width change; until the terminal model exposes per-cell origins,
@@ -4240,6 +4248,46 @@ impl super::TerminalState {
             .output_end
             .unwrap_or_else(|| self.current_buffer_anchor());
         self.extract_text_range(start, end, max_bytes)
+    }
+
+    /// Bound display work as well as bytes. A running command can span all
+    /// of scrollback while the inspector refreshes on each PTY update.
+    #[allow(dead_code)] // Used by the native inspector in the binary target.
+    pub(crate) fn command_output_preview(
+        &self,
+        record: &CommandRecord,
+        max_bytes: usize,
+    ) -> Option<CommandOutputPreview> {
+        const MAX_PREVIEW_ROWS: u64 = 64;
+
+        let (output, recent_rows_only) = if record.captured_output.is_some() {
+            (self.command_output_text(&record.id, max_bytes)?, false)
+        } else {
+            if self.vt.screen.use_alt_buffer {
+                return None;
+            }
+            let start = record.output_start?;
+            if record.complete {
+                self.buffer_anchor_to_absolute(start)?;
+            }
+            let end = record
+                .output_end
+                .unwrap_or_else(|| self.current_buffer_anchor());
+            let first_retained = self.absolute_to_buffer_anchor((0, 0))?.line_id;
+            let recent_start = BufferAnchor {
+                line_id: first_retained.max(end.line_id.saturating_sub(MAX_PREVIEW_ROWS - 1)),
+                column: 0,
+            };
+            (
+                self.extract_text_range(start.max(recent_start), end, max_bytes)?,
+                start < recent_start,
+            )
+        };
+        Some(CommandOutputPreview {
+            text: output.text,
+            truncated: output.truncated,
+            recent_rows_only,
+        })
     }
 
     /// Scroll directly to a semantic command by id.
@@ -5433,6 +5481,7 @@ impl super::TerminalState {
                             column: origin.col_start,
                         },
                         len: slice.len,
+                        source_line_id: Some(slice.source.absolute_row as u64),
                     });
                 }
             }
@@ -6135,6 +6184,7 @@ impl super::TerminalState {
             display_start,
             raw_start,
             len,
+            source_line_id: None,
         });
     }
 

@@ -86,12 +86,12 @@ impl HelpPanel {
             return;
         }
 
-        let draw_keycap = |ui: &mut egui::Ui, text: &str, fg: Color32, is_bound: bool| {
-            let cell_width = 216.0;
+        let draw_keycap = |ui: &mut egui::Ui, text: &str, fg: Color32, is_bound: bool, width| {
             ui.allocate_ui_with_layout(
-                egui::vec2(cell_width, 20.0),
-                egui::Layout::left_to_right(egui::Align::Center),
+                egui::vec2(width, 0.0),
+                egui::Layout::left_to_right(egui::Align::Min),
                 |ui| {
+                    ui.set_width(width);
                     if is_bound {
                         egui::Frame::NONE
                             .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 16))
@@ -109,7 +109,7 @@ impl HelpPanel {
                                             )
                                             .color(fg),
                                     )
-                                    .truncate(),
+                                    .wrap(),
                                 );
                             });
                     } else {
@@ -120,61 +120,105 @@ impl HelpPanel {
                                     .size((crate::theme::workspace_font_size(ui) - 0.5).max(9.0))
                                     .color(dim_color),
                             )
-                            .truncate(),
+                            .wrap(),
                         );
                     }
                 },
             );
         };
+        let shortcut_row =
+            |ui: &mut egui::Ui, keys: &str, name: &str, key_color, name_color, bound| {
+                let available = ui.available_width().max(1.0);
+                let compact = available < 18.0 * crate::theme::workspace_font_size(ui);
+                let description = || egui::Label::new(RichText::new(name).color(name_color)).wrap();
+                if compact {
+                    draw_keycap(ui, keys, key_color, bound, available);
+                    ui.add(description());
+                    ui.add_space(4.0);
+                } else {
+                    ui.horizontal_top(|ui| {
+                        draw_keycap(ui, keys, key_color, bound, (available * 0.42).min(216.0));
+                        ui.add(description());
+                    });
+                }
+            };
 
-        let width = (screen.width() - 48.0).clamp(380.0, 700.0);
-        let height = (screen.height() - 80.0).clamp(300.0, 560.0);
+        let bounds = screen.shrink(8.0_f32.min(screen.size().min_elem() / 4.0));
+        let compact_window = bounds.width() < 420.0 || bounds.height() < 360.0;
+        let default_width =
+            (bounds.width() - if compact_window { 0.0 } else { 32.0 }).clamp(1.0, 700.0);
+        let default_height =
+            (bounds.height() - if compact_window { 0.0 } else { 64.0 }).clamp(1.0, 560.0);
+        let top = if compact_window {
+            bounds.top()
+        } else {
+            (screen.top() + (screen.height() * 0.10).max(24.0))
+                .min(bounds.bottom() - default_height)
+        };
         let mut close_requested = false;
+        let title = if compact_window {
+            "Shortcuts"
+        } else {
+            "⌨  Keybindings"
+        };
+        let margin = if compact_window { 6 } else { 12 };
 
-        Window::new("⌨  Keybindings")
+        Window::new(title)
+            .id(egui::Id::new("⌨  Keybindings"))
             .order(egui::Order::Foreground)
             .open(open)
-            .default_size([width, height])
-            .default_pos(egui::pos2(
-                screen.center().x - width * 0.5,
-                screen.top() + (screen.height() * 0.10).max(24.0),
-            ))
+            .default_size([default_width, default_height])
+            .default_pos(egui::pos2(screen.center().x - default_width * 0.5, top))
+            .max_size(bounds.size())
+            .constrain_to(bounds)
             .resizable(true)
             .collapsible(false)
-            .frame(crate::theme::workspace_frame(12))
+            .frame(crate::theme::workspace_frame(margin))
             .show(ctx, |ui| {
                 if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     close_requested = true;
                 }
-                ui.horizontal(|ui| {
+                let compact_body = ui.available_width() < 380.0 || ui.available_height() < 260.0;
+                // Resizing can change the optional widgets around the filter. Keep its focus ID stable.
+                let filter_id = ui.make_persistent_id("shortcut-help-filter");
+                if !compact_body {
                     ui.label(
                         RichText::new("Ember keyboard shortcuts")
                             .size(16.0)
                             .strong()
                             .color(text_color),
                     );
-                });
-                ui.label(
-                    RichText::new(
-                        "Start here: discover commands in the palette, or filter shortcuts below.",
-                    )
-                    .size(11.5)
-                    .color(dim_color),
-                );
-                ui.add_space(6.0);
-
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("🔍").color(accent));
-                    let filter_resp = ui.add_sized(
-                        [ui.available_width(), ui.spacing().interact_size.y],
-                        egui::TextEdit::singleline(&mut self.query)
-                            .hint_text("Filter shortcuts, commands, or key chords…"),
+                    ui.label(
+                        RichText::new(
+                            "Start here: discover commands in the palette, or filter shortcuts below.",
+                        )
+                        .size(11.5)
+                        .color(dim_color),
                     );
-                    if self.needs_focus {
-                        filter_resp.request_focus();
-                        self.needs_focus = false;
-                    }
-                });
+                    ui.add_space(6.0);
+                }
+
+                let filter = egui::TextEdit::singleline(&mut self.query).id(filter_id);
+                let filter_resp = if compact_body {
+                    ui.add(
+                        filter
+                            .hint_text("Filter shortcuts")
+                            .desired_width(f32::INFINITY),
+                    )
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("🔍").color(accent));
+                        ui.add_sized(
+                            [ui.available_width(), ui.spacing().interact_size.y],
+                            filter.hint_text("Filter shortcuts, commands, or key chords…"),
+                        )
+                    })
+                    .inner
+                };
+                if self.needs_focus {
+                    filter_resp.request_focus();
+                    self.needs_focus = false;
+                }
                 ui.add_space(4.0);
                 ui.separator();
 
@@ -186,28 +230,30 @@ impl HelpPanel {
                 };
 
                 let mut total_shown = 0usize;
-                let scroll_height = (ui.available_height() - 32.0).max(120.0);
+                let scroll_height = (ui.available_height() - 22.0).max(1.0);
                 egui::ScrollArea::vertical()
+                    .id_salt("shortcut-help-results")
                     .max_height(scroll_height)
+                    .min_scrolled_height(0.0)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if needle.is_empty() {
-                            ui.horizontal(|ui| {
-                                draw_keycap(ui, &palette_binding, accent, true);
-                                ui.label(
-                                    RichText::new(
-                                        "Open the command palette and search every command",
-                                    )
-                                    .color(text_color),
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                draw_keycap(ui, &help_binding, accent, true);
-                                ui.label(
-                                    RichText::new("Open or close this shortcut help")
-                                        .color(text_color),
-                                );
-                            });
+                            shortcut_row(
+                                ui,
+                                &palette_binding,
+                                "Open the command palette and search every command",
+                                accent,
+                                text_color,
+                                true,
+                            );
+                            shortcut_row(
+                                ui,
+                                &help_binding,
+                                "Open or close this shortcut help",
+                                accent,
+                                text_color,
+                                true,
+                            );
                             ui.separator();
                         }
 
@@ -261,16 +307,10 @@ impl HelpPanel {
                             ui.add_space(4.0);
 
                             for (name, keys) in bound {
-                                ui.horizontal(|ui| {
-                                    draw_keycap(ui, &keys, cat_color, true);
-                                    ui.label(RichText::new(name).color(text_color));
-                                });
+                                shortcut_row(ui, &keys, &name, cat_color, text_color, true);
                             }
                             for (name, id) in unbound {
-                                ui.horizontal(|ui| {
-                                    draw_keycap(ui, &id, dim_color, false);
-                                    ui.label(RichText::new(name).color(dim_color));
-                                });
+                                shortcut_row(ui, &id, &name, dim_color, dim_color, false);
                             }
                         }
 
@@ -300,15 +340,12 @@ impl HelpPanel {
                                 });
                             ui.add_space(4.0);
                             for (keys, description) in block_hints {
-                                ui.horizontal(|ui| {
-                                    draw_keycap(ui, keys, block_color, true);
-                                    ui.label(RichText::new(description).color(text_color));
-                                });
+                                shortcut_row(ui, keys, description, block_color, text_color, true);
                             }
                         }
 
                         if total_shown == 0 {
-                            ui.add_space(28.0);
+                            ui.add_space(if compact_body { 6.0 } else { 28.0 });
                             ui.vertical_centered(|ui| {
                                 ui.label(
                                     RichText::new("No shortcuts match your filter")
@@ -319,23 +356,29 @@ impl HelpPanel {
                     });
 
                 ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "More commands in palette ({palette_binding}) · Esc Close"
-                        ))
-                        .size(10.5)
-                        .color(dim_color),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let footer = if compact_body {
+                    "Esc Close".to_owned()
+                } else {
+                    format!("More commands in palette ({palette_binding}) · Esc Close")
+                };
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 0.0),
+                    egui::Layout::right_to_left(egui::Align::Min),
+                    |ui| {
                         let count_label = if total_shown == 1 {
                             "1 shortcut".to_owned()
                         } else {
                             format!("{total_shown} shortcuts")
                         };
                         ui.label(RichText::new(count_label).size(10.0).color(dim_color));
-                    });
-                });
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(footer).size(10.5).color(dim_color))
+                                    .truncate(),
+                            );
+                        });
+                    },
+                );
             });
 
         if close_requested {

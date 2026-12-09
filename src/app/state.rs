@@ -169,6 +169,7 @@ pub(crate) enum ReferenceInspectorTab {
 pub(crate) enum ReferenceInspectorRequest {
     Tab(ReferenceInspectorTab),
     Navigation(sidebar::SidebarView),
+    RevealPaneDirectory(String),
     /// Resolve this stable session again before changing panel ownership.
     RevealSessionDirectory {
         session_id: String,
@@ -212,6 +213,8 @@ pub struct TerminalApp {
     pub(crate) vim9_editors: std::collections::HashMap<String, crate::vim9_ide::Workbench>,
     pub(crate) vim9_window_close_pending: bool,
     pub(crate) window_close_confirmation: Option<&'static str>,
+    pub(crate) pane_close_confirmation: Option<String>,
+    pub(crate) tab_close_confirmation: Option<super::tabs::TabCloseRequest>,
     pub(crate) vim9_pending_tab_closes: Vec<Vec<String>>,
     pub(crate) vim9_shell_tabs:
         std::collections::HashMap<String, (String, jterm_core::vim9::Vim9ShellCompletion)>,
@@ -279,6 +282,7 @@ pub struct TerminalApp {
     /// 哪个列表拥有当前的 tab 拖拽。Top 模式下顶部 tab 栏与侧边栏 Sessions
     /// 列表并存,若不区分来源,一次横向拖拽会被纵向列表按 y 轴误判成重排。
     pub tab_drag_origin: Option<TabDragOrigin>,
+    pub(crate) sidebar_drag_escape_held: bool,
     pub current_mouse_x: f32,
     pub tab_scroll_offset: f32,
     /// Rename text is bound to stable tab membership, resolved again at commit.
@@ -287,6 +291,7 @@ pub struct TerminalApp {
 
     // Search state
     pub search_state: search::SearchState,
+    pub(crate) find_query_focus_id: Option<eframe::egui::Id>,
 
     // File-tree sidebar
     pub sidebar: sidebar::Sidebar,
@@ -301,6 +306,8 @@ pub struct TerminalApp {
     /// 上一帧 Files 视图的面板矩形（raw_input_hook 据此把落在侧边栏的
     /// OS 拖放留给 egui，而不是按图片拖进终端）。非 Files 视图/隐藏时为 None。
     pub sidebar_drop_rect: Option<egui::Rect>,
+    pub(crate) files_tree_keyboard_scope: Option<crate::FilesTreeKeyboardScope>,
+    pub(crate) files_tree_keys: smallvec::SmallVec<[crate::FilesTreeKey; 4]>,
     /// 最近一次指针位置（拖放帧不一定带 PointerMoved，按帧缓存）。
     pub last_pointer_pos: Option<egui::Pos2>,
     /// Single-flight observer/probe state for hand-launched interactive SSH.

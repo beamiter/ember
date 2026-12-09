@@ -443,6 +443,7 @@ pub fn key_to_string(key: egui::Key) -> Option<&'static str> {
         egui::Key::Plus => Some("+"),
         egui::Key::Minus => Some("-"),
         egui::Key::Slash => Some("/"),
+        egui::Key::Questionmark => Some("?"),
         // canonical 存储形式是单词 `backslash`（jterm_core 的家族约定，
         // 让 TOML/JSON 配置无需转义）；这里直接产出 canonical 形式，
         // 绑定表查找就不会错过。

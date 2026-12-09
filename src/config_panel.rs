@@ -111,6 +111,7 @@ pub enum ConfigAction {
 pub struct ConfigPanel {
     pub is_open: bool,
     active_tab: ConfigTab,
+    escape_key: companion_host::CancelKeyLease,
     // 编辑中的临时值
     edit_font_size: f32,
     edit_ui_font_size: f32,
@@ -194,6 +195,7 @@ impl ConfigPanel {
         Self {
             is_open: false,
             active_tab: ConfigTab::Font,
+            escape_key: companion_host::CancelKeyLease::default(),
             edit_opacity: 1.0,
             edit_font_size: crate::config::DEFAULT_FONT_SIZE,
             edit_ui_font_size: crate::config::DEFAULT_FONT_SIZE,
@@ -475,6 +477,40 @@ impl ConfigPanel {
         self.editing_theme = None;
     }
 
+    pub(crate) fn route_escape(
+        &mut self,
+        event: &egui::Event,
+        available: bool,
+        focused: bool,
+    ) -> companion_host::CancelKeyAction {
+        use companion_host::CancelKeyAction;
+
+        match event {
+            egui::Event::WindowFocused(false) => self.escape_key.focus_lost(),
+            egui::Event::Key {
+                key: egui::Key::Escape,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } => {
+                return self.escape_key.press(
+                    self.is_open && available && focused && modifiers.is_none(),
+                    *repeat,
+                );
+            }
+            egui::Event::Key {
+                key: egui::Key::Escape,
+                pressed: false,
+                ..
+            } if self.escape_key.release(focused) => return CancelKeyAction::Suppress,
+            egui::Event::Key { pressed: true, .. }
+            | egui::Event::PointerButton { pressed: true, .. } => self.escape_key.other_input(),
+            _ => {}
+        }
+        CancelKeyAction::Pass
+    }
+
     pub fn toggle(&mut self, config: &Config) {
         if self.is_open {
             self.close();
@@ -494,12 +530,16 @@ impl ConfigPanel {
         if self.active_tab != ConfigTab::Appearance {
             self.organism_preview.close();
         }
-        let screen_rect = ctx.viewport_rect();
-        let panel_width = (screen_rect.width() - 32.0).clamp(360.0, 600.0);
-        let panel_height = (screen_rect.height() - 32.0).clamp(360.0, 580.0);
+        let screen_rect = ctx.content_rect();
+        let bounds = screen_rect.shrink(8.0_f32.min(screen_rect.size().min_elem() / 4.0));
+        let compact = bounds.width() < 380.0 || bounds.height() < 360.0;
+        let extra_margin = if compact { 0.0 } else { 16.0 };
+        let panel_width = (bounds.width() - extra_margin).clamp(1.0, 600.0);
+        let panel_height = (bounds.height() - extra_margin).clamp(1.0, 580.0);
         let panel_pos = egui::pos2(
-            (screen_rect.width() - panel_width) / 2.0,
-            ((screen_rect.height() - panel_height) / 3.0).max(16.0),
+            screen_rect.center().x - panel_width / 2.0,
+            (screen_rect.top() + ((screen_rect.height() - panel_height) / 3.0).max(16.0))
+                .min(bounds.bottom() - panel_height),
         );
 
         let accent = crate::glass_shell::paint_color(crate::glass_shell::color::ACCENT);
@@ -525,8 +565,9 @@ impl ConfigPanel {
             .resizable(false)
             .movable(true)
             .default_pos(panel_pos)
+            .constrain_to(bounds)
             .fixed_size([panel_width, panel_height])
-            .frame(crate::theme::workspace_frame(14))
+            .frame(crate::theme::workspace_frame(if compact { 8 } else { 14 }))
             .show(ctx, |ui| {
                 *ui.visuals_mut() = crate::theme::workspace_visuals();
                 // 标题栏
@@ -564,7 +605,7 @@ impl ConfigPanel {
                 ui.add_space(4.0);
 
                 // Tab 栏（胶囊分页）
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     for (tab, label) in [
                         (ConfigTab::Font, "Font"),
@@ -598,9 +639,16 @@ impl ConfigPanel {
                 ui.add_space(4.0);
                 ui.separator();
 
-                // 内容区域
-                egui::ScrollArea::vertical()
-                    .max_height((panel_height - 152.0).max(120.0))
+                // Let the form scroll inside the space left by the tabs and footer.
+                let footer_height =
+                    ui.spacing().interact_size.y + ui.spacing().item_spacing.y * 2.0 + 6.0;
+                // A wide control stays inside the form scroll area, so it cannot
+                // expand the window and push Save beyond the viewport.
+                egui::ScrollArea::both()
+                    .id_salt("settings-form")
+                    .max_height((ui.available_height() - footer_height).max(1.0))
+                    .min_scrolled_width(0.0)
+                    .min_scrolled_height(0.0)
                     .auto_shrink([false; 2])
                     .show(ui, |ui| match self.active_tab {
                         ConfigTab::Font => {
@@ -623,15 +671,24 @@ impl ConfigPanel {
                 // 底部按钮栏
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("Reset to Defaults").clicked() {
+                    let font_size = crate::theme::workspace_font_size(ui);
+                    let width = ui.available_width();
+                    let reset = if width < font_size * 15.0 {
+                        ui.button("Reset").on_hover_text("Reset to Defaults")
+                    } else {
+                        ui.button("Reset to Defaults")
+                    };
+                    if reset.clicked() {
                         actions.push(ConfigAction::ResetToDefaults);
                         self.has_changes = true;
                     }
-                    ui.label(
-                        RichText::new("Esc Close")
-                            .size(11.0)
-                            .color(muted_text_color(theme)),
-                    );
+                    if width >= font_size * 9.0 {
+                        ui.label(
+                            RichText::new("Esc Close")
+                                .size(11.0)
+                                .color(muted_text_color(theme)),
+                        );
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.scope(|ui| {
                             if self.has_changes {
@@ -668,40 +725,44 @@ impl ConfigPanel {
     ) {
         ui.label(RichText::new("Font Settings").strong().size(14.0));
         ui.separator();
+        let stacked = ui.available_width() < crate::theme::workspace_font_size(ui) * 16.0;
 
-        ui.horizontal(|ui| {
+        Self::font_setting_row(ui, stacked, |ui| {
             ui.label("Main content size:");
-            if ui
-                .add(
-                    egui::Slider::new(&mut self.edit_font_size, 8.0..=72.0)
-                        .step_by(1.0)
-                        .show_value(true),
-                )
-                .changed()
-            {
-                // Just mark as changed, don't apply yet
-                self.has_changes = true;
-            }
-            ui.label("pt");
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.edit_font_size, 8.0..=72.0)
+                            .step_by(1.0)
+                            .show_value(true),
+                    )
+                    .changed()
+                {
+                    self.has_changes = true;
+                }
+                ui.label("pt");
+            });
         });
 
-        ui.horizontal(|ui| {
+        Self::font_setting_row(ui, stacked, |ui| {
             ui.label("Sidebar / top bar size:");
-            if ui
-                .add(
-                    egui::Slider::new(&mut self.edit_ui_font_size, 8.0..=72.0)
-                        .step_by(1.0)
-                        .show_value(true),
-                )
-                .changed()
-            {
-                self.has_changes = true;
-            }
-            ui.label("pt");
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.edit_ui_font_size, 8.0..=72.0)
+                            .step_by(1.0)
+                            .show_value(true),
+                    )
+                    .changed()
+                {
+                    self.has_changes = true;
+                }
+                ui.label("pt");
+            });
         });
         ui.small("The two sizes are independent. Save applies your changes.");
 
-        ui.horizontal(|ui| {
+        Self::font_setting_row(ui, stacked, |ui| {
             ui.label("Weight:");
             if ui
                 .add(
@@ -717,7 +778,7 @@ impl ConfigPanel {
 
         ui.separator();
 
-        ui.horizontal(|ui| {
+        Self::font_setting_row(ui, stacked, |ui| {
             ui.label("Line Spacing:");
             if ui
                 .add(
@@ -739,7 +800,7 @@ impl ConfigPanel {
         } else {
             self.edit_font_family.clone()
         };
-        ui.horizontal(|ui| {
+        Self::font_setting_row(ui, stacked, |ui| {
             ui.label("Current:");
             ui.label(
                 RichText::new(&current_display)
@@ -750,7 +811,7 @@ impl ConfigPanel {
 
         ui.add_space(4.0);
 
-        ui.horizontal(|ui| {
+        Self::font_setting_row(ui, stacked, |ui| {
             ui.label("Search:");
             ui.add(
                 egui::TextEdit::singleline(&mut self.font_filter)
@@ -845,6 +906,14 @@ impl ConfigPanel {
                 .size(10.0)
                 .color(muted_text_color(theme)),
         );
+    }
+
+    fn font_setting_row(ui: &mut egui::Ui, stacked: bool, contents: impl FnOnce(&mut egui::Ui)) {
+        if stacked {
+            ui.vertical(contents);
+        } else {
+            ui.horizontal(contents);
+        }
     }
 
     fn render_appearance_tab(

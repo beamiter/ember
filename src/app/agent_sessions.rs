@@ -2244,6 +2244,7 @@ impl TerminalApp {
             self.render_sidebar_sessions(ui);
             return;
         }
+        let reveal_active_terminal = self.sidebar_follow_active_session(ui);
 
         let chats = self
             .ai_chat_panel
@@ -2626,6 +2627,12 @@ impl TerminalApp {
                             session.source.display(),
                             session.preview
                         ));
+                    if selected
+                        && reveal_active_terminal
+                        && !ui.clip_rect().contains_rect(response.rect)
+                    {
+                        response.scroll_to_me(Some(egui::Align::Center));
+                    }
                     if response.clicked() {
                         chosen = Some(WorkspaceSessionRef {
                             epoch,
@@ -2794,10 +2801,19 @@ impl TerminalApp {
                     .clone()
                     .unwrap_or_else(|| "Terminal".into())
             });
-            if ui
-                .selectable_label(selected, crate::review_text::visible_bounded(&title, 70))
-                .clicked()
-            {
+            let response = ui
+                .add(
+                    egui::Button::selectable(
+                        selected,
+                        crate::review_text::visible_bounded(&title, 70),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(title);
+            if selected && reveal_active_terminal && !ui.clip_rect().contains_rect(response.rect) {
+                response.scroll_to_me(Some(egui::Align::Center));
+            }
+            if response.clicked() {
                 shell_choice = Some(id.clone());
             }
         }

@@ -135,6 +135,14 @@ impl PreviewText {
 
 type PreviewResult = Result<LoadedPreview, String>;
 
+#[derive(Clone, Copy)]
+enum PreviewShortcut {
+    Find,
+    GoToLine,
+    Reload,
+    Step { previous: bool },
+}
+
 pub struct LocalPreviewPanel {
     session_id: String,
     path: PathBuf,
@@ -142,6 +150,7 @@ pub struct LocalPreviewPanel {
     owns_escape: bool,
     #[allow(dead_code, reason = "Native preview Escape routing state")]
     escape_key: CancelKeyLease,
+    pending_shortcut: Option<(u64, PreviewShortcut)>,
     pending: Option<(u64, Receiver<PreviewResult>)>,
     text: Option<PreviewText>,
     texture: Option<egui::TextureHandle>,
@@ -174,6 +183,7 @@ impl Default for LocalPreviewPanel {
             visible: false,
             owns_escape: false,
             escape_key: CancelKeyLease::default(),
+            pending_shortcut: None,
             pending: None,
             text: None,
             texture: None,
@@ -377,11 +387,57 @@ impl LocalPreviewPanel {
         CancelKeyAction::Pass
     }
 
+    #[allow(
+        dead_code,
+        reason = "Native application routes preview shortcuts before PTY input"
+    )]
+    pub(crate) fn route_shortcut(&mut self, event: &egui::Event, frame: u64) -> bool {
+        let egui::Event::Key {
+            key,
+            modifiers,
+            pressed: true,
+            ..
+        } = event
+        else {
+            return false;
+        };
+        if self.reading_current_content() {
+            return false;
+        }
+        let text = self.text.is_some();
+        let command = (modifiers.ctrl || modifiers.command) && !modifiers.alt && !modifiers.shift;
+        let shortcut = match key {
+            egui::Key::F if command && text => PreviewShortcut::Find,
+            egui::Key::G if command && text => PreviewShortcut::GoToLine,
+            egui::Key::R if command && (text || self.texture.is_some()) => PreviewShortcut::Reload,
+            egui::Key::F3 if self.find_open && (modifiers.is_none() || modifiers.shift_only()) => {
+                PreviewShortcut::Step {
+                    previous: modifiers.shift,
+                }
+            }
+            _ => return false,
+        };
+        if self
+            .pending_shortcut
+            .is_none_or(|(pending, _)| pending != frame)
+        {
+            self.pending_shortcut = Some((frame, shortcut));
+        }
+        true
+    }
+
+    fn reading_current_content(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|(revision, _)| *revision == self.content_revision)
+    }
+
     pub fn close(&mut self) {
         // Keep the receiver until completion so a blocked read still holds the worker slot.
         self.content_revision = self.content_revision.wrapping_add(1);
         self.visible = false;
         self.owns_escape = false;
+        self.pending_shortcut = None;
         self.path.clear();
         self.candidate = None;
         self.last_request = None;
@@ -599,10 +655,7 @@ impl LocalPreviewPanel {
         }
         ui.separator();
 
-        let reading = self
-            .pending
-            .as_ref()
-            .is_some_and(|(revision, _)| *revision == self.content_revision);
+        let reading = self.reading_current_content();
         if let Some(target) = &self.candidate {
             let confirmed = egui::ScrollArea::vertical()
                 .id_salt(("local_preview_confirmation", self.content_revision))
@@ -647,34 +700,22 @@ impl LocalPreviewPanel {
             return false;
         }
 
-        // Handle preview-local keyboard shortcuts when focus is in the preview UI.
-        let mut focus_find_shortcut = false;
-        let mut focus_line_shortcut = false;
-        let mut trigger_reload = false;
-        let mut step_shortcut: Option<bool> = None;
-        if ready && !reading {
-            let (ctrl_f, ctrl_g, ctrl_r, f3, shift) = ui.input(|i| {
-                let ctrl = i.modifiers.command || i.modifiers.ctrl;
-                (
-                    ctrl && i.key_pressed(egui::Key::F),
-                    ctrl && i.key_pressed(egui::Key::G),
-                    ctrl && i.key_pressed(egui::Key::R),
-                    i.key_pressed(egui::Key::F3),
-                    i.modifiers.shift,
-                )
-            });
-            if ctrl_f && ready_text {
-                self.markdown_rendered = false;
-                self.find_open = true;
-                focus_find_shortcut = true;
-            } else if ctrl_g && ready_text {
-                self.markdown_rendered = false;
-                focus_line_shortcut = true;
-            } else if ctrl_r {
-                trigger_reload = true;
-            } else if f3 && self.find_open {
-                step_shortcut = Some(shift);
-            }
+        // A workspace change may hide the preview before it is drawn.
+        let shortcut = self.pending_shortcut.take().and_then(|(frame, shortcut)| {
+            (frame == ui.ctx().cumulative_frame_nr()).then_some(shortcut)
+        });
+        let focus_find_shortcut = matches!(shortcut, Some(PreviewShortcut::Find));
+        let focus_line_shortcut = matches!(shortcut, Some(PreviewShortcut::GoToLine));
+        let trigger_reload = matches!(shortcut, Some(PreviewShortcut::Reload));
+        let step_shortcut = shortcut.and_then(|shortcut| match shortcut {
+            PreviewShortcut::Step { previous } => Some(previous),
+            _ => None,
+        });
+        if focus_find_shortcut || focus_line_shortcut {
+            self.markdown_rendered = false;
+        }
+        if focus_find_shortcut {
+            self.find_open = true;
         }
 
         {

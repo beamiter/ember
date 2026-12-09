@@ -2,6 +2,7 @@ mod body_accessibility;
 pub(crate) mod chat;
 use crate::color;
 use crate::gpu;
+use crate::search::SearchMatch;
 use crate::terminal::{
     clamp_terminal_dimensions, DisplayPoint, HistoryProjection, ProjectedViewport,
     ProjectionCacheKey, ProjectionLayoutKey, TerminalState,
@@ -14,6 +15,7 @@ use jterm_engine::input::{
     KITTY_REPORT_EVENT_TYPES,
 };
 use lru::LruCache;
+use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
 
@@ -61,7 +63,7 @@ fn hovered_link_color() -> Color32 {
     Color32::from_rgb(100, 200, 255)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ViewportSearchMatch {
     source: crate::search::SearchMatch,
     col_start: usize,
@@ -92,17 +94,60 @@ fn search_match_in_projection(
     ))
 }
 
+fn viewport_search_candidates<'a>(
+    terminal: &TerminalState,
+    viewport: &ProjectedViewport,
+    matches: &'a [crate::search::SearchMatch],
+    rows: usize,
+) -> SmallVec<[&'a [SearchMatch]; 32]> {
+    let mut candidates = SmallVec::new();
+    if matches.is_empty() || !viewport.is_available() {
+        return candidates;
+    }
+    if viewport.is_transformed() {
+        if matches.len() <= rows || !terminal.search_projection_source_is_current(viewport) {
+            candidates.push(matches);
+            return candidates;
+        }
+        // A reflowed display row can contain multiple sources and a docked
+        // prompt can be far from the visible history. Look up each actual
+        // source line without sweeping the gap between them.
+        let mut source_lines: SmallVec<[u64; 128]> = viewport.visible_search_line_ids().collect();
+        source_lines.sort_unstable();
+        source_lines.dedup();
+        let mut remaining = matches;
+        for line in source_lines {
+            let first = remaining.partition_point(|matched| matched.line_id < line);
+            let from_line = &remaining[first..];
+            let count = from_line.partition_point(|matched| matched.line_id == line);
+            if count > 0 {
+                candidates.push(&from_line[..count]);
+            }
+            remaining = &from_line[count..];
+            if remaining.is_empty() {
+                break;
+            }
+        }
+    } else if terminal.viewport_buffer_mapping_is_exact() {
+        let top = terminal.viewport_top_line_id();
+        let first = matches.partition_point(|matched| matched.line_id < top);
+        let visible = &matches[first..];
+        let count = visible.partition_point(|matched| matched.line_id - top < rows as u64);
+        if count > 0 {
+            candidates.push(&visible[..count]);
+        }
+    }
+    candidates
+}
+
 fn viewport_search_map(
     terminal: &TerminalState,
     viewport: &ProjectedViewport,
-    matches: &[crate::search::SearchMatch],
+    candidates: &[&[SearchMatch]],
     rows: usize,
 ) -> Vec<Vec<ViewportSearchMatch>> {
     let mut map = vec![Vec::new(); rows];
-    if !viewport.is_transformed() && !terminal.viewport_buffer_mapping_is_exact() {
-        return map;
-    }
-    for &search_match in matches {
+    for &search_match in candidates.iter().flat_map(|range| range.iter()) {
         if let Some((row, col_start, col_end)) =
             search_match_in_projection(terminal, viewport, search_match)
                 .filter(|(row, _, _)| *row < rows)
@@ -1697,6 +1742,8 @@ pub struct TerminalRenderer {
     projected_kitty_rows_remaining: Option<usize>,
     /// The content rect from the last render, used for mouse-to-grid coordinate conversion
     pub last_content_rect: Option<egui::Rect>,
+    /// Geometry belongs to the terminal that painted it, not the renderer slot.
+    last_content_terminal: Option<usize>,
     pub workspace_outer_rect: Option<egui::Rect>,
     /// Authenticated buffer text/GUI styles. Terminal cells remain only the
     /// compatibility surface outside this frame's buffer rectangle.
@@ -1893,6 +1940,7 @@ impl TerminalRenderer {
             requested_initial_focus: false,
             ime_enabled: false,
             last_content_rect: None,
+            last_content_terminal: None,
             workspace_outer_rect: None,
             native_vim9_frame: None,
             native_vim9_input_snapshot: None,
@@ -2095,6 +2143,21 @@ impl TerminalRenderer {
         policy: &crate::terminal::ProjectionPolicy,
         view_state: &mut crate::terminal::ProjectionViewState,
     ) -> ProjectedViewport {
+        let (policy, block_mode, rows) = self.projection_request(terminal, policy);
+        terminal.projected_viewport_with_rows(
+            self.history_projection,
+            block_mode,
+            &policy,
+            view_state,
+            rows,
+        )
+    }
+
+    fn projection_request<'a>(
+        &self,
+        terminal: &TerminalState,
+        policy: &'a crate::terminal::ProjectionPolicy,
+    ) -> (Cow<'a, crate::terminal::ProjectionPolicy>, bool, Option<usize>) {
         // A main-screen CLI may own cursor/redraw/input while its retained
         // output still belongs to one continuous reading document. Use the raw
         // identity plan, with no Chat composer or synthetic command rows.
@@ -2109,21 +2172,50 @@ impl TerminalRenderer {
             let mut raw = crate::terminal::ProjectionPolicy::new();
             raw.set_retain_identity_canvas(true);
             raw.set_inline_scope_floor(inline_floor);
-            return terminal.projected_viewport_with_rows(
-                self.history_projection,
-                true,
-                &raw,
-                view_state,
-                None,
-            );
+            (Cow::Owned(raw), true, None)
+        } else {
+            (Cow::Borrowed(policy), self.block_mode, self.projection_view_rows)
         }
-        terminal.projected_viewport_with_rows(
+    }
+
+    #[allow(dead_code)] // Called by the binary workspace.
+    pub(crate) fn reveal_find_match(
+        &self,
+        terminal: &mut TerminalState,
+        policy: &crate::terminal::ProjectionPolicy,
+        view_state: &mut crate::terminal::ProjectionViewState,
+        anchor: crate::terminal::BufferAnchor,
+    ) -> crate::terminal::ProjectedBufferAnchorLocation {
+        use crate::terminal::ProjectedBufferAnchorLocation;
+
+        // Navigate the same document the pane presents. In particular the
+        // continuous canvas can be active while the session's Chat policy
+        // bypasses projection because a CLI owns the main screen.
+        let (policy, block_mode, rows) = self.projection_request(terminal, policy);
+        let viewport = terminal.projected_viewport_with_rows(
             self.history_projection,
-            self.block_mode,
-            policy,
+            block_mode,
+            &policy,
             view_state,
-            self.projection_view_rows,
-        )
+            rows,
+        );
+        if !viewport.is_available() {
+            ProjectedBufferAnchorLocation::Unmapped
+        } else if viewport.is_transformed() {
+            terminal.reveal_buffer_anchor_in_projection(&policy, view_state, anchor)
+        } else if terminal.scroll_to_buffer_anchor(anchor) {
+            ProjectedBufferAnchorLocation::Identity
+        } else {
+            ProjectedBufferAnchorLocation::Unmapped
+        }
+    }
+
+    #[allow(dead_code)] // Split workspace input is compiled into the binary.
+    pub(crate) fn live_content_contains(&self, terminal: usize, pos: egui::Pos2) -> bool {
+        self.last_content_terminal == Some(terminal)
+            && self
+                .last_content_rect
+                .is_some_and(|rect| rect.contains(pos))
     }
 
     pub fn canvas_pointer_position(&self, mut point: egui::Pos2) -> egui::Pos2 {
@@ -5263,6 +5355,7 @@ impl TerminalRenderer {
             // No raw/native fallback: it could reveal content outside the scope
             // that requested this projection. Drop all previously armed geometry.
             self.last_content_rect = None;
+            self.last_content_terminal = None;
             self.chat_control_rect = None;
             self.foreground_footer_rect = None;
             self.dragging_scrollbar = false;
@@ -5425,6 +5518,7 @@ impl TerminalRenderer {
                 .min(self.shared_composer_rect(content_rect, composer).top());
         }
         self.last_content_rect = (!retained).then_some(content_rect);
+        self.last_content_terminal = (!retained).then_some(terminal_ptr);
         // The extra materialized row is only a paint margin. It must never
         // leak into the tab/pane padding while translating the document.
         let painter = painter.with_clip_rect(egui::Rect::from_min_max(
@@ -5721,13 +5815,15 @@ impl TerminalRenderer {
         });
         let press_app_mouse_eligible = primary_press
             .is_some_and(|pos| self.pointer_app_mouse_eligible_projected(terminal, &viewport, pos));
+        // The scrollbar hit area starts at content.right(), including the gap.
         self.local_selection_terminal = local_selection_capture_after_press(
             self.local_selection_terminal,
             rendered_terminal,
             mouse_enabled && press_app_mouse_eligible,
             selection_enabled,
             (response.hovered() || response.is_pointer_button_down_on())
-                && primary_press.is_some_and(|pos| content_rect.contains(pos)),
+                && primary_press
+                    .is_some_and(|pos| content_rect.contains(pos) && pos.x < content_rect.right()),
             primary_pressed,
             ui.input(|input| input.modifiers.shift),
         );
@@ -6192,7 +6288,9 @@ impl TerminalRenderer {
                 if terminal.inline_text_dragging() {
                     terminal.update_inline_text_selection(selection_point(pos));
                     ctx.request_repaint();
-                } else if interaction_enabled && pos.x < scrollbar_x {
+                } else if interaction_enabled {
+                    // The press already belongs to this terminal. Clamp the
+                    // endpoint even when the drag crosses its scrollbar.
                     terminal.update_selection_projected(&viewport, selection_point(pos));
                     if primary_released {
                         terminal.normalize_link_selection(&viewport, links);
@@ -6801,9 +6899,12 @@ impl TerminalRenderer {
         // paint highlights the user had closed. And because closing changed
         // neither field, the dirty hash was unchanged, so the stale highlights
         // never cleared either.
-        let has_search = search_state.is_open
-            && !search_state.matches.is_empty()
-            && !search_state.query.is_empty();
+        let search_candidates = if search_state.is_open && !search_state.query.is_empty() {
+            viewport_search_candidates(terminal, viewport, &search_state.matches, rows)
+        } else {
+            SmallVec::new()
+        };
+        let has_search = !search_candidates.is_empty();
         let target_cell_width = char_width * ppp;
         let target_cell_height = line_height * ppp;
         let font_generation_before = {
@@ -6838,9 +6939,9 @@ impl TerminalRenderer {
         let search_hash = has_search.then(|| {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            search_state.query.hash(&mut h);
-            search_state.matches.hash(&mut h);
-            search_state.current_match_index.hash(&mut h);
+            search_candidates.hash(&mut h);
+            let index = search_state.current_match_index % search_state.matches.len();
+            search_state.matches[index].hash(&mut h);
             h.finish()
         });
         let block_backdrop_hash = {
@@ -6859,7 +6960,7 @@ impl TerminalRenderer {
             || self.last_rendered_projection_layout_key != Some(current_projection_layout_key);
         let search_changed = self.last_rendered_search_hash != search_hash;
         let mut search_map = (has_search && (search_changed || need_full_rebuild))
-            .then(|| viewport_search_map(terminal, viewport, &search_state.matches, rows));
+            .then(|| viewport_search_map(terminal, viewport, &search_candidates, rows));
 
         // 跨帧复用 dirty_rows 缓冲:make_mut 在上一帧 callback 已 drop(refcount==1)时
         // 原地复用底层 buffer,避免每帧重新分配 Vec<bool>。
@@ -6981,7 +7082,7 @@ impl TerminalRenderer {
                 let search_map = if has_search {
                     search_map
                         .get_or_insert_with(|| {
-                            viewport_search_map(terminal, viewport, &search_state.matches, rows)
+                            viewport_search_map(terminal, viewport, &search_candidates, rows)
                         })
                         .as_slice()
                 } else {
@@ -7593,11 +7694,14 @@ impl TerminalRenderer {
         // paint highlights the user had closed. And because closing changed
         // neither field, the dirty hash was unchanged, so the stale highlights
         // never cleared either.
-        let has_search = search_state.is_open
-            && !search_state.matches.is_empty()
-            && !search_state.query.is_empty();
+        let search_candidates = if search_state.is_open && !search_state.query.is_empty() {
+            viewport_search_candidates(terminal, viewport, &search_state.matches, rows)
+        } else {
+            SmallVec::new()
+        };
+        let has_search = !search_candidates.is_empty();
         let search_map = if has_search {
-            viewport_search_map(terminal, viewport, &search_state.matches, rows)
+            viewport_search_map(terminal, viewport, &search_candidates, rows)
         } else {
             Vec::new()
         };
@@ -8230,6 +8334,45 @@ impl TerminalRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_paint_skips_offscreen_matches_without_losing_visible_hits() {
+        let mut terminal = TerminalState::new(40, 6);
+        terminal.process_input("needle needle\r\n".repeat(512).as_bytes());
+        let (matches, error, truncated) = crate::search::SearchEngine::search(
+            &terminal,
+            "needle",
+            false,
+            true,
+            &mut None,
+        );
+        assert_eq!(matches.len(), 1024);
+        assert!(!truncated && error.is_none());
+
+        for transformed in [false, true] {
+            let mut policy = crate::terminal::ProjectionPolicy::new();
+            policy.set_retain_identity_canvas(transformed);
+            for offset in [0, 150, terminal.scrollback_len()] {
+                terminal.scroll_to_bottom();
+                terminal.scroll(offset as isize);
+                let viewport = terminal.projected_viewport_with_state(
+                    HistoryProjection::identity(),
+                    transformed,
+                    &policy,
+                    &mut crate::terminal::ProjectionViewState::new(),
+                );
+                assert_eq!(viewport.is_transformed(), transformed);
+                let rows = viewport.rows();
+                let candidates = viewport_search_candidates(&terminal, &viewport, &matches, rows);
+                let candidate_count: usize = candidates.iter().map(|matches| matches.len()).sum();
+                assert!((1..=rows * 2).contains(&candidate_count));
+                assert_eq!(
+                    viewport_search_map(&terminal, &viewport, &candidates, rows),
+                    viewport_search_map(&terminal, &viewport, &[&matches], rows),
+                );
+            }
+        }
+    }
 
     #[test]
     fn reference_chrome_popup_scope_survives_later_unfocused_pane() {
@@ -14112,6 +14255,8 @@ mod transcript_canvas_tests {
         );
         output.textures_delta.clear();
         assert!(renderer.last_content_rect.is_none());
+        let terminal_ptr = &terminal as *const TerminalState as usize;
+        assert!(!renderer.live_content_contains(terminal_ptr, rect.center()));
         assert!(!renderer.dragging_scrollbar);
         assert_eq!(renderer.scroll_pixel_offset, 0.0);
         assert!(!renderer.pointer_link_eligible_projected(&terminal, &retained, rect.center()));
@@ -14787,6 +14932,84 @@ mod transcript_canvas_tests {
     }
 
     #[test]
+    fn live_selection_extends_to_the_pane_edge_after_leaving_its_cells() {
+        let (mut renderer, _, _) = fixture(false);
+        let mut terminal = TerminalState::new(40, 8);
+        let line = "selected through to the very last column";
+        terminal.process_input(b"\x1b[?1049h\x1b[2J\x1b[3;1H");
+        terminal.process_input(line.as_bytes());
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850.0, 200.0));
+        let pane = egui::Rect::from_min_size(screen.min, egui::vec2(420.0, 200.0));
+        let render = |renderer: &mut TerminalRenderer, terminal: &mut TerminalState, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    renderer.render_in_rect(
+                        ui,
+                        terminal,
+                        true,
+                        true,
+                        false,
+                        &Default::default(),
+                        &[],
+                        &None,
+                        pane,
+                    );
+                },
+            );
+            output.textures_delta.clear();
+        };
+        render(&mut renderer, &mut terminal, Vec::new());
+        let content = renderer.last_content_rect.unwrap();
+        let start = content.min + egui::vec2(renderer.char_width * 0.5, renderer.line_height * 2.5);
+        let beyond_edge = egui::pos2(pane.right() + 100.0, start.y);
+        let primary = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        render(
+            &mut renderer,
+            &mut terminal,
+            vec![egui::Event::PointerMoved(start), primary(start, true)],
+        );
+        render(
+            &mut renderer,
+            &mut terminal,
+            vec![egui::Event::PointerMoved(beyond_edge)],
+        );
+        render(
+            &mut renderer,
+            &mut terminal,
+            vec![primary(beyond_edge, false)],
+        );
+        assert_eq!(terminal.copy_selection().as_deref(), Some(line));
+
+        let scrollbar_edge = egui::pos2(content.right(), start.y + renderer.line_height);
+        render(
+            &mut renderer,
+            &mut terminal,
+            vec![
+                egui::Event::PointerMoved(scrollbar_edge),
+                primary(scrollbar_edge, true),
+            ],
+        );
+        render(
+            &mut renderer,
+            &mut terminal,
+            vec![egui::Event::PointerMoved(start)],
+        );
+        render(&mut renderer, &mut terminal, vec![primary(start, false)]);
+        assert_eq!(terminal.copy_selection().as_deref(), Some(line));
+    }
+
+    #[test]
     fn inline_cli_selection_remains_copyable_through_a_partially_painted_frame() {
         for press_in_sync in [false, true] {
             let (mut renderer, _, policy) = fixture(false);
@@ -14840,6 +15063,12 @@ mod transcript_canvas_tests {
             let origin = renderer.last_content_rect.unwrap().min;
             let start = origin + egui::vec2(cell_size.x * 0.5, cell_size.y * 0.5);
             let end = origin + egui::vec2(cell_size.x * 12.5, cell_size.y * 1.5);
+            let terminal_ptr = &terminal as *const TerminalState as usize;
+            assert!(renderer.live_content_contains(terminal_ptr, start));
+            assert!(!renderer.live_content_contains(usize::MAX, start));
+            assert!(
+                !renderer.live_content_contains(terminal_ptr, start - egui::vec2(0.0, cell_size.y))
+            );
             let pointer = |pos, pressed| egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
@@ -14868,6 +15097,7 @@ mod transcript_canvas_tests {
                 true,
                 vec![egui::Event::PointerMoved(end)],
             );
+            assert!(!renderer.live_content_contains(terminal_ptr, end));
             assert_eq!(
                 terminal.row_selection_cols_projected(&published, 1),
                 Some((0, 12))

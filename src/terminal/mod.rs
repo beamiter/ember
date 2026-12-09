@@ -303,6 +303,13 @@ pub struct ExtractedText {
     pub total_bytes: usize,
 }
 
+#[allow(dead_code)] // Used by the native inspector in the binary target.
+pub(crate) struct CommandOutputPreview {
+    pub text: String,
+    pub truncated: bool,
+    pub recent_rows_only: bool,
+}
+
 /// Completed-command event drained by the app/session pump. Capturing happens
 /// at OSC 133;D while the output anchors are still likely to be retained; file
 /// IO and journal persistence intentionally stay outside `TerminalState`.

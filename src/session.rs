@@ -257,6 +257,10 @@ pub struct Session {
     pub terminal: Arc<ParkingMutex<TerminalState>>,
     pub shell: ShellSession,
     pub purpose: SessionPurpose,
+    /// Short-lived process cwd for tab and window titles only.
+    tab_process_cwd: ParkingMutex<Option<(Instant, Option<String>)>>,
+    /// Visual-only classification for the Block toolbar's foreground fallback.
+    block_foreground: ParkingMutex<Option<(i32, Instant, bool)>>,
     /// User input accepted by the UI but not yet admitted to this session's
     /// bounded PTY write queue. Keeping the retry buffer on the session is a
     /// correctness boundary: switching tabs while the writer is backpressured
@@ -283,6 +287,49 @@ pub struct Session {
 }
 
 impl Session {
+    #[allow(dead_code)] // Tab chrome is compiled into the binary.
+    pub(crate) fn tab_process_cwd(&self) -> Option<String> {
+        const REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+        let mut cached = self.tab_process_cwd.lock();
+        let now = Instant::now();
+        if let Some((_, directory)) = cached
+            .as_ref()
+            .filter(|(observed, _)| now.duration_since(*observed) < REFRESH_INTERVAL)
+        {
+            return directory.clone();
+        }
+        let directory = jterm_core::process::process_cwd(self.get_shell_pid());
+        *cached = Some((now, directory.clone()));
+        directory
+    }
+
+    #[allow(dead_code)] // The Block toolbar is compiled into the binary.
+    pub(crate) fn block_foreground_is_immersive(&self) -> bool {
+        const REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+        let shell_pid = self.get_shell_pid();
+        let foreground = self
+            .shell
+            .foreground_pgid()
+            .or_else(|| jterm_core::process::foreground_pgid_via_stat(shell_pid));
+        let mut cached = self.block_foreground.lock();
+        let Some(group) = foreground.filter(|group| *group != shell_pid) else {
+            *cached = None;
+            return false;
+        };
+        let now = Instant::now();
+        if let Some((_, _, immersive)) = cached.as_ref().filter(|(observed, checked, _)| {
+            *observed == group && now.duration_since(*checked) < REFRESH_INTERVAL
+        }) {
+            return *immersive;
+        }
+        // A process can exec or change its name without changing its group.
+        let immersive = jterm_core::process::process_comm(group)
+            .as_deref()
+            .is_some_and(crate::immersive_command::immersive_block_command);
+        *cached = Some((group, now, immersive));
+        immersive
+    }
+
     pub(crate) fn exit_output_notice(&self, code: Option<i32>) -> Option<String> {
         let notice = self.exit_tail.notice()?;
         let name = &self.metadata.name;
@@ -488,6 +535,8 @@ impl Session {
             terminal,
             shell,
             purpose: SessionPurpose::Interactive,
+            tab_process_cwd: ParkingMutex::default(),
+            block_foreground: ParkingMutex::default(),
             pending_input: Vec::new(),
             exit_tail: jterm_core::exit_status::ExitTail::Complete,
             terminal_presentation: TerminalPresentation::default(),

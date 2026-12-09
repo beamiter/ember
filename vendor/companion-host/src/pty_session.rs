@@ -1,6 +1,7 @@
 //! Bounded Linux observation of one owned PTY session. This is local process
 //! lifecycle evidence, never a presentation/retirement proof or shell attestation.
 use std::io;
+use std::sync::atomic::AtomicBool;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Activity {
@@ -13,6 +14,7 @@ pub enum Activity {
 pub struct PtySession {
     pid: i32,
     start: Option<u64>,
+    last_drain_empty: AtomicBool,
 }
 
 impl PtySession {
@@ -25,6 +27,7 @@ impl PtySession {
                 .ok()
                 .filter(|state| state.pid == pid && state.session == pid && pid > 1)
                 .map(|state| state.start),
+            last_drain_empty: AtomicBool::new(false),
         }
     }
 
@@ -55,6 +58,7 @@ mod linux {
     use std::io::Read;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::path::Path;
+    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
     const MAX_PROCESSES: usize = 16_384;
@@ -217,9 +221,16 @@ mod linux {
     }
 
     pub(super) fn drain(session: &PtySession) -> io::Result<()> {
+        drain_with_budget(session, Duration::from_millis(25))
+    }
+
+    fn drain_with_budget(session: &PtySession, budget: Duration) -> io::Result<()> {
+        // The exclusive wait owner may observe one empty session per poll on
+        // a busy host. Consume that evidence before rechecking ownership and
+        // require a fresh empty sweep. Any failed check leaves it cleared.
+        let mut empty = session.last_drain_empty.swap(false, Ordering::Relaxed);
         confirm_owned_exit(session)?;
-        let deadline = Instant::now() + Duration::from_millis(25);
-        let mut empty = false;
+        let deadline = Instant::now() + budget;
         loop {
             let current = members(session, Path::new("/proc"), true)?;
             if current.is_empty() && empty {
@@ -236,6 +247,7 @@ mod linux {
                 }
             }
             if Instant::now() >= deadline {
+                session.last_drain_empty.store(empty, Ordering::Relaxed);
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "PTY session drain is not complete",
@@ -355,6 +367,50 @@ mod linux {
             }
             assert!(child.0.wait().unwrap().success());
         }
+
+        #[test]
+        fn empty_drain_sweeps_cross_poll_budgets_but_failed_checks_clear_the_evidence() {
+            let mut child = shell("printf 'ready\\n'; read answer; exit 7");
+            let mut identity = PtySession::capture(child.0.id() as i32);
+            child
+                .0
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"finish\n")
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while confirm_owned_exit(&identity).is_err() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+
+            // Zero budget permits exactly one complete sweep per poll.
+            assert_eq!(
+                drain_with_budget(&identity, Duration::ZERO)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::WouldBlock
+            );
+            let start = identity.start;
+            identity.start = None;
+            assert_eq!(
+                drain_with_budget(&identity, Duration::ZERO)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            identity.start = start;
+            assert_eq!(
+                drain_with_budget(&identity, Duration::ZERO)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::WouldBlock
+            );
+            drain_with_budget(&identity, Duration::ZERO).unwrap();
+            assert_eq!(child.0.wait().unwrap().code(), Some(7));
+        }
+
         #[test]
         fn stat_parser_uses_last_parenthesis_and_rejects_truncation() {
             let text = format!("77 (a ) tricky) S 1 77 77 {} 900", "0 ".repeat(15));
@@ -399,6 +455,7 @@ mod linux {
             let identity = PtySession {
                 pid: leader,
                 start: Some(900),
+                last_drain_empty: AtomicBool::new(false),
             };
             assert!(members(&identity, &root, false).unwrap().is_empty());
 
@@ -423,6 +480,7 @@ mod linux {
             let identity = PtySession {
                 pid: 77,
                 start: Some(900),
+                last_drain_empty: AtomicBool::new(false),
             };
             std::fs::write(root.join("78/stat"), record(78, 'Z')).unwrap();
             assert!(members(&identity, &root, false).unwrap().is_empty());

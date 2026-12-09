@@ -205,15 +205,9 @@ impl RemotePicker {
         let border_color = crate::glass_shell::rgba(crate::glass_shell::token::BORDER);
 
         let screen = ctx.content_rect();
-        let width = (screen.width() - 32.0).clamp(360.0, 560.0);
-        let height = (screen.height() - 96.0).clamp(260.0, 440.0);
-        let rect = egui::Rect::from_min_size(
-            egui::pos2(
-                screen.center().x - width * 0.5,
-                screen.top() + (screen.height() * 0.14).max(24.0),
-            ),
-            egui::vec2(width, height),
-        );
+        let width = (screen.width() - 40.0).clamp(1.0, 560.0);
+        let top = (screen.height() * 0.10).clamp(8.0, 48.0);
+        let height = (screen.height() - top - 30.0).clamp(1.0, 440.0);
 
         let window_id = egui::Id::new(("remote_picker", self.opening_id));
 
@@ -246,45 +240,38 @@ impl RemotePicker {
             .title_bar(false)
             .resizable(false)
             .movable(false)
-            .fixed_rect(rect)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top))
+            .fixed_size([width, height])
             .frame(crate::theme::workspace_frame(10))
             .show(ctx, |ui| {
-                // Header + search bar
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("🖧").color(accent));
-                    ui.label(RichText::new("Remote hosts").strong().color(text_color));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let visible_preview = self.filtered_indices(hosts);
-                        let count_label = if self.query.trim().is_empty() {
-                            format!(
-                                "{} {}",
-                                bounded_total,
-                                if bounded_total == 1 { "host" } else { "hosts" }
-                            )
-                        } else {
-                            format!("{} / {} hosts", visible_preview.len(), bounded_total)
-                        };
-                        egui::Frame::NONE
-                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 14))
-                            .stroke(Stroke::new(1.0, border_color))
-                            .corner_radius(CornerRadius::same(9))
-                            .inner_margin(egui::Margin::symmetric(7, 2))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(count_label)
-                                        .size(crate::theme::workspace_font_size(ui) - 1.0)
-                                        .color(dim_color),
-                                );
-                            });
+                let font_size = crate::theme::workspace_font_size(ui);
+                let compact = width < 16.0 * font_size;
+                let short = !hosts.is_empty() && height < 8.0 * font_size;
+                let show_metadata = !compact || !short;
+                let stacked_metadata = compact && show_metadata;
+                if !short {
+                    ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new("Remote hosts").strong().color(text_color))
+                            .truncate(),
+                    );
+                    if !compact {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let noun = if bounded_total == 1 { "host" } else { "hosts" };
+                            ui.label(
+                                RichText::new(format!("{bounded_total} {noun}")).color(dim_color),
+                            );
+                        });
+                    }
                     });
-                });
+                }
 
                 if !hosts.is_empty() {
                     ui.add_space(4.0);
                     let search = ui.add_sized(
                         [ui.available_width(), ui.spacing().interact_size.y],
                         egui::TextEdit::singleline(&mut self.query)
-                            .hint_text("Filter hosts by name, user, ssh/docker, or deploy mode…")
+                            .hint_text(if short { "Filter remote hosts…" } else { "Filter hosts…" })
                             .return_key(None),
                     );
                     if search.changed() {
@@ -311,9 +298,21 @@ impl RemotePicker {
                 ui.add_space(4.0);
                 ui.separator();
 
-                let list_height = (height - if hosts.is_empty() { 96.0 } else { 132.0 }).max(80.0);
+                let footer_font = (font_size * 0.78).max(9.0);
+                let footer_height = footer_font + ui.spacing().item_spacing.y * 3.0 + 4.0;
+                let list_height = (ui.available_height() - footer_height).max(1.0);
+                let list_size = egui::vec2(width, list_height);
+                let list_resized = ctx.data_mut(|data| {
+                    let id = window_id.with("list-size");
+                    let resized = data
+                        .get_temp::<egui::Vec2>(id)
+                        .is_some_and(|old| old != list_size);
+                    data.insert_temp(id, list_size);
+                    resized
+                });
                 egui::ScrollArea::vertical()
                     .id_salt(("remote-picker-scroll", self.opening_id))
+                    .min_scrolled_height(1.0)
                     .max_height(list_height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -339,14 +338,26 @@ impl RemotePicker {
                                         },
                                         64,
                                     );
-                                    let row_height =
-                                        (ui.text_style_height(&egui::TextStyle::Body) + 14.0)
-                                            .max(32.0);
+                                    let metadata = format!("{transport} · deploy {deploy}");
+                                    let primary_height = ui.text_style_height(&egui::TextStyle::Body);
+                                    let metadata_size = (font_size * 0.78).max(9.0);
+                                    let secondary_height = if stacked_metadata { metadata_size + 6.0 } else { 0.0 };
+                                    let row_height = (primary_height + secondary_height + 12.0).max(32.0);
                                     let (row_rect, response) = ui.allocate_exact_size(
                                         egui::vec2(ui.available_width(), row_height),
                                         egui::Sense::click(),
                                     );
-                                    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    let response = response
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(format!("{display_name}\n{metadata}"));
+                                    response.widget_info(|| {
+                                        egui::WidgetInfo::selected(
+                                            egui::WidgetType::Button,
+                                            true,
+                                            is_selected,
+                                            &display_name,
+                                        )
+                                    });
                                     if is_selected {
                                         ui.painter().rect_filled(
                                             row_rect,
@@ -375,114 +386,49 @@ impl RemotePicker {
                                     }
 
                                     let inner = row_rect.shrink2(egui::vec2(10.0, 4.0));
-                                    let mut row_ui = ui.new_child(
-                                        egui::UiBuilder::new()
-                                            .max_rect(inner)
-                                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                                    let painter = ui.painter().with_clip_rect(inner);
+                                    let metadata_width = if compact { inner.width() } else { inner.width() * 0.43 };
+                                    let metadata = egui::WidgetText::from(
+                                        RichText::new(metadata).size(metadata_size).color(dim_color),
+                                    ).into_galley(
+                                        ui,
+                                        Some(egui::TextWrapMode::Truncate),
+                                        metadata_width,
+                                        egui::TextStyle::Body,
                                     );
-                                    row_ui.set_clip_rect(ui.clip_rect().intersect(inner));
-                                    row_ui.spacing_mut().item_spacing.x = 8.0;
-
-                                    // Index chip
-                                    egui::Frame::NONE
-                                        .fill(if is_selected {
-                                            accent.gamma_multiply(0.32)
-                                        } else {
-                                            Color32::from_rgba_unmultiplied(255, 255, 255, 16)
-                                        })
-                                        .corner_radius(CornerRadius::same(4))
-                                        .inner_margin(egui::Margin::symmetric(5, 1))
-                                        .show(&mut row_ui, |ui| {
-                                            ui.label(
-                                                RichText::new(format!("{}", index + 1))
-                                                    .monospace()
-                                                    .size(crate::theme::workspace_font_size(ui) - 1.0)
-                                                    .color(if is_selected { accent } else { dim_color }),
-                                            );
-                                        });
-
-                                    row_ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&display_name)
-                                                .strong()
-                                                .color(text_color),
+                                    let name_width = if compact {
+                                        inner.width()
+                                    } else {
+                                        (inner.width() - metadata.size().x - 10.0).max(1.0)
+                                    };
+                                    let name = egui::WidgetText::from(
+                                        RichText::new(&display_name).strong().color(text_color),
+                                    ).into_galley(
+                                        ui,
+                                        Some(egui::TextWrapMode::Truncate),
+                                        name_width,
+                                        egui::TextStyle::Body,
+                                    );
+                                    let name_y = if stacked_metadata {
+                                        inner.top()
+                                    } else {
+                                        inner.center().y - name.size().y * 0.5
+                                    };
+                                    let metadata_pos = if compact {
+                                        egui::pos2(inner.left(), name_y + name.size().y + 2.0)
+                                    } else {
+                                        egui::pos2(
+                                            inner.right() - metadata.size().x,
+                                            inner.center().y - metadata.size().y * 0.5,
                                         )
-                                        .selectable(false)
-                                        .truncate(),
-                                    );
+                                    };
+                                    painter.galley(egui::pos2(inner.left(), name_y), name, text_color);
+                                    if show_metadata {
+                                        painter.galley(metadata_pos, metadata, dim_color);
+                                    }
 
-                                    row_ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.spacing_mut().item_spacing.x = 5.0;
-                                            // Deploy pill
-                                            let deploy_active = deploy != "off";
-                                            egui::Frame::NONE
-                                                .fill(if deploy_active {
-                                                    Color32::from_rgba_unmultiplied(88, 138, 255, 34)
-                                                } else {
-                                                    Color32::from_rgba_unmultiplied(255, 255, 255, 12)
-                                                })
-                                                .stroke(Stroke::new(
-                                                    1.0,
-                                                    if deploy_active {
-                                                        Color32::from_rgba_unmultiplied(110, 160, 255, 96)
-                                                    } else {
-                                                        border_color
-                                                    },
-                                                ))
-                                                .corner_radius(CornerRadius::same(9))
-                                                .inner_margin(egui::Margin::symmetric(6, 1))
-                                                .show(ui, |ui| {
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(format!("deploy {deploy}"))
-                                                                .size(crate::theme::workspace_font_size(ui) - 1.0)
-                                                                .color(if deploy_active {
-                                                                    Color32::from_rgb(165, 200, 255)
-                                                                } else {
-                                                                    dim_color
-                                                                }),
-                                                        )
-                                                        .selectable(false),
-                                                    );
-                                                });
-
-                                            // Transport pill (Docker vs SSH)
-                                            let (pill_bg, pill_border, pill_fg) = if host.docker {
-                                                (
-                                                    Color32::from_rgba_unmultiplied(42, 168, 190, 42),
-                                                    Color32::from_rgba_unmultiplied(72, 198, 218, 115),
-                                                    Color32::from_rgb(138, 224, 238),
-                                                )
-                                            } else {
-                                                (
-                                                    Color32::from_rgba_unmultiplied(92, 126, 240, 42),
-                                                    Color32::from_rgba_unmultiplied(120, 152, 255, 110),
-                                                    Color32::from_rgb(176, 198, 255),
-                                                )
-                                            };
-                                            egui::Frame::NONE
-                                                .fill(pill_bg)
-                                                .stroke(Stroke::new(1.0, pill_border))
-                                                .corner_radius(CornerRadius::same(9))
-                                                .inner_margin(egui::Margin::symmetric(7, 1))
-                                                .show(ui, |ui| {
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(transport)
-                                                                .strong()
-                                                                .size(crate::theme::workspace_font_size(ui) - 1.0)
-                                                                .color(pill_fg),
-                                                        )
-                                                        .selectable(false),
-                                                    );
-                                                });
-                                        },
-                                    );
-
-                                    if is_selected && scroll_to_selected {
-                                        response.scroll_to_me(Some(egui::Align::Center));
+                                    if is_selected && (scroll_to_selected || list_resized) {
+                                        response.scroll_to_me(None);
                                     }
                                     if response.hovered() && pointer_moved {
                                         hovered_pos = Some(pos);
@@ -583,17 +529,15 @@ impl RemotePicker {
                     });
 
                 ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(if hosts.is_empty() {
-                            "Esc Close · deploy off connects plainly; persist/incognito bring jsh"
-                        } else {
-                            "↑↓ Navigate · PgUp/PgDn Jump · Enter Connect · Esc Close"
-                        })
-                        .size(crate::theme::workspace_font_size(ui) - 0.5)
-                        .color(dim_color),
-                    );
-                });
+                let help = if hosts.is_empty() {
+                    "Esc close"
+                } else if compact {
+                    "↑↓ · Enter · Esc"
+                } else {
+                    "↑↓ · Enter connect · Esc close"
+                };
+                ui.add(egui::Label::new(RichText::new(help).size(footer_font).color(dim_color)).truncate())
+                    .on_hover_text("↑↓ navigate · Page Up/Down jump · Ctrl+Home/End first/last · Enter connect · Esc close");
             });
 
         if let Some(pos) = hovered_pos {

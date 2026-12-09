@@ -5728,6 +5728,65 @@ fn bounded_command_output_keeps_utf8_safe_head_and_tail() {
 }
 
 #[test]
+fn command_output_preview_keeps_recent_rows_without_changing_completed_capture() {
+    let mut terminal = TerminalState::new(32, 4);
+    terminal.process_input(b"\x1b]133;A\x07\x1b]133;C;id=preview\x07");
+    terminal.process_input("started 界".as_bytes());
+    let record = terminal.command_record("preview").unwrap();
+    let preview = terminal.command_output_preview(record, 8192).unwrap();
+    assert_eq!(preview.text, "started 界");
+    assert!(!preview.recent_rows_only);
+
+    terminal.process_input(b"\r\n");
+    for row in 0..160 {
+        terminal.process_input(format!("row {row:03}\r\n").as_bytes());
+    }
+    terminal.process_input(b"recent progress");
+    let record = terminal.command_record("preview").unwrap();
+    let preview = terminal.command_output_preview(record, 8192).unwrap();
+    assert_eq!(preview.text.lines().count(), 64);
+    assert!(preview.text.starts_with("row 097\n"));
+    assert!(preview.text.ends_with("recent progress"));
+    assert!(preview.recent_rows_only);
+    assert!(!preview.truncated);
+
+    terminal.process_input(b"\x1b]133;D;0;id=preview\x07");
+    let record = terminal.command_record("preview").unwrap();
+    let preview = terminal.command_output_preview(record, 8192).unwrap();
+    assert!(record.complete);
+    assert!(preview.text.starts_with("started 界\n"));
+    assert!(preview.text.ends_with("recent progress"));
+    assert!(!preview.recent_rows_only);
+    assert_eq!(
+        preview.text,
+        terminal.command_output_text("preview", 8192).unwrap().text
+    );
+}
+
+#[test]
+fn command_output_preview_uses_retained_live_rows_after_start_eviction() {
+    let mut terminal = TerminalState::new(32, 3);
+    terminal.set_max_scrollback(1);
+    terminal.process_input(b"\x1b]133;A\x07\x1b]133;C;id=evicted-preview\x07");
+    terminal.process_input(b"first\r\nsecond\r\nthird\r\nfourth\r\nfifth\r\nsixth");
+    let record = terminal.command_record("evicted-preview").unwrap();
+    let preview = terminal.command_output_preview(record, 8192).unwrap();
+    assert!(preview.recent_rows_only);
+    assert_eq!(preview.text, "third\nfourth\nfifth\nsixth");
+    assert!(terminal
+        .command_output_text("evicted-preview", 8192)
+        .is_none());
+
+    terminal.process_input(b"\x1b[?1049hOTHER SCREEN");
+    let record = terminal.command_record("evicted-preview").unwrap();
+    assert!(terminal.command_output_preview(record, 8192).is_none());
+    terminal.process_input(b"\x1b[?1049l");
+    let record = terminal.command_record("evicted-preview").unwrap();
+    let preview = terminal.command_output_preview(record, 8192).unwrap();
+    assert_eq!(preview.text, "third\nfourth\nfifth\nsixth");
+}
+
+#[test]
 fn anchor_and_absolute_range_apis_preserve_soft_wrap_semantics() {
     let mut terminal = TerminalState::new(4, 3);
     terminal.process_input(b"abcde");

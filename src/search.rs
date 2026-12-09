@@ -43,7 +43,24 @@ fn find_query_is_unsafe(query: &str) -> bool {
 
 /// Regex diagnostics quote the draft. Keep them inside one bounded UI line.
 pub(crate) fn safe_regex_error(error: impl std::fmt::Display) -> String {
-    jterm_core::review_input::safe_inline_display(&format!("Invalid regex: {error}"), 160)
+    let detail = error.to_string().replace('\n', " ");
+    jterm_core::review_input::safe_inline_display(&format!("Invalid regex: {detail}"), 160)
+}
+
+#[allow(dead_code)] // The native Find UI is compiled only into the binary.
+pub(crate) fn find_error_summary(error: &str) -> &str {
+    if !error.starts_with("Invalid regex: ") {
+        return error;
+    }
+    // The regex parser's final line contains the reason. A truncated
+    // diagnostic may stop in the echoed pattern, so use the generic label.
+    error
+        .strip_prefix("Invalid regex: regex parse error:")
+        .filter(|detail| !detail.ends_with('…'))
+        .and_then(|detail| detail.rsplit_once(" error: "))
+        .map(|(_, reason)| reason)
+        .filter(|reason| !reason.is_empty())
+        .unwrap_or("Invalid regex")
 }
 
 /// 编译后的正则缓存槽。由 `SearchState` 持有,这样搜索面板打开期间
@@ -133,8 +150,8 @@ pub struct SearchState {
     /// revision that classified the current match. A later collapse/expand
     /// must reclassify before a reveal action can mutate session policy.
     pub projection_policy_revision: Option<u64>,
-    /// More matches existed than we retain/render. Navigation remains bounded
-    /// to the deterministic first [`MAX_SEARCH_MATCHES`] results.
+    /// The scan stopped at the byte or match limit. Navigation remains bounded
+    /// to the matches collected from recent rows.
     pub results_truncated: bool,
 
     /// 当前结果所属的终端版本/会话。用于输出或 tab 变化后按需刷新，
@@ -147,6 +164,8 @@ pub struct SearchState {
     pub results_refreshed_at: Option<std::time::Instant>,
     /// 编译后的正则缓存;pattern 与大小写标志不变时跨刷新复用。
     pub regex_cache: Option<RegexCache>,
+    results_criteria: Option<(String, bool, bool)>,
+    navigation_pending: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -171,9 +190,9 @@ impl SearchState {
         if !self.results_truncated {
             None
         } else if self.matches.len() >= MAX_SEARCH_MATCHES {
-            Some("Showing the first 20,000 matches. Results are partial.")
+            Some("Showing up to 20,000 matches in recent output.")
         } else {
-            Some("Partial results: 8 MiB text scan budget reached.")
+            Some("Search limited to 8 MiB of recent output.")
         }
     }
 
@@ -191,12 +210,25 @@ impl SearchState {
         session_idx: usize,
         session_id: &str,
         policy_revision: u64,
-    ) {
+    ) -> bool {
         let previous_results_session_id = self.results_session_id.clone();
         let previous_projection_message = self.projection_message.clone();
         let previous_hidden_zone = self.hidden_projection_zone;
         let previous_policy_revision = self.projection_policy_revision;
-        let selected_match = (self.results_session_id.as_deref() == Some(session_id))
+        let same_session = self.results_session_id.as_deref() == Some(session_id);
+        let criteria_changed = self
+            .results_criteria
+            .as_ref()
+            .is_none_or(|(query, regex, case)| {
+                query != &self.query || *regex != self.use_regex || *case != self.case_sensitive
+            });
+        if criteria_changed {
+            self.results_criteria = Some((self.query.clone(), self.use_regex, self.case_sensitive));
+        }
+        if criteria_changed || !same_session {
+            self.navigation_pending = false;
+        }
+        let selected_match = same_session
             .then(|| self.matches.get(self.current_match_index).copied())
             .flatten();
         let (matches, error, truncated) = SearchEngine::search(
@@ -222,6 +254,12 @@ impl SearchState {
                 .get(self.current_match_index)
                 .is_some_and(|current| *current == selected)
         });
+        if !criteria_changed && selected_match.is_some() && !selected_survived {
+            // A background refresh can lose the selected hit without a key
+            // press. Index zero is only a fallback, so the next key must
+            // still enter the results at its own directional edge.
+            self.navigation_pending = true;
+        }
         let diagnostic_context_survived = selected_survived
             && previous_results_session_id.as_deref() == Some(session_id)
             && previous_policy_revision == Some(policy_revision);
@@ -238,6 +276,7 @@ impl SearchState {
         self.results_session_idx = Some(session_idx);
         self.results_session_id = Some(session_id.to_owned());
         self.results_refreshed_at = Some(std::time::Instant::now());
+        selected_survived
     }
 
     /// Refresh before moving the cursor, independently of the render debounce.
@@ -253,26 +292,16 @@ impl SearchState {
             || self.results_session_idx != Some(session_idx)
             || self.results_session_id.as_deref() != Some(session_id)
         {
-            let selected = (self.results_session_id.as_deref() == Some(session_id))
-                .then(|| self.matches.get(self.current_match_index).copied())
-                .flatten();
-            self.refresh_for_terminal(terminal, session_idx, session_id, policy_revision);
-            if let Some(index) = selected.and_then(|selected| {
-                self.matches
-                    .iter()
-                    .position(|candidate| *candidate == selected)
-            }) {
-                self.current_match_index = index;
-            } else {
-                self.current_match_index = if previous {
-                    self.matches.len().saturating_sub(1)
-                } else {
-                    0
-                };
-                return;
+            if !self.refresh_for_terminal(terminal, session_idx, session_id, policy_revision) {
+                self.navigation_pending = true;
             }
         }
-        if previous {
+        if self.matches.is_empty() {
+            return;
+        }
+        if std::mem::take(&mut self.navigation_pending) {
+            self.current_match_index = if previous { self.matches.len() - 1 } else { 0 };
+        } else if previous {
             self.prev_match();
         } else {
             self.next_match();
@@ -302,6 +331,8 @@ impl SearchState {
             results_session_id: None,
             results_refreshed_at: None,
             regex_cache: None,
+            results_criteria: None,
+            navigation_pending: false,
         }
     }
 
@@ -492,9 +523,8 @@ impl CharOffsetCursor {
 pub struct SearchEngine;
 
 impl SearchEngine {
-    /// Search scrollback followed by the live grid. Matches use monotonic
-    /// line ids so rendering can map them to the current viewport without
-    /// confusing live-grid rows with historical rows.
+    /// Search recent rows first so live output remains searchable within the
+    /// budget. Results use monotonic line ids and remain in buffer order.
     pub fn search(
         terminal: &crate::terminal::TerminalState,
         query: &str,
@@ -531,13 +561,20 @@ impl SearchEngine {
             );
         }
 
-        if use_regex {
+        let (mut matches, error, truncated) = if use_regex {
             Self::search_regex(terminal, query, case_sensitive, regex_cache, scan_budget)
         } else {
             let (matches, truncated) =
                 Self::search_plaintext(terminal, query, case_sensitive, regex_cache, scan_budget);
             (matches, None, truncated)
+        };
+        // Scanning starts with the newest row, but each row is matched from
+        // left to right. Restore the usual row and column order for navigation.
+        matches.reverse();
+        for row in matches.chunk_by_mut(|a, b| a.line_id == b.line_id) {
+            row.reverse();
         }
+        (matches, error, truncated)
     }
 
     /// 取得缓存的编译正则;pattern(实际参与编译的字符串)或大小写标志
@@ -570,37 +607,15 @@ impl SearchEngine {
             .map_err(Clone::clone)
     }
 
-    /// 逐行遍历 scrollback(主缓冲时)与活动网格;回调返回 true 表示达到
-    /// 匹配上限、停止遍历。scrollback 的 Plain 行借用内部字符串,不做
-    /// decompress → 重建字符串的往返。
+    /// Visit the live grid and then retained history, newest rows first.
+    /// Plain history rows lend their strings without decompression.
     fn for_each_line(
         terminal: &crate::terminal::TerminalState,
         scan_budget: usize,
         mut f: impl FnMut(u64, &str, Option<&[usize]>, usize) -> bool,
     ) -> bool {
         let mut scanned = 0usize;
-        if !terminal.is_alt_buffer() {
-            let first_line_id = terminal
-                .total_lines_scrolled
-                .saturating_sub(terminal.scrollback.len() as u64);
-            for (line_idx, compressed) in terminal.scrollback.iter().enumerate() {
-                if scanned >= scan_budget {
-                    return true;
-                }
-                let (line_str, col_map, total_cols) = compressed.search_text();
-                scanned = scanned.saturating_add(line_str.len());
-                if f(
-                    first_line_id.saturating_add(line_idx as u64),
-                    &line_str,
-                    col_map.as_deref(),
-                    total_cols,
-                ) {
-                    return true;
-                }
-            }
-        }
-
-        for (line_idx, line) in terminal.vt.screen.grid.iter().enumerate() {
+        for (line_idx, line) in terminal.vt.screen.grid.iter().enumerate().rev() {
             if scanned >= scan_budget {
                 return true;
             }
@@ -617,6 +632,28 @@ impl SearchEngine {
                 return true;
             }
         }
+
+        if !terminal.is_alt_buffer() {
+            let first_line_id = terminal
+                .total_lines_scrolled
+                .saturating_sub(terminal.scrollback.len() as u64);
+            for (line_idx, compressed) in terminal.scrollback.iter().enumerate().rev() {
+                if scanned >= scan_budget {
+                    return true;
+                }
+                let (line_str, col_map, total_cols) = compressed.search_text();
+                scanned = scanned.saturating_add(line_str.len());
+                if f(
+                    first_line_id.saturating_add(line_idx as u64),
+                    &line_str,
+                    col_map.as_deref(),
+                    total_cols,
+                ) {
+                    return true;
+                }
+            }
+        }
+
         false
     }
 
@@ -964,6 +1001,30 @@ mod tests {
                 "a missing cursor lands at the direction's edge without skipping it"
             );
             assert_eq!(state.query, "needle");
+        }
+    }
+
+    #[test]
+    fn navigation_enters_at_the_edge_after_a_live_refresh_evicts_the_current_hit() {
+        for previous in [false, true] {
+            let mut terminal = crate::terminal::TerminalState::new(24, 4);
+            terminal.set_max_scrollback(3);
+            terminal.process_batch(
+                b"needle A\r\nneedle B\r\nneedle C\r\nfiller\r\nfiller\r\nfiller\r\n",
+            );
+            let mut state = SearchState::new();
+            state.set_query("needle");
+            state.refresh_for_terminal(&terminal, 0, "one", 0);
+            assert_eq!(state.matches.len(), 3);
+            let survivors = state.matches[1..].to_vec();
+
+            terminal.process_batch(b"new filler\r\n");
+            assert!(!state.refresh_for_terminal(&terminal, 0, "one", 0));
+            assert_eq!(state.matches, survivors);
+            for expected in [usize::from(previous), usize::from(!previous)] {
+                state.navigate_in_terminal(&terminal, 0, "one", 0, previous);
+                assert_eq!(state.matches[state.current_match_index], survivors[expected]);
+            }
         }
     }
 
@@ -1402,6 +1463,11 @@ mod tests {
         assert!(error.starts_with("Invalid regex:"));
         assert!(error.len() <= 160);
         assert!(!error.chars().any(char::is_control));
+        assert_eq!(find_error_summary(&error), "Invalid regex");
+        let parse_error = RegexBuilder::new("[").build().unwrap_err();
+        let detail = safe_regex_error(parse_error);
+        assert_eq!(find_error_summary(&detail), "unclosed character class");
+        assert!(!detail.contains('\u{fffd}'));
         let diagnostic = safe_regex_error("bad\n\u{1b}[31m\u{202e}pattern");
         assert!(!diagnostic.chars().any(char::is_control));
         assert!(!jterm_core::review_input::contains_visual_spoofing(
@@ -1461,6 +1527,7 @@ mod tests {
         assert!(error.is_none());
         assert!(truncated);
         assert_eq!(matches.len(), MAX_SEARCH_MATCHES);
+        assert_eq!(matches.last().unwrap().line_id, (rows - 1) as u64);
         let state = SearchState {
             matches,
             results_truncated: truncated,
@@ -1468,7 +1535,7 @@ mod tests {
         };
         assert_eq!(
             state.limit_message(),
-            Some("Showing the first 20,000 matches. Results are partial.")
+            Some("Showing up to 20,000 matches in recent output.")
         );
         let complete = SearchState::new();
         assert_eq!(complete.empty_match_label(), "No matches");
@@ -1483,11 +1550,32 @@ mod tests {
     }
 
     #[test]
-    fn find_scan_budget_stops_before_later_lines() {
-        let mut terminal = crate::terminal::TerminalState::new(8, 3);
-        terminal.process_input(b"aaaa\r\nzzzz\r\n");
+    fn find_budget_covers_live_and_recent_history_in_navigation_order() {
+        let mut terminal = crate::terminal::TerminalState::new(8, 2);
+        terminal.process_input(b"old123\r\nhit-hit\r\nhit-hit\r\nhit-hit");
+        assert_eq!(terminal.scrollback.len(), 2);
+        for (regex, case_sensitive) in [(false, true), (false, false), (true, true)] {
+            let (matches, error, truncated) = SearchEngine::search_with_scan_budget(
+                &terminal,
+                "hit",
+                regex,
+                case_sensitive,
+                &mut None,
+                21,
+            );
+            assert!(error.is_none());
+            assert!(truncated);
+            assert_eq!(
+                matches
+                    .iter()
+                    .map(|found| (found.line_id, found.col_start))
+                    .collect::<Vec<_>>(),
+                vec![(1, 0), (1, 4), (2, 0), (2, 4), (3, 0), (3, 4)],
+            );
+        }
+
         let (matches, error, truncated) =
-            SearchEngine::search_with_scan_budget(&terminal, "zzzz", false, true, &mut None, 4);
+            SearchEngine::search_with_scan_budget(&terminal, "old123", false, true, &mut None, 21);
         assert!(error.is_none());
         assert!(truncated);
         assert!(matches.is_empty());
@@ -1497,10 +1585,10 @@ mod tests {
         assert_eq!(state.empty_match_label(), "0 matches (partial)");
         assert_eq!(
             state.limit_message(),
-            Some("Partial results: 8 MiB text scan budget reached.")
+            Some("Search limited to 8 MiB of recent output.")
         );
         let (matches, error, truncated) =
-            SearchEngine::search(&terminal, "zzzz", false, true, &mut None);
+            SearchEngine::search(&terminal, "old123", false, true, &mut None);
         assert!(error.is_none());
         assert!(!truncated);
         assert_eq!(matches.len(), 1);

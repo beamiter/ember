@@ -9,6 +9,7 @@
 
 use egui::Rect;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use jterm_core::pane_layout::{
     collect_pane_rects, directional_focus_target, set_divider_share, split_node_rect,
@@ -135,6 +136,7 @@ pub struct LayoutManager {
     pub focused_pane_id: PaneId,
     tree: PaneTree,
     last_container_rect: Rect,
+    dividers: Arc<Vec<SplitDivider>>,
     /// Transient focus mode. The recursive split tree stays intact while the
     /// renderer sees only the focused pane; this state is not persisted.
     zoomed: bool,
@@ -170,6 +172,7 @@ impl LayoutManager {
             focused_pane_id: PaneId(session_idx),
             tree: PaneTree::Leaf(session_idx),
             last_container_rect: Rect::ZERO,
+            dividers: Arc::default(),
             zoomed: false,
         };
         layout.rebuild_panes();
@@ -284,6 +287,7 @@ impl LayoutManager {
             focused_pane_id: PaneId(focused),
             tree,
             last_container_rect: Rect::ZERO,
+            dividers: Arc::default(),
             zoomed: false,
         };
         layout.rebuild_panes();
@@ -500,8 +504,10 @@ impl LayoutManager {
         if !self.tree.contains_session(session_idx) {
             return false;
         }
-        self.focused_pane_id = PaneId(session_idx);
-        self.rebuild_panes();
+        if self.focused_pane_id != PaneId(session_idx) {
+            self.focused_pane_id = PaneId(session_idx);
+            self.rebuild_panes();
+        }
         true
     }
 
@@ -524,32 +530,16 @@ impl LayoutManager {
     /// 在本树中，或它是最后一个窗格——后者由调用方连整个 tab 一起关掉，
     /// 布局树本身没有「空」这个状态。
     pub fn remove_session_leaf(&mut self, session_idx: usize) -> bool {
-        if !self.tree.contains_session(session_idx) || self.tree.leaf_count() <= 1 {
-            return false;
+        if self.focused_pane_id.0 == session_idx {
+            return self.close_focused_pane().is_ok();
         }
-        let leaves = self.tree.leaves();
-        let next_focus = leaves
-            .iter()
-            .position(|&session| session == session_idx)
-            .and_then(|at| {
-                leaves
-                    .get(at + 1)
-                    .or_else(|| at.checked_sub(1).and_then(|prev| leaves.get(prev)))
-            })
-            .copied();
         if !self.tree.remove_leaf(session_idx) {
             return false;
         }
         // A hidden sibling exiting must not cancel the surviving focused
-        // pane's zoom. A replaced focus or a single remaining leaf has no
-        // existing multi-pane zoom to preserve.
-        if self.focused_pane_id.0 == session_idx || self.tree.leaf_count() <= 1 {
+        // pane's zoom while multiple panes are still available.
+        if self.tree.leaf_count() <= 1 {
             self.zoomed = false;
-        }
-        if self.focused_pane_id.0 == session_idx {
-            if let Some(next) = next_focus.or_else(|| self.tree.leaves().first().copied()) {
-                self.focused_pane_id = PaneId(next);
-            }
         }
         self.rebuild_panes();
         true
@@ -795,6 +785,10 @@ impl LayoutManager {
         }
     }
 
+    pub fn visible_session_indices(&self) -> Vec<usize> {
+        self.panes().iter().map(|pane| pane.session_idx).collect()
+    }
+
     /// 返回当前焦点窗格对应的 session 索引
     pub fn focused_session_idx(&self) -> Option<usize> {
         self.tree
@@ -854,24 +848,16 @@ impl LayoutManager {
 
     /// 根据坐标设置焦点窗格，命中则返回该窗格的 session 索引。
     pub fn focus_pane_at(&mut self, pos: egui::Pos2) -> Option<usize> {
-        let hit = self
-            .panes()
-            .iter()
-            .find(|pane| pane.rect.contains(pos))
-            .map(|pane| pane.session_idx);
-        if let Some(idx) = hit {
-            self.focused_pane_id = PaneId(idx);
-            self.rebuild_panes();
-            Some(idx)
-        } else {
-            None
-        }
+        let index = self.session_at(pos)?;
+        self.focus_session(index).then_some(index)
     }
 
     /// 计算所有叶子 pane 的矩形。
     pub fn compute_pane_rects(&mut self, container: Rect) {
-        self.last_container_rect = container;
-        self.rebuild_panes();
+        if self.last_container_rect != container {
+            self.last_container_rect = container;
+            self.rebuild_panes();
+        }
     }
 
     fn tree_pane_rects(&self) -> Vec<CorePaneRect> {
@@ -905,21 +891,35 @@ impl LayoutManager {
                 focused.rect = self.last_container_rect;
             }
         }
+        if self.dividers.is_empty() && (self.zoomed || matches!(&self.tree, PaneTree::Leaf(_))) {
+            return;
+        }
+        // A frame may still be painting the previous divider geometry.
+        if Arc::get_mut(&mut self.dividers).is_none() {
+            self.dividers = Arc::new(Vec::with_capacity(self.dividers.capacity()));
+        }
+        let dividers = Arc::make_mut(&mut self.dividers);
+        dividers.clear();
+        if !self.zoomed {
+            Self::collect_dividers(
+                &self.tree,
+                core_rect(self.last_container_rect),
+                &mut Vec::new(),
+                dividers,
+            );
+        }
     }
 
     /// 获取所有可交互分隔线。顺序为父节点到子节点。
+    #[allow(dead_code)] // Preserve the owned getter for library callers.
     pub fn get_divider_rects(&self) -> Vec<SplitDivider> {
-        if self.zoomed {
-            return Vec::new();
-        }
-        let mut dividers = Vec::new();
-        Self::collect_dividers(
-            &self.tree,
-            core_rect(self.last_container_rect),
-            &mut Vec::new(),
-            &mut dividers,
-        );
-        dividers
+        self.dividers.to_vec()
+    }
+
+    /// Rendering may change the layout before it finishes painting a frame.
+    #[allow(dead_code)] // Native workspace rendering is compiled into the binary.
+    pub(crate) fn divider_rects_snapshot(&self) -> Arc<Vec<SplitDivider>> {
+        Arc::clone(&self.dividers)
     }
 
     fn collect_dividers(
@@ -1009,10 +1009,11 @@ impl LayoutManager {
 
     /// 返回命中位置的最深层分隔线；交叉点优先操作更局部的分割。
     pub fn divider_at(&self, pos: egui::Pos2) -> Option<SplitDivider> {
-        self.get_divider_rects()
-            .into_iter()
+        self.dividers
+            .iter()
             .rev()
             .find(|divider| divider.rect.contains(pos))
+            .cloned()
     }
 }
 
@@ -1043,6 +1044,29 @@ impl PaneDirection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_frames_reuse_split_geometry_until_the_viewport_changes() {
+        let mut layout = LayoutManager::new(0);
+        layout.split(1, false).unwrap();
+        let viewport = test_rect();
+        layout.compute_pane_rects(viewport);
+        let previous = layout.divider_rects_snapshot();
+        let divider_center = previous[0].rect.center();
+
+        layout.compute_pane_rects(viewport);
+        assert!(layout.focus_session(1));
+        assert!(Arc::ptr_eq(&previous, &layout.divider_rects_snapshot()));
+
+        let shift = egui::vec2(40.0, 0.0);
+        layout.compute_pane_rects(viewport.translate(shift));
+        assert_eq!(previous[0].rect.center(), divider_center);
+        assert!(layout.divider_at(divider_center).is_none());
+        assert_eq!(
+            layout.divider_at(divider_center + shift).unwrap().id,
+            previous[0].id
+        );
+    }
 
     fn test_rect() -> Rect {
         Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0))

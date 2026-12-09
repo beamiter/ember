@@ -46,12 +46,9 @@ fn block_search_history_status(ui: &mut egui::Ui, status: &str) -> egui::Respons
 }
 
 // Find owns Enter/Shift+Enter for match navigation, not text submission.
-fn find_query_edit(ui: &mut egui::Ui, query: &mut String) -> egui::Response {
-    let output = egui::TextEdit::singleline(query)
-        .hint_text("Find in terminal")
-        .return_key(None)
-        .show(ui);
-    let selection_id = output.response.id.with("find_selection");
+fn find_query_edit(ui: &mut egui::Ui, query: &mut String, refocus: bool) -> egui::Response {
+    let id = ui.make_persistent_id("terminal-find-query");
+    let selection_id = id.with("find_selection");
     ui.ctx().data_mut(|data| {
         if data
             .get_temp::<(String, egui::text::CCursorRange)>(selection_id)
@@ -60,6 +57,16 @@ fn find_query_edit(ui: &mut egui::Ui, query: &mut String) -> egui::Response {
             data.remove::<(String, egui::text::CCursorRange)>(selection_id);
         }
     });
+    if refocus && egui::TextEdit::load_state(ui.ctx(), id).is_some() {
+        // Tab activation and subsequent typing can reach the same UI frame.
+        refocus_find_query(ui.ctx(), id);
+    }
+    let output = egui::TextEdit::singleline(query)
+        .id(id)
+        .hint_text("Find in terminal")
+        .desired_width(ui.available_width().min(220.0))
+        .return_key(None)
+        .show(ui);
     if output.response.has_focus() {
         // egui collapses a stored selection once the input loses IME ownership.
         // Keep its last focused range for explicit Find-control activation only.
@@ -68,19 +75,23 @@ fn find_query_edit(ui: &mut egui::Ui, query: &mut String) -> egui::Response {
                 .data_mut(|data| data.insert_temp(selection_id, (query.clone(), range)));
         }
     }
+    if refocus {
+        // A newly opened window registers its focusable widget during show.
+        refocus_find_query(ui.ctx(), id);
+    }
     output.response.response
 }
 
-fn refocus_find_query(query: &egui::Response) {
-    if let Some((_, range)) = query.ctx.data(|data| {
-        data.get_temp::<(String, egui::text::CCursorRange)>(query.id.with("find_selection"))
-    }) {
-        if let Some(mut state) = egui::TextEdit::load_state(&query.ctx, query.id) {
+fn refocus_find_query(ctx: &egui::Context, id: egui::Id) {
+    if let Some((_, range)) =
+        ctx.data(|data| data.get_temp::<(String, egui::text::CCursorRange)>(id.with("find_selection")))
+    {
+        if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
             state.cursor.set_char_range(Some(range));
-            state.store(&query.ctx, query.id);
+            state.store(ctx, id);
         }
     }
-    query.request_focus();
+    ctx.memory_mut(|memory| memory.request_focus(id));
 }
 
 fn find_option_control(
@@ -92,7 +103,7 @@ fn find_option_control(
 ) -> egui::Response {
     let response = ui.selectable_label(selected, label).on_hover_text(tooltip);
     if response.clicked() {
-        refocus_find_query(query);
+        refocus_find_query(&query.ctx, query.id);
     }
     response
 }
@@ -1946,8 +1957,29 @@ fn paste_confirmation_decision(
     armed: bool,
     requested: Option<bool>,
     modal_should_close: bool,
+    events: &[egui::Event],
 ) -> Option<bool> {
-    armed.then(|| requested.or_else(|| modal_should_close.then_some(false)))?
+    if !armed {
+        return None;
+    }
+    requested
+        .or_else(|| modal_should_close.then_some(false))
+        .or_else(|| {
+            events
+                .iter()
+                .any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::Enter,
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        }
+                    )
+                })
+                .then_some(true)
+        })
 }
 
 fn agent_input_route_is_clean(direct_input_blocked: bool, pending_input: bool) -> bool {
@@ -1959,6 +1991,21 @@ fn terminal_frame_interaction_enabled(
     frame_pointer_input_blocked: bool,
 ) -> bool {
     !terminal_input_blocked && !frame_pointer_input_blocked
+}
+
+pub(super) fn workspace_primary_press(input: &egui::InputState) -> Option<egui::Pos2> {
+    if !input.pointer.button_down(egui::PointerButton::Primary) {
+        return None;
+    }
+    input.events.iter().rev().find_map(|event| match event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            ..
+        } => Some(*pos),
+        _ => None,
+    })
 }
 
 fn block_search_record_is_bookmarked(
@@ -2297,17 +2344,28 @@ impl TerminalApp {
             })
             .inner;
         if clicked == Some(jterm_core::bottom_bar::SegmentKind::Cwd) {
-            self.reveal_files_at_active_cwd();
+            self.request_files_at_session_cwd(active_idx, root_ui.ctx());
         }
     }
 
-    fn reveal_files_at_active_cwd(&mut self) {
-        let session_idx = self.session_manager.active_index();
-        self.reveal_files_at_session_cwd(session_idx);
+    fn request_files_at_session_cwd(&mut self, session_idx: usize, ctx: &egui::Context) {
+        let Some(session) = self.session_manager.sessions().get(session_idx) else {
+            return;
+        };
+        self.reference_inspector.pending = Some(
+            super::state::ReferenceInspectorRequest::RevealPaneDirectory(
+                session.metadata.session_id.clone(),
+            ),
+        );
+        ctx.request_repaint();
     }
 
-    fn reveal_files_at_session_cwd(&mut self, session_idx: usize) {
-        let Some(session) = self.session_manager.sessions().get(session_idx) else {
+    pub(crate) fn reveal_files_at_session_cwd(&mut self, session_id: &str, ctx: &egui::Context) {
+        let Some(session) = self
+            .session_manager
+            .index_of(session_id)
+            .and_then(|index| self.session_manager.sessions().get(index))
+        else {
             return;
         };
         let reported = session
@@ -2321,6 +2379,8 @@ impl TerminalApp {
             return;
         };
         self.reveal_files_at_local_directory(path);
+        self.reference_inspector.selected_tab = super::state::ReferenceInspectorTab::Files;
+        self.reference_open_inspector(ctx);
     }
 
     pub(crate) fn reveal_files_at_local_directory(&mut self, path: std::path::PathBuf) {
@@ -2346,11 +2406,11 @@ impl TerminalApp {
         }
     }
 
-    /// Draw the per-pane header strips and run the drag-to-rearrange gesture.
+    /// Draw the per-pane headers and handle clicks and drags.
     ///
     /// Pressing a header focuses its pane through the ordinary click-to-focus
-    /// path; dragging it onto another pane swaps the two sessions. Only the
-    /// contents move — the split geometry the user arranged stays put.
+    /// path. Clicking reveals its directory in Files. Dragging it onto another
+    /// pane swaps the sessions while preserving the split geometry.
     fn render_pane_headers(
         &mut self,
         ui: &mut egui::Ui,
@@ -2391,10 +2451,12 @@ impl TerminalApp {
             .enumerate()
             .filter_map(|(pane_idx, pane)| {
                 let header_rect = pane_chrome[pane_idx].0?;
+                let session = self.session_manager.sessions().get(pane.session_idx)?;
                 let response = ui
                     .interact(
                         header_rect,
-                        ui.id().with(("pane-header", pane.session_idx)),
+                        ui.id()
+                            .with(("pane-header", session.metadata.session_id.as_str())),
                         egui::Sense::click_and_drag(),
                     )
                     .on_hover_text("Click to show this directory in Files · drag to rearrange");
@@ -2409,24 +2471,23 @@ impl TerminalApp {
             )
         });
 
+        let primary = egui::PointerButton::Primary;
         if interaction_enabled {
             if self.pane_drag.is_none() && self.dragging_tab_session_id.is_none() {
-                if let Some((session_idx, origin)) = handles.iter().find_map(|(idx, response)| {
-                    response
-                        .drag_started()
-                        .then(|| response.interact_pointer_pos().map(|pos| (*idx, pos)))
-                        .flatten()
-                }) {
-                    // Anchor the drag to the session's stable ID: a background
-                    // shell can exit mid-drag, shifting every later index.
-                    if let Some(session) = self.session_manager.sessions().get(session_idx) {
-                        self.pane_drag = Some(super::state::PaneDrag {
-                            session_id: session.metadata.session_id.clone(),
-                            origin,
-                            active: false,
-                        });
-                    }
-                }
+                // Capture the press before egui recognizes motion. A single
+                // large pointer move can already be over the target pane.
+                self.pane_drag = ui.input(workspace_primary_press).and_then(|origin| {
+                    let (session_idx, _) = handles.iter().find(|(_, response)| {
+                        response.interact_rect.contains(origin)
+                            && response.is_pointer_button_down_on()
+                    })?;
+                    let session = self.session_manager.sessions().get(*session_idx)?;
+                    Some(super::state::PaneDrag {
+                        session_id: session.metadata.session_id.clone(),
+                        origin,
+                        active: false,
+                    })
+                });
             }
             if let (Some(drag), Some(pos)) = (self.pane_drag.as_mut(), pointer_pos) {
                 if !drag.active
@@ -2502,12 +2563,8 @@ impl TerminalApp {
 
         // Resolve the gesture only after painting, so the swap's new geometry
         // is drawn by the next frame rather than half-applied to this one.
-        if self.pane_drag.is_some() && ctx.input(|input| input.pointer.any_released()) {
-            let click_reveal = self
-                .pane_drag
-                .as_ref()
-                .filter(|drag| !drag.active)
-                .and_then(|drag| self.session_manager.index_of(&drag.session_id));
+        if interaction_enabled && ctx.input(|input| input.pointer.button_released(primary)) {
+            let pane_drag = self.pane_drag.take();
             if let Some(source) = tab_bar_drop_target {
                 if self.tabs.promote_split_pane_to_tab(source) {
                     self.renaming_tab = None;
@@ -2524,10 +2581,21 @@ impl TerminalApp {
                     self.set_status("Swapped panes");
                     ctx.request_repaint();
                 }
-            } else if let Some(session_idx) = click_reveal {
-                self.reveal_files_at_session_cwd(session_idx);
+            } else if self.dragging_tab_session_id.is_none()
+                && pane_drag.as_ref().is_none_or(|drag| !drag.active)
+            {
+                // Ordinary clicks may press and release in one frame. A slow,
+                // stationary release can instead be reported as a stopped drag.
+                let press_source = pane_drag
+                    .as_ref()
+                    .and_then(|drag| self.session_manager.index_of(&drag.session_id));
+                if let Some((session_idx, _)) = handles.iter().find(|(index, response)| {
+                    response.clicked_by(primary)
+                        || (press_source == Some(*index) && response.drag_stopped_by(primary))
+                }) {
+                    self.request_files_at_session_cwd(*session_idx, ctx);
+                }
             }
-            self.pane_drag = None;
         }
     }
 
@@ -2546,7 +2614,8 @@ impl TerminalApp {
             return;
         }
 
-        let released = ctx.input(|input| input.pointer.any_released());
+        let released =
+            ctx.input(|input| input.pointer.button_released(egui::PointerButton::Primary));
         let active = interaction_enabled && self.tab_drag_is_active(ctx);
         let source = active
             .then(|| self.resolved_dragging_tab())
@@ -2673,32 +2742,27 @@ impl TerminalApp {
         let Some(session) = self.session_manager.sessions().get(active_index) else {
             return;
         };
-        let terminal = session.terminal.lock();
+        let mut terminal = session.terminal.lock();
         let workspace_height = block_workspace_height(ui);
         let running_command = terminal.running_command();
-        // Alternate-screen covers most editors. Without OSC 133, the actual
-        // foreground process identifies no-alt-screen agent CLIs as well.
-        // Avoid /proc reads when a trusted prompt is idle or metadata suffices.
-        let foreground_process = if running_command.is_none()
-            && !terminal.is_alt_buffer_active()
-            && !terminal.shell_is_prompt_ready()
-            && self.config.command_cards_enabled()
-        {
-            crate::session_manager::get_foreground_command(session.get_shell_pid())
-        } else {
-            None
-        };
-        let should_show = block_workspace_should_show(
+        let mut should_show = block_workspace_should_show(
             self.config.command_cards_enabled() && !self.config.chat_mode_enabled(),
             self.block_bar_user_hidden,
             terminal.is_alt_buffer_active(),
             self.renderer.native_vim9_frame.is_some(),
-            running_command.or(foreground_process.as_deref()),
+            running_command,
         ) && block_workspace_has_room(
             ui.available_size(),
             self.renderer.line_height,
             workspace_height,
         );
+        // A foreground fallback matters only when an otherwise visible bar
+        // has no OSC command or ready prompt to establish its ownership.
+        if should_show && running_command.is_none() && !terminal.shell_is_prompt_ready() {
+            drop(terminal);
+            should_show = !session.block_foreground_is_immersive();
+            terminal = session.terminal.lock();
+        }
         let geometry_id = egui::Id::new("block-workspace-allocated-height");
         let next_height = if should_show { workspace_height } else { 0.0 };
         // Focusing a pane can show or hide the shared toolbar. Keep the
@@ -2903,10 +2967,9 @@ impl TerminalApp {
         frame_pointer_input_blocked: bool,
         frame_selection_input_blocked: bool,
     ) {
-        // Visibility belongs to every pane of the active tab, not just its
-        // focused session. Hidden canvases retain reading intent, but must not
-        // animate output accumulated while another tab was on screen.
-        let visible_sessions = self.layout().session_indices();
+        // Hidden canvases retain reading intent without animating accumulated
+        // output, including sibling panes while one pane is zoomed.
+        let visible_sessions = self.layout().visible_session_indices();
         for (index, session) in self.session_manager.sessions_mut().iter_mut().enumerate() {
             if !visible_sessions.contains(&index) {
                 session.transcript_canvas.suspend();
@@ -2925,7 +2988,8 @@ impl TerminalApp {
             && self.config.command_cards_enabled()
             && !jterm_core::reference_conversation::fixture_enabled();
         self.renderer.companion_enabled = companion_enabled;
-        if !terminal_interaction_enabled {
+        let divider_enabled = terminal_interaction_enabled && ctx.input(|input| input.focused);
+        if !divider_enabled || visible_sessions.len() < 2 {
             self.dragging_divider = None;
         }
         // Each IDE owns its text size and GUI frame; switching back to a shell
@@ -3065,7 +3129,7 @@ impl TerminalApp {
         if self.layout().panes().len() > 1 {
             // 获取所有窗格信息
             let panes = self.layout().panes().to_vec();
-            let divider_rects = self.layout().get_divider_rects();
+            let divider_rects = self.layout().divider_rects_snapshot();
             let inactive_search = crate::search::SearchState::default();
 
             // 每个窗格顶部让出一条状态栏；终端内容渲染在它下方的矩形里，
@@ -3317,7 +3381,7 @@ impl TerminalApp {
 
             // 给分隔线注册真正的交互控件。它们晚于 terminal response 注册，
             // 因此双击/拖动不会穿透到相邻终端触发选词或鼠标协议。
-            let divider_interactions: Vec<(layout::SplitDivider, egui::Response)> = divider_rects
+            let divider_interactions: Vec<(&layout::SplitDivider, egui::Response)> = divider_rects
                 .iter()
                 .map(|divider| {
                     let cursor = match divider.axis {
@@ -3332,20 +3396,18 @@ impl TerminalApp {
                         )
                         .on_hover_cursor(cursor)
                         .on_hover_text("Drag to resize · double-click to reset");
-                    (divider.clone(), response)
+                    (divider, response)
                 })
                 .collect();
             let hovered_divider = divider_interactions
                 .iter()
                 .find(|(_, response)| response.hovered())
-                .map(|(divider, _)| divider.clone());
-            let active_divider = self.dragging_divider.as_ref().and_then(|split_id| {
-                divider_rects
-                    .iter()
-                    .find(|divider| &divider.id == split_id)
-                    .cloned()
-            });
-            if let Some(divider) = active_divider.or_else(|| hovered_divider.clone()) {
+                .map(|(divider, _)| *divider);
+            let active_divider = self
+                .dragging_divider
+                .as_ref()
+                .and_then(|split_id| divider_rects.iter().find(|divider| &divider.id == split_id));
+            if let Some(divider) = active_divider.or(hovered_divider) {
                 ctx.set_cursor_icon(match divider.axis {
                     layout::SplitAxis::Vertical => egui::CursorIcon::ResizeHorizontal,
                     layout::SplitAxis::Horizontal => egui::CursorIcon::ResizeVertical,
@@ -3353,11 +3415,9 @@ impl TerminalApp {
             }
 
             // 命中区域为 10px，但只画细线；hover/drag 时加粗并使用强调色。
-            for divider in &divider_rects {
+            for divider in divider_rects.iter() {
                 let highlighted = self.dragging_divider.as_ref() == Some(&divider.id)
-                    || hovered_divider
-                        .as_ref()
-                        .is_some_and(|hovered| hovered.id == divider.id);
+                    || hovered_divider.is_some_and(|hovered| hovered.id == divider.id);
                 let divider_color = if highlighted {
                     crate::theme::Theme::rgb_to_color32(self.current_theme.tabbar.active_border)
                 } else {
@@ -3383,39 +3443,43 @@ impl TerminalApp {
                 }
             }
 
-            // 双击恢复 50/50；普通按下则锁定最深层分隔线，拖出命中区域后
-            // 仍继续调整同一个 split。
-            let double_clicked_divider = terminal_interaction_enabled.then(|| {
-                divider_interactions
-                    .iter()
-                    .find(|(_, response)| response.double_clicked_by(egui::PointerButton::Primary))
-                    .map(|(divider, _)| divider.clone())
-            });
-            if let Some(divider) = double_clicked_divider.flatten() {
+            let primary = egui::PointerButton::Primary;
+            let reset_divider = divider_interactions
+                .iter()
+                .find(|(_, response)| divider_enabled && response.double_clicked_by(primary));
+            if let Some((divider, _)) = reset_divider {
                 if self.layout_mut().set_split_ratio(&divider.id, 0.5) {
                     self.schedule_session_save();
                 }
                 self.dragging_divider = None;
                 self.set_status("Reset split to 50/50");
                 ctx.request_repaint();
-            } else if terminal_interaction_enabled && self.dragging_divider.is_none() {
-                self.dragging_divider = divider_interactions
-                    .iter()
-                    .find(|(_, response)| response.is_pointer_button_down_on())
+            } else if divider_enabled && self.dragging_divider.is_none() {
+                // egui's down-on flag also covers secondary and middle
+                // buttons. Capture only a primary press on the divider.
+                self.dragging_divider = ui
+                    .input(workspace_primary_press)
+                    .and_then(|pos| {
+                        divider_interactions.iter().find(|(divider, response)| {
+                            divider.rect.contains(pos) && response.is_pointer_button_down_on()
+                        })
+                    })
                     .map(|(divider, _)| divider.id.clone());
             }
 
-            if terminal_interaction_enabled {
-                if let Some(split_id) = self.dragging_divider.clone() {
-                    // The layout resolves the divider's own node rectangle and
-                    // snaps near even pair splits.
-                    if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
-                        if self.layout_mut().drag_divider_to(&split_id, pos) {
+            if self.dragging_divider.is_some() {
+                let dragged = divider_interactions.iter().find(|(divider, response)| {
+                    self.dragging_divider.as_ref() == Some(&divider.id)
+                        && (response.dragged_by(primary) || response.drag_stopped_by(primary))
+                });
+                if let Some((divider, response)) = dragged {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        if self.layout_mut().drag_divider_to(&divider.id, pos) {
                             self.schedule_session_save();
                         }
                     }
                 }
-                if ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
+                if !ui.input(|i| i.pointer.button_down(primary)) {
                     self.dragging_divider = None;
                 }
             }
@@ -3722,36 +3786,22 @@ impl TerminalApp {
         // 搜索面板 UI（浮动窗口，右上角）
         if self.search_state.is_open {
             let screen_rect = ctx.viewport_rect();
-            let search_width = (screen_rect.width() - 24.0).clamp(300.0, 520.0);
-            let search_height = if self.search_state.error_message.is_some()
-                || self.search_state.projection_message.is_some()
-                || self.search_state.results_truncated
-            {
-                82.0
-            } else {
-                52.0
-            };
+            let search_width = (screen_rect.width() - 24.0).clamp(1.0, 520.0);
             let mut reveal_hidden_match = false;
             egui::Window::new("Search")
                 .title_bar(false)
                 .resizable(false)
-                .default_pos(egui::pos2(
-                    (screen_rect.right() - search_width - 12.0).max(screen_rect.left() + 12.0),
-                    screen_rect.top() + 48.0,
-                ))
-                .default_size([search_width, search_height])
-                .fixed_size([search_width, search_height])
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 48.0))
+                .default_width(search_width)
+                .max_width(search_width)
                 .frame(crate::theme::workspace_frame(6))
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         // 搜索输入框
-                        let search_response = find_query_edit(ui, &mut self.search_state.query);
-
-                        // 自动 focus 搜索框
-                        if self.search_state.search_focused {
-                            refocus_find_query(&search_response);
-                            self.search_state.search_focused = false;
-                        }
+                        let refocus = std::mem::take(&mut self.search_state.search_focused);
+                        let search_response =
+                            find_query_edit(ui, &mut self.search_state.query, refocus);
+                        self.find_query_focus_id = Some(search_response.id);
 
                         // Aa / .* 切换按钮:用 selectable_label 表达 on/off 状态。
                         // 切换后需要立刻按新选项重新搜索,否则用户看不到效果。
@@ -3784,6 +3834,23 @@ impl TerminalApp {
                             self.refresh_search_matches();
                         }
 
+                        if ui
+                            .button("↑")
+                            .on_hover_text("Previous match (Shift+Enter)")
+                            .clicked()
+                        {
+                            self.select_prev_search_match();
+                            self.search_state.search_focused = true;
+                        }
+                        if ui.button("↓").on_hover_text("Next match (Enter)").clicked() {
+                            self.select_next_search_match();
+                            self.search_state.search_focused = true;
+                        }
+                        if ui.button("✕").on_hover_text("Close search (Esc)").clicked() {
+                            self.search_state.close();
+                            self.save_ui_history();
+                        }
+
                         // 显示匹配计数（带语义胶囊反馈）
                         let accent =
                             crate::glass_shell::paint_color(crate::glass_shell::color::ACCENT);
@@ -3814,7 +3881,9 @@ impl TerminalApp {
                                             .color(egui::Color32::from_rgb(192, 214, 255)),
                                     );
                                 });
-                        } else if !self.search_state.query.is_empty() {
+                        } else if !self.search_state.query.is_empty()
+                            && self.search_state.error_message.is_none()
+                        {
                             egui::Frame::NONE
                                 .fill(egui::Color32::from_rgba_unmultiplied(245, 188, 108, 28))
                                 .stroke(egui::Stroke::new(
@@ -3835,36 +3904,21 @@ impl TerminalApp {
                                 });
                         }
 
-                        // 上一个/下一个 按钮
-                        if ui
-                            .button("↑")
-                            .on_hover_text("Previous match (Shift+Enter)")
-                            .clicked()
-                        {
-                            self.select_prev_search_match();
-                            self.search_state.search_focused = true;
-                        }
-                        if ui.button("↓").on_hover_text("Next match (Enter)").clicked() {
-                            self.select_next_search_match();
-                            self.search_state.search_focused = true;
-                        }
-
-                        // 关闭按钮
-                        if ui.button("✕").on_hover_text("Close search (Esc)").clicked() {
-                            self.search_state.close();
-                            self.save_ui_history();
-                        }
                     });
 
                     // 显示错误信息（如正则表达式错误）
                     if let Some(error) = &self.search_state.error_message {
                         ui.label(
-                            egui::RichText::new(error)
+                                egui::RichText::new(crate::search::find_error_summary(error))
                                 .size(crate::theme::workspace_font_size(ui))
                                 .color(egui::Color32::from_rgb(252, 148, 148)),
-                        );
+                        )
+                        .on_hover_ui(|ui| {
+                            ui.set_max_width((search_width - 16.0).clamp(1.0, 280.0));
+                            ui.add(egui::Label::new(error).wrap());
+                        });
                     } else if let Some(message) = &self.search_state.projection_message {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 egui::RichText::new(message)
                                     .size(crate::theme::workspace_font_size(ui))
@@ -3898,12 +3952,8 @@ impl TerminalApp {
         if self.command_palette.is_open {
             let screen_rect = ctx.viewport_rect();
             let palette_width = (screen_rect.width() - 32.0).clamp(1.0, 720.0);
-            let palette_height = (screen_rect.height() - 96.0).clamp(300.0, 520.0);
-            let compact_palette = palette_width < 480.0;
-            let palette_pos = egui::pos2(
-                screen_rect.center().x - palette_width / 2.0,
-                screen_rect.top() + (screen_rect.height() * 0.12).max(24.0),
-            );
+            let palette_top = (screen_rect.height() * 0.10).clamp(8.0, 48.0);
+            let palette_height = (screen_rect.height() - palette_top - 20.0).clamp(1.0, 520.0);
             let ask_ai_mode = self.command_palette.ask_ai_mode();
 
             egui::Window::new("Command Palette")
@@ -3911,8 +3961,7 @@ impl TerminalApp {
                 .title_bar(false)
                 .resizable(false)
                 .movable(false)
-                .default_pos(palette_pos)
-                .default_size([palette_width, palette_height])
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, palette_top))
                 .fixed_size([palette_width, palette_height])
                 .frame(crate::theme::workspace_frame(8))
                 .show(ctx, |ui| {
@@ -3924,6 +3973,10 @@ impl TerminalApp {
 
                     ui.separator();
 
+                    let font_size = crate::theme::workspace_font_size(ui);
+                    let compact_palette = ui.available_width() < (26.0 * font_size).max(480.0)
+                        || palette_height < 12.0 * font_size;
+                    let list_height = (ui.available_height() - 1.8 * font_size).max(1.0);
                     let ask_ai_mode = self.command_palette.ask_ai_mode();
                     let ask_ai_request = self.command_palette.ask_ai_request();
                     let ask_ai_too_large = self.command_palette.ask_ai_request_too_large();
@@ -4021,14 +4074,21 @@ impl TerminalApp {
                         }
                     } else {
                         // 命令列表
-                        // Own a snapshot so pointer actions can be applied after the
-                        // window closure without borrowing command_palette twice.
                         let scroll_to_selected = self.command_palette.take_scroll_to_selected();
-                        let results = self.command_palette.get_results().to_vec();
+                        let list_resized = ctx.data_mut(|data| {
+                            let id = egui::Id::new("command-palette-list-size");
+                            let size = egui::vec2(palette_width, list_height);
+                            let changed = data
+                                .get_temp::<egui::Vec2>(id)
+                                .is_some_and(|previous| previous != size);
+                            data.insert_temp(id, size);
+                            changed
+                        });
+                        let results = self.command_palette.get_results();
                         let selected_index = self.command_palette.selected_index;
 
                         egui::ScrollArea::vertical()
-                            .max_height(palette_height - 104.0)
+                            .max_height(list_height)
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 3.0;
                                 for (idx, (cmd_info, _score)) in results.iter().enumerate() {
@@ -4051,155 +4111,71 @@ impl TerminalApp {
                                         })
                                         .show(ui, |ui| {
                                             ui.set_min_width(ui.available_width());
-                                            ui.horizontal(|ui| {
-                                                // 分类徽章
-                                                let category_color = match cmd_info.category {
-                                                    command_palette::CommandCategory::Session => {
-                                                        egui::Color32::from_rgb(122, 168, 255)
-                                                    }
-                                                    command_palette::CommandCategory::Edit => {
-                                                        egui::Color32::from_rgb(120, 218, 148)
-                                                    }
-                                                    command_palette::CommandCategory::Search => {
-                                                        egui::Color32::from_rgb(248, 200, 114)
-                                                    }
-                                                    command_palette::CommandCategory::Terminal => {
-                                                        egui::Color32::from_rgb(166, 160, 255)
-                                                    }
-                                                    command_palette::CommandCategory::Window => {
-                                                        egui::Color32::from_rgb(218, 142, 232)
-                                                    }
-                                                    command_palette::CommandCategory::Config => {
-                                                        egui::Color32::from_rgb(220, 198, 122)
-                                                    }
-                                                };
-                                                egui::Frame::NONE
-                                                    .fill(category_color.gamma_multiply(0.16))
-                                                    .stroke(egui::Stroke::new(
-                                                        1.0,
-                                                        category_color.gamma_multiply(0.36),
-                                                    ))
-                                                    .corner_radius(egui::CornerRadius::same(8))
-                                                    .inner_margin(egui::Margin::symmetric(6, 1))
-                                                    .show(ui, |ui| {
+                                            if compact_palette {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&cmd_info.name).strong(),
+                                                    )
+                                                    .wrap()
+                                                    .selectable(false),
+                                                );
+                                                return;
+                                            }
+
+                                            ui.horizontal_top(|ui| {
+                                                let labels_width = ui.available_width() * 0.72;
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(labels_width, 0.0),
+                                                    egui::Layout::top_down(egui::Align::Min),
+                                                    |ui| {
+                                                        ui.set_width(labels_width);
                                                         ui.add(
                                                             egui::Label::new(
-                                                                egui::RichText::new(
-                                                                    cmd_info.category.to_string(),
-                                                                )
-                                                                .size(
-                                                                    (crate::theme::workspace_font_size(ui)
-                                                                        - 1.0)
-                                                                        .max(9.0),
-                                                                )
-                                                                .color(category_color),
+                                                                egui::RichText::new(&cmd_info.name)
+                                                                    .strong(),
                                                             )
+                                                            .wrap()
                                                             .selectable(false),
                                                         );
-                                                    });
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(&cmd_info.description)
+                                                                    .size(font_size)
+                                                                    .color(ui.visuals().weak_text_color()),
+                                                            )
+                                                            .wrap()
+                                                            .selectable(false),
+                                                        );
+                                                    },
+                                                );
 
+                                                let command_id = cmd_info.command.to_string();
+                                                let pretty = self.keybindings.pretty_bindings_for(&command_id);
+                                                let binding = if pretty.is_empty() {
+                                                    command_id
+                                                } else {
+                                                    pretty.join(" / ")
+                                                };
                                                 ui.vertical(|ui| {
                                                     ui.add(
                                                         egui::Label::new(
-                                                            egui::RichText::new(&cmd_info.name)
-                                                                .strong(),
+                                                            egui::RichText::new(cmd_info.category.to_string())
+                                                                .size((font_size - 1.0).max(9.0))
+                                                                .color(ui.visuals().weak_text_color()),
                                                         )
+                                                        .truncate()
                                                         .selectable(false),
                                                     );
                                                     ui.add(
                                                         egui::Label::new(
-                                                            egui::RichText::new(
-                                                                &cmd_info.description,
-                                                            )
-                                                            .size(
-                                                                crate::theme::workspace_font_size(
-                                                                    ui,
-                                                                ),
-                                                            )
-                                                            .color(ui.visuals().weak_text_color()),
+                                                            egui::RichText::new(binding)
+                                                                .monospace()
+                                                                .size((font_size - 1.0).max(9.0)),
                                                         )
+                                                        .truncate()
                                                         .selectable(false),
                                                     );
                                                 });
-
-                                                if compact_palette {
-                                                    // Leave the row to the command's name and description.
-                                                    return;
-                                                }
-                                                // 快捷键显示 — 走 pretty_bindings_for 统一美化为键帽样式
-                                                let pretty = self
-                                                    .keybindings
-                                                    .pretty_bindings_for(
-                                                        &cmd_info.command.to_string(),
-                                                    );
-                                                let bound = !pretty.is_empty();
-                                                let keybinding_str = if bound {
-                                                    pretty.join(" / ")
-                                                } else {
-                                                    cmd_info.command.to_string()
-                                                };
-
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        if bound {
-                                                            egui::Frame::NONE
-                                                                .fill(
-                                                                    egui::Color32::from_rgba_unmultiplied(
-                                                                        255, 255, 255, 16,
-                                                                    ),
-                                                                )
-                                                                .stroke(egui::Stroke::new(
-                                                                    1.0,
-                                                                    border_color,
-                                                                ))
-                                                                .corner_radius(
-                                                                    egui::CornerRadius::same(4),
-                                                                )
-                                                                .inner_margin(
-                                                                    egui::Margin::symmetric(6, 2),
-                                                                )
-                                                                .show(ui, |ui| {
-                                                                    ui.add(
-                                                                        egui::Label::new(
-                                                                            egui::RichText::new(
-                                                                                keybinding_str,
-                                                                            )
-                                                                            .monospace()
-                                                                            .size(
-                                                                                (crate::theme::workspace_font_size(ui) - 0.5).max(9.0),
-                                                                            )
-                                                                            .color(
-                                                                                egui::Color32::from_rgb(
-                                                                                    172, 204, 255,
-                                                                                ),
-                                                                            ),
-                                                                        )
-                                                                        .selectable(false),
-                                                                    );
-                                                                });
-                                                        } else {
-                                                            ui.add(
-                                                                egui::Label::new(
-                                                                    egui::RichText::new(
-                                                                        keybinding_str,
-                                                                    )
-                                                                    .monospace()
-                                                                    .size(
-                                                                        (crate::theme::workspace_font_size(ui) - 0.5).max(9.0),
-                                                                    )
-                                                                    .color(
-                                                                        ui.visuals()
-                                                                            .weak_text_color(),
-                                                                    ),
-                                                                )
-                                                                .selectable(false),
-                                                            );
-                                                        }
-                                                    },
-                                                );
                                             });
                                         });
 
@@ -4215,16 +4191,22 @@ impl TerminalApp {
                                         ui.painter().rect_filled(bar, 2.0, accent);
                                     }
 
-                                    // Auto-scroll only when keyboard/query moved selection
-                                    if is_selected && scroll_to_selected {
-                                        item_response
-                                            .response
-                                            .scroll_to_me(Some(egui::Align::Center));
+                                    // Keep the active row in view after navigation or resizing.
+                                    if is_selected && (scroll_to_selected || list_resized) {
+                                        let align = if row_rect.height() > list_height {
+                                            egui::Align::Min
+                                        } else {
+                                            egui::Align::Center
+                                        };
+                                        item_response.response.scroll_to_me(Some(align));
                                     }
 
                                     let click_response = ui
                                         .interact(row_rect, row_id, egui::Sense::click())
                                         .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if compact_palette {
+                                        click_response.clone().on_hover_text(&cmd_info.description);
+                                    }
                                     if !is_selected && click_response.hovered() {
                                         ui.painter().rect_stroke(
                                             row_rect,
@@ -4254,20 +4236,13 @@ impl TerminalApp {
                             });
                     }
 
-                    // 底部提示 + 实时计数
                     ui.separator();
-                    let draw_hints = |ui: &mut egui::Ui| {
-                        ui.add(egui::Label::new(
-                            egui::RichText::new(if ask_ai_mode {
-                                "Enter Draft command · Esc Cancel"
-                            } else {
-                                "↑↓ Navigate · PgUp/PgDn Jump · Enter Execute · Esc Cancel · ? Ask AI"
-                            })
-                            .size(crate::theme::workspace_font_size(ui))
-                            .color(ui.visuals().weak_text_color()),
-                        ).wrap());
-                    };
-                    let draw_count = |ui: &mut egui::Ui| {
+                    ui.horizontal(|ui| {
+                        let hints = if ask_ai_mode {
+                            "Enter Draft command · Esc Cancel"
+                        } else {
+                            "↑↓ Navigate · PgUp/PgDn Jump · Enter Execute · Esc Cancel · ? Ask AI"
+                        };
                         let count_text = if ask_ai_mode {
                             "AI mode".to_owned()
                         } else if result_count == 1 {
@@ -4275,21 +4250,24 @@ impl TerminalApp {
                         } else {
                             format!("{result_count} commands")
                         };
-                        ui.label(
+                        let count = ui.label(
                             egui::RichText::new(count_text)
-                                .size((crate::theme::workspace_font_size(ui) - 0.5).max(9.0))
+                                .size((font_size - 0.5).max(9.0))
                                 .color(ui.visuals().weak_text_color()),
                         );
-                    };
-                    if compact_palette {
-                        draw_hints(ui);
-                        draw_count(ui);
-                    } else {
-                        ui.horizontal(|ui| {
-                            draw_hints(ui);
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), draw_count);
-                        });
-                    }
+                        if compact_palette {
+                            count.on_hover_text(hints);
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(hints)
+                                        .size((font_size - 1.0).max(9.0))
+                                        .color(ui.visuals().weak_text_color()),
+                                )
+                                .truncate(),
+                            );
+                        }
+                    });
                 });
         }
 
@@ -5040,6 +5018,9 @@ impl TerminalApp {
             &self.keybindings,
             &self.current_theme,
         );
+        if self.help_panel.is_open && !help_open {
+            self.return_focus_to_terminal(ctx);
+        }
         self.help_panel.is_open = help_open;
 
         // 配置面板 UI（浮动窗口）
@@ -5581,6 +5562,14 @@ impl TerminalApp {
     fn render_status_toast(&mut self, ctx: &egui::Context) {
         use std::time::{Duration, Instant};
 
+        // The tooltip layer can cover foreground controls in a small window.
+        if self.terminal_close_confirmation_pending()
+            || self.pending_paste_confirm.is_some()
+            || self.help_panel.is_open
+        {
+            return;
+        }
+
         const FADE: Duration = Duration::from_millis(350);
         let Some(message) = self.current_status_for_display().map(|s| s.to_string()) else {
             return;
@@ -5733,6 +5722,9 @@ impl TerminalApp {
             .join("\n");
         let truncated_preview = line_count > 8 || clipped_line;
 
+        // Keep Enter owned from the opening frame until its physical release,
+        // even when the review closes before native auto-repeat has stopped.
+        self.claim_enter_for_prompt_recall();
         let mut decision: Option<bool> = None;
         // 通过引用让 checkbox 在 self 上持久(对话框可能跨多帧)。
         let mut dont_ask_again = if had_visual_spoofing {
@@ -5744,137 +5736,156 @@ impl TerminalApp {
         let accent = crate::glass_shell::paint_color(crate::glass_shell::color::ACCENT);
         let dim_color = crate::glass_shell::rgba(crate::glass_shell::token::MUTED_TEXT);
         let border_color = crate::glass_shell::rgba(crate::glass_shell::token::BORDER);
+        let frame = crate::theme::workspace_frame(14);
+        let available =
+            ctx.content_rect().size() - frame.total_margin().sum() - egui::vec2(16.0, 16.0);
         let modal_response = egui::Modal::new(egui::Id::new("paste_confirmation_modal"))
-            .frame(crate::theme::workspace_frame(14))
+            .frame(frame)
             .show(ctx, |ui| {
-                ui.set_max_width(640.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("⚠")
-                            .size(16.0)
-                            .color(egui::Color32::from_rgb(245, 188, 108)),
-                    );
-                    ui.heading("Confirm paste");
-                });
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Paste contains {line_count} lines / {byte_len} bytes. Review it before sending:"
-                    ))
-                    .color(dim_color),
+                let width = available.x.clamp(1.0, 640.0);
+                ui.set_width(width);
+                let cancel_text = egui::WidgetText::from("Cancel");
+                let paste_text = egui::WidgetText::from(
+                    egui::RichText::new("Paste").strong().color(egui::Color32::WHITE),
                 );
-                if had_embedded_marker {
-                    ui.add_space(4.0);
-                    egui::Frame::NONE
-                        .fill(egui::Color32::from_rgba_unmultiplied(245, 188, 108, 22))
-                        .stroke(egui::Stroke::new(
-                            1.0,
-                            egui::Color32::from_rgba_unmultiplied(245, 188, 108, 84),
-                        ))
-                        .corner_radius(egui::CornerRadius::same(6))
-                        .inner_margin(egui::Margin::symmetric(8, 6))
-                        .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(
-                                    "⚠ The clipboard contained an embedded bracketed-paste terminator (ESC[201~); it was removed. That usually means someone wanted the remaining text executed by the shell.",
-                                )
-                                .color(egui::Color32::from_rgb(248, 206, 132)),
-                            );
-                        });
-                }
-                if had_visual_spoofing {
-                    ui.add_space(4.0);
-                    egui::Frame::NONE
-                        .fill(egui::Color32::from_rgba_unmultiplied(245, 188, 108, 22))
-                        .stroke(egui::Stroke::new(
-                            1.0,
-                            egui::Color32::from_rgba_unmultiplied(245, 188, 108, 84),
-                        ))
-                        .corner_radius(egui::CornerRadius::same(6))
-                        .inner_margin(egui::Margin::symmetric(8, 6))
-                        .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(
-                                    "⚠ The clipboard contains invisible, bidirectional, or nonstandard whitespace; the preview shows it escaped. This kind of paste always requires confirmation.",
-                                )
-                                .color(egui::Color32::from_rgb(248, 206, 132)),
-                            );
-                        });
-                }
-                ui.add_space(6.0);
-                egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(10, 15, 26))
-                    .stroke(egui::Stroke::new(1.0, border_color))
-                    .corner_radius(egui::CornerRadius::same(6))
-                    .inner_margin(egui::Margin::symmetric(10, 8))
+                let (stacked, footer_height) =
+                    super::window::confirmation_footer_layout(ui, width, &cancel_text, &paste_text);
+                let body_height =
+                    (available.y - footer_height - ui.spacing().item_spacing.y - 8.0).max(1.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, true])
+                    .min_scrolled_height(1.0)
+                    .max_height(body_height)
                     .show(ui, |ui| {
-                        ui.set_min_width(600.0);
-                        egui::ScrollArea::vertical()
-                            .max_height(220.0)
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new("⚠")
+                                    .size(16.0)
+                                    .color(egui::Color32::from_rgb(245, 188, 108)),
+                            );
+                            ui.add(egui::Label::new(egui::RichText::new("Confirm paste").heading()).wrap());
+                        });
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Paste contains {line_count} lines / {byte_len} bytes. Review it before sending:"
+                            ))
+                            .color(dim_color),
+                        );
+                        if had_embedded_marker {
+                            ui.add_space(4.0);
+                            egui::Frame::NONE
+                                .fill(egui::Color32::from_rgba_unmultiplied(245, 188, 108, 22))
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    egui::Color32::from_rgba_unmultiplied(245, 188, 108, 84),
+                                ))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .inner_margin(egui::Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "⚠ The clipboard contained an embedded bracketed-paste terminator (ESC[201~); it was removed. That usually means someone wanted the remaining text executed by the shell.",
+                                        )
+                                        .color(egui::Color32::from_rgb(248, 206, 132)),
+                                    );
+                                });
+                        }
+                        if had_visual_spoofing {
+                            ui.add_space(4.0);
+                            egui::Frame::NONE
+                                .fill(egui::Color32::from_rgba_unmultiplied(245, 188, 108, 22))
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    egui::Color32::from_rgba_unmultiplied(245, 188, 108, 84),
+                                ))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .inner_margin(egui::Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "⚠ The clipboard contains invisible, bidirectional, or nonstandard whitespace; the preview shows it escaped. This kind of paste always requires confirmation.",
+                                        )
+                                        .color(egui::Color32::from_rgb(248, 206, 132)),
+                                    );
+                                });
+                        }
+                        ui.add_space(6.0);
+                        egui::Frame::NONE
+                            .fill(egui::Color32::from_rgb(10, 15, 26))
+                            .stroke(egui::Stroke::new(1.0, border_color))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(10, 8))
                             .show(ui, |ui| {
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(&preview)
-                                            .monospace()
-                                            .color(text_color),
+                                        egui::RichText::new(&preview).monospace().color(text_color),
                                     )
                                     .wrap(),
                                 );
                                 if truncated_preview {
                                     ui.label(
-                                        egui::RichText::new("… (preview truncated)")
-                                            .color(dim_color),
+                                        egui::RichText::new("… (preview truncated)").color(dim_color),
                                     );
                                 }
                             });
+                        ui.add_space(8.0);
+                        if !had_visual_spoofing {
+                            ui.add_enabled(
+                                decision_armed,
+                                egui::Checkbox::new(
+                                    &mut dont_ask_again,
+                                    "Don't ask again (re-enable in Settings)",
+                                ),
+                            );
+                        }
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("Enter Paste · Esc Cancel")
+                                .small()
+                                .color(dim_color),
+                        );
                     });
+
                 ui.add_space(8.0);
-                if !had_visual_spoofing {
-                    ui.add_enabled(
-                        decision_armed,
-                        egui::Checkbox::new(
-                            &mut dont_ask_again,
-                            "Don't ask again (re-enable in Settings)",
-                        ),
+                let cancel = egui::Button::new(cancel_text).wrap();
+                let paste = egui::Button::new(paste_text)
+                    .wrap()
+                    .fill(accent)
+                    .stroke(egui::Stroke::new(1.0, accent));
+                let mut action = |ui: &mut egui::Ui, button, confirm| {
+                    if ui.add_enabled(decision_armed, button).clicked() {
+                        decision = Some(confirm);
+                    }
+                };
+                if stacked {
+                    ui.with_layout(
+                        egui::Layout::top_down_justified(egui::Align::Center),
+                        |ui| {
+                            action(ui, cancel, false);
+                            action(ui, paste, true);
+                        },
                     );
-                }
-                ui.add_space(4.0);
-                ui.separator();
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("Enter Paste · Esc Cancel")
-                            .small()
-                            .color(dim_color),
-                    );
+                } else {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let paste_btn = egui::Button::new(
-                            egui::RichText::new("Paste")
-                                .strong()
-                                .color(egui::Color32::WHITE),
-                        )
-                        .fill(accent)
-                        .stroke(egui::Stroke::new(1.0, accent));
-                        if ui.add_enabled(decision_armed, paste_btn).clicked() {
-                            decision = Some(true);
-                        }
-                        if ui
-                            .add_enabled(decision_armed, egui::Button::new("Cancel"))
-                            .clicked()
-                        {
-                            decision = Some(false);
-                        }
+                        action(ui, paste, true);
+                        action(ui, cancel, false);
                     });
-                });
-                // Esc / Enter shortcuts.
+                }
+                // Keep Escape as a cancellation even with modifiers held.
                 if decision_armed && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     decision = Some(false);
                 }
-                if decision_armed && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    decision = Some(true);
-                }
             });
-        decision =
-            paste_confirmation_decision(decision_armed, decision, modal_response.should_close());
+        decision = paste_confirmation_decision(
+            decision_armed,
+            decision,
+            modal_response.should_close(),
+            if modal_response.is_top_modal {
+                &self.frame_events
+            } else {
+                &[]
+            },
+        );
 
         self.paste_dont_ask_again = dont_ask_again;
 
@@ -5957,6 +5968,52 @@ impl TerminalApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_drag_captures_only_a_fresh_held_primary_press() {
+        let ctx = egui::Context::default();
+        let primary_pos = egui::pos2(10.0, 20.0);
+        let other_pos = egui::pos2(30.0, 40.0);
+        let primary = egui::PointerButton::Primary;
+        let secondary = egui::PointerButton::Secondary;
+        let middle = egui::PointerButton::Middle;
+        let button = |pos, button, pressed| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (events, expected) in [
+            (vec![button(other_pos, secondary, true)], None),
+            (
+                vec![
+                    button(other_pos, secondary, false),
+                    button(primary_pos, primary, true),
+                    button(other_pos, middle, true),
+                ],
+                Some(primary_pos),
+            ),
+            (vec![egui::Event::PointerMoved(other_pos)], None),
+            (vec![button(other_pos, middle, false)], None),
+            (vec![button(other_pos, primary, false)], None),
+            (
+                vec![
+                    button(primary_pos, primary, true),
+                    button(primary_pos, primary, false),
+                ],
+                None,
+            ),
+        ] {
+            run_frame(
+                &ctx,
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| assert_eq!(ui.input(workspace_primary_press), expected),
+            );
+        }
+    }
 
     #[test]
     fn block_search_progress_and_error_metadata_keep_result_geometry_stable() {
@@ -6053,7 +6110,7 @@ mod tests {
             },
             |ui| {
                 ui.horizontal(|ui| {
-                    let input = find_query_edit(ui, query);
+                    let input = find_query_edit(ui, query, false);
                     let case = find_option_control(ui, false, "Aa", "Match case", &input);
                     let regex = find_option_control(ui, false, ".*", "Regular expression", &input);
                     let outside = ui.button("Other control");
@@ -6096,6 +6153,58 @@ mod tests {
         state.store(ctx, id);
         ctx.memory_mut(|m| m.request_focus(id));
         range
+    }
+
+    #[test]
+    fn find_refocus_accepts_text_in_the_same_frame() {
+        let ctx = egui::Context::default();
+        let mut query = "a界🙂z".to_owned();
+        let (id, _, _) = find_focus_frame(&ctx, &mut query, vec![]);
+        seed_find_cursor(&ctx, id, 3, 1);
+        find_focus_frame(&ctx, &mut query, vec![]);
+        ctx.memory_mut(|memory| memory.surrender_focus(id));
+        find_focus_frame(&ctx, &mut query, vec![]);
+
+        run_frame(
+            &ctx,
+            egui::RawInput {
+                events: vec![egui::Event::Text("X".into())],
+                ..Default::default()
+            },
+            |ui| {
+                ui.horizontal(|ui| {
+                    assert!(find_query_edit(ui, &mut query, true).has_focus());
+                });
+            },
+        );
+        assert_eq!(query, "aXz");
+    }
+
+    #[test]
+    fn find_opening_focuses_the_query_for_the_following_frame() {
+        let ctx = egui::Context::default();
+        let mut query = String::new();
+        for opening in [true, false] {
+            run_frame(
+                &ctx,
+                egui::RawInput {
+                    events: if opening {
+                        vec![]
+                    } else {
+                        vec![egui::Event::Text("query".into())]
+                    },
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Window::new("Find")
+                        .title_bar(false)
+                        .show(ui.ctx(), |ui| {
+                            find_query_edit(ui, &mut query, opening);
+                        });
+                },
+            );
+        }
+        assert_eq!(query, "query");
     }
 
     #[test]
@@ -8489,13 +8598,55 @@ mod tests {
 
     #[test]
     fn risky_paste_opening_batch_cannot_confirm_or_cancel_its_first_render() {
-        assert_eq!(paste_confirmation_decision(false, Some(true), false), None);
-        assert_eq!(paste_confirmation_decision(false, Some(false), true), None);
         assert_eq!(
-            paste_confirmation_decision(true, Some(true), false),
+            paste_confirmation_decision(false, Some(true), false, &[]),
+            None
+        );
+        assert_eq!(
+            paste_confirmation_decision(false, Some(false), true, &[]),
+            None
+        );
+        assert_eq!(
+            paste_confirmation_decision(true, Some(true), false, &[]),
             Some(true)
         );
-        assert_eq!(paste_confirmation_decision(true, None, true), Some(false));
+        assert_eq!(
+            paste_confirmation_decision(true, None, true, &[]),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn paste_confirmation_requires_a_fresh_enter_and_respects_cancellation() {
+        let enter = |pressed, repeat| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let fresh = [enter(true, false)];
+        assert_eq!(
+            paste_confirmation_decision(false, None, false, &fresh),
+            None
+        );
+        assert_eq!(
+            paste_confirmation_decision(true, None, false, &fresh),
+            Some(true)
+        );
+        assert_eq!(
+            paste_confirmation_decision(true, Some(false), false, &fresh),
+            Some(false)
+        );
+        assert_eq!(
+            paste_confirmation_decision(true, None, true, &fresh),
+            Some(false)
+        );
+        let inherited = [enter(true, true), enter(false, false)];
+        assert_eq!(
+            paste_confirmation_decision(true, None, false, &inherited),
+            None
+        );
     }
 
     #[test]

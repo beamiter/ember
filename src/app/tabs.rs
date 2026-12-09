@@ -18,6 +18,55 @@ pub(crate) fn workspace_drag_pointer_pos(
     interact_pos.or(hover_pos)
 }
 
+/// A sidebar drag owns its Escape press through release, even after the drag
+/// is cleared. Pointer and key edges can share one native input batch.
+pub(crate) fn consume_sidebar_drag_escape(
+    events: &mut Vec<egui::Event>,
+    mut drag_in_progress: bool,
+    escape_held: &mut bool,
+) -> bool {
+    if !drag_in_progress && !*escape_held {
+        return false;
+    }
+    let mut cancelled = false;
+    events.retain(|event| match event {
+        egui::Event::WindowFocused(false) => {
+            drag_in_progress = false;
+            *escape_held = false;
+            true
+        }
+        egui::Event::PointerButton {
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            ..
+        }
+        | egui::Event::PointerGone => {
+            drag_in_progress = false;
+            true
+        }
+        egui::Event::Key {
+            key: egui::Key::Escape,
+            pressed,
+            ..
+        } if *escape_held => {
+            *escape_held = *pressed;
+            false
+        }
+        egui::Event::Key {
+            key: egui::Key::Escape,
+            pressed: true,
+            ..
+        } if drag_in_progress => {
+            cancelled = true;
+            drag_in_progress = false;
+            *escape_held = true;
+            false
+        }
+        _ => true,
+    });
+    cancelled
+}
+
 /// Whether either UI representation of the logical block selection belongs
 /// to `session_id`. Normal selection paths update both fields together, but
 /// close must also clean up a pre-existing or otherwise divergent half.
@@ -58,6 +107,27 @@ enum SidebarTabAction {
 }
 
 type TabMenuSnapshot = Vec<(Option<Vec<String>>, bool)>;
+
+pub(crate) struct TabCloseRequest {
+    members: Vec<Vec<String>>,
+    description: &'static str,
+}
+
+impl TabCloseRequest {
+    pub(super) fn tab_count(&self) -> usize {
+        self.members.len()
+    }
+
+    fn resolve(&self, snapshot: &TabMenuSnapshot) -> Option<Vec<usize>> {
+        if self.members.len() >= snapshot.len() {
+            return None;
+        }
+        self.members
+            .iter()
+            .map(|members| resolve_tab_members(members, snapshot))
+            .collect()
+    }
+}
 
 struct RemoteMenuEntry {
     index: usize,
@@ -147,6 +217,18 @@ fn tab_menu_popup_id(surface: &str, identity: &Option<Vec<String>>) -> Option<eg
         .then(|| egui::Id::new((surface, members)))
 }
 
+fn resolve_tab_members(members: &[String], snapshot: &TabMenuSnapshot) -> Option<usize> {
+    if members.is_empty() || members.iter().any(String::is_empty) {
+        return None;
+    }
+    let mut matches = snapshot
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.0.as_deref() == Some(members));
+    let index = matches.next()?.0;
+    matches.next().is_none().then_some(index)
+}
+
 fn revalidate_tab_menu_action(
     action: SidebarTabAction,
     before: &TabMenuSnapshot,
@@ -162,16 +244,8 @@ fn revalidate_tab_menu_action(
         | SidebarTabAction::ToggleMarked(index)
         | SidebarTabAction::TogglePinned(index)
         | SidebarTabAction::TogglePrivateTitle(index) => {
-            let identity = &before.get(index)?.0;
-            tab_menu_popup_id("validation", identity)?;
-            let mut matches = after
-                .iter()
-                .enumerate()
-                .filter(|(_, item)| &item.0 == identity);
-            let current = matches.next()?.0;
-            if matches.next().is_some() {
-                return None;
-            }
+            let members = before.get(index)?.0.as_deref()?;
+            let current = resolve_tab_members(members, after)?;
             Some(match action {
                 SidebarTabAction::Close(_) => SidebarTabAction::Close(current),
                 SidebarTabAction::Duplicate(_) => SidebarTabAction::Duplicate(current),
@@ -313,7 +387,8 @@ impl TerminalApp {
         let restore_tab = session_id
             .as_deref()
             .and_then(|session_id| self.session_manager.index_of(session_id))
-            .and_then(|session_idx| self.tabs.tab_of_session(session_idx));
+            .and_then(|session_idx| self.tabs.tab_of_session(session_idx))
+            .filter(|&tab_idx| tab_idx != self.tabs.active_index());
         if let Some(tab_idx) = restore_tab {
             self.activate_tab(tab_idx);
         }
@@ -458,17 +533,25 @@ impl TerminalApp {
         self.tab_display_session(tab_idx)
             .and_then(|idx| self.session_manager.sessions().get(idx))
             .map(|session| {
-                let fallback = Self::session_cwd_title(session);
-                if session
+                if let Some(name) = session
                     .metadata
                     .custom_name
-                    .as_ref()
-                    .is_some_and(|name| !name.is_empty())
+                    .as_deref()
+                    .filter(|name| !name.is_empty())
                 {
-                    return fallback;
+                    return name.to_owned();
                 }
-                let terminal = session.terminal.lock();
-                jterm_core::title_bar::tab_label(&terminal.titles.window_title, &fallback)
+                let cwd = {
+                    let terminal = session.terminal.lock();
+                    let title = jterm_core::title_bar::tab_label(&terminal.titles.window_title, "");
+                    if !title.is_empty() {
+                        return title;
+                    }
+                    terminal.current_working_dir.clone()
+                };
+                let cwd = cwd.or_else(|| session.tab_process_cwd());
+                let fallback = Self::format_session_cwd_title(cwd, &session.metadata.name);
+                jterm_core::title_bar::tab_label("", &fallback)
             })
             .unwrap_or_default()
     }
@@ -488,10 +571,9 @@ impl TerminalApp {
         })
     }
 
-    /// 只有当前 tab 的窗格在屏幕上,其他 tab 的会话一律按后台处理——即使它们
-    /// 也在某个分屏里。
+    /// Offscreen panes retain unseen output, including siblings hidden by zoom.
     pub fn refresh_unseen_flags_for_visible_panes(&mut self) {
-        let visible_sessions: Vec<usize> = self.layout().session_indices();
+        let visible_sessions = self.layout().visible_session_indices();
         self.session_manager.refresh_unseen_flags(&visible_sessions);
     }
 
@@ -531,6 +613,18 @@ impl TerminalApp {
             self.activate_session(session_idx);
         }
         self.force_resize_session = true;
+        true
+    }
+
+    fn activate_tab_from_click(&mut self, tab_idx: usize) -> bool {
+        if !self.activate_tab(tab_idx) {
+            return false;
+        }
+        // A tab click changes Find's terminal. Automatic session switches
+        // refresh the results without taking keyboard focus from another UI.
+        if self.search_state.is_open {
+            self.search_state.search_focused = true;
+        }
         true
     }
 
@@ -640,6 +734,9 @@ impl TerminalApp {
             self.bump_active_session_epoch();
         }
         if let Some(session_id) = removed_session_id.as_deref() {
+            if self.pane_close_confirmation.as_deref() == Some(session_id) {
+                self.pane_close_confirmation = None;
+            }
             self.task_manager.handle_terminal_session_closed(session_id);
             self.block_bookmarks.remove_session(session_id);
             self.command_correction.remove_session(session_id);
@@ -710,24 +807,55 @@ impl TerminalApp {
         }
         let pid = session.get_shell_pid();
         let reported_cwd = session.terminal.lock().current_working_dir.clone();
-        reported_cwd
-            .or_else(|| jterm_core::process::process_cwd(pid))
-            .map(|cwd| {
-                if let Ok(home) = std::env::var("HOME") {
-                    if cwd == home {
-                        "~".to_string()
-                    } else if let Some(rest) =
-                        cwd.strip_prefix(&home).filter(|rest| rest.starts_with('/'))
-                    {
-                        format!("~{}", rest)
-                    } else {
-                        cwd
-                    }
+        let cwd = reported_cwd.or_else(|| jterm_core::process::process_cwd(pid));
+        Self::format_session_cwd_title(cwd, &session.metadata.name)
+    }
+
+    fn format_session_cwd_title(cwd: Option<String>, fallback: &str) -> String {
+        cwd.map(|cwd| {
+            if let Ok(home) = std::env::var("HOME") {
+                if cwd == home {
+                    "~".to_string()
+                } else if let Some(rest) =
+                    cwd.strip_prefix(&home).filter(|rest| rest.starts_with('/'))
+                {
+                    format!("~{}", rest)
                 } else {
                     cwd
                 }
-            })
-            .unwrap_or_else(|| session.metadata.name.clone())
+            } else {
+                cwd
+            }
+        })
+        .unwrap_or_else(|| fallback.to_owned())
+    }
+
+    pub(super) fn sidebar_follow_active_session(&self, ui: &egui::Ui) -> bool {
+        if self.dragging_tab_session_id.is_some()
+            || self.pane_drag.is_some()
+            || self.ai_chat_panel.is_open
+            || self.agent_sessions.workspace_task.is_some()
+        {
+            return false;
+        }
+        let Some(session) = self.session_manager.sessions().get(self.session_manager.active_index())
+        else {
+            return false;
+        };
+        let visible_selection = (
+            egui::Id::new((&session.metadata.session_id, self.tabs.active_index())),
+            ui.clip_rect().size(),
+            self.config.effective_ui_font_size(),
+        );
+        ui.ctx().data_mut(|data| {
+            let id = egui::Id::new("sidebar-follow-active-terminal");
+            let previous = data.get_temp::<(egui::Id, egui::Vec2, f32)>(id);
+            if previous == Some(visible_selection) {
+                return false;
+            }
+            data.insert_temp(id, visible_selection);
+            previous.is_some() || self.tabs.active_index() != 0
+        })
     }
 
     /// 在侧边栏内以垂直列表渲染会话标签(Sidebar tab 模式)。
@@ -739,6 +867,7 @@ impl TerminalApp {
         let menu_snapshot = self.tab_menu_snapshot();
         let renaming_index = self.validate_tab_rename();
         let active = self.tabs.active_index();
+        let reveal_active = self.sidebar_follow_active_session(ui);
         let infos: Vec<SidebarTabInfo> = (0..self.tabs.len())
             .map(|i| SidebarTabInfo {
                 index: i,
@@ -769,6 +898,9 @@ impl TerminalApp {
         let pointer_pos = ctx.input(|i| i.pointer.latest_pos());
         let drag_pointer_pos = ctx
             .input(|i| workspace_drag_pointer_pos(i.pointer.interact_pos(), i.pointer.hover_pos()));
+        let primary_press = (self.dragging_tab_session_id.is_none() && self.pane_drag.is_none())
+            .then(|| ctx.input(super::rendering::workspace_primary_press))
+            .flatten();
         // The whole Sessions body is the vertical tab bar: a promoted pane may
         // land on an existing row or on its blank area below the rows.
         let sidebar_tab_bar_rect = ui.available_rect_before_wrap().intersect(ui.clip_rect());
@@ -889,15 +1021,13 @@ impl TerminalApp {
                                         Self::sidebar_tab_tooltip(*flags)
                                     ));
 
-                                // 拖拽开始:仅在按下且尚未跟踪时记录起点
-                                if resp.drag_started() {
-                                    if let Some(pointer) = ctx
-                                        .input(|input| input.pointer.press_origin())
-                                        .or_else(|| resp.interact_pointer_pos())
-                                        .or(drag_pointer_pos)
-                                    {
-                                        self.begin_tab_drag(*i, TabDragOrigin::Sidebar, pointer);
-                                    }
+                                // Capture the row's primary press before the
+                                // first move can carry the pointer off the row.
+                                if let Some(pointer) = primary_press.filter(|pos| {
+                                    resp.is_pointer_button_down_on()
+                                        && resp.interact_rect.contains(*pos)
+                                }) {
+                                    self.begin_tab_drag(*i, TabDragOrigin::Sidebar, pointer);
                                 }
                                 if resp.double_clicked() {
                                     begin_rename = menu_snapshot[*i].0.clone();
@@ -909,7 +1039,9 @@ impl TerminalApp {
                                 if let Some(popup_id) = tab_menu_popup_id(
                                     "sidebar_tab_context_menu",
                                     &menu_snapshot[*i].0,
-                                ) {
+                                )
+                                .filter(|_| !is_actually_dragging)
+                                {
                                     egui::Popup::context_menu(&resp)
                                         .id(popup_id)
                                         .style(crate::theme::configure_popup_style)
@@ -928,6 +1060,9 @@ impl TerminalApp {
                             }
                         });
                     });
+                    if is_active && reveal_active {
+                        row_resp.response.scroll_to_me(None);
+                    }
                     row_rects.push((*i, row_resp.response.rect));
                 }
             });
@@ -985,9 +1120,8 @@ impl TerminalApp {
             })
             .flatten();
 
-        // 拖拽结束:松开鼠标
-        let any_released = ctx.input(|i| i.pointer.any_released());
-        if any_released {
+        let primary_released = ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
+        if primary_released {
             let released_in_list = drag_pointer_pos
                 .zip(tab_list_rect)
                 .is_some_and(|(pos, rect)| rect.contains(pos));
@@ -1045,13 +1179,17 @@ impl TerminalApp {
             self.ai_chat_panel.close();
             self.agent_sessions.workspace_task = None;
             self.sidebar.view = crate::sidebar::SidebarView::Sessions;
-            if self.activate_tab(i) {
+            if self.activate_tab_from_click(i) {
                 self.reference_navigation_entered_canvas(ui.ctx());
             }
         }
         if let Some(i) = close_idx {
-            if self.close_tab_synced(i) {
-                self.schedule_session_save();
+            if let Some(SidebarTabAction::Close(current)) = revalidate_tab_menu_action(
+                SidebarTabAction::Close(i),
+                &menu_snapshot,
+                &self.tab_menu_snapshot(),
+            ) {
+                self.request_tab_close(current, &ctx);
             }
         }
         if new_session {
@@ -1082,7 +1220,7 @@ impl TerminalApp {
                         .get(i)
                         .and_then(|item| item.0.clone())
                 }
-                other => self.apply_sidebar_tab_action(other),
+                other => self.apply_sidebar_tab_action(other, &ctx),
             }
         }
         if let Some(members) = begin_rename {
@@ -1204,7 +1342,7 @@ impl TerminalApp {
 
     /// 执行侧边栏右键菜单选中的操作。`Rename` 不在这里:它由列表内的行内
     /// 编辑器接管。
-    fn apply_sidebar_tab_action(&mut self, action: SidebarTabAction) {
+    fn apply_sidebar_tab_action(&mut self, action: SidebarTabAction, ctx: &egui::Context) {
         match action {
             SidebarTabAction::NewTab => {
                 self.new_tab();
@@ -1216,21 +1354,19 @@ impl TerminalApp {
             SidebarTabAction::TogglePinned(index) => self.toggle_tab_pinned(index),
             SidebarTabAction::TogglePrivateTitle(index) => self.toggle_tab_private_title(index),
             SidebarTabAction::Close(index) => {
-                if self.close_tab_synced(index) {
-                    self.schedule_session_save();
-                }
+                self.request_tab_close(index, ctx);
             }
             SidebarTabAction::CloseOthers(keep) => {
                 let targets = (0..self.tabs.len()).filter(|i| *i != keep).collect();
-                self.close_tabs(targets, "other tabs");
+                self.request_tabs_close(targets, "other tabs", ctx);
             }
             SidebarTabAction::CloseToRight(anchor) => {
                 let targets = ((anchor + 1)..self.tabs.len()).collect();
-                self.close_tabs(targets, "tabs to the right");
+                self.request_tabs_close(targets, "tabs to the right", ctx);
             }
             SidebarTabAction::CloseMarked => {
                 let targets = self.tabs.marked_tabs();
-                self.close_tabs(targets, "marked tabs");
+                self.request_tabs_close(targets, "marked tabs", ctx);
             }
             SidebarTabAction::ConnectRemote(index) => {
                 if self.config.remote_hosts.get(index).is_none() {
@@ -1309,11 +1445,64 @@ impl TerminalApp {
         });
     }
 
-    /// 批量关闭标签页。从大到小关闭,前面的序号才不会因为删除而漂移;
-    /// 最后一个标签页关不掉,所以实际关闭数可能小于请求数。
-    fn close_tabs(&mut self, mut targets: Vec<usize>, what: &str) {
+    pub(super) fn request_tab_close(&mut self, tab: usize, ctx: &egui::Context) -> bool {
+        if tab >= self.tabs.len() || self.tabs.len() <= 1 {
+            return false;
+        }
+        self.request_tabs_close(vec![tab], "tab", ctx);
+        true
+    }
+
+    fn request_tabs_close(
+        &mut self,
+        mut targets: Vec<usize>,
+        description: &'static str,
+        ctx: &egui::Context,
+    ) {
+        if self.terminal_close_confirmation_pending() {
+            return;
+        }
+        targets.retain(|&index| index < self.tabs.len());
         targets.sort_unstable_by(|a, b| b.cmp(a));
         targets.dedup();
+        targets.truncate(self.tabs.len().saturating_sub(1));
+        let has_foreground_work = targets.iter().any(|&tab| {
+            self.tabs.sessions_in(tab).iter().any(|&index| {
+                self.session_manager
+                    .sessions()
+                    .get(index)
+                    .is_some_and(super::window::split_pane_has_foreground_work)
+            })
+        });
+        if has_foreground_work {
+            let snapshot = self.tab_menu_snapshot();
+            let members = targets
+                .iter()
+                .map(|&index| snapshot.get(index)?.0.clone())
+                .collect::<Option<Vec<_>>>();
+            if let Some(members) = members {
+                self.tab_close_confirmation = Some(TabCloseRequest {
+                    members,
+                    description,
+                });
+                ctx.request_repaint();
+            }
+            return;
+        }
+        self.close_tabs(targets, description);
+    }
+
+    pub(super) fn resolve_tab_close(&self, request: &TabCloseRequest) -> Option<Vec<usize>> {
+        request.resolve(&self.tab_menu_snapshot())
+    }
+
+    pub(super) fn apply_tab_close(&mut self, request: TabCloseRequest, targets: Vec<usize>) {
+        self.close_tabs(targets, request.description);
+    }
+
+    fn close_tabs(&mut self, mut targets: Vec<usize>, description: &str) {
+        // A deferred request may resolve to a new order after a tab reorder.
+        targets.sort_unstable_by(|a, b| b.cmp(a));
         let mut closed = 0usize;
         for tab_idx in targets {
             if self.close_tab_synced(tab_idx) {
@@ -1322,9 +1511,9 @@ impl TerminalApp {
         }
         if closed > 0 {
             self.schedule_session_save();
-            self.set_status(format!("Closed {closed} {what}"));
+            self.set_status(format!("Closed {closed} {description}"));
         } else {
-            self.set_status(format!("No {what} to close"));
+            self.set_status(format!("No {description} to close"));
         }
     }
 
@@ -2066,16 +2255,14 @@ impl TerminalApp {
                                 if close_btn_rect.contains(click_pos) {
                                     // 关闭 tab = 关闭它所有的分屏窗格。最后一个 tab
                                     // 没有可回退的目标,等同于关闭窗口。
-                                    if self.close_tab_synced(i) {
-                                        self.schedule_session_save();
-                                    } else {
+                                    if !self.request_tab_close(i, ctx) {
                                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                         return true;
                                     }
                                     self.finish_tab_drag(TabDragOrigin::TopBar);
                                     break;
                                 } else if tab_rect_item.contains(click_pos) {
-                                    self.activate_tab(i);
+                                    self.activate_tab_from_click(i);
                                     self.finish_tab_drag(TabDragOrigin::TopBar);
                                     break;
                                 }
@@ -2449,7 +2636,7 @@ impl TerminalApp {
                         .get(index)
                         .and_then(|item| item.0.clone())
                 }
-                action => self.apply_sidebar_tab_action(action),
+                action => self.apply_sidebar_tab_action(action, ctx),
             }
         }
 
@@ -2687,12 +2874,46 @@ impl TerminalApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        block_or_sidebar_selection_targets_session, remote_menu_entries, remote_menu_widget_id,
-        revalidate_remote_menu_action, revalidate_tab_menu_action, tab_menu_popup_id,
-        workspace_drag_pointer_pos, SidebarTabAction, TabMenuSnapshot, TabRenameDraft,
+        block_or_sidebar_selection_targets_session, consume_sidebar_drag_escape,
+        remote_menu_entries, remote_menu_widget_id, revalidate_remote_menu_action,
+        revalidate_tab_menu_action, tab_menu_popup_id, workspace_drag_pointer_pos,
+        SidebarTabAction, TabCloseRequest, TabMenuSnapshot, TabRenameDraft,
     };
     use crate::app::commands::CommandTarget;
     use eframe::egui;
+
+    #[test]
+    fn sidebar_drag_consumes_only_its_escape_gesture() {
+        let escape = |pressed, repeat| egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let release_pointer = egui::Event::PointerButton {
+            pos: egui::pos2(20.0, 20.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut held = false;
+        let mut events = vec![release_pointer.clone(), escape(true, false)];
+        assert!(!consume_sidebar_drag_escape(&mut events, true, &mut held));
+        assert_eq!(events, [release_pointer.clone(), escape(true, false)]);
+        assert!(!held);
+
+        let text = egui::Event::Text("later".into());
+        let mut events = vec![escape(true, false), release_pointer.clone(), text.clone()];
+        assert!(consume_sidebar_drag_escape(&mut events, true, &mut held));
+        assert_eq!(events, [release_pointer, text]);
+        assert!(held);
+
+        let mut events = vec![escape(true, true), escape(false, false), escape(true, false)];
+        assert!(!consume_sidebar_drag_escape(&mut events, false, &mut held));
+        assert_eq!(events, [escape(true, false)]);
+        assert!(!held);
+    }
 
     /// Auxiliary controller wiring guard; the headless close fixture also
     /// exercises successful/refused closes with the actual method body.
@@ -2846,6 +3067,27 @@ mod tests {
     }
 
     #[test]
+    fn tab_close_confirmation_resolves_exact_targets_and_requires_a_survivor() {
+        let request = TabCloseRequest {
+            members: vec![vec!["a".into(), "b".into()], vec!["c".into()]],
+            description: "other tabs",
+        };
+        assert_eq!(
+            request.resolve(&menu_snapshot(&[&["c"], &["keep"], &["a", "b"]])),
+            Some(vec![2, 0])
+        );
+        assert!(request
+            .resolve(&menu_snapshot(&[&["c"], &["keep"], &["b"]]))
+            .is_none());
+        assert!(request
+            .resolve(&menu_snapshot(&[&["replacement"], &["keep"], &["a", "b"]]))
+            .is_none());
+        assert!(request
+            .resolve(&menu_snapshot(&[&["c"], &["a", "b"]]))
+            .is_none());
+    }
+
+    #[test]
     fn queued_bulk_close_rejects_changed_membership_order_or_marks() {
         let before = menu_snapshot(&[&["a"], &["b"]]);
         for action in [
@@ -2911,7 +3153,7 @@ mod tests {
             .unwrap();
         for mutation in [
             "self.reorder_tabs(from_idx, target_idx)",
-            "self.close_tab_synced(i)",
+            "self.request_tab_close(i, ctx)",
         ] {
             let mutation = top.find(mutation).unwrap();
             assert!(capture < mutation && mutation < gate && gate < build);
