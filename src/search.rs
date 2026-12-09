@@ -1023,7 +1023,10 @@ mod tests {
             assert_eq!(state.matches, survivors);
             for expected in [usize::from(previous), usize::from(!previous)] {
                 state.navigate_in_terminal(&terminal, 0, "one", 0, previous);
-                assert_eq!(state.matches[state.current_match_index], survivors[expected]);
+                assert_eq!(
+                    state.matches[state.current_match_index],
+                    survivors[expected]
+                );
             }
         }
     }

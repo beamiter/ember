@@ -838,7 +838,10 @@ impl TerminalApp {
         {
             return false;
         }
-        let Some(session) = self.session_manager.sessions().get(self.session_manager.active_index())
+        let Some(session) = self
+            .session_manager
+            .sessions()
+            .get(self.session_manager.active_index())
         else {
             return false;
         };
@@ -1120,7 +1123,8 @@ impl TerminalApp {
             })
             .flatten();
 
-        let primary_released = ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
+        let primary_released =
+            ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
         if primary_released {
             let released_in_list = drag_pointer_pos
                 .zip(tab_list_rect)
@@ -2909,7 +2913,11 @@ mod tests {
         assert_eq!(events, [release_pointer, text]);
         assert!(held);
 
-        let mut events = vec![escape(true, true), escape(false, false), escape(true, false)];
+        let mut events = vec![
+            escape(true, true),
+            escape(false, false),
+            escape(true, false),
+        ];
         assert!(!consume_sidebar_drag_escape(&mut events, false, &mut held));
         assert_eq!(events, [escape(true, false)]);
         assert!(!held);

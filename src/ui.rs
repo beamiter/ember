@@ -2157,7 +2157,11 @@ impl TerminalRenderer {
         &self,
         terminal: &TerminalState,
         policy: &'a crate::terminal::ProjectionPolicy,
-    ) -> (Cow<'a, crate::terminal::ProjectionPolicy>, bool, Option<usize>) {
+    ) -> (
+        Cow<'a, crate::terminal::ProjectionPolicy>,
+        bool,
+        Option<usize>,
+    ) {
         // A main-screen CLI may own cursor/redraw/input while its retained
         // output still belongs to one continuous reading document. Use the raw
         // identity plan, with no Chat composer or synthetic command rows.
@@ -2174,7 +2178,11 @@ impl TerminalRenderer {
             raw.set_inline_scope_floor(inline_floor);
             (Cow::Owned(raw), true, None)
         } else {
-            (Cow::Borrowed(policy), self.block_mode, self.projection_view_rows)
+            (
+                Cow::Borrowed(policy),
+                self.block_mode,
+                self.projection_view_rows,
+            )
         }
     }
 
@@ -8339,13 +8347,8 @@ mod tests {
     fn find_paint_skips_offscreen_matches_without_losing_visible_hits() {
         let mut terminal = TerminalState::new(40, 6);
         terminal.process_input("needle needle\r\n".repeat(512).as_bytes());
-        let (matches, error, truncated) = crate::search::SearchEngine::search(
-            &terminal,
-            "needle",
-            false,
-            true,
-            &mut None,
-        );
+        let (matches, error, truncated) =
+            crate::search::SearchEngine::search(&terminal, "needle", false, true, &mut None);
         assert_eq!(matches.len(), 1024);
         assert!(!truncated && error.is_none());
 

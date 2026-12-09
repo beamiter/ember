@@ -83,8 +83,8 @@ fn find_query_edit(ui: &mut egui::Ui, query: &mut String, refocus: bool) -> egui
 }
 
 fn refocus_find_query(ctx: &egui::Context, id: egui::Id) {
-    if let Some((_, range)) =
-        ctx.data(|data| data.get_temp::<(String, egui::text::CCursorRange)>(id.with("find_selection")))
+    if let Some((_, range)) = ctx
+        .data(|data| data.get_temp::<(String, egui::text::CCursorRange)>(id.with("find_selection")))
     {
         if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
             state.cursor.set_char_range(Some(range));
@@ -3903,13 +3903,12 @@ impl TerminalApp {
                                     );
                                 });
                         }
-
                     });
 
                     // 显示错误信息（如正则表达式错误）
                     if let Some(error) = &self.search_state.error_message {
                         ui.label(
-                                egui::RichText::new(crate::search::find_error_summary(error))
+                            egui::RichText::new(crate::search::find_error_summary(error))
                                 .size(crate::theme::workspace_font_size(ui))
                                 .color(egui::Color32::from_rgb(252, 148, 148)),
                         )

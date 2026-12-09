@@ -2583,7 +2583,9 @@ impl ProjectedViewport {
     /// Physical search source lines visible in a transformed frame, including
     /// secondary origins of reflowed rows and the separately docked prompt.
     pub(crate) fn visible_search_line_ids(&self) -> impl Iterator<Item = u64> + '_ {
-        self.origins_by_display.iter().filter_map(|span| span.source_line_id)
+        self.origins_by_display
+            .iter()
+            .filter_map(|span| span.source_line_id)
     }
 
     pub fn columns(&self) -> usize {
