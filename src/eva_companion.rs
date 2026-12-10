@@ -3517,8 +3517,8 @@ impl EvaHost {
         }
         let safe = surface.map(|(_, _, rect)| rect);
         let selecting = ui.input(|i| i.pointer.any_down());
-        let active = self.card
-            || !interactive
+        let active = !interactive
+            || self.card_preedit
             || ui.input(|i| {
                 !i.keys_down.is_empty()
                     || i.events.iter().any(|e| {

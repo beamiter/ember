@@ -2966,6 +2966,7 @@ impl TerminalApp {
         ctx: &egui::Context,
         frame_pointer_input_blocked: bool,
         frame_selection_input_blocked: bool,
+        frame_companion_input_blocked: bool,
     ) {
         // Hidden canvases retain reading intent without animating accumulated
         // output, including sibling panes while one pane is zoomed.
@@ -3029,6 +3030,16 @@ impl TerminalApp {
         // from accepting input beneath the newly opened surface.
         let interaction_enabled = interaction_enabled && !self.terminal_input_blocked(ctx);
         let terminal_interaction_enabled = interaction_enabled && !workspace_drag_active;
+        let companion_interaction_enabled = if self.organism.eva.enabled() {
+            terminal_frame_interaction_enabled(
+                self.eva_body_input_blocked(ctx),
+                frame_companion_input_blocked,
+            ) && !workspace_drag_active
+        } else {
+            terminal_interaction_enabled
+        };
+        self.renderer.companion_body_eligible =
+            self.organism.eva.enabled() && companion_interaction_enabled;
         let retained_selection_enabled = !frame_selection_input_blocked
             && !workspace_drag_active
             && !self.terminal_input_blocked(ctx);
@@ -3300,6 +3311,9 @@ impl TerminalApp {
                     // Only the focused enabled owner needs a
                     // bounded safe-area scan; disabled/background panes do none.
                     renderer.companion_enabled = companion_enabled && pane.focused;
+                    renderer.companion_body_eligible = self.organism.eva.enabled()
+                        && companion_interaction_enabled
+                        && pane.focused;
                     // 在指定矩形内渲染（多窗格模式专用方法）
                     renderer.render_in_rect(
                         ui,
@@ -3635,7 +3649,7 @@ impl TerminalApp {
             }
         }
 
-        self.render_native_organism(ui, companion_surface, terminal_interaction_enabled);
+        self.render_native_organism(ui, companion_surface, companion_interaction_enabled);
 
         self.render_tab_to_pane_drop_zones(ui, ctx, &pane_drop_targets, interaction_enabled);
         let actions: Vec<_> = self

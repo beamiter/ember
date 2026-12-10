@@ -2705,7 +2705,7 @@ impl crate::TerminalApp {
         if self.organism.eva.enabled() {
             let host_id = self.organism.eva.host_id(ui.ctx());
             let interactive = frame_interactive
-                && !self.terminal_input_blocked(ui.ctx())
+                && !self.eva_body_input_blocked(ui.ctx())
                 && !self.active_terminal_is_read_only();
             let local = self
                 .session_manager

@@ -6583,6 +6583,7 @@ impl TerminalApp {
         root_ui: &mut egui::Ui,
         frame_pointer_input_blocked: bool,
         frame_selection_input_blocked: bool,
+        frame_companion_input_blocked: bool,
         trace_terminal_output: bool,
     ) {
         // egui 0.35 起 Panel/CentralPanel 都改成在 Ui 上 .show(ui, ...) 调用;
@@ -6687,6 +6688,7 @@ impl TerminalApp {
                             ctx,
                             frame_pointer_input_blocked,
                             frame_selection_input_blocked,
+                            frame_companion_input_blocked,
                         );
                         if trace_terminal_output {
                             let pass = ctx.cumulative_pass_nr();
@@ -9727,6 +9729,14 @@ impl eframe::App for TerminalApp {
                 (terminal_pointer_input_blocked && !organism_pointer_claimed)
                     || link_press_override,
                 frame_selection_input_blocked || link_press_override,
+                self.eva_body_input_blocked(ctx)
+                    || semantic_paste_blocks_pointer
+                    || native_vim9_pointer_claimed
+                    || sidebar_resize_pointer_claimed
+                    || inspector_drawer_owns_pointer
+                    || pointer_coordinates_held
+                    || !mouse_projection_viewport.is_available()
+                    || link_press_override,
                 trace_terminal_output,
             );
             #[cfg(target_os = "linux")]

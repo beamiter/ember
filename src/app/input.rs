@@ -1574,6 +1574,15 @@ impl TerminalApp {
         self.terminal_input_blocked_by_ui(ctx, false, false)
     }
 
+    /// The terminal's measured body region remains available beside an idle
+    /// Eva dock even while that dock owns the keyboard.
+    pub(crate) fn eva_body_input_blocked(&self, ctx: &egui::Context) -> bool {
+        self.terminal_input_blocked_by_ui(ctx, true, false)
+            || egui::Popup::is_any_open(ctx)
+            || self.organism.eva.card_has_preedit()
+            || (self.organism.eva.card_owns_input() && self.reference_eva_dock(ctx).is_none())
+    }
+
     fn terminal_input_blocked_by_ui(
         &self,
         ctx: &egui::Context,

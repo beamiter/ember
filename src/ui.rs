@@ -1405,6 +1405,7 @@ fn block_card_emphasis(
 struct CompanionFrameFacts {
     interactive: bool,
     focused: bool,
+    body_eligible: bool,
     alternate: bool,
     app_mouse: bool,
     selection: bool,
@@ -1416,8 +1417,7 @@ struct CompanionFrameFacts {
 
 impl CompanionFrameFacts {
     fn allows(self) -> bool {
-        self.interactive
-            && self.focused
+        ((self.interactive && self.focused) || self.body_eligible)
             && !self.alternate
             && !self.app_mouse
             && !self.selection
@@ -1758,6 +1758,8 @@ pub struct TerminalRenderer {
     /// Same-frame native active-card free space; never terminal or PTY allocation.
     pub companion_surface: Option<(String, ProjectionCacheKey, egui::Rect)>,
     pub companion_enabled: bool,
+    /// Body geometry can remain available when an idle Eva side dock owns keys.
+    pub companion_body_eligible: bool,
     pub opacity: f32,
     /// Whether to enable font ligatures (HarfRust shaping of ASCII runs)
     pub font_ligatures: bool,
@@ -1951,6 +1953,7 @@ impl TerminalRenderer {
             native_vim9_scroll: Default::default(),
             companion_surface: None,
             companion_enabled: false,
+            companion_body_eligible: false,
             last_ime_rect: None,
             opacity: 1.0,
             font_ligatures: true,
@@ -6714,6 +6717,7 @@ impl TerminalRenderer {
         let companion_facts = CompanionFrameFacts {
             interactive: interaction_enabled,
             focused: focus_enabled,
+            body_eligible: self.companion_body_eligible,
             alternate: terminal.is_alt_buffer_active(),
             app_mouse: terminal.application_owns_pointer(),
             selection: terminal.has_text_selection(),
@@ -8669,6 +8673,7 @@ mod tests {
         let clear = CompanionFrameFacts {
             interactive: true,
             focused: true,
+            body_eligible: false,
             alternate: false,
             app_mouse: false,
             selection: false,
@@ -8715,6 +8720,24 @@ mod tests {
                 projected_scroll_pending: true,
                 ..clear
             },
+        ] {
+            assert!(!blocked.allows());
+        }
+        let idle_side_card = CompanionFrameFacts {
+            interactive: false,
+            focused: false,
+            body_eligible: true,
+            ..clear
+        };
+        assert!(idle_side_card.allows());
+        for blocked in [
+            CompanionFrameFacts { alternate: true, ..idle_side_card },
+            CompanionFrameFacts { app_mouse: true, ..idle_side_card },
+            CompanionFrameFacts { selection: true, ..idle_side_card },
+            CompanionFrameFacts { preedit: true, ..idle_side_card },
+            CompanionFrameFacts { images: true, ..idle_side_card },
+            CompanionFrameFacts { scroll_stable: false, ..idle_side_card },
+            CompanionFrameFacts { projected_scroll_pending: true, ..idle_side_card },
         ] {
             assert!(!blocked.allows());
         }
