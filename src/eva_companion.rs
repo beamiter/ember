@@ -251,6 +251,7 @@ pub(crate) struct EvaHost {
     memory_status: String,
     cache: Option<(String, std::sync::Arc<egui::Galley>)>,
     preview_cache: Option<(String, std::sync::Arc<egui::Galley>)>,
+    expression: Option<(host::expressions::Performance, Instant)>,
 }
 impl Default for EvaHost {
     fn default() -> Self {
@@ -371,6 +372,7 @@ impl Default for EvaHost {
             memory_status: String::new(),
             cache: None,
             preview_cache: None,
+            expression: None,
         }
     }
 }
@@ -386,6 +388,35 @@ impl EvaHost {
     ) -> bool {
         if !self.enabled() {
             return false;
+        }
+        if self.expression.is_some() {
+            let focused = ctx.input(|input| input.focused);
+            let escape = events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                )
+            });
+            if escape {
+                self.card_cancel_key.press(true, false);
+            }
+            if !focused || escape {
+                self.expression = None;
+            }
+            events.clear();
+            ctx.input_mut(|input| {
+                input.events.retain(|event| {
+                    !matches!(
+                        event,
+                        egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Ime(_)
+                    )
+                })
+            });
+            return !focused || escape;
         }
         let open_before = self.card;
         let popup_open = egui::Popup::is_any_open(ctx);
@@ -1531,6 +1562,30 @@ impl EvaHost {
                             .max_height(ui.available_height())
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    for expression in host::expressions::Expression::ALL {
+                                        if ui.button(expression.label()).clicked() {
+                                            let motion = if self.reduced_motion {
+                                                atlas::Motion::Static
+                                            } else if (self.quiet || self.night)
+                                                && self.motion == atlas::Motion::Full
+                                            {
+                                                atlas::Motion::Calm
+                                            } else {
+                                                self.motion
+                                            };
+                                            self.expression = Some((
+                                                host::expressions::Performance::new(
+                                                    expression,
+                                                    self.skin,
+                                                    motion,
+                                                    self.high_contrast,
+                                                ),
+                                                Instant::now(),
+                                            ));
+                                        }
+                                    }
+                                });
                                 self.owner_diagnostics_ui(ui);
                                 if self.card_settings {
                                     self.settings_ui(ui);
@@ -1554,6 +1609,74 @@ impl EvaHost {
             if !open {
                 self.toggle_card();
             }
+        }
+        self.expression_ui(ui);
+    }
+
+    fn expression_ui(&mut self, ui: &mut Ui) {
+        if ui.input(|input| !input.focused || input.viewport().minimized.unwrap_or(false))
+            || self.close_requested
+        {
+            self.expression = None;
+        }
+        let Some((performance, started)) = &self.expression else {
+            return;
+        };
+        let Some(frame) = performance.sample(started.elapsed()) else {
+            self.expression = None;
+            return;
+        };
+        let remaining = performance.duration().saturating_sub(started.elapsed());
+        ui.ctx().request_repaint_after(
+            performance
+                .frame_interval()
+                .unwrap_or(remaining)
+                .min(remaining),
+        );
+        let rect = ui.ctx().viewport_rect();
+        let foreground = egui::Color32::from_rgb(
+            frame.foreground[0],
+            frame.foreground[1],
+            frame.foreground[2],
+        );
+        let background = egui::Color32::from_rgb(
+            frame.background[0],
+            frame.background[1],
+            frame.background[2],
+        );
+        let font_size = (rect.width() / (host::expressions::COLS as f32 * 0.62))
+            .min((rect.height() - 56.0).max(1.0) / (host::expressions::ROWS as f32 * 1.2))
+            .max(1.0);
+        let mut close = false;
+        egui::Area::new(egui::Id::new("eva-expression-stage"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.min)
+            .movable(false)
+            .show(ui.ctx(), |ui| {
+                ui.set_min_size(rect.size());
+                ui.set_max_size(rect.size());
+                ui.set_clip_rect(rect);
+                ui.painter().rect_filled(rect, 0.0, background);
+                ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    &frame.art,
+                    FontId::monospace(font_size),
+                    foreground,
+                );
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+                        rect.min + egui::vec2(16.0, 12.0),
+                        egui::vec2(160.0, 32.0),
+                    )),
+                    |ui| {
+                        close = ui.button("Close · Esc").clicked();
+                    },
+                );
+            });
+        if close {
+            self.expression = None;
         }
     }
 
@@ -3504,6 +3627,9 @@ impl EvaHost {
         interactive: bool,
     ) {
         let pass = ui.ctx().cumulative_pass_nr();
+        if self.expression.is_some() {
+            return;
+        }
         if self.painted_pass == Some(pass) {
             return;
         }
