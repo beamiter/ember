@@ -876,31 +876,17 @@ pub const BLOCK_SEARCH_REGEX_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 /// `TooLong` and lets Backspace recover, without retaining an arbitrarily
 /// large clipboard paste in picker state.
 pub fn bounded_block_search_query(query: String) -> String {
-    let query: String = query
-        .chars()
-        .filter_map(|character| {
-            if character.is_control() {
-                None
-            } else if jterm_core::review_input::is_visual_spoofing_character(character) {
-                Some('\u{fffd}')
-            } else {
-                Some(character)
-            }
-        })
-        .collect();
-    if query.len() <= BLOCK_SEARCH_QUERY_MAX_BYTES {
-        return query;
+    // Four extra bytes always fit the first scalar that crosses the limit.
+    let mut query = crate::review_text::bound_input_line(&query, BLOCK_SEARCH_QUERY_MAX_BYTES + 4);
+    if query.len() > BLOCK_SEARCH_QUERY_MAX_BYTES {
+        let mut end = BLOCK_SEARCH_QUERY_MAX_BYTES + 1;
+        while !query.is_char_boundary(end) {
+            end += 1;
+        }
+        query.truncate(end);
+        return query.into_boxed_str().into_string();
     }
-    let mut end = BLOCK_SEARCH_QUERY_MAX_BYTES
-        .saturating_add(1)
-        .min(query.len());
-    while end < query.len() && !query.is_char_boundary(end) {
-        end += 1;
-    }
-    // `String::truncate` would leave a multi-megabyte paste's allocation
-    // attached to this tiny prefix. Box<str> owns exactly the retained bytes;
-    // converting it back produces a compact editable String.
-    Box::<str>::from(&query[..end]).into_string()
+    query
 }
 
 /// Validate the raw query payload before trimming. Filter-browse mode also
@@ -908,9 +894,7 @@ pub fn bounded_block_search_query(query: String) -> String {
 pub fn validated_block_search_query(query: &str) -> Result<&str, BlockSearchQueryError> {
     if query.len() > BLOCK_SEARCH_QUERY_MAX_BYTES {
         Err(BlockSearchQueryError::TooLong)
-    } else if query.contains('\u{fffd}')
-        || jterm_core::review_input::contains_visual_spoofing(query)
-    {
+    } else if crate::review_text::contains_spoofing_or_replacement(query) {
         Err(BlockSearchQueryError::Unsafe)
     } else {
         Ok(query.trim())
@@ -1658,10 +1642,6 @@ fn fenced(body: &str) -> String {
     }
 }
 
-fn is_c0_or_c1(character: char) -> bool {
-    matches!(character as u32, 0x00..=0x1f | 0x7f..=0x9f)
-}
-
 /// One meta-line value (`- Cwd: …`). The value is PTY-controlled (OSC 133
 /// metadata is percent-decoded without filtering), so an embedded newline
 /// could forge extra meta lines and an ESC could smuggle terminal control
@@ -1673,7 +1653,7 @@ pub fn sanitize_meta_line_value(value: &str) -> String {
         .chars()
         .filter_map(|character| match character {
             '\t' => Some(' '),
-            character if is_c0_or_c1(character) => None,
+            character if character.is_control() => None,
             character => Some(character),
         })
         .collect()
@@ -1684,7 +1664,7 @@ pub fn sanitize_meta_line_value(value: &str) -> String {
 /// no terminal control sequence survives onto the clipboard.
 pub fn sanitize_fenced_body(body: &str) -> String {
     body.chars()
-        .filter(|character| *character == '\n' || !is_c0_or_c1(*character))
+        .filter(|character| *character == '\n' || !character.is_control())
         .collect()
 }
 

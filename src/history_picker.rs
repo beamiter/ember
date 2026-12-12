@@ -4,6 +4,7 @@
 //! （与 anvil/forge/frost 同名配置键、同文件格式），因此几个兄弟终端可以
 //! 指向同一份历史文件。Enter 只把选中的命令回填到活动 pane 的提示符，
 //! 从不执行。
+use crate::review_text::{bound_input_line, contains_spoofing_or_replacement};
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use jterm_core::command_history::{self, CommandHistoryRecord};
@@ -57,34 +58,6 @@ const MAX_HISTORY_CWD_BYTES: usize = 16 * 1024;
 pub(crate) const MAX_SHARED_HISTORY_COMMAND_BYTES: usize =
     jterm_core::review_input::MAX_REVIEW_INPUT_BYTES;
 pub(crate) const MAX_HISTORY_QUERY_BYTES: usize = jterm_core::workflows::MAX_PICKER_QUERY_BYTES;
-
-fn history_query_is_unsafe(query: &str) -> bool {
-    query.contains('\u{fffd}') || jterm_core::review_input::contains_visual_spoofing(query)
-}
-
-fn bound_history_query(query: impl Into<String>) -> String {
-    let mut query: String = query
-        .into()
-        .chars()
-        .filter_map(|character| {
-            if character.is_control() {
-                None
-            } else if jterm_core::review_input::is_visual_spoofing_character(character) {
-                Some('\u{fffd}')
-            } else {
-                Some(character)
-            }
-        })
-        .collect();
-    if query.len() > MAX_HISTORY_QUERY_BYTES {
-        let mut end = MAX_HISTORY_QUERY_BYTES;
-        while end > 0 && !query.is_char_boundary(end) {
-            end -= 1;
-        }
-        query.truncate(end);
-    }
-    query
-}
 
 /// 把一条 OSC 133 重建的命令行修剪并校验为可持久化文本。返回 `None` 表示
 /// 不应写入历史：空白命令，或含换行/控制字符的重建文本（例如 heredoc 的
@@ -355,7 +328,7 @@ impl HistoryPickerState {
 
     /// Only a changed normalized query invalidates matching and navigation.
     pub fn set_query(&mut self, query: impl Into<String>) {
-        let query = bound_history_query(query);
+        let query = bound_input_line(&query.into(), MAX_HISTORY_QUERY_BYTES);
         self.query_buffer.clone_from(&query);
         if self.query == query {
             return;
@@ -375,7 +348,7 @@ impl HistoryPickerState {
             self.results = (0..self.entries.len().min(MAX_RESULTS)).collect();
             return;
         }
-        if history_query_is_unsafe(&self.query) {
+        if contains_spoofing_or_replacement(&self.query) {
             self.results.clear();
             return;
         }

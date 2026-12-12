@@ -1578,9 +1578,9 @@ impl OrganismHost {
 
     fn watch_visible(&self, now: Duration) -> bool {
         self.owner.is_some()
-            && !self
+            && self
                 .last_input
-                .is_some_and(|last| now.saturating_sub(last) < crate::organism::INPUT_RETREAT)
+                .is_none_or(|last| now.saturating_sub(last) >= crate::organism::INPUT_RETREAT)
     }
 
     pub fn watch_parked(&mut self, session: &str) {

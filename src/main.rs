@@ -7910,9 +7910,9 @@ impl eframe::App for TerminalApp {
             let accepted_terminal_input =
                 keyboard_input_accepted || accepted_ime_input || accepted_paste_input;
             if (!has_keyboard_input || keyboard_input_accepted)
-                && !terminal_write_error
+                && terminal_write_error
                     .as_ref()
-                    .is_some_and(|error| !error.is_backpressure())
+                    .is_none_or(|error| error.is_backpressure())
             {
                 self.kitty_keyboard.admit_batch(held_keys);
             } else {

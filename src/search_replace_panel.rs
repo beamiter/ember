@@ -4,34 +4,11 @@
 // 本面板对「当前选中文本」做查找替换，默认把结果复制到剪贴板；
 // 也可显式发送到 PTY（不带回车，避免误执行）。
 
+use crate::review_text::bound_input_line;
 use crate::search::MAX_SEARCH_QUERY_BYTES;
 use crate::search_replace::{ReplaceOptions, SearchAndReplaceEngine, SearchConfig};
 use crate::theme::Theme;
 use eframe::egui;
-
-fn bound_field(text: impl Into<String>, max_bytes: usize) -> String {
-    let mut text: String = text
-        .into()
-        .chars()
-        .filter_map(|character| {
-            if character.is_control() {
-                None
-            } else if jterm_core::review_input::is_visual_spoofing_character(character) {
-                Some('\u{fffd}')
-            } else {
-                Some(character)
-            }
-        })
-        .collect();
-    if text.len() > max_bytes {
-        let mut end = max_bytes;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-    }
-    text
-}
 
 fn replacement_output_is_unsafe(text: &str) -> bool {
     text.chars().any(|character| {
@@ -177,7 +154,7 @@ impl SearchReplacePanel {
         ] {
             let id = ui.make_persistent_id(name);
             let label = egui::Label::new(egui::RichText::new(label).color(dim_color)).wrap();
-            *value = bound_field(std::mem::take(value), max_bytes);
+            *value = bound_input_line(value, max_bytes);
             let edit = egui::TextEdit::singleline(value)
                 .id(id)
                 .hint_text(hint)
@@ -194,7 +171,7 @@ impl SearchReplacePanel {
                 .inner
             };
             if response.changed() {
-                *value = bound_field(std::mem::take(value), max_bytes);
+                *value = bound_input_line(value, max_bytes);
             }
             if focus {
                 response.request_focus();
@@ -334,8 +311,8 @@ mod tests {
 
     #[test]
     fn find_replace_fields_bound_and_apply_refuses_spoofing() {
-        assert_eq!(bound_field("ok\n\u{1b}needle", 64), "okneedle");
-        assert_eq!(bound_field("ok\u{202e}", 64), "ok\u{fffd}");
+        assert_eq!(bound_input_line("ok\n\u{1b}needle", 64), "okneedle");
+        assert_eq!(bound_input_line("ok\u{202e}", 64), "ok\u{fffd}");
         assert!(replacement_output_is_unsafe("ok\u{fffd}"));
         let mut panel = SearchReplacePanel::new();
         panel.search_input = "ok\u{fffd}".to_string();

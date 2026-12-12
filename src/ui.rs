@@ -8682,64 +8682,56 @@ mod tests {
             scroll_stable: true,
             projected_scroll_pending: false,
         };
-        assert!(clear.allows());
-        for blocked in [
-            CompanionFrameFacts {
-                interactive: false,
-                ..clear
-            },
-            CompanionFrameFacts {
-                focused: false,
-                ..clear
-            },
-            CompanionFrameFacts {
-                alternate: true,
-                ..clear
-            },
-            CompanionFrameFacts {
-                app_mouse: true,
-                ..clear
-            },
-            CompanionFrameFacts {
-                selection: true,
-                ..clear
-            },
-            CompanionFrameFacts {
-                preedit: true,
-                ..clear
-            },
-            CompanionFrameFacts {
-                images: true,
-                ..clear
-            },
-            CompanionFrameFacts {
-                scroll_stable: false,
-                ..clear
-            },
-            CompanionFrameFacts {
-                projected_scroll_pending: true,
-                ..clear
-            },
-        ] {
-            assert!(!blocked.allows());
+        assert!(!CompanionFrameFacts {
+            interactive: false,
+            ..clear
         }
+        .allows());
+        assert!(!CompanionFrameFacts {
+            focused: false,
+            ..clear
+        }
+        .allows());
         let idle_side_card = CompanionFrameFacts {
             interactive: false,
             focused: false,
             body_eligible: true,
             ..clear
         };
-        assert!(idle_side_card.allows());
-        for blocked in [
-            CompanionFrameFacts { alternate: true, ..idle_side_card },
-            CompanionFrameFacts { app_mouse: true, ..idle_side_card },
-            CompanionFrameFacts { selection: true, ..idle_side_card },
-            CompanionFrameFacts { preedit: true, ..idle_side_card },
-            CompanionFrameFacts { images: true, ..idle_side_card },
-            CompanionFrameFacts { scroll_stable: false, ..idle_side_card },
-            CompanionFrameFacts { projected_scroll_pending: true, ..idle_side_card },
-        ] {
-            assert!(!blocked.allows());
+        for frame in [clear, idle_side_card] {
+            assert!(frame.allows());
+            for blocked in [
+                CompanionFrameFacts {
+                    alternate: true,
+                    ..frame
+                },
+                CompanionFrameFacts {
+                    app_mouse: true,
+                    ..frame
+                },
+                CompanionFrameFacts {
+                    selection: true,
+                    ..frame
+                },
+                CompanionFrameFacts {
+                    preedit: true,
+                    ..frame
+                },
+                CompanionFrameFacts {
+                    images: true,
+                    ..frame
+                },
+                CompanionFrameFacts {
+                    scroll_stable: false,
+                    ..frame
+                },
+                CompanionFrameFacts {
+                    projected_scroll_pending: true,
+                    ..frame
+                },
+            ] {
+                assert!(!blocked.allows());
+            }
         }
     }
 

@@ -1,4 +1,5 @@
 /// 搜索功能模块
+use crate::review_text::{bound_input_line, contains_spoofing_or_replacement};
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -12,34 +13,6 @@ pub const MAX_SEARCH_SCAN_BYTES: usize = 8 * 1024 * 1024;
 /// One-line find query budget, matching the overlay pickers so a paste cannot
 /// compile an unbounded regex against scrollback.
 pub(crate) const MAX_SEARCH_QUERY_BYTES: usize = jterm_core::workflows::MAX_PICKER_QUERY_BYTES;
-
-fn bound_query_text(query: impl Into<String>) -> String {
-    let mut query: String = query
-        .into()
-        .chars()
-        .filter_map(|character| {
-            if character.is_control() {
-                None
-            } else if jterm_core::review_input::is_visual_spoofing_character(character) {
-                Some('\u{fffd}')
-            } else {
-                Some(character)
-            }
-        })
-        .collect();
-    if query.len() > MAX_SEARCH_QUERY_BYTES {
-        let mut end = MAX_SEARCH_QUERY_BYTES;
-        while end > 0 && !query.is_char_boundary(end) {
-            end -= 1;
-        }
-        query.truncate(end);
-    }
-    query
-}
-
-fn find_query_is_unsafe(query: &str) -> bool {
-    query.contains('\u{fffd}') || jterm_core::review_input::contains_visual_spoofing(query)
-}
 
 /// Regex diagnostics quote the draft. Keep them inside one bounded UI line.
 pub(crate) fn safe_regex_error(error: impl std::fmt::Display) -> String {
@@ -288,13 +261,11 @@ impl SearchState {
         policy_revision: u64,
         previous: bool,
     ) {
-        if self.results_grid_version != Some(terminal.get_grid_version())
+        let stale = self.results_grid_version != Some(terminal.get_grid_version())
             || self.results_session_idx != Some(session_idx)
-            || self.results_session_id.as_deref() != Some(session_id)
-        {
-            if !self.refresh_for_terminal(terminal, session_idx, session_id, policy_revision) {
-                self.navigation_pending = true;
-            }
+            || self.results_session_id.as_deref() != Some(session_id);
+        if stale && !self.refresh_for_terminal(terminal, session_idx, session_id, policy_revision) {
+            self.navigation_pending = true;
         }
         if self.matches.is_empty() {
             return;
@@ -341,7 +312,7 @@ impl SearchState {
     /// back into the search box.
     pub fn restore_history(&mut self, entries: impl IntoIterator<Item = SearchHistoryEntry>) {
         for mut entry in entries.into_iter().take(50) {
-            entry.query = bound_query_text(entry.query);
+            entry.query = bound_input_line(&entry.query, MAX_SEARCH_QUERY_BYTES);
             if !entry.query.is_empty() {
                 self.history.push_back(entry);
             }
@@ -379,7 +350,7 @@ impl SearchState {
     /// budget is enforced on a char boundary so the overlay field and history
     /// restore share one contract.
     pub fn set_query(&mut self, query: impl Into<String>) {
-        let bounded = bound_query_text(query);
+        let bounded = bound_input_line(&query.into(), MAX_SEARCH_QUERY_BYTES);
         if bounded != self.query {
             self.query = bounded;
             self.history_nav_index = None;
@@ -479,7 +450,7 @@ impl SearchState {
         if self.history_nav_index.is_none() {
             self.history_draft = Some((self.query.clone(), self.use_regex, self.case_sensitive));
         }
-        self.query = bound_query_text(entry.query.clone());
+        self.query = bound_input_line(&entry.query, MAX_SEARCH_QUERY_BYTES);
         self.use_regex = entry.is_regex;
         self.case_sensitive = entry.case_sensitive;
         self.history_nav_index = Some(idx);
@@ -491,7 +462,7 @@ impl SearchState {
     fn detach_edited_history(&mut self) {
         if self.history_nav_index.is_some_and(|idx| {
             self.history.get(idx).is_none_or(|entry| {
-                self.query != bound_query_text(entry.query.clone())
+                self.query != bound_input_line(&entry.query, MAX_SEARCH_QUERY_BYTES)
                     || self.use_regex != entry.is_regex
                     || self.case_sensitive != entry.case_sensitive
             })
@@ -553,7 +524,7 @@ impl SearchEngine {
         if query.is_empty() {
             return (Vec::new(), None, false);
         }
-        if find_query_is_unsafe(query) {
+        if contains_spoofing_or_replacement(query) {
             return (
                 Vec::new(),
                 Some("Query contains control or visual-spoofing characters".to_string()),
@@ -1467,8 +1438,8 @@ mod tests {
         assert!(error.len() <= 160);
         assert!(!error.chars().any(char::is_control));
         assert_eq!(find_error_summary(&error), "Invalid regex");
-        let parse_error = RegexBuilder::new("[").build().unwrap_err();
-        let detail = safe_regex_error(parse_error);
+        let (_, error, _) = SearchEngine::search(&terminal, "[", true, true, &mut None);
+        let detail = error.unwrap();
         assert_eq!(find_error_summary(&detail), "unclosed character class");
         assert!(!detail.contains('\u{fffd}'));
         let diagnostic = safe_regex_error("bad\n\u{1b}[31m\u{202e}pattern");

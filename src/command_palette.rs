@@ -1,3 +1,4 @@
+use crate::review_text::{bound_input_line, contains_spoofing_or_replacement};
 use fuzzy_matcher::skim::SkimMatcherV2;
 /// 命令调色板模块
 use fuzzy_matcher::FuzzyMatcher;
@@ -29,34 +30,6 @@ pub const MAX_AI_QUERY_BYTES: usize = 64 * 1024;
 /// One-line overlay query budget, shared with the workflow and history
 /// pickers so a paste cannot grow the field and the fuzzy haystack without bound.
 pub(crate) const MAX_PALETTE_QUERY_BYTES: usize = jterm_core::workflows::MAX_PICKER_QUERY_BYTES;
-
-fn palette_query_is_unsafe(query: &str) -> bool {
-    query.contains('\u{fffd}') || jterm_core::review_input::contains_visual_spoofing(query)
-}
-
-fn bound_palette_query(query: impl Into<String>, max_bytes: usize) -> String {
-    let mut query: String = query
-        .into()
-        .chars()
-        .filter_map(|character| {
-            if character.is_control() {
-                None
-            } else if jterm_core::review_input::is_visual_spoofing_character(character) {
-                Some('\u{fffd}')
-            } else {
-                Some(character)
-            }
-        })
-        .collect();
-    if query.len() > max_bytes {
-        let mut end = max_bytes;
-        while end > 0 && !query.is_char_boundary(end) {
-            end -= 1;
-        }
-        query.truncate(end);
-    }
-    query
-}
 
 /// 命令类别
 #[derive(Clone, Debug, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -923,8 +896,7 @@ impl CommandPalette {
         let rest = rest.trim();
         if rest.is_empty()
             || rest.len() > MAX_AI_QUERY_BYTES
-            || rest.contains('\u{fffd}')
-            || jterm_core::review_input::contains_visual_spoofing(rest)
+            || contains_spoofing_or_replacement(rest)
         {
             None
         } else {
@@ -1049,15 +1021,15 @@ impl CommandPalette {
             self.ask_ai_input_too_large = request.len() > MAX_AI_QUERY_BYTES;
             if self.ask_ai_input_too_large {
                 let preview: String = request.chars().take(MAX_PALETTE_QUERY_BYTES).collect();
-                bound_palette_query(format!("? {preview}"), MAX_PALETTE_QUERY_BYTES)
+                bound_input_line(&format!("? {preview}"), MAX_PALETTE_QUERY_BYTES)
             } else {
                 // Sanitizing a rejected Unicode scalar may expand it to U+FFFD.
                 // Retain that marker, rather than truncating it off and accepting
                 // a rewritten prefix. The request validator still enforces 64 KiB.
-                bound_palette_query(format!("? {request}"), MAX_AI_QUERY_BYTES * 3 + 2)
+                bound_input_line(&format!("? {request}"), MAX_AI_QUERY_BYTES * 3 + 2)
             }
         } else {
-            bound_palette_query(query, MAX_PALETTE_QUERY_BYTES)
+            bound_input_line(&query, MAX_PALETTE_QUERY_BYTES)
         };
         self.selected_index = 0;
         self.scroll_to_selected = true;
@@ -1102,7 +1074,7 @@ impl CommandPalette {
                 self.search_results.push((cmd, 50));
             }
         } else {
-            if palette_query_is_unsafe(&self.search_query) {
+            if contains_spoofing_or_replacement(&self.search_query) {
                 return;
             }
             // 使用模糊匹配

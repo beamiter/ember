@@ -56,6 +56,39 @@ impl fmt::Display for ReviewTextError {
     }
 }
 
+/// Filter editable text before it enters the UI. Charge the UTF-8 bytes
+/// of the displayed character, including any replacement glyph. Stop at
+/// the first character that won't fit, preserving the exact visible prefix.
+pub(crate) fn bound_input_line(text: &str, max_bytes: usize) -> String {
+    let display = |ch: char| {
+        if ch.is_control() {
+            None
+        } else if !ch.is_ascii() && is_visual_spoofing_character(ch) {
+            Some('\u{fffd}')
+        } else {
+            Some(ch)
+        }
+    };
+    // Copy an unchanged line in one pass. Otherwise grow only for visible
+    // characters so a paste of filtered controls retains no allocation.
+    if text.len() <= max_bytes && text.chars().all(|ch| display(ch) == Some(ch)) {
+        return text.to_owned();
+    }
+    let mut bounded = String::new();
+    for ch in text.chars().filter_map(display) {
+        if ch.len_utf8() > max_bytes - bounded.len() {
+            break;
+        }
+        bounded.push(ch);
+    }
+    bounded
+}
+
+/// A replacement glyph may have come from sanitizing an invisible character.
+pub(crate) fn contains_spoofing_or_replacement(text: &str) -> bool {
+    text.contains('\u{fffd}') || contains_visual_spoofing(text)
+}
+
 /// Strict single-line Agent/review validator. Tabs and every non-ASCII-space
 /// whitespace character are intentionally rejected along with C0/C1.
 pub(crate) fn validate_single_line(text: &str, max_bytes: usize) -> Result<&str, ReviewTextError> {
@@ -68,15 +101,10 @@ pub(crate) fn validate_single_line(text: &str, max_bytes: usize) -> Result<&str,
     if text.chars().any(char::is_control) {
         return Err(ReviewTextError::ControlCharacter);
     }
-    if text.contains('\u{fffd}') || contains_visual_spoofing(text) {
+    if contains_spoofing_or_replacement(text) {
         return Err(ReviewTextError::VisualSpoof);
     }
     Ok(text)
-}
-
-#[allow(dead_code)] // consumed by the binary-only command timeline module
-fn is_c0_or_c1(character: char) -> bool {
-    matches!(character as u32, 0x00..=0x1f | 0x7f..=0x9f)
 }
 
 /// Prepare text that will enter the shell's editable prompt.
@@ -106,7 +134,7 @@ pub(crate) fn sanitize_prompt_payload(
                 sanitized.push('\n');
             }
             '\n' | '\t' => sanitized.push(character),
-            control if is_c0_or_c1(control) => {}
+            control if control.is_control() => {}
             visual if is_visual_spoofing_character(visual) => {
                 had_visual_spoofing = true;
                 if visual_spoofing == VisualSpoofDisposition::Reject {
@@ -182,23 +210,20 @@ fn visible_bounded_with_lines(text: &str, max_bytes: usize, multiline: bool) -> 
             continue;
         }
         let replacement = match character {
-            '\n' => "\\n".to_string(),
-            '\r' => "\\r".to_string(),
-            '\t' => "\\t".to_string(),
-            unsafe_character => format!("\\u{{{:X}}}", unsafe_character as u32),
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            unsafe_character => &format!("\\u{{{:X}}}", unsafe_character as u32),
         };
         if replacement.len() > max_bytes.saturating_sub(visible.len()) {
             truncated = true;
             break;
         }
-        visible.push_str(&replacement);
+        visible.push_str(replacement);
     }
-    if truncated && max_bytes >= 3 {
-        while !visible.is_empty() && "…".len() > max_bytes.saturating_sub(visible.len()) {
+    if truncated && max_bytes >= '…'.len_utf8() {
+        while visible.len() > max_bytes - '…'.len_utf8() {
             visible.pop();
-            while !visible.is_char_boundary(visible.len()) {
-                visible.pop();
-            }
         }
         visible.push('…');
     }
@@ -218,6 +243,21 @@ pub(crate) fn bound_toast_text(text: impl Into<String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_limits_count_visible_utf8_bytes_and_keep_a_prefix() {
+        assert_eq!(bound_input_line("abc", 0), "");
+        assert_eq!(bound_input_line("\r\n\t", 4096).capacity(), 0);
+        assert_eq!(bound_input_line("a\r\n\t\u{1b}\u{85}b", 2), "ab");
+        assert_eq!(bound_input_line("a界b", 3), "a");
+        assert_eq!(bound_input_line("a界b", 4), "a界");
+        // U+00AD expands from two bytes to three.
+        assert_eq!(bound_input_line("a\u{ad}b", 3), "a");
+        assert_eq!(bound_input_line("a\u{ad}b", 4), "a\u{fffd}");
+        assert!(contains_spoofing_or_replacement("a\u{fffd}"));
+        assert!(contains_spoofing_or_replacement("a\u{202e}"));
+        assert!(!contains_spoofing_or_replacement("a界b"));
+    }
 
     #[test]
     fn strict_validator_delegates_spoofing_to_core_and_keeps_ember_budgets() {

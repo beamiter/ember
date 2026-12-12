@@ -87,11 +87,11 @@ impl MissionPanel {
         self.attention = Some(item.clone());
         self.attention_changes = false;
         self.evidence.clear_task();
-        if !self
+        if self
             .host
             .selected
             .as_ref()
-            .is_some_and(|saved| saved.id == item.mission_id)
+            .is_none_or(|saved| saved.id != item.mission_id)
         {
             // Reopening a saved report invalidates its current gates in core.
             // The next poll retires this selection if the entry has changed.
