@@ -128,6 +128,21 @@ struct X11OwnerRegistration {
     startup: Option<host::NativeX11Startup>,
 }
 
+// Replies are queued before this ready-event wake. A nonzero delay schedules
+// one root pass without egui's additional immediate-settle repaint.
+fn wake_shared_host(ctx: &egui::Context) {
+    ctx.request_repaint_after_for(std::time::Duration::from_millis(1), egui::ViewportId::ROOT);
+}
+
+#[derive(PartialEq)]
+struct BodyStyle {
+    glyph_revision: u64,
+    contrast: bool,
+    dark: bool,
+    scale: u32,
+    text: egui::Color32,
+}
+
 pub(crate) struct EvaHost {
     runtime: Option<SharedHost>,
     materials: crate::eva_workspace_materials::Materials,
@@ -152,7 +167,8 @@ pub(crate) struct EvaHost {
     night: bool,
     memory_retrieval: Vec<host::MemoryScope>,
     memory_retrieval_until: Option<Instant>,
-    pose_key: String,
+    pose_key: Option<(atlas::Pose, Option<host::TaskStatus>)>,
+    visual_token: Option<host::Token>,
     last_frame_at: Instant,
     card: bool,
     card_settings: bool,
@@ -249,9 +265,16 @@ pub(crate) struct EvaHost {
     memory_next: Option<i64>,
     memory_edit_target: Option<MemoryEditTarget>,
     memory_status: String,
-    cache: Option<(String, std::sync::Arc<egui::Galley>)>,
+    body: host::expressions::LiveBody,
+    cache: Option<(BodyStyle, std::sync::Arc<egui::Galley>)>,
     preview_cache: Option<(String, std::sync::Arc<egui::Galley>)>,
-    expression: Option<(host::expressions::Performance, Instant)>,
+    expression: Option<(host::expressions::Playback, Instant)>,
+    expression_galley: Option<(
+        std::sync::Arc<host::expressions::StageFrame>,
+        u32,
+        u32,
+        std::sync::Arc<egui::Galley>,
+    )>,
 }
 impl Default for EvaHost {
     fn default() -> Self {
@@ -279,7 +302,8 @@ impl Default for EvaHost {
             night: false,
             memory_retrieval: Vec::new(),
             memory_retrieval_until: None,
-            pose_key: String::new(),
+            pose_key: None,
+            visual_token: None,
             last_frame_at: Instant::now(),
             card: false,
             card_settings: false,
@@ -370,9 +394,11 @@ impl Default for EvaHost {
             memory_next: None,
             memory_edit_target: None,
             memory_status: String::new(),
+            body: Default::default(),
             cache: None,
             preview_cache: None,
             expression: None,
+            expression_galley: None,
         }
     }
 }
@@ -406,6 +432,7 @@ impl EvaHost {
             }
             if !focused || escape {
                 self.expression = None;
+                self.expression_galley = None;
             }
             events.clear();
             ctx.input_mut(|input| {
@@ -738,13 +765,13 @@ impl EvaHost {
                         "ember",
                         RetirementCapability::NativePresented,
                         Some(owner.xid),
-                        move || ctx.request_repaint(),
+                        move || wake_shared_host(&ctx),
                     );
                 }
                 let (host, startup) = SharedHost::from_env_delegating_pending_x11(
                     "ember",
                     RetirementCapability::NativePresented,
-                    move || ctx.request_repaint(),
+                    move || wake_shared_host(&ctx),
                 );
                 owner.startup = Some(startup);
                 return host;
@@ -752,7 +779,7 @@ impl EvaHost {
             SharedHost::from_env_delegating(
                 "ember",
                 RetirementCapability::NativePresented,
-                move || ctx.request_repaint(),
+                move || wake_shared_host(&ctx),
             )
         })
     }
@@ -1575,7 +1602,7 @@ impl EvaHost {
                                                 self.motion
                                             };
                                             self.expression = Some((
-                                                host::expressions::Performance::new(
+                                                host::expressions::Playback::new(
                                                     expression,
                                                     self.skin,
                                                     motion,
@@ -1618,36 +1645,50 @@ impl EvaHost {
             || self.close_requested
         {
             self.expression = None;
+            self.expression_galley = None;
         }
-        let Some((performance, started)) = &self.expression else {
+        let quiet = self
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.gate.quiet() || runtime.gate.night());
+        let limit = if self.reduced_motion || self.motion == atlas::Motion::Static {
+            atlas::Motion::Static
+        } else if quiet || self.motion == atlas::Motion::Calm {
+            atlas::Motion::Calm
+        } else {
+            atlas::Motion::Full
+        };
+        let Some((performance, started)) = &mut self.expression else {
             return;
         };
-        let Some(frame) = performance.sample(started.elapsed()) else {
-            self.expression = None;
-            return;
-        };
-        let remaining = performance.duration().saturating_sub(started.elapsed());
-        ui.ctx().request_repaint_after(
-            performance
-                .frame_interval()
-                .unwrap_or(remaining)
-                .min(remaining),
-        );
+        let elapsed = started.elapsed();
+        performance.restrict_motion(limit);
         let rect = ui.ctx().viewport_rect();
-        let foreground = egui::Color32::from_rgb(
-            frame.foreground[0],
-            frame.foreground[1],
-            frame.foreground[2],
+        let content = egui::Rect::from_min_max(
+            rect.min + egui::vec2(8.0, 52.0),
+            egui::pos2(
+                (rect.max.x - 8.0).max(rect.min.x + 8.0),
+                (rect.max.y - 8.0).max(rect.min.y + 52.0),
+            ),
         );
+        let Some(frame) = performance.frame_for(elapsed, content.width(), content.height()) else {
+            self.expression = None;
+            self.expression_galley = None;
+            return;
+        };
+        if let Some(delay) = performance.next_wake(elapsed) {
+            crate::session::request_publication_repaint(ui.ctx(), delay);
+        }
         let background = egui::Color32::from_rgb(
             frame.background[0],
             frame.background[1],
             frame.background[2],
         );
-        let font_size = (rect.width() / (host::expressions::COLS as f32 * 0.62))
-            .min((rect.height() - 56.0).max(1.0) / (host::expressions::ROWS as f32 * 1.2))
-            .max(1.0);
+        let font_size = (content.width() / (frame.cols() as f32 * 0.62))
+            .min(content.height() / (frame.height() as f32 * 1.2))
+            .max(0.01);
         let mut close = false;
+        let pixels_per_point = ui.ctx().pixels_per_point().to_bits();
         egui::Area::new(egui::Id::new("eva-expression-stage"))
             .order(egui::Order::Foreground)
             .fixed_pos(rect.min)
@@ -1658,13 +1699,48 @@ impl EvaHost {
                 ui.set_clip_rect(rect);
                 ui.painter().rect_filled(rect, 0.0, background);
                 ui.allocate_rect(rect, egui::Sense::click_and_drag());
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    &frame.art,
-                    FontId::monospace(font_size),
-                    foreground,
-                );
+                if self
+                    .expression_galley
+                    .as_ref()
+                    .is_none_or(|(cached, size, scale, _)| {
+                        !std::sync::Arc::ptr_eq(cached, &frame)
+                            || *size != font_size.to_bits()
+                            || *scale != pixels_per_point
+                    })
+                {
+                    let mut job = egui::text::LayoutJob::default();
+                    for (index, row) in frame.rows().enumerate() {
+                        if index > 0 {
+                            job.append(
+                                "\n",
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: FontId::monospace(font_size),
+                                    line_height: Some(font_size * 1.2),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        for (run, color) in row {
+                            job.append(
+                                run,
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: FontId::monospace(font_size),
+                                    line_height: Some(font_size * 1.2),
+                                    color: egui::Color32::from_rgb(color[0], color[1], color[2]),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
+                    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+                    self.expression_galley =
+                        Some((frame.clone(), font_size.to_bits(), pixels_per_point, galley));
+                }
+                let galley = self.expression_galley.as_ref().unwrap().3.clone();
+                let origin = content.center() - galley.size() / 2.0;
+                ui.painter().galley(origin, galley, egui::Color32::WHITE);
                 ui.scope_builder(
                     egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
                         rect.min + egui::vec2(16.0, 12.0),
@@ -1677,6 +1753,7 @@ impl EvaHost {
             });
         if close {
             self.expression = None;
+            self.expression_galley = None;
         }
     }
 
@@ -3628,6 +3705,10 @@ impl EvaHost {
     ) {
         let pass = ui.ctx().cumulative_pass_nr();
         if self.expression.is_some() {
+            self.pose_key = None;
+            self.visual_token = None;
+            self.body.clear();
+            self.cache = None;
             return;
         }
         if self.painted_pass == Some(pass) {
@@ -3639,6 +3720,8 @@ impl EvaHost {
         let anchor_changed = self.anchor != anchor;
         if anchor_changed {
             self.anchor = anchor;
+            self.pose_key = None;
+            self.body.clear();
             self.cache = None;
         }
         let safe = surface.map(|(_, _, rect)| rect);
@@ -3686,52 +3769,82 @@ impl EvaHost {
                 exclusions: vec![],
             });
         }
-        let Some(safe) = safe else { return };
-        let runtime = self.runtime(ui.ctx());
-        let Some(token) = runtime.gate.token().cloned() else {
+        let Some(safe) = safe else {
+            self.visual_token = None;
+            self.pose_key = None;
+            self.body.clear();
+            self.cache = None;
             return;
         };
+        let runtime = self.runtime(ui.ctx());
+        let Some(token) = runtime.gate.token().cloned() else {
+            self.visual_token = None;
+            self.pose_key = None;
+            self.body.clear();
+            self.cache = None;
+            return;
+        };
+        let work_pose = runtime.gate.work_pose();
+        let local_calm_idle = runtime.gate.local_calm_idle();
+        let known_pose = atlas::Pose::from_key(runtime.gate.pose());
+        let quiet_motion = runtime.gate.quiet() || runtime.gate.night();
+        if self.visual_token.as_ref() != Some(&token) {
+            self.visual_token = Some(token.clone());
+            self.pose_key = None;
+        }
         let body_id = egui::Id::new((
             "eva-companion-body",
             token.boot_id,
             token.incarnation,
             token.epoch,
         ));
-        let pose = atlas::Pose::from_key(runtime.gate.pose()).unwrap_or(atlas::Pose::Idle);
+        let Some(pose) = known_pose else {
+            self.pose_key = None;
+            self.body.clear();
+            self.cache = None;
+            return;
+        };
+        let pose_clock_key = Some((pose, work_pose));
         let now = Instant::now();
-        if self.pose_key != pose.key()
+        if self.pose_key != pose_clock_key
             || now.duration_since(self.last_frame_at) > std::time::Duration::from_secs(30)
         {
             self.born = now;
-            self.pose_key = pose.key().into();
+            self.pose_key = pose_clock_key;
         }
         self.last_frame_at = now;
         let mut request = atlas::Request::new(self.skin, pose);
-        // Calm already receives discrete idle gestures from the daemon.
-        // A steady generic Idle frame avoids waking the terminal between them.
-        request.motion = match (pose, self.motion) {
-            (atlas::Pose::Idle, atlas::Motion::Calm) => atlas::Motion::Static,
-            (_, motion) => motion,
+        request.motion = if self.motion == atlas::Motion::Full && quiet_motion {
+            atlas::Motion::Calm
+        } else {
+            self.motion
         };
         request.reduced_motion = self.reduced_motion;
         request.elapsed_ms = self.born.elapsed().as_millis() as u64;
-        let Some(frame) = atlas::sample(request) else {
-            return;
-        };
         let visible_motion = if self.reduced_motion || self.motion == atlas::Motion::Static {
             Motion::Static
         } else {
             Motion::Animated
         };
-        let width = frame.width as f32 * 6.6;
-        let height = frame.height as f32 * 11.0;
-        if safe.width() < width || safe.height() < height {
-            // Compact is a non-animated text alternative, not a second body.
+        let width = atlas::WIDTH as f32 * 6.6;
+        let height = atlas::HEIGHT as f32 * 11.0;
+        let compact = safe.width() < width || safe.height() < height;
+        if safe.width() < host::expressions::COMPACT_COLS as f32 * 6.6
+            || safe.height() < host::expressions::COMPACT_ROWS as f32 * 11.0
+        {
+            self.body.clear();
+            self.cache = None;
+            // Below the compact glyph envelope only text can fit.
             if safe.width() >= 100.0 && safe.height() >= 18.0 {
-                ui.painter().text(
+                ui.painter().with_clip_rect(safe).text(
                     safe.right_bottom(),
                     egui::Align2::RIGHT_BOTTOM,
-                    format!("Eva · {}", pose.key()),
+                    format!(
+                        "Eva · {}",
+                        work_pose
+                            .map(host::expressions::work_label)
+                            .unwrap_or(pose.key())
+                    ),
                     FontId::monospace(11.0),
                     ui.visuals().text_color(),
                 );
@@ -3741,20 +3854,25 @@ impl EvaHost {
             }
             return;
         }
-        let key = format!(
-            "{:?}:{:?}:{:?}:{}:{}:{}:{}:{:?}",
-            self.skin,
-            pose,
-            self.motion,
-            frame.frame_index,
-            self.high_contrast,
-            ui.visuals().dark_mode,
-            ui.ctx().pixels_per_point().to_bits(),
-            ui.visuals().text_color().to_array()
-        );
-        if self.cache.as_ref().is_none_or(|(k, _)| k != &key) {
-            let galley = crate::eva_glyphs::shape(ui, &frame, self.skin, self.high_contrast);
-            self.cache = Some((key, galley));
+        self.body
+            .update_body(request, work_pose, compact, local_calm_idle);
+        let Some(frame) = self.body.frame() else {
+            return;
+        };
+        let style = BodyStyle {
+            glyph_revision: self.body.glyph_revision(),
+            contrast: self.high_contrast,
+            dark: ui.visuals().dark_mode,
+            scale: ui.ctx().pixels_per_point().to_bits(),
+            text: ui.visuals().text_color(),
+        };
+        if self
+            .cache
+            .as_ref()
+            .is_none_or(|(cached, _)| cached != &style)
+        {
+            let galley = crate::eva_glyphs::shape(ui, frame, self.skin, self.high_contrast);
+            self.cache = Some((style, galley));
         }
         let galley = self.cache.as_ref().unwrap().1.clone();
         let Some(rect) = crate::eva_glyphs::paint(ui, safe, galley) else {
@@ -3769,13 +3887,16 @@ impl EvaHost {
         if response.clicked() {
             self.card = true;
         }
+        let index = frame.frame_index;
+        let next = frame.next_frame_in_ms;
         self.runtime(ui.ctx()).body_submitted(pass);
         self.painted_pass = Some(pass);
-        self.trace
-            .body_drawn(visible_motion, pose.key(), frame.frame_index);
-        if let Some(ms) = frame.next_frame_in_ms {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(ms));
+        self.trace.body_drawn(visible_motion, pose.key(), index);
+        if let Some(ms) = next {
+            crate::session::request_publication_repaint(
+                ui.ctx(),
+                std::time::Duration::from_millis(ms),
+            );
         }
     }
 }
@@ -3836,6 +3957,204 @@ fn agent_validation(status: jterm_core::agent_task::TaskValidationStatus) -> hos
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn egui_deadline_delay(
+        remaining: std::time::Duration,
+        compensate: bool,
+    ) -> (std::time::Duration, std::time::Duration) {
+        let ctx = egui::Context::default();
+        let mut prediction = std::time::Duration::ZERO;
+        let mut delay = std::time::Duration::ZERO;
+        // Drain the initial viewport's repaint requests before inspecting the
+        // same scheduling path used by the native host.
+        for pass in 0..4 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(pass as f64),
+                    predicted_dt: 0.016,
+                    ..Default::default()
+                },
+                |ui| {
+                    if pass == 3 {
+                        prediction = ui.input(|input| {
+                            std::time::Duration::try_from_secs_f32(input.predicted_dt).unwrap()
+                        });
+                        if compensate {
+                            crate::session::request_publication_repaint(ui.ctx(), remaining);
+                        } else {
+                            ui.ctx().request_repaint_after(remaining);
+                        }
+                    }
+                },
+            );
+            delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            output.textures_delta.clear();
+        }
+        (delay, prediction)
+    }
+
+    #[test]
+    fn ready_ipc_wake_has_no_extra_settle_pass() {
+        use std::time::Duration;
+        let delay_after_ready_wake = |immediate: bool| {
+            let ctx = egui::Context::default();
+            for pass in 0..4 {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        time: Some(pass as f64),
+                        ..Default::default()
+                    },
+                    |_| {},
+                );
+                output.textures_delta.clear();
+            }
+            if immediate {
+                ctx.request_repaint();
+            } else {
+                wake_shared_host(&ctx);
+            }
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(4.0),
+                    ..Default::default()
+                },
+                |_| {},
+            );
+            let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            output.textures_delta.clear();
+            delay
+        };
+        assert_eq!(delay_after_ready_wake(true), Duration::ZERO);
+        assert_eq!(delay_after_ready_wake(false), Duration::MAX);
+    }
+
+    #[test]
+    fn resident_glyph_cache_key_ignores_label_only_updates() {
+        let mut body = host::expressions::LiveBody::default();
+        let mut request = atlas::Request::new(atlas::Skin::Cat, atlas::Pose::Idle);
+        request.motion = atlas::Motion::Calm;
+        let style = |glyph_revision| BodyStyle {
+            glyph_revision,
+            contrast: false,
+            dark: true,
+            scale: 1.0f32.to_bits(),
+            text: egui::Color32::WHITE,
+        };
+        body.update_resident(request, None);
+        let initial_style = style(body.glyph_revision());
+        let initial_label = body.frame().unwrap().accessible_label.clone();
+        request.pose = atlas::Pose::Blink;
+        assert!(body.update_resident(request, None));
+        assert_ne!(initial_label, body.frame().unwrap().accessible_label);
+        assert!(
+            initial_style == style(body.glyph_revision()),
+            "same pixels retain their galley"
+        );
+        request.elapsed_ms = 300;
+        assert!(body.update_resident(request, None));
+        assert!(
+            initial_style != style(body.glyph_revision()),
+            "closed eyes invalidate the galley"
+        );
+        let mut high_contrast = style(body.glyph_revision());
+        high_contrast.contrast = true;
+        assert!(high_contrast != style(body.glyph_revision()));
+    }
+
+    #[test]
+    fn eva_exact_deadlines_do_not_repeat_unchanged_frames_before_the_boundary() {
+        use std::time::Duration;
+        for remaining in [
+            Duration::ZERO,
+            Duration::from_millis(1),
+            Duration::from_millis(15),
+            Duration::from_millis(16),
+            Duration::from_millis(17),
+            Duration::from_secs(1),
+        ] {
+            let (early, prediction) = egui_deadline_delay(remaining, false);
+            let (compensated, _) = egui_deadline_delay(remaining, true);
+            assert_eq!(early, remaining.saturating_sub(prediction));
+            assert!(compensated >= remaining + Duration::from_millis(1));
+        }
+
+        let mut body = host::expressions::LiveBody::default();
+        let mut request = atlas::Request::new(atlas::Skin::Cat, atlas::Pose::Idle);
+        request.motion = atlas::Motion::Full;
+        assert!(body.update_compact(request, None));
+        let boundary = body.frame().unwrap().next_frame_in_ms.unwrap();
+        request.elapsed_ms = boundary - 1;
+        assert!(!body.update_compact(request, None));
+        let remaining = Duration::from_millis(body.frame().unwrap().next_frame_in_ms.unwrap());
+        assert_eq!(remaining, Duration::from_millis(1));
+        assert_eq!(egui_deadline_delay(remaining, false).0, Duration::ZERO);
+        assert!(
+            !body.update_compact(request, None),
+            "an early repaint still holds the same body"
+        );
+        assert!(egui_deadline_delay(remaining, true).0 >= remaining);
+        request.elapsed_ms = boundary;
+        assert!(body.update_compact(request, None));
+
+        let show = host::expressions::Playback::new(
+            host::expressions::Expression::Happy,
+            atlas::Skin::Cat,
+            atlas::Motion::Static,
+            false,
+        );
+        let final_hold = show.duration() - Duration::from_millis(1);
+        let remaining = show.next_wake(final_hold).unwrap();
+        assert_eq!(egui_deadline_delay(remaining, false).0, Duration::ZERO);
+        assert!(egui_deadline_delay(remaining, true).0 >= remaining);
+        assert!(
+            show.next_wake(show.duration()).is_none(),
+            "expiry never rearms the stage"
+        );
+    }
+
+    #[test]
+    fn expression_stage_small_windows_fit_below_close_and_reuse_glyphs() {
+        for (width, height) in [(220.0, 160.0), (400.0, 300.0), (900.0, 640.0)] {
+            let ctx = egui::Context::default();
+            let mut eva = EvaHost::default();
+            eva.expression = Some((
+                host::expressions::Playback::new(
+                    host::expressions::Expression::Happy,
+                    atlas::Skin::Cat,
+                    atlas::Motion::Static,
+                    false,
+                ),
+                Instant::now(),
+            ));
+            let input = || egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, height),
+                )),
+                focused: true,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input(), |ui| eva.expression_ui(ui));
+            output.textures_delta.clear();
+            let first = eva
+                .expression_galley
+                .as_ref()
+                .expect("stage paints")
+                .3
+                .clone();
+            assert!(first.size().x <= width - 16.0 + 1.0);
+            assert!(first.size().y <= height - 60.0 + 1.0);
+            let mut output = ctx.run_ui(input(), |ui| eva.expression_ui(ui));
+            output.textures_delta.clear();
+            assert!(std::sync::Arc::ptr_eq(
+                &first,
+                &eva.expression_galley.as_ref().unwrap().3
+            ));
+            eva.reduced_motion(true);
+            let mut output = ctx.run_ui(input(), |ui| eva.expression_ui(ui));
+            output.textures_delta.clear();
+            assert!(eva.expression.is_some());
+        }
+    }
 
     #[test]
     fn project_memory_uses_only_the_current_project_and_preserves_reviewed_management() {

@@ -1646,7 +1646,9 @@ fn canvas_padding_companion_region(
     if !line_height.is_finite() || line_height <= 0.0 || !content.is_finite() {
         return None;
     }
-    let end = viewport.chat_composer_rows()?.start;
+    let end = viewport
+        .chat_composer_rows()
+        .map_or(viewport.rows(), |rows| rows.start);
     let start = (0..end)
         .rev()
         .take_while(|&row| {
@@ -6828,37 +6830,37 @@ impl TerminalRenderer {
                 .and_then(|entry| {
                     // Structural canvas padding can fit the full shared
                     // atlas even when the active raw card only fits Compact.
-                    viewport
-                        .chat_composer_rows()
-                        .and_then(|rows| {
-                            canvas_padding_companion_region(
-                                &viewport,
-                                content_rect,
-                                line_height,
-                                self.shared_composer_rect(content_rect, rows).top(),
-                            )
-                        })
-                        .or_else(|| {
-                            let cursor = Self::projected_buffer_point(
-                                terminal,
-                                &viewport,
-                                (
-                                    terminal
-                                        .total_lines_scrolled
-                                        .saturating_add(terminal.get_cursor_pos().0 as u64),
-                                    terminal.get_cursor_pos().1,
-                                ),
-                            )?;
-                            active_companion_region(
-                                &viewport,
-                                entry.span,
-                                cursor.row,
-                                content_rect,
-                                line_height,
-                                self.block_compact,
-                            )
-                        })
-                        .map(|region| (entry.id.clone(), viewport.key(), region))
+                    canvas_padding_companion_region(
+                        &viewport,
+                        content_rect,
+                        line_height,
+                        viewport
+                            .chat_composer_rows()
+                            .map_or(content_rect.bottom(), |rows| {
+                                self.shared_composer_rect(content_rect, rows).top()
+                            }),
+                    )
+                    .or_else(|| {
+                        let cursor = Self::projected_buffer_point(
+                            terminal,
+                            &viewport,
+                            (
+                                terminal
+                                    .total_lines_scrolled
+                                    .saturating_add(terminal.get_cursor_pos().0 as u64),
+                                terminal.get_cursor_pos().1,
+                            ),
+                        )?;
+                        active_companion_region(
+                            &viewport,
+                            entry.span,
+                            cursor.row,
+                            content_rect,
+                            line_height,
+                            self.block_compact,
+                        )
+                    })
+                    .map(|region| (entry.id.clone(), viewport.key(), region))
                 });
         }
 
@@ -8870,6 +8872,43 @@ mod tests {
         terminal.process_input(b"\x1b]8;;https://example.com\x07 \x1b]8;;\x07");
         assert!(!terminal.vt.screen.grid.get(0, 0).hyperlink_id.is_none());
         assert!(!companion_cell_is_empty(terminal.vt.screen.grid.get(0, 0)));
+    }
+
+    #[test]
+    fn active_companion_running_uses_only_unmapped_padding_below_live_card() {
+        let mut terminal = TerminalState::new(80, 24);
+        terminal.process_input(b"\x1b]133;A\x07$ \x1b]133;B\x07sleep 8\r\n\x1b]133;C\x07");
+        use crate::terminal::{ProjectionPolicy, ProjectionViewState};
+        let mut policy = ProjectionPolicy::new();
+        policy.set_chat_mode(true);
+        policy.set_block_chrome(true, 0);
+        let viewport = terminal.projected_viewport_with_state(
+            HistoryProjection::identity(),
+            true,
+            &policy,
+            &mut ProjectionViewState::new(),
+        );
+        assert!(viewport.chat_composer_rows().is_none());
+        let content = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
+        let region = canvas_padding_companion_region(&viewport, content, 20.0, content.bottom())
+            .expect("running card leaves structural padding");
+        for row in
+            (region.top() / 20.0).floor() as usize..=(region.bottom() / 20.0).floor() as usize
+        {
+            assert_eq!(
+                viewport.row_kind(row),
+                Some(crate::terminal::ProjectedRowKind::Padding)
+            );
+            assert_eq!(viewport.view_document_row(row), None);
+        }
+        terminal.process_input(&b"visible output\r\n".repeat(30));
+        let full = terminal.projected_viewport_with_state(
+            HistoryProjection::identity(),
+            true,
+            &policy,
+            &mut ProjectionViewState::new(),
+        );
+        assert!(canvas_padding_companion_region(&full, content, 20.0, content.bottom()).is_none());
     }
 
     #[test]

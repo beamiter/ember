@@ -1,6 +1,10 @@
 # ember
 
-新版 Shared Eva 默认启用，由 JWM 随图形会话启动共享协调器。四端只连接同一协调器；设置 `eva_companion_enabled = false` 并重启窗口可关闭。旧本地 Organism 仅在显式关闭 Shared Eva 后使用。
+新版 Shared Eva 默认启用，由 JWM 随图形会话启动共享协调器。Anvil、Forge、Ember、Frost 和已启用共享模式的 Aether 连接同一协调器。设置 `eva_companion_enabled = false` 并重启窗口可关闭。旧本地 Organism 仅在显式关闭 Shared Eva 后使用。
+
+常驻角色可在 40×22 和 16×6 两种尺寸间切换，缩放时保留当前动作。连接支持任务状态标记的协调器后，Eva 会用 `RUN`、`REVIEW?`、`FAIL`、`OK` 区分当前任务的运行、待审阅、失败和短暂成功反馈。运行中的点不代表完成进度。旧版协调器仍可显示普通姿势。
+
+在 Eva 工作卡选择表情即可播放一次全屏 ASCII 动画。试试 **Firefly chase**（追萤火虫）、**Send love**（送爱心）、**Star shower**（星雨）或 **Peekaboo**（躲猫猫）。按 **Esc** 可提前返回。舞台会随窗口大小切换布局。播放中开启减少动态效果会停在当前姿势，到时自动退出。表演使用当前皮肤，不会发送对话或运行命令。
 
 Eva 的 Chat 工作卡提供原生 **Project plans**。先在 **Continue in another window** 为当前 pane 设置共享项目 scope，再刷新计划目录。可以编写节点、角色和依赖，审阅图与执行证据，绑定当前 Eva 建议后单独批准，并确认退休所审阅的计划。**Transfer plan control** 展示精确接收地址与一次性代码，供同项目的已连接窗格明确移交控制。任务创建、启动、权限审批和验证继续使用现有任务界面。
 

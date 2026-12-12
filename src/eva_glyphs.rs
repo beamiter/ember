@@ -22,10 +22,12 @@ pub(crate) fn shape(
 ) -> Arc<Galley> {
     let palette = skin.palette(false);
     let mut job = egui::text::LayoutJob::default();
-    for y in 0..frame.height {
-        for x in 0..frame.width {
-            let cell = &frame.cells[y * frame.width + x];
-            let c = palette.color(cell.ink);
+    let mut text = String::with_capacity(frame.width);
+    for (y, row) in frame.cells.chunks(frame.width).enumerate() {
+        for run in row.chunk_by(|a, b| high_contrast || a.ink == b.ink) {
+            text.clear();
+            text.extend(run.iter().map(|cell| cell.glyph));
+            let c = palette.color(run[0].ink);
             let color = if high_contrast {
                 ui.visuals().text_color()
             } else if ui.visuals().dark_mode {
@@ -34,7 +36,7 @@ pub(crate) fn shape(
                 Color32::from_rgb(c[0] / 2, c[1] / 2, c[2] / 2)
             };
             job.append(
-                &cell.glyph.to_string(),
+                &text,
                 0.0,
                 egui::TextFormat {
                     font_id: FontId::monospace(11.0),
@@ -80,12 +82,55 @@ mod tests {
     #[test]
     fn actual_egui_glyphs_all_skins_and_poses_keep_bounds_colors_and_document_height() {
         for skin in atlas::Skin::ALL {
-            for pose in atlas::Pose::ALL {
+            let samples = atlas::Pose::ALL
+                .into_iter()
+                .map(|pose| (pose, None))
+                .chain([
+                    (
+                        atlas::Pose::LookAt,
+                        Some(companion_host::TaskStatus::Running),
+                    ),
+                    (
+                        atlas::Pose::LookAt,
+                        Some(companion_host::TaskStatus::NeedsReview),
+                    ),
+                    (
+                        atlas::Pose::CelebrateBriefly,
+                        Some(companion_host::TaskStatus::Succeeded),
+                    ),
+                    (
+                        atlas::Pose::GuardFailure,
+                        Some(companion_host::TaskStatus::Failed),
+                    ),
+                ]);
+            let samples = samples.collect::<Vec<_>>();
+            let samples = samples
+                .iter()
+                .copied()
+                .map(|(pose, status)| (pose, status, false))
+                .chain(
+                    samples
+                        .iter()
+                        .copied()
+                        .map(|(pose, status)| (pose, status, true)),
+                );
+            for (pose, work_pose, compact) in samples {
                 let ctx = egui::Context::default();
                 ctx.set_visuals(egui::Visuals::dark());
                 let mut request = atlas::Request::new(skin, pose);
                 request.motion = atlas::Motion::Static;
-                let frame = atlas::sample(request).unwrap();
+                let mut body = companion_host::expressions::LiveBody::default();
+                if compact {
+                    body.update_compact(request, work_pose);
+                } else {
+                    body.update_resident(request, work_pose);
+                }
+                let frame = body.frame().unwrap();
+                if let Some(status) = work_pose {
+                    assert!(frame
+                        .accessible_label
+                        .contains(companion_host::expressions::work_label(status)));
+                }
                 assert!(frame.next_frame_in_ms.is_none());
                 let mut output = ctx.run_ui(
                     egui::RawInput {
@@ -98,8 +143,16 @@ mod tests {
                     |ui| {
                         let before = ui.available_rect_before_wrap();
                         let galley = shape(ui, &frame, skin, false);
-                        let safe =
-                            Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(400.0, 350.0));
+                        assert_eq!(galley.text(), frame.lines().join("\n"));
+                        assert!(galley.job.sections.len() < frame.cells.len() / 2);
+                        let safe = Rect::from_min_size(
+                            egui::pos2(10.0, 10.0),
+                            if compact {
+                                egui::vec2(110.0, 70.0)
+                            } else {
+                                egui::vec2(400.0, 350.0)
+                            },
+                        );
                         let composer =
                             Rect::from_min_size(egui::pos2(0.0, 400.0), egui::vec2(600.0, 100.0));
                         let painted = paint(ui, safe, galley).expect("native monospace frame fits");
@@ -125,6 +178,32 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn resident_size_transitions_invalidate_native_glyph_cache_without_replaying_time() {
+        let ctx = egui::Context::default();
+        let mut body = companion_host::expressions::LiveBody::default();
+        let mut request = atlas::Request::new(atlas::Skin::Cat, atlas::Pose::LookAt);
+        request.motion = atlas::Motion::Full;
+        request.elapsed_ms = 1_700;
+        let status = Some(companion_host::TaskStatus::Running);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            assert!(body.update_resident(request, status));
+            let full = shape(ui, body.frame().unwrap(), atlas::Skin::Cat, false);
+            assert!(body.update_compact(request, status));
+            let compact = shape(ui, body.frame().unwrap(), atlas::Skin::Cat, false);
+            assert!(compact.size().x < full.size().x);
+            assert!(compact.size().y < full.size().y);
+            assert!(body.update_resident(request, status));
+            let restored = shape(ui, body.frame().unwrap(), atlas::Skin::Cat, false);
+            assert_eq!(restored.text(), full.text());
+            assert_eq!(restored.size(), full.size());
+            request.visible = false;
+            body.update_compact(request, status);
+            assert!(body.frame().is_none());
+        });
+        output.textures_delta.clear();
+    }
+
     #[test]
     fn input_ime_approval_and_selection_remove_region() {
         let r = Some(Rect::from_min_size(
