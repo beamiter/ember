@@ -1,15 +1,16 @@
 //! Match native key presses to the input that survives terminal ownership filters.
 use crate::ui::{
     is_modifier_only_key, normalized_key, normalized_modifiers, pty_text_payload, HeldKittyKeys,
-    KittyRoutedEvent, NativeKeyEncoding, RoutedKeyPress,
+    KittyRoutedEvent, NativeKeyEncoding, RoutedKeyPress, EXTENDED_FUNCTION_KEYS,
 };
 use eframe::{NativeKeyEvent, NativeKeyKind, NativeKeyPhase, NativeKeyboardAnnotations};
 use egui::Event;
 use jterm_engine::input::{
-    encode_kitty_keypad_press, encode_kitty_text_press, kitty_keypad_report, kitty_modifier_report,
-    kitty_named_report, kitty_text_report, Key, KeyboardLocks, KeypadKey, KittyEventType,
-    KittyModifierKey, KittyTextKey, KITTY_REPORT_ALL_KEYS, KITTY_REPORT_ASSOCIATED_TEXT,
-    KITTY_REPORT_EVENT_TYPES,
+    kitty_extended_function_report, kitty_keypad_report, kitty_modifier_report,
+    kitty_named_report_with_locks, kitty_system_report, kitty_text_release_report,
+    kitty_text_report_with_locks, Key, KeyboardLocks, KeypadKey, KittyEventType, KittyKeyReport,
+    KittyModifierKey, KittySystemKey, KittyTextKey, Modifiers as WireModifiers,
+    KITTY_REPORT_ALL_KEYS, KITTY_REPORT_ASSOCIATED_TEXT, KITTY_REPORT_EVENT_TYPES,
 };
 use smallvec::SmallVec;
 use winit::keyboard::{Key as NativeKey, KeyCode, NamedKey, PhysicalKey};
@@ -19,7 +20,7 @@ pub(crate) struct FrameKeyboard(SmallVec<[NativePress; 4]>);
 
 #[derive(Default)]
 pub(crate) struct KittyKeyboardState {
-    owner: Option<(String, u16, bool)>,
+    owner: Option<(String, u64)>,
     held: HeldKittyKeys,
 }
 
@@ -36,14 +37,14 @@ impl KittyKeyboardState {
         &mut self,
         terminal: &str,
         flags: u16,
-        alternate_screen: bool,
+        generation: u64,
         focused: bool,
     ) -> HeldKittyKeys {
         if !focused || flags & KITTY_REPORT_EVENT_TYPES == 0 {
             self.clear();
-        } else if !self.targets(terminal, flags, alternate_screen) {
+        } else if !self.targets(terminal, generation) {
             self.held = HeldKittyKeys::default();
-            self.owner = Some((terminal.to_owned(), flags, alternate_screen));
+            self.owner = Some((terminal.to_owned(), generation));
         }
         std::mem::take(&mut self.held)
     }
@@ -54,10 +55,10 @@ impl KittyKeyboardState {
         }
     }
 
-    pub fn targets(&self, terminal: &str, flags: u16, alternate_screen: bool) -> bool {
-        self.owner.as_ref().is_some_and(|(owner, mode, alternate)| {
-            owner == terminal && *mode == flags && *alternate == alternate_screen
-        })
+    pub fn targets(&self, terminal: &str, generation: u64) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|(owner, active)| owner == terminal && *active == generation)
     }
 }
 
@@ -108,6 +109,48 @@ impl FrameKeyboard {
         self.0.iter().any(|press| match press.key.kind {
             NativeKeyKind::Named(key) => modifier_key(key, press.key.physical_key).is_some(),
             _ => false,
+        })
+    }
+
+    /// egui can represent a non-Latin shortcut by its physical US key. Match
+    /// the layout symbol to the surviving press, including restored Copy/Cut.
+    pub fn layout_shortcuts(&self, events: &[Event]) -> SmallVec<[(usize, char); 4]> {
+        self.0
+            .iter()
+            .filter_map(|press| {
+                let NativeKeyKind::Text(text) = &press.key.kind else {
+                    return None;
+                };
+                if text.base.is_ascii() {
+                    return None;
+                }
+                let PressAnchor::Event(anchor) = &press.anchor else {
+                    return None;
+                };
+                let EventIdentity::Key {
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = &anchor.identity
+                else {
+                    return None;
+                };
+                if !(modifiers.ctrl || modifiers.alt || modifiers.mac_cmd) {
+                    return None;
+                }
+                Some((anchor.locate(events)?, text.base))
+            })
+            .collect()
+    }
+
+    /// Match text by the native event group, independent of PTY mode.
+    pub fn paired_text(&self, events: &[Event], key: usize) -> Option<usize> {
+        self.0.iter().find_map(|press| {
+            let text = press.text.as_ref()?;
+            if press.anchor.locate(events, true)? != key {
+                return None;
+            }
+            text.locate(events).filter(|index| *index == key + 1)
         })
     }
 
@@ -256,13 +299,8 @@ impl FrameKeyboard {
             if press.clipboard_position().is_some() {
                 continue;
             }
-            if !report_events
-                && (press.key.phase == NativeKeyPhase::Release
-                    || (!report_all
-                        && matches!(
-                            press.key.kind,
-                            NativeKeyKind::Text(_) | NativeKeyKind::Named(_)
-                        )))
+            if (!report_events && press.key.phase == NativeKeyPhase::Release)
+                || (flags == 0 && !matches!(press.key.kind, NativeKeyKind::Keypad(_)))
             {
                 continue;
             }
@@ -284,11 +322,12 @@ impl FrameKeyboard {
             if press.text.is_some() && text != Some(event + 1) {
                 continue;
             }
-            let associated = if report_associated && !before_event && !report_events {
-                match events.get(text.unwrap_or(event)) {
-                    Some(Event::Text(value)) => pty_text_payload(value),
-                    _ => None,
-                }
+            let committed = match events.get(text.unwrap_or(event)) {
+                Some(Event::Text(value)) if !before_event => Some(value.as_str()),
+                _ => None,
+            };
+            let associated = if report_associated && !report_events {
+                committed.and_then(pty_text_payload)
             } else {
                 None
             };
@@ -297,7 +336,7 @@ impl FrameKeyboard {
                 flags,
                 before_event,
                 associated.as_deref(),
-                !before_event && matches!(events.get(text.unwrap_or(event)), Some(Event::Text(_))),
+                committed,
             ) else {
                 continue;
             };
@@ -333,19 +372,15 @@ impl NativePress {
         flags: u16,
         before_event: bool,
         text: Option<&str>,
-        produces_text: bool,
+        committed: Option<&str>,
     ) -> Option<NativeKeyEncoding> {
         let native = self.key;
         let mut modifiers = normalized_modifiers(native.modifiers);
         modifiers.super_key = native.super_key;
         let report_all = flags & KITTY_REPORT_ALL_KEYS != 0;
-        let locks = if report_all {
-            KeyboardLocks {
-                caps_lock: native.caps_lock,
-                num_lock: native.num_lock,
-            }
-        } else {
-            KeyboardLocks::default()
+        let mut locks = KeyboardLocks {
+            caps_lock: native.caps_lock,
+            num_lock: native.num_lock,
         };
         let alt_shortcut = cfg!(target_os = "linux") && (modifiers.alt || modifiers.super_key);
         let text = text.filter(|_| !alt_shortcut);
@@ -354,74 +389,91 @@ impl NativePress {
             NativeKeyPhase::Repeat => KittyEventType::Repeat,
             NativeKeyPhase::Release => KittyEventType::Release,
         };
-        if flags & KITTY_REPORT_EVENT_TYPES != 0 {
-            let report = match native.kind {
-                NativeKeyKind::Keypad(pad) => kitty_keypad_report(
-                    keypad_position(pad.key_code)?,
-                    keypad_logical_key(&pad.logical_key),
-                    modifiers,
-                    flags,
-                ),
-                NativeKeyKind::Text(text) if report_all || !produces_text || alt_shortcut => {
-                    kitty_text_report(text_key(text), modifiers, flags)
-                }
-                NativeKeyKind::Named(key) => {
-                    if let Some(key) = modifier_key(key, native.physical_key) {
-                        kitty_modifier_report(key, flags)
-                    } else {
-                        kitty_named_report(named_key(key)?, modifiers, flags)
-                    }
-                }
-                NativeKeyKind::Text(_) | NativeKeyKind::Release => None,
-            };
-            if event == KittyEventType::Press && report.is_none() {
-                return None;
-            }
-            return Some(NativeKeyEncoding::Lifecycle(KittyRoutedEvent {
-                physical_key: native.physical_key,
-                report,
-                event,
-                modifiers,
-                locks,
-                associates_text: !alt_shortcut,
-            }));
-        }
-        match native.kind {
-            NativeKeyKind::Text(native) => {
-                encode_kitty_text_press(Some(text_key(native)), modifiers, locks, flags, text)
-                    .map(NativeKeyEncoding::Kitty)
-            }
+        let report = match native.kind {
             NativeKeyKind::Keypad(pad) => {
                 let position = keypad_position(pad.key_code)?;
-                if flags != 0 {
-                    return encode_kitty_keypad_press(
-                        position,
-                        keypad_logical_key(&pad.logical_key),
-                        modifiers,
-                        pad.numeric_layer,
-                        flags,
-                        text,
-                    )
-                    .map(NativeKeyEncoding::Kitty);
+                if flags == 0 {
+                    return if before_event || pad.numeric_layer || pad.modifiers.any() {
+                        None
+                    } else if application {
+                        position
+                            .application_sequence()
+                            .map(NativeKeyEncoding::Application)
+                    } else {
+                        pad.center.then_some(NativeKeyEncoding::Center)
+                    };
                 }
-                if before_event || pad.numeric_layer || pad.modifiers.any() {
-                    None
-                } else if application {
-                    position
-                        .application_sequence()
-                        .map(NativeKeyEncoding::Application)
-                } else {
-                    pad.center.then_some(NativeKeyEncoding::Center)
+                locks.num_lock = pad.numeric_layer;
+                let logical = keypad_logical_key(&pad.logical_key);
+                kitty_keypad_report(position, logical, modifiers, flags)
+                    .or_else(|| kitty_named_report_with_locks(logical, modifiers, locks, flags))
+            }
+            NativeKeyKind::Text(key) if report_all || committed.is_none() || alt_shortcut => {
+                kitty_text_report_with_locks(text_key(key), modifiers, locks, flags)
+            }
+            NativeKeyKind::Text(key) => {
+                if event == KittyEventType::Press
+                    && !modifiers.ctrl
+                    && !modifiers.alt
+                    && !modifiers.super_key
+                    && committed?.chars().eq([key.direct?])
+                {
+                    return Some(NativeKeyEncoding::TextRelease(
+                        native.physical_key,
+                        kitty_text_release_report(text_key(key), flags)?,
+                    ));
                 }
+                return None;
             }
             NativeKeyKind::Named(key) => {
-                kitty_modifier_report(modifier_key(key, native.physical_key)?, flags)?
-                    .encode(KittyEventType::Press, modifiers, locks, flags, None)
-                    .map(NativeKeyEncoding::Kitty)
+                named_report(key, native.physical_key, modifiers, locks, flags)
             }
             NativeKeyKind::Release => None,
+        };
+        if flags & KITTY_REPORT_EVENT_TYPES == 0 {
+            return report?
+                .encode(event, modifiers, locks, flags, text)
+                .map(NativeKeyEncoding::Kitty);
         }
+        if event == KittyEventType::Press && report.is_none() {
+            return None;
+        }
+        Some(NativeKeyEncoding::Lifecycle(KittyRoutedEvent {
+            physical_key: native.physical_key,
+            report,
+            event,
+            modifiers,
+            locks,
+            associates_text: !alt_shortcut,
+        }))
     }
+}
+
+fn named_report(
+    key: NamedKey,
+    physical: PhysicalKey,
+    modifiers: WireModifiers,
+    locks: KeyboardLocks,
+    flags: u16,
+) -> Option<KittyKeyReport> {
+    if let Some(logical) = named_key(key) {
+        return kitty_named_report_with_locks(logical, modifiers, locks, flags);
+    }
+    if let Some(modifier) = modifier_key(key, physical) {
+        return kitty_modifier_report(modifier, flags);
+    }
+    let system = match key {
+        NamedKey::PrintScreen => KittySystemKey::PrintScreen,
+        NamedKey::Pause => KittySystemKey::Pause,
+        NamedKey::ContextMenu => KittySystemKey::Menu,
+        _ => {
+            let index = EXTENDED_FUNCTION_KEYS
+                .iter()
+                .position(|&(native, _)| native == key)?;
+            return kitty_extended_function_report(13 + index as u8, flags);
+        }
+    };
+    kitty_system_report(system, flags)
 }
 
 fn text_key(native: eframe::NativeTextKeyEvent) -> KittyTextKey {
@@ -764,6 +816,259 @@ mod tests {
         }
     }
 
+    fn named_press(named: NamedKey, code: KeyCode, event_count: usize) -> NativeKeyEvent {
+        NativeKeyEvent {
+            first_event: 0,
+            event_count,
+            physical_key: PhysicalKey::Code(code),
+            phase: NativeKeyPhase::Press,
+            kind: NativeKeyKind::Named(named),
+            modifiers: Modifiers::NONE,
+            super_key: false,
+            caps_lock: false,
+            num_lock: false,
+        }
+    }
+
+    fn encode_batch(flags: u16, events: Vec<Event>, annotations: Vec<NativeKeyEvent>) -> Vec<u8> {
+        let raw = egui::RawInput {
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let batch = FrameKeyboard::capture(
+            &raw,
+            NativeKeyboardAnnotations {
+                events: annotations.into_iter().collect(),
+            },
+            false,
+        );
+        let routed = batch.route(&raw.events, false, flags);
+        let renderer = crate::ui::TerminalRenderer::new(
+            14.0,
+            8.0,
+            1.0,
+            crate::config::ScrollbarVisibility::Auto,
+            crate::theme::Theme::default(),
+        );
+        let mut bytes = Vec::new();
+        renderer.handle_keyboard_input_with_native_keys(
+            &routed,
+            &mut bytes,
+            &Default::default(),
+            false,
+            flags,
+            false,
+            0,
+            0,
+            false,
+            false,
+            false,
+            true,
+            false,
+            &raw.events,
+        );
+        bytes
+    }
+
+    #[test]
+    fn kitty_extended_function_keys_use_one_report_with_or_without_native_metadata() {
+        for (index, (named, logical)) in EXTENDED_FUNCTION_KEYS.into_iter().enumerate() {
+            let number = index + 13;
+            assert_eq!(logical.name(), format!("F{number}"));
+            assert_eq!(format!("{named:?}"), logical.name());
+            let expected = format!("\x1b[{}u", 57363 + number);
+            assert_eq!(
+                encode_batch(4, vec![key(logical)], vec![]),
+                expected.as_bytes()
+            );
+            let press = named_press(named, KeyCode::F13, 1);
+            for flags in [0, 1, 2, 4, 8, 16, 31] {
+                let bytes = encode_batch(flags, vec![key(logical)], vec![press.clone()]);
+                assert_eq!(
+                    bytes,
+                    if matches!(flags, 0 | 16) {
+                        &[][..]
+                    } else {
+                        expected.as_bytes()
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kitty_physical_repeat_and_release_keep_the_initial_key_and_event_locks() {
+        let press = NativeKeyEvent {
+            physical_key: PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Xkb(0)),
+            ..named_press(NamedKey::F35, KeyCode::F35, 1)
+        };
+        let repeat = NativeKeyEvent {
+            first_event: 1,
+            phase: NativeKeyPhase::Repeat,
+            modifiers: Modifiers::CTRL,
+            kind: NativeKeyKind::Named(NamedKey::F20),
+            ..press.clone()
+        };
+        let release = NativeKeyEvent {
+            first_event: 2,
+            phase: NativeKeyPhase::Release,
+            kind: NativeKeyKind::Release,
+            caps_lock: true,
+            ..repeat.clone()
+        };
+        let mut up = key(Key::F35);
+        if let Event::Key { pressed, .. } = &mut up {
+            *pressed = false;
+        }
+        let events = vec![key(Key::F35), key(Key::F20), up];
+        assert_eq!(
+            encode_batch(
+                3,
+                events.clone(),
+                vec![press, repeat.clone(), release.clone()]
+            ),
+            b"\x1b[57398u\x1b[57398;5:2u\x1b[57398;69:3u"
+        );
+        let repeat = NativeKeyEvent {
+            first_event: 0,
+            ..repeat
+        };
+        let release = NativeKeyEvent {
+            first_event: 1,
+            ..release
+        };
+        assert!(encode_batch(3, events[1..].to_vec(), vec![repeat, release]).is_empty());
+    }
+
+    #[test]
+    fn kitty_same_flags_after_protocol_or_screen_reset_retire_held_keys() {
+        let mut terminal = crate::terminal::TerminalState::new(8, 2);
+        terminal.process_input(b"\x1b[=2u");
+        let mut state = KittyKeyboardState::default();
+        for transition in [
+            b"\x1b[>1u\x1b[<u".as_slice(),
+            b"\x1b[?1049h\x1b[?1049l",
+            b"\x1bc\x1b[=2u",
+            b"\x1bc\x1b[=2u",
+        ] {
+            let (flags, generation) = terminal.keyboard_report_state();
+            state.begin_batch("pane", flags, generation, true);
+            terminal.process_input(b"output");
+            assert!(state.targets("pane", terminal.keyboard_report_state().1));
+            terminal.process_input(transition);
+            let (flags, generation) = terminal.keyboard_report_state();
+            assert_eq!(flags, 2);
+            assert!(!state.targets("pane", generation));
+        }
+    }
+
+    #[test]
+    fn kitty_system_keys_without_egui_events_preserve_order_and_menu_negotiation() {
+        let encode = |flags| {
+            let mut annotations = Vec::new();
+            for (named, code) in [
+                (NamedKey::PrintScreen, KeyCode::PrintScreen),
+                (NamedKey::Pause, KeyCode::Pause),
+                (NamedKey::ContextMenu, KeyCode::ContextMenu),
+            ] {
+                let mut press = named_press(named, code, 0);
+                if named == NamedKey::ContextMenu {
+                    press.modifiers = Modifiers::CTRL;
+                }
+                annotations.push(press.clone());
+                annotations.push(NativeKeyEvent {
+                    phase: NativeKeyPhase::Release,
+                    kind: NativeKeyKind::Release,
+                    ..press
+                });
+            }
+            encode_batch(flags, vec![], annotations)
+        };
+        assert!(encode(0).is_empty());
+        assert!(encode(16).is_empty());
+        assert_eq!(encode(4), b"\x1b[57361u\x1b[57362u\x1b[29;5~");
+        assert_eq!(encode(1), b"\x1b[57361u\x1b[57362u\x1b[57363;5u");
+        assert_eq!(
+            encode(2),
+            b"\x1b[57361u\x1b[57361;1:3u\x1b[57362u\x1b[57362;1:3u\x1b[57363;5u\x1b[57363;5:3u"
+        );
+    }
+
+    #[test]
+    fn kitty_plain_text_repeats_are_text_and_only_accepted_text_gets_a_release() {
+        let encode = |flags, value: &str, direct, caps_lock| {
+            let press = NativeKeyEvent {
+                kind: NativeKeyKind::Text(eframe::NativeTextKeyEvent {
+                    base: 'a',
+                    shifted: Some('A'),
+                    direct,
+                    physical_key: Some(Key::A),
+                }),
+                caps_lock,
+                modifiers: Modifiers::SHIFT,
+                ..named_press(NamedKey::Space, KeyCode::KeyA, 2)
+            };
+            let repeat = NativeKeyEvent {
+                first_event: 2,
+                phase: NativeKeyPhase::Repeat,
+                ..press.clone()
+            };
+            let release = NativeKeyEvent {
+                first_event: 4,
+                event_count: 0,
+                phase: NativeKeyPhase::Release,
+                kind: NativeKeyKind::Release,
+                num_lock: true,
+                ..press.clone()
+            };
+            encode_batch(
+                flags,
+                vec![
+                    key(Key::A),
+                    Event::Text(value.into()),
+                    key(Key::A),
+                    Event::Text(value.into()),
+                ],
+                vec![press, repeat, release],
+            )
+        };
+        assert_eq!(encode(0, "A", Some('A'), false), b"AA");
+        assert_eq!(encode(2, "A", Some('A'), false), b"AA\x1b[97;130:3u");
+        assert_eq!(encode(6, "A", Some('A'), false), b"AA\x1b[97:65;130:3u");
+        assert_eq!(encode(2, "a", Some('a'), true), b"aa\x1b[97;194:3u");
+        assert_eq!(encode(6, "Á", None, false), "ÁÁ".as_bytes());
+        assert_eq!(
+            encode(6, "A\u{301}", Some('A'), false),
+            "A\u{301}A\u{301}".as_bytes()
+        );
+        assert!(encode(6, "\x1b", Some('A'), false).is_empty());
+    }
+
+    #[test]
+    fn kitty_alternate_only_retains_layout_and_lock_metadata_on_shortcuts() {
+        let press = NativeKeyEvent {
+            kind: NativeKeyKind::Text(eframe::NativeTextKeyEvent {
+                base: 'ф',
+                shifted: None,
+                direct: Some('ф'),
+                physical_key: Some(Key::A),
+            }),
+            modifiers: Modifiers::CTRL,
+            ..named_press(NamedKey::Space, KeyCode::KeyA, 1)
+        };
+        let f3 = NativeKeyEvent {
+            first_event: 1,
+            caps_lock: true,
+            modifiers: Modifiers::CTRL,
+            ..named_press(NamedKey::F3, KeyCode::F3, 1)
+        };
+        assert_eq!(
+            encode_batch(4, vec![key(Key::A), key(Key::F3)], vec![press, f3]),
+            b"\x1b[1092::97;5u\x1b[13;69~"
+        );
+    }
+
     #[test]
     fn keypad_projection_keeps_adjacent_main_and_keypad_enter_distinct() {
         let raw = egui::RawInput {
@@ -922,6 +1227,7 @@ mod tests {
             kind: NativeKeyKind::Text(eframe::NativeTextKeyEvent {
                 base: 'a',
                 shifted: None,
+                direct: Some('a'),
                 physical_key: Some(Key::A),
             }),
             physical_key: PhysicalKey::Code(KeyCode::KeyA),
@@ -935,6 +1241,7 @@ mod tests {
             kind: NativeKeyKind::Text(eframe::NativeTextKeyEvent {
                 base: '3',
                 shifted: Some('#'),
+                direct: Some('#'),
                 physical_key: Some(Key::Num3),
             }),
             physical_key: PhysicalKey::Code(KeyCode::Digit3),
@@ -988,6 +1295,46 @@ mod tests {
     }
 
     #[test]
+    fn layout_shortcuts_follow_only_surviving_restored_presses() {
+        let input = egui::RawInput {
+            focused: true,
+            events: vec![Event::Copy],
+            ..Default::default()
+        };
+        let modifiers = Modifiers {
+            ctrl: true,
+            command: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let press = NativeKeyEvent {
+            kind: NativeKeyKind::Text(eframe::NativeTextKeyEvent {
+                base: 'с',
+                shifted: Some('С'),
+                direct: Some('С'),
+                physical_key: Some(Key::C),
+            }),
+            modifiers,
+            ..named_press(NamedKey::Space, KeyCode::KeyC, 1)
+        };
+        let mut batch = FrameKeyboard::capture(
+            &input,
+            NativeKeyboardAnnotations {
+                events: smallvec::smallvec![press],
+            },
+            false,
+        );
+        let mut events = input.events;
+        assert!(batch.layout_shortcuts(&events).is_empty());
+        batch.normalize_clipboard_shortcuts(&mut events, modifiers, true, false, false);
+        events.insert(0, key(Key::F3));
+        assert_eq!(batch.layout_shortcuts(&events).as_slice(), &[(1, 'с')]);
+        events.push(events[1].clone());
+        assert!(batch.layout_shortcuts(&events).is_empty());
+        assert!(batch.layout_shortcuts(&[]).is_empty());
+    }
+
+    #[test]
     fn kitty_copy_annotation_is_projected_only_for_an_admitted_shortcut() {
         let input = egui::RawInput {
             focused: true,
@@ -1007,6 +1354,7 @@ mod tests {
             kind: NativeKeyKind::Text(eframe::NativeTextKeyEvent {
                 base: 'c',
                 shifted: None,
+                direct: Some('c'),
                 physical_key: Some(Key::C),
             }),
             modifiers: modifier,

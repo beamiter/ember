@@ -14,6 +14,8 @@ import json
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 panel = (ROOT / 'src/config_panel.rs').read_text()
+host_source = 'vendor/companion-host/src/lib.rs'
+host = (ROOT / host_source).read_text()
 sidebar = (ROOT / 'src/sidebar.rs').read_text()
 terminal = (ROOT / 'src/terminal/mod.rs').read_text()
 input_source = (ROOT / 'src/app/input.rs').read_text()
@@ -32,6 +34,12 @@ def block(text, marker, indent='', source='src/config_panel.rs'):
 config_tab = '#[derive(Clone, Debug, PartialEq, Eq)]\n' + block(panel, 'pub enum ConfigTab {')
 remote = '#[derive(Clone, Debug)]\n' + block(panel, 'struct RemoteHostDraft {') + '\n' + block(panel, 'impl RemoteHostDraft {')
 panel_struct = block(panel, 'pub struct ConfigPanel {')
+# Settings owns this state even when the headless harness never dispatches
+# Escape. Include its real default and storage without linking the daemon.
+cancel_key_storage = '\n'.join(block(host, marker, source=host_source) for marker in [
+    '#[derive(Debug, Default)]\npub struct CancelKeyLease {',
+    '#[derive(Debug, Default)]\nenum CancelKeyState {',
+])
 methods = '\n\n'.join(block(panel, marker, '    ') for marker in [
     '    pub fn new() -> Self {',
     '    pub fn adopt_font_sizes(',
@@ -410,7 +418,8 @@ __PRODUCTION_ZOOM_HANDLER__
 '''.replace('__PRODUCTION_ZOOM_HANDLER__', zoom_handler)
 
 output = stubs + '\nmod sidebar {\n' + sidebar_type + '\n}\nmod terminal {\n' + terminal_constants + '\n' + terminal_clamp + '\n}\n'
-output += '\nmod config_panel {\nuse crate::config::{AppRendererType, Config, OrganismMotion, TabBarPosition};\nuse crate::theme::Theme;\nuse crate::jsh_remote::RemoteHostConfig;\n'
+output += '\nmod config_panel {\nmod companion_host {\n' + cancel_key_storage + '\n}\n'
+output += 'use crate::config::{AppRendererType, Config, OrganismMotion, TabBarPosition};\nuse crate::theme::Theme;\nuse crate::jsh_remote::RemoteHostConfig;\n'
 output += '\n'.join([config_tab, remote, panel_struct, 'impl ConfigPanel {\n' + methods + '\n}', '#[cfg(test)]\nmod tests {\nuse super::ConfigPanel;\nuse crate::config::Config;\n' + tests + consumer_tests + '\n}', '}'])
 output += r'''
 #[cfg(test)]

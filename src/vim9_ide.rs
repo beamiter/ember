@@ -640,6 +640,24 @@ pub(crate) struct Workbench {
 }
 
 impl Workbench {
+    pub(crate) fn defer_vim9_action(
+        &mut self,
+        ctx: &egui::Context,
+        command: crate::keybindings::Command,
+        following: Vec<egui::Event>,
+    ) {
+        let mut deferred = DeferredAction::new(command);
+        for event in following {
+            if !deferred.append(event) {
+                self.error =
+                    Some("Vim input buffer is full; wait before entering more input".into());
+                break;
+            }
+        }
+        self.deferred_action = Some(deferred);
+        ctx.request_repaint();
+    }
+
     pub(crate) fn diagnostic_shortcuts_visible(&self, config: &Vim9UiConfig) -> bool {
         diagnostic_shortcuts_enabled(
             config.tool_panel || self.tools_open || self.problems_open,
@@ -1844,30 +1862,6 @@ impl TerminalApp {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         claimed
-    }
-
-    pub(crate) fn defer_vim9_action(
-        &mut self,
-        ctx: &egui::Context,
-        command: crate::keybindings::Command,
-        following: Vec<egui::Event>,
-    ) {
-        let id = &self.session_manager.sessions()[self.session_manager.active_index()]
-            .metadata
-            .session_id;
-        let Some(editor) = self.vim9_editors.get_mut(id) else {
-            return;
-        };
-        let mut deferred = DeferredAction::new(command);
-        for event in following {
-            if !deferred.append(event) {
-                editor.error =
-                    Some("Vim input buffer is full; wait before entering more input".into());
-                break;
-            }
-        }
-        editor.deferred_action = Some(deferred);
-        ctx.request_repaint();
     }
 
     /// One owner spans keyboard admission, the actual PTY writer, and the

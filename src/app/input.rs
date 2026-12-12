@@ -725,10 +725,11 @@ struct OrderedKeyBatch {
 /// configurable binding up front. Commands and unbound block-context keys must
 /// be interleaved: batching commands first reverses `[Enter, Ctrl+Up]` into
 /// "select, then recall" and `[Up, Ctrl+Up]` into "select, then move".
-fn ordered_key_presses_with_releases(
+fn ordered_key_presses_with_native_keys(
     events: &[egui::Event],
     bindings: &keybindings::KeyBindings,
     held_releases: &[usize],
+    layout_shortcuts: &[(usize, char)],
 ) -> OrderedKeyBatch {
     let mut batch = OrderedKeyBatch::default();
     let mut terminal_input_before = false;
@@ -752,7 +753,18 @@ fn ordered_key_presses_with_releases(
                     build_keybinding_string(key, *modifiers)
                         .and_then(|chord| bindings.get_command(&chord))
                 };
-                let command = lookup(*key).or_else(|| {
+                // An explicit layout binding takes priority over egui's
+                // physical fallback, but only for its own native press.
+                let logical = layout_shortcuts
+                    .iter()
+                    .find(|(index, _)| *index == event_index)
+                    .and_then(|(_, symbol)| {
+                        bindings.get_command(&super::events::binding_for_symbol(
+                            symbol.encode_utf8(&mut [0; 4]),
+                            *modifiers,
+                        ))
+                    });
+                let command = logical.or_else(|| lookup(*key)).or_else(|| {
                     // On layouts such as US X11, Shift+/ reports `?` on the
                     // physical Slash key. An explicit logical binding wins.
                     if *key == egui::Key::Questionmark
@@ -812,7 +824,38 @@ fn ordered_key_presses(
     events: &[egui::Event],
     bindings: &keybindings::KeyBindings,
 ) -> OrderedKeyBatch {
-    ordered_key_presses_with_releases(events, bindings, &[])
+    ordered_key_presses_with_native_keys(events, bindings, &[], &[])
+}
+
+#[cfg(test)]
+#[test]
+fn configured_cyrillic_shortcut_wins_only_at_its_layout_position() {
+    use keybindings::Command;
+    let modifiers = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        shift: true,
+        ..Default::default()
+    };
+    let press = egui::Event::Key {
+        key: egui::Key::C,
+        physical_key: Some(egui::Key::C),
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    let events = [press.clone(), press];
+    let mut bindings = keybindings::KeyBindings::default_bindings();
+    let route = |bindings: &keybindings::KeyBindings| {
+        ordered_key_presses_with_native_keys(&events, bindings, &[], &[(1, 'с')])
+    };
+    assert_eq!(route(&bindings).presses[1].command, Some(Command::EditCopy));
+    bindings
+        .bindings
+        .insert("ctrl+shift+с".into(), "terminal:clear".into());
+    let batch = route(&bindings);
+    assert_eq!(batch.presses[0].command, Some(Command::EditCopy));
+    assert_eq!(batch.presses[1].command, Some(Command::TerminalClear));
 }
 
 #[cfg(test)]
@@ -882,8 +925,8 @@ fn kitty_release_orders_a_later_ime_commit_only_when_held() {
         egui::Event::Ime(egui::ImeEvent::Commit("你".into())),
     ];
     let bindings = keybindings::KeyBindings::default_bindings();
-    let held = ordered_key_presses_with_releases(&events, &bindings, &[0]);
-    let ordinary = ordered_key_presses_with_releases(&events, &bindings, &[]);
+    let held = ordered_key_presses_with_native_keys(&events, &bindings, &[0], &[]);
+    let ordinary = ordered_key_presses_with_native_keys(&events, &bindings, &[], &[]);
     assert!(!ime_commit_can_queue_now(
         false,
         &held.trailing_ime_commits[0]
@@ -913,11 +956,12 @@ struct OrderedDispatchResult {
 
 fn dispatch_ordered_key_presses(
     presses: &[OrderedKeyPress],
-    mut dispatch: impl FnMut(&OrderedKeyPress) -> OrderedPressOutcome,
+    mut dispatch: impl FnMut(&OrderedKeyPress, usize) -> OrderedPressOutcome,
 ) -> OrderedDispatchResult {
     let mut result = OrderedDispatchResult::default();
-    for press in presses {
-        match dispatch(press) {
+    for (index, press) in presses.iter().enumerate() {
+        // The terminal pass sees only presses left behind by host shortcuts.
+        match dispatch(press, index - result.consumed.len()) {
             OrderedPressOutcome::Ignored => {}
             OrderedPressOutcome::Consumed => {
                 result.consumed.push((press.key, press.modifiers));
@@ -999,6 +1043,17 @@ fn is_printable_key(key: egui::Key) -> bool {
             | egui::Key::Equals
             | egui::Key::Backtick
     )
+}
+
+fn withhold_paste_suffix(events: &mut Vec<egui::Event>, boundary: usize) {
+    // The encoder still needs releases of keys admitted before the paste.
+    // It drops releases without a matching physical press.
+    let mut index = 0;
+    events.retain(|event| {
+        let keep = index <= boundary || matches!(event, egui::Event::Key { pressed: false, .. });
+        index += 1;
+        keep
+    });
 }
 
 /// Remove one handled key press and the text event generated by that same
@@ -1086,6 +1141,86 @@ fn copy_selection_route(has_terminal_text: bool, has_command_blocks: bool) -> Co
     } else {
         CopySelectionRoute::None
     }
+}
+
+/// A paste following an ordinary key cannot be dispatched until its prefix
+/// has been encoded. Track press positions because two physical shortcuts
+/// can have identical egui events but different layout bindings.
+#[derive(Default)]
+pub(crate) struct DeferredPastes {
+    pub(crate) session_id: Option<String>,
+    presses: std::collections::VecDeque<(usize, Result<String, String>)>,
+    position: usize,
+    pub(crate) boundaries: Vec<PasteBoundary>,
+    pub(crate) editor_action: Option<(keybindings::Command, Vec<egui::Event>)>,
+    bytes: usize,
+}
+
+pub(crate) struct PasteBoundary {
+    pub(crate) event: usize,
+    pub(crate) offset: usize,
+    pub(crate) clipboard: Result<String, String>,
+    pub(crate) held: crate::ui::HeldKittyKeys,
+}
+
+impl DeferredPastes {
+    pub(crate) fn all_marked(&self) -> bool {
+        self.presses.is_empty()
+    }
+
+    fn record(
+        &mut self,
+        session_id: &str,
+        position: usize,
+        read: impl FnOnce() -> Result<String, String>,
+    ) {
+        // Snapshot before a later Copy in the same frame can replace the text.
+        // Bound both the number of reads and all retained clipboard text.
+        const LIMIT: usize = 32 * 1024 * 1024;
+        self.session_id.get_or_insert_with(|| session_id.to_owned());
+        let result = if self.presses.len() >= 8 || self.bytes >= LIMIT {
+            Err("Too much pending clipboard input".into())
+        } else {
+            read().and_then(|text| {
+                if text.len() > LIMIT - self.bytes {
+                    return Err("Too much pending clipboard input".into());
+                }
+                self.bytes += text.len();
+                Ok(text)
+            })
+        };
+        self.presses.push_back((position, result));
+    }
+
+    pub(crate) fn mark(
+        &mut self,
+        event: usize,
+        offset: usize,
+        held: &crate::ui::HeldKittyKeys,
+    ) -> bool {
+        let Some(&(position, _)) = self.presses.front() else {
+            return false;
+        };
+        self.position += 1;
+        if position != self.position - 1 {
+            return false;
+        }
+        let (_, clipboard) = self.presses.pop_front().unwrap();
+        self.boundaries.push(PasteBoundary {
+            event,
+            offset,
+            clipboard,
+            held: held.clone(),
+        });
+        true
+    }
+}
+
+/// Copy reads the current selection without writing to the PTY, changing focus
+/// or opening a modal. It must remain a host action even when a slow frame
+/// batches it with an earlier terminal key. Keep the barrier for other commands.
+fn command_may_dispatch_after_input(command: &keybindings::Command, input_pending: bool) -> bool {
+    !input_pending || *command == keybindings::Command::EditCopy
 }
 
 /// Decide whether a contextual command may dispatch, recording unavailable
@@ -1709,65 +1844,51 @@ impl TerminalApp {
         }
     }
 
-    fn paste_active_clipboard(&mut self) {
+    fn paste_active_clipboard(&mut self) -> bool {
         if self.active_terminal_is_read_only() {
             self.set_status("Exited Agent terminals are read-only");
-            return;
+            return false;
         }
-        let Some(clipboard) = &self.clipboard else {
-            self.set_status("Clipboard is unavailable");
-            return;
-        };
-        let content = match clipboard.paste_contents() {
-            Ok(content) => content,
+        let text = match crate::clipboard_text(self.clipboard.as_ref()) {
+            Ok(text) => text,
             Err(error) => {
-                self.set_status_for(
-                    format!("Paste failed: {}", error),
-                    std::time::Duration::from_secs(4),
-                );
-                return;
+                self.set_status_for(error, std::time::Duration::from_secs(4));
+                return false;
             }
         };
-
-        match content {
-            crate::clipboard::ClipboardContent::Text(text) => {
-                let active_session_id = self
-                    .session_manager
-                    .sessions()
-                    .get(self.session_manager.active_index())
-                    .map(|session| session.metadata.session_id.clone());
-                let direct_input_blocked = active_session_id
-                    .as_deref()
-                    .is_none_or(|session_id| self.direct_input_is_blocked_for_session(session_id));
-                let session = self.session_manager.get_active_session_mut();
-                match crate::paste_text_into_session(
-                    session,
-                    text,
-                    self.config.paste_confirm,
-                    crate::PasteOrigin::Clipboard,
-                    false,
-                    direct_input_blocked,
-                    &mut self.pending_paste_confirm,
-                ) {
-                    // 粘贴也是用户字节:与键盘输入一样丢弃 block 选中。
-                    Ok(true) if self.pending_paste_confirm.is_none() => {
-                        if let Some(session_id) = active_session_id {
-                            self.clear_block_selection_for_session(&session_id);
-                        }
-                    }
-                    Ok(true) => {}
-                    Ok(false) => self.set_status("Clipboard contains no text"),
-                    Err(error) => self.set_status_for(
-                        format!("Paste failed: {error}"),
-                        std::time::Duration::from_secs(4),
-                    ),
+        let active_session_id = self
+            .session_manager
+            .sessions()
+            .get(self.session_manager.active_index())
+            .map(|session| session.metadata.session_id.clone());
+        let direct_input_blocked = active_session_id
+            .as_deref()
+            .is_none_or(|session_id| self.direct_input_is_blocked_for_session(session_id));
+        let session = self.session_manager.get_active_session_mut();
+        match crate::paste_text_into_session(
+            session,
+            text,
+            self.config.paste_confirm,
+            crate::PasteOrigin::Clipboard,
+            false,
+            direct_input_blocked,
+            &mut self.pending_paste_confirm,
+        ) {
+            // 粘贴也是用户字节:与键盘输入一样丢弃 block 选中。
+            Ok(true) if self.pending_paste_confirm.is_none() => {
+                if let Some(session_id) = active_session_id {
+                    self.clear_block_selection_for_session(&session_id);
                 }
+                return true;
             }
-            crate::clipboard::ClipboardContent::Binary(_) => self.set_status_for(
-                "Image paste requires an OSC 5522-aware application",
+            Ok(true) => {}
+            Ok(false) => self.set_status("Clipboard contains no text"),
+            Err(error) => self.set_status_for(
+                format!("Paste failed: {error}"),
                 std::time::Duration::from_secs(4),
             ),
         }
+        false
     }
 
     fn queue_terminal_control_input(&mut self, byte: u8) {
@@ -1898,7 +2019,9 @@ impl TerminalApp {
                 }
             }
             keybindings::Command::EditCopy => self.copy_active_selection(),
-            keybindings::Command::EditPaste => self.paste_active_clipboard(),
+            keybindings::Command::EditPaste => {
+                self.paste_active_clipboard();
+            }
             keybindings::Command::SearchOpen => {
                 self.search_state.open();
                 self.refresh_search_matches();
@@ -3234,6 +3357,7 @@ impl TerminalApp {
         terminal_input_blocked: bool,
         overlay_owned_input: bool,
         frame_keyboard: &crate::native_keypad::FrameKeyboard,
+        deferred_pastes: &mut DeferredPastes,
     ) -> (bool, bool, bool) {
         if self.terminal_close_confirmation_pending() {
             self.claim_enter_for_prompt_recall();
@@ -3405,18 +3529,11 @@ impl TerminalApp {
             && (self.kitty_keyboard.has_held_keys() || frame_keyboard.has_modifier_press())
         {
             let session = self.session_manager.get_active_session_mut();
-            let (flags, alternate_screen) = {
-                let terminal = session.terminal.lock();
-                (
-                    terminal.keyboard_enhancement_flags(),
-                    terminal.is_alt_buffer_active(),
-                )
-            };
-            let releases = if self.kitty_keyboard.targets(
-                &session.metadata.session_id,
-                flags,
-                alternate_screen,
-            ) {
+            let (flags, generation) = session.terminal.lock().keyboard_report_state();
+            let releases = if self
+                .kitty_keyboard
+                .targets(&session.metadata.session_id, generation)
+            {
                 frame_keyboard.held_release_positions(&self.frame_events, &self.kitty_keyboard)
             } else {
                 Default::default()
@@ -3425,23 +3542,25 @@ impl TerminalApp {
         } else {
             (0, Default::default())
         };
-        let batch = ordered_key_presses_with_releases(
+        let batch = ordered_key_presses_with_native_keys(
             &self.frame_events,
             &self.keybindings,
             &held_releases,
+            &frame_keyboard.layout_shortcuts(&self.frame_events),
         );
         let mut terminal_input_seen = false;
         let mut selection_postdates_terminal_input = false;
         let mut accepted_ime_input = false;
-        let mut handled_ime_event_indices = Vec::new();
+        let mut handled_event_indices = Vec::new();
         let mut deferred_vim9 = None;
-        let mut dispatch = dispatch_ordered_key_presses(&batch.presses, |press| {
+        let mut withheld_at = None;
+        let mut dispatch = dispatch_ordered_key_presses(&batch.presses, |press, position| {
             if !terminal_input_blocked {
                 for commit in &press.ime_commits_before {
                     if !ime_commit_can_queue_now(terminal_input_seen, commit) {
                         continue;
                     }
-                    handled_ime_event_indices.push(commit.event_index);
+                    handled_event_indices.push(commit.event_index);
                     if self.queue_ordered_ime_commit(&commit.text) {
                         accepted_ime_input = true;
                         selection_postdates_terminal_input = false;
@@ -3525,11 +3644,27 @@ impl TerminalApp {
                     deferred_vim9 = Some((press.event_index, command, press.event.clone()));
                     return OrderedPressOutcome::ClaimRest;
                 }
-                if terminal_input_seen {
-                    // Leave every later chord in frame_events once older input
-                    // awaits the deferred encoder. Besides direct block replay,
-                    // this prevents a newly opened modal from suppressing the
-                    // older bytes when input blocking is recomputed below.
+                let terminal_paste =
+                    command == keybindings::Command::EditPaste && !terminal_input_blocked;
+                if terminal_paste && terminal_input_seen {
+                    // A printable binding can have an associated Text even
+                    // when the terminal has no enhanced keyboard protocol.
+                    if let Some(text) =
+                        frame_keyboard.paired_text(&self.frame_events, press.event_index)
+                    {
+                        handled_event_indices.push(text);
+                    }
+                    let session = self.session_manager.get_active_session_mut();
+                    deferred_pastes.record(&session.metadata.session_id, position, || {
+                        crate::clipboard_text(self.clipboard.as_ref())
+                    });
+                    terminal_input_seen = true;
+                    selection_postdates_terminal_input = false;
+                    return OrderedPressOutcome::Ignored;
+                }
+                if !command_may_dispatch_after_input(&command, terminal_input_seen) {
+                    // A replay or a newly opened modal must not overtake older
+                    // bytes that are still waiting for the terminal encoder.
                     return OrderedPressOutcome::Ignored;
                 }
                 let has_contextual_target = match command {
@@ -3559,7 +3694,21 @@ impl TerminalApp {
                 }
 
                 let selection_before = self.block_selection.clone();
-                if self.dispatch_command(ctx, command.clone()) {
+                if terminal_paste {
+                    // Successful leading pastes leave later host shortcuts
+                    // available. A rejected paste owns the remaining input.
+                    if !self.paste_active_clipboard() {
+                        withheld_at = Some(press.event_index);
+                        if self.pending_paste_confirm.is_none() {
+                            let active = self.session_manager.get_active_session_mut();
+                            self.paste_key_state.rejected_paste(
+                                &active.metadata.session_id,
+                                &self.frame_events[press.event_index + 1..],
+                                std::time::Instant::now(),
+                            );
+                        }
+                    }
+                } else if self.dispatch_command(ctx, command.clone()) {
                     return OrderedPressOutcome::CloseViewport;
                 }
                 self.sync_terminal_ime_owner(ctx, ctx.input(|input| input.focused));
@@ -3594,7 +3743,7 @@ impl TerminalApp {
                 // A modal opened by this exact press owns the rest of the
                 // batch immediately. Its input handler ran before the open, so
                 // later Enter/Escape/arrows are withheld until the next frame.
-                if ui_input_blocked || self.terminal_input_blocked(ctx) {
+                if withheld_at.is_some() || ui_input_blocked || self.terminal_input_blocked(ctx) {
                     OrderedPressOutcome::ClaimRest
                 } else {
                     OrderedPressOutcome::Consumed
@@ -3638,7 +3787,7 @@ impl TerminalApp {
                 if !ime_commit_can_queue_now(terminal_input_seen, commit) {
                     continue;
                 }
-                handled_ime_event_indices.push(commit.event_index);
+                handled_event_indices.push(commit.event_index);
                 if self.queue_ordered_ime_commit(&commit.text) {
                     accepted_ime_input = true;
                     selection_postdates_terminal_input = false;
@@ -3649,6 +3798,9 @@ impl TerminalApp {
             }
         }
 
+        if let Some(boundary) = withheld_at {
+            withhold_paste_suffix(&mut self.frame_events, boundary);
+        }
         if let Some((event_index, command, press)) = deferred_vim9 {
             let mut suffix = self.frame_events.split_off(event_index);
             if let egui::Event::Key { key, modifiers, .. } = &press {
@@ -3662,7 +3814,18 @@ impl TerminalApp {
                     self.frame_events.push(event);
                 }
             }
-            self.defer_vim9_action(ctx, command, following);
+            let session_id = &self
+                .session_manager
+                .get_active_session_mut()
+                .metadata
+                .session_id;
+            if deferred_pastes.session_id.is_some() {
+                // Commit the shortcut and its suffix only after all older
+                // paste requests have reached this editor's PTY.
+                deferred_pastes.editor_action = Some((command, following));
+            } else if let Some(editor) = self.vim9_editors.get_mut(session_id) {
+                editor.defer_vim9_action(ctx, command, following);
+            }
             ctx.input_mut(|input| {
                 if let Some(boundary) = input.events.iter().position(|event| event == &press) {
                     let mut index = 0;
@@ -3677,11 +3840,11 @@ impl TerminalApp {
             dispatch.consumed.pop();
         }
 
-        // Commits queued above must not be encoded a second time by the later
-        // keyboard pass. Reverse indices keep the original positions stable.
-        handled_ime_event_indices.sort_unstable();
-        handled_ime_event_indices.dedup();
-        for event_index in handled_ime_event_indices.into_iter().rev() {
+        // Remove admitted IME commits and host-owned paired text in reverse
+        // order so the remaining event positions stay stable.
+        handled_event_indices.sort_unstable();
+        handled_event_indices.dedup();
+        for event_index in handled_event_indices.into_iter().rev() {
             self.frame_events.remove(event_index);
         }
         for (key, modifiers) in dispatch.consumed {
@@ -4728,6 +4891,8 @@ mod tests {
             ("alt+b", "block:toggle_bookmark"),
             ("alt+i", "block:reinput_selected_commands"),
             ("ctrl+shift+p", "command_palette:toggle"),
+            ("ctrl+shift+c", "edit:copy"),
+            ("ctrl+shift+v", "edit:paste"),
         ] {
             bindings.bindings.insert(key.into(), command.into());
         }
@@ -4738,7 +4903,7 @@ mod tests {
             terminal_input_seen: false,
             selection_postdates_input: true,
         };
-        let dispatch = dispatch_ordered_key_presses(&batch.presses, |press| {
+        let dispatch = dispatch_ordered_key_presses(&batch.presses, |press, _| {
             if !terminal_input_blocked {
                 for commit in &press.ime_commits_before {
                     if ime_commit_can_queue_now(route.terminal_input_seen, commit) {
@@ -4754,7 +4919,7 @@ mod tests {
             let Some(command) = &press.command else {
                 return OrderedPressOutcome::Ignored;
             };
-            if route.terminal_input_seen
+            if !command_may_dispatch_after_input(command, route.terminal_input_seen)
                 || !contextual_block_shortcut_may_dispatch(
                     command,
                     has_target,
@@ -4964,7 +5129,7 @@ mod tests {
             let batch = ordered_key_presses(&events, &bindings);
             let mut terminal_input_seen = false;
             let mut selection_postdates_terminal_input = true;
-            let result = dispatch_ordered_key_presses(&batch.presses, |press| {
+            let result = dispatch_ordered_key_presses(&batch.presses, |press, _| {
                 let command = press.command.as_ref().unwrap();
                 assert_eq!(*command, keybindings::Command::BlockToggleCollapse);
                 if contextual_block_shortcut_may_dispatch(
@@ -4992,6 +5157,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pending_terminal_input_keeps_copy_on_the_host_without_lifting_the_barrier() {
+        let chord = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            shift: true,
+            ..Default::default()
+        };
+        let events = [
+            egui::Event::Text("earlier".into()),
+            key_press(egui::Key::C, chord),
+            key_press(egui::Key::V, chord),
+            key_press(egui::Key::P, chord),
+        ];
+        let route = contextual_shortcut_test_route(&events, true, false);
+        assert_eq!(route.dispatched, [keybindings::Command::EditCopy]);
+        assert!(route.terminal_input_seen);
+        assert!(!route.selection_postdates_input);
     }
 
     #[test]
@@ -5336,6 +5521,68 @@ mod tests {
     }
 
     #[test]
+    fn refused_paste_keeps_earlier_input_and_releases_but_no_later_submit_or_commit() {
+        let mut events = vec![
+            egui::Event::Text("before".into()),
+            search_key(egui::Key::V, true),
+            search_key(egui::Key::V, false),
+            search_key(egui::Key::Enter, true),
+            egui::Event::Text("after".into()),
+            egui::Event::Ime(egui::ImeEvent::Commit("后".into())),
+            egui::Event::Paste("second".into()),
+            search_key(egui::Key::Enter, false),
+        ];
+        withhold_paste_suffix(&mut events, 1);
+        consume_bound_key_event(&mut events, egui::Key::V, egui::Modifiers::NONE);
+        assert_eq!(
+            events,
+            vec![
+                egui::Event::Text("before".into()),
+                search_key(egui::Key::V, false),
+                search_key(egui::Key::Enter, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn deferred_paste_snapshots_clipboard_before_copy_and_preserves_byte_boundaries() {
+        let mut batch = DeferredPastes::default();
+        let held = Default::default();
+        let mut clipboard = "中文".to_owned();
+        batch.record("left", 1, || Ok(clipboard.clone()));
+        clipboard = "new selection".to_owned();
+        batch.record("left", 2, || Ok(clipboard));
+        assert_eq!(batch.session_id.as_deref(), Some("left"));
+        assert!(!batch.mark(0, 0, &held));
+        assert!(batch.mark(1, 3, &held));
+        assert!(batch.mark(2, 3, &held));
+        assert!(!batch.mark(3, 6, &held));
+        let positions: Vec<_> = batch
+            .boundaries
+            .into_iter()
+            .map(|b| (b.offset, b.clipboard))
+            .collect();
+        assert_eq!(
+            positions,
+            [(3, Ok("中文".into())), (3, Ok("new selection".into()))]
+        );
+    }
+
+    #[test]
+    fn deferred_paste_caps_native_reads_and_keeps_failures_in_order() {
+        let mut batch = DeferredPastes::default();
+        let held = Default::default();
+        for i in 0..8 {
+            batch.record("left", i, || Ok("x".into()));
+        }
+        batch.record("left", 8, || panic!("too many reads"));
+        for i in 0..9 {
+            assert!(batch.mark(i, i, &held));
+            assert_eq!(batch.boundaries[i].clipboard.is_ok(), i < 8);
+        }
+    }
+
+    #[test]
     fn modifier_only_presses_do_not_defer_paste_or_erase_real_input_barriers() {
         let chord = egui::Modifiers {
             ctrl: true,
@@ -5370,7 +5617,7 @@ mod tests {
                 let mut pending = false;
                 let mut executed = 0;
                 let mut deferred = 0;
-                dispatch_ordered_key_presses(&batch.presses, |press| {
+                dispatch_ordered_key_presses(&batch.presses, |press, _| {
                     pending |= press.terminal_input_before;
                     if press.command == Some(keybindings::Command::EditPaste) {
                         if pending {
@@ -5413,7 +5660,7 @@ mod tests {
         let batch = ordered_key_presses(events, &bindings);
         let mut route = SimulatedOrderedRoute::default();
         let mut terminal_input_seen = false;
-        let dispatch = dispatch_ordered_key_presses(&batch.presses, |press| {
+        let dispatch = dispatch_ordered_key_presses(&batch.presses, |press, _| {
             for commit in &press.ime_commits_before {
                 if ime_commit_can_queue_now(terminal_input_seen, commit) {
                     route.accepted_ime.push(commit.text.clone());
@@ -5750,7 +5997,7 @@ mod tests {
             let mut selected = false;
             let mut terminal_input_seen = false;
             let mut trace = Vec::new();
-            let result = dispatch_ordered_key_presses(&batch.presses, |press| {
+            let result = dispatch_ordered_key_presses(&batch.presses, |press, _| {
                 terminal_input_seen |= press.terminal_input_before;
                 if press.command == Some(keybindings::Command::TerminalScrollUp) {
                     if terminal_input_seen {
@@ -5786,7 +6033,7 @@ mod tests {
         );
         let mut selected = false;
         let mut trace = Vec::new();
-        dispatch_ordered_key_presses(&batch.presses, |press| {
+        dispatch_ordered_key_presses(&batch.presses, |press, _| {
             if press.command == Some(keybindings::Command::TerminalScrollUp) {
                 selected = true;
                 trace.push("select");
@@ -5829,7 +6076,7 @@ mod tests {
         );
         let mut terminal_input_seen = false;
         let mut replay_dispatched = false;
-        let result = dispatch_ordered_key_presses(&batch.presses, |press| {
+        let result = dispatch_ordered_key_presses(&batch.presses, |press, _| {
             terminal_input_seen |= press.terminal_input_before;
             if terminal_input_seen {
                 OrderedPressOutcome::Ignored
@@ -6182,7 +6429,7 @@ mod tests {
             &bindings,
         );
         let mut trace = Vec::new();
-        let result = dispatch_ordered_key_presses(&batch.presses, |press| {
+        let result = dispatch_ordered_key_presses(&batch.presses, |press, _| {
             if press.command == Some(keybindings::Command::CommandPaletteToggle) {
                 trace.push("open-palette");
                 OrderedPressOutcome::ClaimRest
@@ -6221,7 +6468,7 @@ mod tests {
         let block_mode = false;
         let stale_selection = true;
         let mut trace = Vec::new();
-        dispatch_ordered_key_presses(&batch.presses, |press| {
+        dispatch_ordered_key_presses(&batch.presses, |press, _| {
             if press.command == Some(keybindings::Command::TerminalScrollUp) {
                 trace.push(if block_mode { "select" } else { "scroll" });
             } else if block_selection_key_action(

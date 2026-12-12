@@ -33,9 +33,11 @@ versions. CARGO_HOME and CARGO_TARGET_DIR can point to shared caches.
   A mutable native-input stub counts cancellation so the same tests verify
   that zoom invalidates only its editor once per batch, with no replay or
   cancellation through a covering overlay.
-- Static assertions for the actual raw-input/layout/style/renderer wiring,
-  including the ordered render_ui tail: floating panels, Vim dialog, then font
-  zoom. Both kinds of overlay establish ownership before any zoom is drained.
+- Static assertions for the actual raw-input/layout/style/renderer wiring.
+  The clipped workspace routes pointer, selection and companion input gates
+  to the terminal renderer in order. Floating panels, the Unix notebook,
+  Vim dialog, CLI deletion and window/tab/pane close confirmation all
+  establish ownership before font zoom is drained.
 - The Files integration guard extracts executable dock/drawer wiring, checks
   both presentations share one renderer, and requires the measured owner
   response rectangle and layer to remain in the UI font group. Python positive

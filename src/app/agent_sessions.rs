@@ -11,6 +11,10 @@ use jterm_core::agent_sessions::{
     SessionSort, SessionStatus, SESSION_ALIAS_MAX_BYTES, SESSION_BATCH_LIMIT,
     SESSION_QUERY_MAX_BYTES, SESSION_RESUME_ANYWAY_DELAY, SESSION_TAG_LIMIT, SESSION_TAG_MAX_BYTES,
 };
+use jterm_core::agent_task::{
+    AgentRuntimeManager, AgentTask, DashboardActivity, TaskId, TaskManager,
+};
+use jterm_core::agent_workspace::{ConversationId, WorkspaceRow};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -20,6 +24,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type SessionKey = (SessionProvider, String);
 type OpenSessionKey = (SessionProvider, String, PathBuf);
+
+// Display-only index. A destructive action rechecks the current catalog and source.
+fn live_session_keys(catalog: &SessionCatalog) -> HashSet<(SessionProvider, &str)> {
+    catalog
+        .live_processes
+        .iter()
+        .map(|process| (process.provider, process.id.as_str()))
+        .collect()
+}
 
 /// While open, rescan once the previous scan has been idle this long, as the
 /// other three terminals do. The shared library reloads in the same step, so
@@ -77,11 +90,7 @@ struct CatalogStats {
 
 impl CatalogStats {
     fn of(catalog: &SessionCatalog) -> Self {
-        let live: HashSet<(SessionProvider, &str)> = catalog
-            .live_processes
-            .iter()
-            .map(|process| (process.provider, process.id.as_str()))
-            .collect();
+        let live = live_session_keys(catalog);
         let mut stats = Self {
             total: catalog.sessions.len(),
             ..Self::default()
@@ -442,77 +451,106 @@ impl AgentSessionsState {
     }
 
     fn workspace_visible(&self) -> Vec<usize> {
-        use jterm_core::agent_workspace::ConversationKind;
+        self.workspace_visible_by(|session| self.workspace.row(session))
+    }
+
+    fn workspace_candidates<'a>(
+        &'a self,
+        row_for: impl Fn(&AgentSession) -> Option<&'a jterm_core::agent_workspace::WorkspaceRow> + 'a,
+        candidate: impl Fn(&AgentSession) -> bool + 'a,
+    ) -> Option<impl Iterator<Item = (usize, bool)> + 'a> {
+        use jterm_core::agent_workspace::{ConversationKind, WorkspaceQuery};
         if !self.scope.includes(ConversationKind::Cli) {
-            return Vec::new();
+            return None;
         }
         let filter = self.workspace_filter();
-        if filter.query_error().is_some() {
-            return Vec::new();
-        }
-        let query_archived = jterm_core::agent_workspace::WorkspaceQuery::parse(&filter.query)
-            .is_ok_and(|query| query.includes_archived());
-        let matching: HashSet<_> = filter
-            .project(&self.workspace.rows.values().cloned().collect::<Vec<_>>())
-            .into_iter()
-            .map(|row| row.id)
-            .collect();
-        let mut result: Vec<_> = self
-            .catalog
-            .sessions
-            .iter()
-            .enumerate()
-            .filter(|(_, session)| {
-                let row = self.workspace.row(session);
-                let archived = session.archived || row.is_some_and(|row| row.archived);
-                let archive = match self.archive {
-                    SessionArchiveFilter::Active => !archived || query_archived,
-                    SessionArchiveFilter::Archived => archived,
-                    SessionArchiveFilter::All => true,
-                };
-                archive
-                    && self
+        let query = WorkspaceQuery::parse(&filter.query).ok()?;
+        let query_archived = query.includes_archived();
+        let project = self.filter_project();
+        let live = std::cell::OnceCell::new();
+        Some(
+            self.catalog
+                .sessions
+                .iter()
+                .enumerate()
+                .filter_map(move |(index, session)| {
+                    if !candidate(session) {
+                        return None;
+                    }
+                    if self
                         .provider
-                        .is_none_or(|provider| provider == session.provider)
-                    && self.status.is_none_or(|status| {
-                        if status == SessionStatus::Waiting {
-                            row.is_some_and(|row| row.attention().is_some())
-                        } else {
-                            status == session.status
+                        .is_some_and(|provider| provider != session.provider)
+                        || project.is_some_and(|project| !session.cwd.starts_with(project))
+                    {
+                        return None;
+                    }
+
+                    // Resolve the exact source once. Native IDs may repeat across profiles.
+                    let row = row_for(session);
+                    let pinned = row.is_some_and(|row| row.pinned);
+                    let archived = session.archived || row.is_some_and(|row| row.archived);
+                    if (self.pinned_only && !pinned)
+                        || (self.archive == SessionArchiveFilter::Active
+                            && archived
+                            && !query_archived)
+                        || (self.archive == SessionArchiveFilter::Archived && !archived)
+                        || self.status.is_some_and(|status| match status {
+                            SessionStatus::Waiting => {
+                                row.is_none_or(|row| row.attention().is_none())
+                            }
+                            _ => status != session.status,
+                        })
+                    {
+                        return None;
+                    }
+
+                    // Shared runtime is authoritative. Only unindexed sessions fall back
+                    // to the scanner's process observations and plain metadata search.
+                    let matches = match row {
+                        Some(row) => {
+                            (!filter.live_only || row.runtime.is_live())
+                                && (query.is_empty() || query.matches(row))
                         }
-                    })
-                    && (!self.live_only
-                        || self
-                            .workspace
-                            .row(session)
-                            .is_some_and(|row| row.runtime.is_live())
-                        || self
-                            .catalog
-                            .live_processes
-                            .iter()
-                            .any(|p| p.provider == session.provider && p.id == session.id))
-                    && (!self.pinned_only || self.workspace.pinned(session))
-                    && self
-                        .filter_project()
-                        .is_none_or(|project| session.cwd.starts_with(project))
-                    && row.map_or_else(
-                        || session.matches_query(&self.query),
-                        |row| matching.contains(&row.id),
-                    )
-            })
-            .map(|(index, _)| index)
-            .collect();
-        result.sort_by(|&a, &b| {
-            self.workspace
-                .pinned(&self.catalog.sessions[b])
-                .cmp(&self.workspace.pinned(&self.catalog.sessions[a]))
-                .then(
-                    self.catalog.sessions[b]
-                        .updated_at_ms
-                        .cmp(&self.catalog.sessions[a].updated_at_ms),
-                )
-        });
-        result
+                        None => {
+                            (!filter.live_only
+                                || live
+                                    .get_or_init(|| live_session_keys(&self.catalog))
+                                    .contains(&(session.provider, session.id.as_str())))
+                                && (self.query.trim().is_empty()
+                                    || session.matches_query(&self.query))
+                        }
+                    };
+                    matches.then_some((index, pinned))
+                }),
+        )
+    }
+
+    fn workspace_order(&self, &(index, pinned): &(usize, bool)) -> (bool, std::cmp::Reverse<u64>) {
+        (
+            !pinned,
+            std::cmp::Reverse(self.catalog.sessions[index].updated_at_ms),
+        )
+    }
+
+    // Single-row actions use the same ordering as the sidebar without building
+    // and sorting the entire projection or looking up unrelated workspace rows.
+    fn workspace_find(&self, candidate: impl Fn(&AgentSession) -> bool) -> Option<&AgentSession> {
+        self.workspace_candidates(|session| self.workspace.row(session), candidate)?
+            .min_by_key(|item| self.workspace_order(item))
+            .map(|(index, _)| &self.catalog.sessions[index])
+    }
+
+    fn workspace_visible_by<'a>(
+        &'a self,
+        row_for: impl Fn(&AgentSession) -> Option<&'a jterm_core::agent_workspace::WorkspaceRow> + 'a,
+    ) -> Vec<usize> {
+        let Some(candidates) = self.workspace_candidates(row_for, |_| true) else {
+            return Vec::new();
+        };
+        let mut visible: Vec<_> = candidates.collect();
+        // Keep catalog order for ties and avoid source lookups in the comparator.
+        visible.sort_by_key(|item| self.workspace_order(item));
+        visible.into_iter().map(|(index, _)| index).collect()
     }
     fn filter_project(&self) -> Option<&Path> {
         if self.project_only {
@@ -692,17 +730,27 @@ impl AgentSessionsState {
                 .map(|index| session_key(&self.catalog.sessions[*index])),
         );
         if selected.len() > SESSION_BATCH_LIMIT {
-            return Err(format!("Select up to {SESSION_BATCH_LIMIT} conversations per batch. Narrow the filters or clear the existing selection first."));
+            return Err(format!(
+                "Select up to {SESSION_BATCH_LIMIT} conversations per batch. Narrow the filters or clear the existing selection first."
+            ));
         }
         self.checked = selected;
         Ok(())
     }
 
     fn sync_preflight(&mut self) {
-        let index = self.selected_index(&self.visible());
-        let selected = index
-            .map(|index| &self.catalog.sessions[index])
-            .filter(|session| !self.opened.contains_key(&open_session_key(session)));
+        // A sidebar resume is bound to the clicked source. The library's
+        // provider/ID selection can point to another profile with the same ID.
+        let selected = match &self.pending_resume {
+            Some(pending) if self.workspace_pending => self
+                .selected_session()
+                .is_some_and(|session| same_launch_target(session, pending))
+                .then_some(pending),
+            _ => self
+                .selected_index(&self.visible())
+                .map(|index| &self.catalog.sessions[index]),
+        }
+        .filter(|session| !self.opened.contains_key(&open_session_key(session)));
         if self.preflight.select(selected) {
             self.end_resume_attempt();
         }
@@ -881,24 +929,34 @@ impl AgentSessionsState {
     }
 
     fn shared_target(&self, key: &SessionKey) -> Result<AgentSession, String> {
-        if self.workspace_source.is_some() {
-            if let Some(session) = self
+        const CHOOSE: &str =
+            "Choose the exact source in the workspace sidebar before organizing this conversation.";
+        let source = self
+            .workspace_source
+            .as_ref()
+            .filter(|source| source.0 == key.0 && source.1 == key.1);
+        // A refresh can leave a different profile as the only remaining match.
+        // Never reinterpret a missing or hidden selection as that conversation.
+        if source.is_some() && self.selected.as_ref() == Some(key) {
+            return self
                 .selected_session()
-                .filter(|session| session_key(session) == *key)
-            {
-                return Ok(session.clone());
-            }
+                .cloned()
+                .ok_or_else(|| CHOOSE.into());
         }
-        let matches: Vec<_> = self
+        let mut candidates = self
             .catalog
             .sessions
             .iter()
-            .filter(|session| session_key(session) == *key)
-            .collect();
-        if matches.len() != 1 {
-            return Err("Choose the exact source in the workspace sidebar before organizing this conversation.".into());
+            .filter(|session| session.provider == key.0 && session.id == key.1);
+        let session = candidates.next().ok_or(CHOOSE)?;
+        if candidates.next().is_some()
+            || source.is_some_and(|source| {
+                crate::workspace_sessions_bridge::source_profile(session) != source.2
+            })
+        {
+            return Err(CHOOSE.into());
         }
-        Ok(matches[0].clone())
+        Ok(session.clone())
     }
     fn shared_pin(&mut self, key: &SessionKey, pinned: bool) -> Result<(), String> {
         let target = self.shared_target(key)?;
@@ -942,11 +1000,11 @@ impl AgentSessionsState {
                 .as_ref()
                 .is_some_and(|key| key.0 == source.0 && key.1 == source.1)
             {
-                return self
-                    .workspace_visible()
-                    .into_iter()
-                    .map(|index| &self.catalog.sessions[index])
-                    .find(|session| open_session_key(session) == *source);
+                return self.workspace_find(|session| {
+                    session.provider == source.0
+                        && session.id == source.1
+                        && crate::workspace_sessions_bridge::source_profile(session) == source.2
+                });
             }
         }
         self.selected_index(&self.visible())
@@ -1985,9 +2043,8 @@ fn workspace_reference_current(
 ) -> bool {
     state.catalog_epoch == reference.epoch
         && state
-            .workspace_visible()
-            .iter()
-            .any(|&index| same_launch_target(&state.catalog.sessions[index], &reference.session))
+            .workspace_find(|session| same_launch_target(session, &reference.session))
+            .is_some()
 }
 
 pub(crate) fn workspace_task_namespace() -> String {
@@ -1999,44 +2056,103 @@ pub(crate) fn workspace_task_namespace() -> String {
     )
 }
 
-impl TerminalApp {
-    /// Preserve the host's factual task, validation and ownership projection.
-    /// Unhosted local tasks reuse the same core dashboard classification.
-    pub(crate) fn workspace_task_rows(
-        &self,
-    ) -> Vec<(
-        jterm_core::agent_task::TaskId,
-        jterm_core::agent_workspace::WorkspaceRow,
-    )> {
-        let namespace = workspace_task_namespace();
-        self.task_manager
+struct WorkspaceTasks<'a> {
+    manager: &'a TaskManager,
+    runtime: &'a AgentRuntimeManager,
+    namespace: String,
+}
+
+impl WorkspaceTasks<'_> {
+    fn local_row(&self, task: &AgentTask) -> Option<WorkspaceRow> {
+        WorkspaceRow::from_task(
+            &self.namespace,
+            task,
+            DashboardActivity {
+                has_agent_terminal: self.runtime.hosted_terminal(task.id).is_some(),
+                has_validation_terminal: self.runtime.hosted_validation_terminal(task.id).is_some(),
+                has_active_agent_stream: self.manager.has_active_agent_event_stream(task.id),
+                native_preparing: self.runtime.has_preparing(task.id),
+            },
+        )
+        .ok()
+    }
+
+    fn row(&self, task: &AgentTask) -> Option<WorkspaceRow> {
+        self.runtime
+            .workspace_row(task.id)
+            .or_else(|| self.local_row(task))
+    }
+
+    fn by_id(&self, id: TaskId) -> Option<WorkspaceRow> {
+        self.row(self.manager.get(id)?)
+    }
+
+    fn rows(&self) -> Vec<(TaskId, WorkspaceRow)> {
+        self.manager
             .tasks()
             .iter()
-            .filter_map(|task| {
-                let row = self.agent_runtime.workspace_row(task.id).or_else(|| {
-                    jterm_core::agent_workspace::WorkspaceRow::from_task(
-                        &namespace,
-                        task,
-                        jterm_core::agent_task::DashboardActivity {
-                            has_agent_terminal: self
-                                .agent_runtime
-                                .hosted_terminal(task.id)
-                                .is_some(),
-                            has_validation_terminal: self
-                                .agent_runtime
-                                .hosted_validation_terminal(task.id)
-                                .is_some(),
-                            has_active_agent_stream: self
-                                .task_manager
-                                .has_active_agent_event_stream(task.id),
-                            native_preparing: self.agent_runtime.has_preparing(task.id),
-                        },
-                    )
-                    .ok()
-                })?;
-                Some((task.id, row))
-            })
+            .filter_map(|task| self.row(task).map(|row| (task.id, row)))
             .collect()
+    }
+
+    fn projections(&self) -> Vec<WorkspaceRow> {
+        self.manager
+            .tasks()
+            .iter()
+            .filter_map(|task| self.row(task))
+            .collect()
+    }
+
+    fn index_rows(&self) -> Vec<WorkspaceRow> {
+        self.manager
+            .tasks()
+            .iter()
+            // The same native snapshot supplies the conversation and a
+            // source sequence. The discovery index accepts only unsequenced rows.
+            .filter(|task| self.runtime.conversation_id(task.id).is_none())
+            .filter_map(|task| self.local_row(task))
+            .collect()
+    }
+
+    /// Recorded evidence can omit the task ID. A hint shortens the search,
+    /// but only the exact hosted or local store identity authorizes a match.
+    fn for_conversation(
+        &self,
+        conversation: &ConversationId,
+        hint: Option<TaskId>,
+    ) -> Option<TaskId> {
+        let matches = |task: &AgentTask| {
+            if let Some(hosted) = self.runtime.conversation_id(task.id) {
+                hosted == conversation
+            } else {
+                jterm_core::agent_workspace::task_id(&self.namespace, &task.id.to_string())
+                    .is_ok_and(|id| &id == conversation)
+            }
+        };
+        hint.and_then(|id| self.manager.get(id))
+            .into_iter()
+            .chain(
+                self.manager
+                    .tasks()
+                    .iter()
+                    .filter(|task| Some(task.id) != hint),
+            )
+            .find(|task| matches(task))
+            .map(|task| task.id)
+    }
+}
+
+impl TerminalApp {
+    fn workspace_tasks(&self) -> WorkspaceTasks<'_> {
+        WorkspaceTasks {
+            manager: &self.task_manager,
+            runtime: &self.agent_runtime,
+            namespace: workspace_task_namespace(),
+        }
+    }
+
+    pub(crate) fn workspace_task_rows(&self) -> Vec<(TaskId, WorkspaceRow)> {
+        self.workspace_tasks().rows()
     }
 
     /// The current conversation, never the last terminal hidden behind a chat.
@@ -2054,11 +2170,7 @@ impl TerminalApp {
                 .cloned();
         }
         if let Some(id) = self.agent_sessions.workspace_task {
-            return self
-                .workspace_task_rows()
-                .into_iter()
-                .find(|(task, _)| *task == id)
-                .map(|(_, row)| row);
+            return self.workspace_tasks().by_id(id);
         }
         let active = self
             .session_manager
@@ -2091,10 +2203,10 @@ impl TerminalApp {
         conversation: &jterm_core::agent_workspace::ConversationId,
     ) {
         if !self.config.experimental_task_sidebar
-            || !self
-                .workspace_task_rows()
-                .iter()
-                .any(|(id, row)| *id == task_id && &row.id == conversation)
+            || self
+                .workspace_tasks()
+                .by_id(task_id)
+                .is_none_or(|row| &row.id != conversation)
         {
             return;
         }
@@ -2132,9 +2244,9 @@ impl TerminalApp {
             ConversationKind::Task => {
                 self.config.experimental_task_sidebar
                     && self
-                        .workspace_task_rows()
-                        .iter()
-                        .any(|(_, row)| row.id == hit.row.id)
+                        .workspace_tasks()
+                        .for_conversation(&hit.row.id, hit.row.facts.task_id)
+                        .is_some()
             }
             ConversationKind::Cli => self.agent_sessions.catalog.sessions.iter().any(|session| {
                 self.agent_sessions
@@ -2159,10 +2271,9 @@ impl TerminalApp {
                 self.reference_navigation_entered_canvas(ctx);
             }
             jterm_core::agent_workspace::ConversationKind::Task => {
-                let Some((id, _)) = self
-                    .workspace_task_rows()
-                    .into_iter()
-                    .find(|(_, row)| row.id == hit.row.id)
+                let Some(id) = self
+                    .workspace_tasks()
+                    .for_conversation(&hit.row.id, hit.row.facts.task_id)
                 else {
                     return;
                 };
@@ -2250,7 +2361,11 @@ impl TerminalApp {
             .ai_chat_panel
             .workspace_summaries(self.config.ai_redact_secrets);
         self.agent_sessions.review.start();
-        let task_rows = self.workspace_task_rows();
+        let task_rows = if self.config.experimental_task_sidebar {
+            self.workspace_tasks().projections()
+        } else {
+            Vec::new()
+        };
         let old_filter = self.agent_sessions.filter_key();
         let search = ui.add(
             egui::TextEdit::singleline(&mut self.agent_sessions.query)
@@ -2265,19 +2380,29 @@ impl TerminalApp {
             .and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "All projects".into());
-        let projects = project_choices(
-            self.agent_sessions
-                .projects
-                .iter()
-                .map(|project| project.root.clone())
-                .chain(
-                    chats
-                        .iter()
-                        .chain(task_rows.iter().map(|(_, row)| row))
-                        .map(|row| PathBuf::from(&row.cwd)),
-                ),
-        );
         let project_menu = ui.menu_button(format!("{selected_project} ▾"), |ui| {
+            // Keep task projects discoverable when task rows are hidden,
+            // without projecting tasks or sorting project paths every frame.
+            let hidden_tasks;
+            let project_tasks = if self.config.experimental_task_sidebar {
+                &task_rows
+            } else {
+                hidden_tasks = self.workspace_tasks().projections();
+                &hidden_tasks
+            };
+            let projects = project_choices(
+                self.agent_sessions
+                    .projects
+                    .iter()
+                    .map(|project| project.root.clone())
+                    .chain(
+                        chats
+                            .iter()
+                            .chain(project_tasks.iter())
+                            .map(|row| PathBuf::from(&row.cwd)),
+                    ),
+            );
+
             if ui
                 .selectable_value(
                     &mut self.agent_sessions.project_filter,
@@ -2442,15 +2567,9 @@ impl TerminalApp {
         }
         let cli_rows = self.agent_sessions.workspace_visible();
         let api_rows = self.agent_sessions.project_workspace_rows(&filter, &chats);
-        let projected_tasks = if self.config.experimental_task_sidebar {
-            let rows = task_rows
-                .iter()
-                .map(|(_, row)| row.clone())
-                .collect::<Vec<_>>();
-            self.agent_sessions.project_workspace_rows(&filter, &rows)
-        } else {
-            Vec::new()
-        };
+        let projected_tasks = self
+            .agent_sessions
+            .project_workspace_rows(&filter, &task_rows);
         if let Some(error) = filter.query_error() {
             ui.colored_label(ui.visuals().error_fg_color, error);
         } else {
@@ -2546,65 +2665,50 @@ impl TerminalApp {
         }
 
         let epoch = self.agent_sessions.catalog_epoch;
-        let rows: Vec<_> = cli_rows
-            .iter()
-            .map(|&index| {
-                let session = self.agent_sessions.catalog.sessions[index].clone();
-                (
-                    session.clone(),
-                    self.agent_sessions.workspace.title(&session).to_owned(),
-                    self.agent_sessions.workspace.pinned(&session),
-                    self.agent_sessions
-                        .opened
-                        .get(&open_session_key(&session))
-                        .cloned(),
-                )
-            })
-            .collect();
+        let live = live_session_keys(&self.agent_sessions.catalog);
         let mut chosen = None;
         let mut pin = None;
         let mut group = None;
-        for (session, title, pinned, terminal) in &rows {
-            let deletion_id = self
-                .agent_sessions
-                .workspace
-                .row(session)
+        for &index in &cli_rows {
+            let session = &self.agent_sessions.catalog.sessions[index];
+            let row = self.agent_sessions.workspace.row(session);
+            let title = row.map_or(session.title.as_str(), |row| row.title.as_str());
+            let pinned = row.is_some_and(|row| row.pinned);
+            let key = open_session_key(session);
+            let terminal = self.agent_sessions.opened.get(&key);
+            let deletion_id = row
                 .filter(|row| {
                     !row.runtime.is_live()
-                        && self.agent_sessions.catalog.live_pids(session).is_empty()
+                        && !live.contains(&(session.provider, session.id.as_str()))
                 })
-                .map(|row| row.id.clone());
-            let presentation = self
-                .agent_sessions
-                .workspace
-                .row(session)
-                .map(|row| row.presentation());
+                .map(|row| &row.id);
+            let presentation = row.map(|row| row.presentation());
             let status_label = presentation
                 .as_ref()
                 .map(|p| p.status_label.as_str())
                 .unwrap_or("Indexing history");
-            if group != Some(*pinned) {
+            if group != Some(pinned) {
                 ui.add_space(8.0);
-                ui.weak(if *pinned {
+                ui.weak(if pinned {
                     "PINNED"
                 } else {
                     "RECENT CONVERSATIONS"
                 });
-                group = Some(*pinned);
+                group = Some(pinned);
             }
             let selected = !self.ai_chat_panel.is_open
                 && self.agent_sessions.workspace_task.is_none()
-                && terminal.as_ref().is_some_and(|id| {
+                && terminal.is_some_and(|id| {
                     self.session_manager.index_of(id) == Some(self.session_manager.active_index())
                 });
             // Widget identity follows the source, not the scanner generation.
             // The click still carries `epoch` below, so stale releases cannot
             // launch a replacement while an unchanged row keeps focus.
-            let id = egui::Id::new(("workspace-cli", open_session_key(session)));
+            let id = egui::Id::new(("workspace-cli", key));
             ui.push_id(id, |ui| {
                 ui.horizontal(|ui| {
                     if ui
-                        .small_button(if *pinned { "★" } else { "☆" })
+                        .small_button(if pinned { "★" } else { "☆" })
                         .on_hover_text("Pin conversation")
                         .clicked()
                     {
@@ -2645,7 +2749,7 @@ impl TerminalApp {
                     );
                     if let Some(id) = deletion_id.filter(|_| delete.clicked()) {
                         self.agent_sessions.delete_confirmation = Some(WorkspaceCliDeletion {
-                            id,
+                            id: id.clone(),
                             session: session.clone(),
                         });
                     }
@@ -2738,10 +2842,10 @@ impl TerminalApp {
                     })
                     .inner;
                 if response.clicked() {
-                    task_choice = Some(task_id);
+                    task_choice = Some((task_id, row.attention()));
                 }
             }
-            if let Some(id) = task_choice {
+            if let Some((id, attention)) = task_choice {
                 self.agent_runtime.select_hosted_view(Some(id));
                 if let Some(session) = self.agent_runtime.hosted_terminal(id).cloned() {
                     self.open_hosted_native_terminal(session, &ctx);
@@ -2753,32 +2857,26 @@ impl TerminalApp {
                 self.agent_sessions.workspace_task = Some(id);
                 self.task_sidebar.open_workspace_task(id);
                 self.reference_navigation_entered_canvas(&ctx);
-                if let Some(row) = task_rows
-                    .iter()
-                    .find(|(task, _)| *task == id)
-                    .map(|(_, row)| row)
-                {
-                    use jterm_core::agent_workspace::WorkspaceAttention as Attention;
-                    match row.attention() {
-                        Some(Attention::Approval) => {
-                            self.task_sidebar.attention_navigation =
-                                self.agent_runtime.shared_snapshot(id).and_then(|view| {
-                                    view.pending_approvals
-                                        .first()
-                                        .map(|approval| (id, approval.id))
-                                });
-                            self.reference_inspector.narrow_drawer = false;
-                        }
-                        Some(Attention::Review) => self.reference_request_inspector_tab(
-                            super::state::ReferenceInspectorTab::Changes,
-                            &ctx,
-                        ),
-                        Some(_) => self.reference_request_inspector_tab(
-                            super::state::ReferenceInspectorTab::Run,
-                            &ctx,
-                        ),
-                        None => {}
+                use jterm_core::agent_workspace::WorkspaceAttention as Attention;
+                match attention {
+                    Some(Attention::Approval) => {
+                        self.task_sidebar.attention_navigation =
+                            self.agent_runtime.shared_snapshot(id).and_then(|view| {
+                                view.pending_approvals
+                                    .first()
+                                    .map(|approval| (id, approval.id))
+                            });
+                        self.reference_inspector.narrow_drawer = false;
                     }
+                    Some(Attention::Review) => self.reference_request_inspector_tab(
+                        super::state::ReferenceInspectorTab::Changes,
+                        &ctx,
+                    ),
+                    Some(_) => self.reference_request_inspector_tab(
+                        super::state::ReferenceInspectorTab::Run,
+                        &ctx,
+                    ),
+                    None => {}
                 }
             }
         }
@@ -2938,11 +3036,7 @@ impl TerminalApp {
         if self.agent_sessions.delete_confirmation.is_some() {
             return true;
         }
-        let tasks: Vec<_> = self
-            .workspace_task_rows()
-            .into_iter()
-            .map(|(_, row)| row)
-            .collect();
+        let tasks = self.workspace_tasks().index_rows();
         self.agent_sessions.review.index_tasks(&tasks);
         let previous_selection = self.agent_sessions.selected.clone();
         let previous_library_error = self.agent_sessions.library.error().map(str::to_owned);
@@ -3361,6 +3455,46 @@ impl TerminalApp {
     }
 }
 
+impl AgentSessionsState {
+    fn desktop_snapshot<'a>(
+        &mut self,
+        terminals: impl Iterator<Item = (&'a str, crate::session::SessionPurpose)>,
+    ) -> Vec<(jterm_core::desktop_sessions::Session, usize)> {
+        if self.opened.is_empty() {
+            return Vec::new();
+        }
+        let panes: HashMap<_, _> = terminals
+            .enumerate()
+            .filter_map(|(index, (id, purpose))| {
+                (purpose == crate::session::SessionPurpose::EphemeralCommand).then_some((id, index))
+            })
+            .collect();
+        // A missing catalog entry can return after a rescan. Only the live
+        // terminal list can retire a binding, even when its pane moved.
+        self.opened.retain(|_, id| panes.contains_key(id.as_str()));
+        if self.opened.is_empty() {
+            return Vec::new();
+        }
+        let candidates: HashSet<_> = self
+            .opened
+            .keys()
+            .map(|(provider, id, _)| (*provider, id.as_str()))
+            .collect();
+        self.catalog
+            .sessions
+            .iter()
+            .filter(|s| candidates.contains(&(s.provider, s.id.as_str())))
+            .filter_map(|session| {
+                let pane = self.opened.get(&open_session_key(session))?;
+                Some((
+                    jterm_core::desktop_sessions::Session::from_agent(session, pane.clone())?,
+                    panes[pane.as_str()],
+                ))
+            })
+            .collect()
+    }
+}
+
 impl TerminalApp {
     pub(crate) fn init_desktop_sessions(&mut self, native: Option<u64>, ctx: &egui::Context) {
         let wake = ctx.clone();
@@ -3371,28 +3505,16 @@ impl TerminalApp {
         ));
     }
     pub(crate) fn sync_desktop_sessions(&mut self, ctx: &egui::Context) {
+        let identities = self.agent_sessions.desktop_snapshot(
+            self.session_manager
+                .sessions()
+                .iter()
+                .map(|s| (s.metadata.session_id.as_str(), s.purpose)),
+        );
         let Some(bridge) = self.agent_sessions.desktop_bridge.as_ref() else {
             return;
         };
-        let identities = self
-            .agent_sessions
-            .catalog
-            .sessions
-            .iter()
-            .filter_map(|session| {
-                let pane = self.agent_sessions.opened.get(&open_session_key(session))?;
-                let index = self.session_manager.index_of(pane)?;
-                if self.session_manager.sessions()[index].purpose
-                    != crate::session::SessionPurpose::EphemeralCommand
-                {
-                    return None;
-                }
-                Some((
-                    jterm_core::desktop_sessions::Session::from_agent(session, pane.clone())?,
-                    index,
-                ))
-            })
-            .collect::<Vec<_>>();
+        // Publish the empty snapshot too, to withdraw the last closed pane.
         bridge.publish(
             identities
                 .iter()
@@ -3473,6 +3595,99 @@ mod tests {
         assert_eq!(state.scope, ConversationScope::All);
     }
 
+    fn local_task_fixture(count: usize) -> TaskManager {
+        use jterm_core::agent_task::{AgentProvider, NewTask};
+        let mut manager = TaskManager::new();
+        for index in 0..count {
+            manager
+                .create(NewTask {
+                    title: format!("Task {index}"),
+                    provider: AgentProvider::Codex,
+                    repo_root: "/project".into(),
+                    worktree_path: format!("/worktrees/{index}").into(),
+                    branch: format!("task/{index}"),
+                    base_commit: "a".repeat(40),
+                    source_context: None,
+                })
+                .unwrap();
+        }
+        manager
+    }
+
+    #[test]
+    fn workspace_task_lookup_checks_the_source_even_with_missing_or_stale_hints() {
+        let manager = local_task_fixture(4);
+        let runtime = AgentRuntimeManager::new();
+        let tasks = WorkspaceTasks {
+            manager: &manager,
+            runtime: &runtime,
+            namespace: "test:/one".into(),
+        };
+        let rows = tasks.rows();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(tasks.projections(), tasks.index_rows());
+        for (id, row) in &rows {
+            assert_eq!(tasks.by_id(*id).as_ref(), Some(row));
+            for hint in [None, Some(rows[0].0), Some(*id), Some(TaskId::new())] {
+                assert_eq!(tasks.for_conversation(&row.id, hint), Some(*id));
+            }
+            let foreign =
+                jterm_core::agent_workspace::task_id("test:/two", &id.to_string()).unwrap();
+            assert!(tasks.for_conversation(&foreign, Some(*id)).is_none());
+            assert!(tasks
+                .for_conversation(&ConversationId(id.to_string()), Some(*id))
+                .is_none());
+        }
+        assert!(tasks.by_id(TaskId::new()).is_none());
+        let invalid = WorkspaceTasks {
+            namespace: String::new(),
+            ..tasks
+        };
+        assert!(invalid.index_rows().is_empty());
+        assert!(invalid
+            .for_conversation(&rows[0].1.id, Some(rows[0].0))
+            .is_none());
+    }
+
+    #[test]
+    #[ignore = "local task lookup timings, run with --ignored --nocapture"]
+    fn workspace_task_single_lookup_timing() {
+        fn median<T>(mut sample: impl FnMut() -> T) -> Duration {
+            let mut times = [Duration::ZERO; 7];
+            for time in &mut times {
+                let start = Instant::now();
+                std::hint::black_box(sample());
+                *time = start.elapsed();
+            }
+            times.sort_unstable();
+            times[times.len() / 2]
+        }
+        let manager = local_task_fixture(4096);
+        let runtime = AgentRuntimeManager::new();
+        let tasks = WorkspaceTasks {
+            manager: &manager,
+            runtime: &runtime,
+            namespace: "test:/bench".into(),
+        };
+        let last = manager.tasks().last().unwrap().id;
+        let old = || {
+            tasks
+                .rows()
+                .into_iter()
+                .find(|(id, _)| *id == last)
+                .map(|(_, row)| row)
+        };
+        let target = tasks.by_id(last).unwrap();
+        assert_eq!(old().as_ref(), Some(&target));
+        assert_eq!(tasks.for_conversation(&target.id, Some(last)), Some(last));
+        let full = median(old);
+        let single = median(|| tasks.by_id(last));
+        let evidence = median(|| tasks.for_conversation(&target.id, Some(last)));
+        eprintln!(
+            "4096 local tasks, last ID, median of 7: full {full:?}, single {single:?}, evidence with hint {evidence:?}"
+        );
+    }
+
     #[test]
     fn workspace_live_binding_includes_provider_source() {
         let first = session(SessionProvider::Codex, "same-native-id", "First source");
@@ -3480,6 +3695,57 @@ mod tests {
         second.source = PathBuf::from("/another/profile/session.jsonl");
         assert_ne!(open_session_key(&first), open_session_key(&second));
         assert!(!same_launch_target(&first, &second));
+    }
+
+    fn pending_workspace_resume() -> AgentSessionsState {
+        let mut first = session(SessionProvider::Codex, "same-native-id", "First");
+        first.updated_at_ms = 9;
+        first.source = "/first/sessions/history.jsonl".into();
+        let mut second = first.clone();
+        second.updated_at_ms = 3;
+        second.source = "/second/sessions/history.jsonl".into();
+        let mut state = state_with(vec![first, second.clone()]);
+        state.selected = Some(session_key(&second));
+        state.workspace_source = Some(open_session_key(&second));
+        state.workspace_pending = true;
+        state.preflight.select(Some(&second));
+        state.pending_resume = Some(second);
+        state
+    }
+
+    #[test]
+    fn workspace_preflight_keeps_the_clicked_profile_across_metadata_refresh() {
+        let mut state = pending_workspace_resume();
+        assert_eq!(state.selected_index(&state.visible()), Some(0));
+        let mut refreshed = state.catalog.clone();
+        refreshed.sessions[1].title = "Renamed".into();
+        state.replace_catalog(refreshed);
+        state.sync_preflight();
+        assert!(state
+            .pending_resume
+            .as_ref()
+            .is_some_and(|pending| same_launch_target(pending, &state.catalog.sessions[1])));
+    }
+
+    #[test]
+    fn workspace_preflight_cancels_when_source_disappears_or_is_remapped() {
+        for remap in [false, true] {
+            let mut state = pending_workspace_resume();
+            let mut refreshed = state.catalog.clone();
+            if remap {
+                // Same profile and native ID, different history file.
+                refreshed.sessions[1].source.set_file_name("new.jsonl");
+            } else {
+                refreshed.sessions.pop();
+            }
+            state.replace_catalog(refreshed);
+            assert!(matches!(state.advance_pending_resume(), ResumeStep::Wait));
+            assert!(state.pending_resume.is_none());
+            assert!(matches!(
+                state.preflight.state(),
+                SessionPreflightState::Idle
+            ));
+        }
     }
 
     use super::*;
@@ -3507,6 +3773,322 @@ mod tests {
             ..Default::default()
         });
         state
+    }
+
+    // Build the worker's real source-qualified index without starting a daemon.
+    fn workspace_catalog(
+        count: usize,
+    ) -> (
+        AgentSessionsState,
+        jterm_core::agent_workspace::WorkspaceCliCatalogIndex,
+    ) {
+        let mut state = AgentSessionsState::default();
+        state.catalog.sessions = (0..count)
+            .map(|n| {
+                let mut item = session(
+                    SessionProvider::Codex,
+                    &format!("native-{}", n.max(1)),
+                    "Provider title",
+                );
+                // Two profiles share a native ID. Only the homes need to exist.
+                let home = if n == 0 { "/" } else { "/tmp" };
+                item.source = PathBuf::from(home).join(format!("sessions/{n}.jsonl"));
+                item.updated_at_ms = (count - n) as u64;
+                item
+            })
+            .collect();
+        let (index, rows) = jterm_core::agent_workspace::WorkspaceCliCatalogIndex::prepare(
+            &state.catalog,
+            &SessionLibrarySnapshot::default(),
+        );
+        state.workspace.rows = rows.into_iter().map(|row| (row.id.clone(), row)).collect();
+        assert_eq!(state.workspace.rows.len(), count);
+        (state, index)
+    }
+
+    #[test]
+    fn desktop_snapshot_retires_closed_and_exited_panes_only() {
+        use crate::session::SessionPurpose::{EphemeralCommand, Interactive, RetainedCommand};
+        let (mut state, _) = workspace_catalog(2);
+        let first = open_session_key(&state.catalog.sessions[0]);
+        let second = open_session_key(&state.catalog.sessions[1]);
+        state.opened.insert(first.clone(), "a".into());
+        state.opened.insert(second.clone(), "b".into());
+        let both =
+            state.desktop_snapshot([("b", EphemeralCommand), ("a", EphemeralCommand)].into_iter());
+        assert_eq!(both.len(), 2);
+        assert_ne!(both[0].0.session_id, both[1].0.session_id);
+        assert_eq!((both[0].1, both[1].1), (1, 0));
+
+        // A closes while B's provider is absent from one scan.
+        let missing = state.catalog.sessions.pop().unwrap();
+        let panes = [("shell", Interactive), ("b", EphemeralCommand)];
+        assert!(state.desktop_snapshot(panes.into_iter()).is_empty());
+        assert!(!state.opened.contains_key(&first));
+        assert_eq!(state.opened[&second], "b");
+        state.catalog.sessions.push(missing);
+        let restored = state.desktop_snapshot(panes.into_iter());
+        assert_eq!(restored, [(both[1].0.clone(), 1)]);
+
+        let held = [("shell", Interactive), ("b", RetainedCommand)];
+        assert!(state.desktop_snapshot(held.into_iter()).is_empty());
+        assert!(state.opened.is_empty());
+        state.opened.insert(second, "new".into());
+        let reopened = state.desktop_snapshot([("new", EphemeralCommand)].into_iter());
+        assert_eq!(reopened[0].0.session_id, both[1].0.session_id);
+        assert_eq!(reopened[0].0.pane_id, "new");
+    }
+
+    #[test]
+    fn shared_actions_never_substitute_a_different_profile() {
+        let (mut state, _) = workspace_catalog(2);
+        let first = state.catalog.sessions[0].clone();
+        let second = state.catalog.sessions[1].clone();
+        let other = session(SessionProvider::Claude, "other", "Other");
+        let key = session_key(&second);
+        state.selected = Some(key.clone());
+        state.workspace_source = Some(open_session_key(&other));
+        assert!(state.shared_target(&key).is_err());
+        state.workspace_source = Some(open_session_key(&second));
+        assert_eq!(state.shared_target(&key).unwrap(), second);
+
+        state.replace_catalog(SessionCatalog {
+            sessions: vec![second.clone(), other.clone()],
+            ..Default::default()
+        });
+        state.query = "unmatched-unique-selection".into();
+        assert!(state.shared_target(&key).is_err());
+        state.query.clear();
+        assert_eq!(state.shared_target(&key).unwrap(), second);
+
+        state.replace_catalog(SessionCatalog {
+            sessions: vec![first, other.clone()],
+            ..Default::default()
+        });
+        assert!(state.shared_target(&key).is_err());
+        state.selected = Some(session_key(&other));
+        assert_eq!(state.shared_target(&session_key(&other)).unwrap(), other);
+        assert!(state.shared_target(&key).is_err());
+        let error = state
+            .shared_batch(&[session_key(&other), key], &SessionBatchAction::Pin(true))
+            .unwrap_err();
+        assert!(error.contains("exact source"));
+    }
+
+    #[test]
+    fn workspace_single_lookup_matches_sidebar_order_and_skips_unrelated_rows() {
+        let (mut state, index) = workspace_catalog(12);
+        state.catalog.sessions.reverse();
+        let eligible = |s: &AgentSession| s.id == "native-1";
+        let resolved = std::cell::Cell::new(0);
+        let matches = state
+            .workspace_candidates(
+                |s| {
+                    assert!(eligible(s));
+                    resolved.set(resolved.get() + 1);
+                    index
+                        .identity(s)
+                        .and_then(|id| state.workspace.rows.get(id))
+                },
+                eligible,
+            )
+            .unwrap()
+            .count();
+        assert_eq!((matches, resolved.get()), (2, 2));
+        for query in ["", "Provider", "unmatched"] {
+            state.query = query.into();
+            let visible = state.workspace_visible();
+            let expected = visible
+                .iter()
+                .map(|&i| &state.catalog.sessions[i])
+                .find(|s| eligible(s));
+            assert_eq!(state.workspace_find(eligible), expected);
+        }
+    }
+
+    #[test]
+    fn workspace_projection_process_visibility_is_provider_scoped() {
+        let target = session(SessionProvider::Claude, "same-id", "Running");
+        let mut state = AgentSessionsState::default();
+        state.replace_catalog(SessionCatalog {
+            sessions: vec![
+                session(SessionProvider::Codex, "same-id", "Other provider"),
+                session(SessionProvider::Claude, "other-id", "Other conversation"),
+                target.clone(),
+            ],
+            live_processes: vec![
+                live(SessionProvider::Claude, "same-id", 1),
+                live(SessionProvider::Claude, "same-id", 2),
+            ],
+            ..Default::default()
+        });
+        let keys = live_session_keys(&state.catalog);
+        assert_eq!(keys.len(), 1);
+        for session in &state.catalog.sessions {
+            assert_eq!(
+                keys.contains(&(session.provider, session.id.as_str())),
+                !state.catalog.live_pids(session).is_empty()
+            );
+        }
+        assert_eq!(state.catalog_stats.live_conversations, 1);
+        state.selected = Some(session_key(&target));
+        state.workspace_source = Some(open_session_key(&target));
+        assert_eq!(state.selected_session(), Some(&target));
+        state.live_only = true;
+        assert_eq!(state.workspace_visible(), [2]);
+    }
+
+    #[test]
+    fn workspace_projection_preserves_sources_order_and_unindexed_fallback() {
+        use jterm_core::agent_workspace::{RuntimeState, WorkspaceAttention};
+        let (mut state, index) = workspace_catalog(5);
+        let id = |n: usize| index.identity(&state.catalog.sessions[n]).unwrap();
+        let second = state.workspace.rows.get_mut(id(1)).unwrap();
+        second.title = "Shared alias".into();
+        second.tags.push("review".into());
+        second.pinned = true;
+        second.runtime = RuntimeState::Attached;
+        second.facts.attention = Some(WorkspaceAttention::Approval);
+        state.workspace.rows.get_mut(id(2)).unwrap().archived = true;
+        state.workspace.rows.remove(id(3));
+        state.catalog.sessions[3].title = "Local fallback".into();
+        state.catalog.sessions[4].updated_at_ms = state.catalog.sessions[0].updated_at_ms;
+        state.catalog.live_processes = vec![
+            live(SessionProvider::Codex, "native-1", 10),
+            live(SessionProvider::Codex, "native-3", 11),
+        ];
+
+        let visible = |state: &AgentSessionsState| {
+            state.workspace_visible_by(|session| state.workspace.rows.get(index.identity(session)?))
+        };
+        // Pins first, then catalog time (stable on ties), even if shared timestamps differ.
+        assert_eq!(visible(&state), [1, 0, 4, 3]);
+        state.query = "   ".into();
+        assert_eq!(visible(&state), [1, 0, 4, 3]);
+        state.query = "fallback".into();
+        assert_eq!(visible(&state), [3]);
+        state.query = "is:archived".into();
+        assert_eq!(visible(&state), [2]);
+        state.query = "runtime:invalid".into();
+        assert!(visible(&state).is_empty());
+        state.query.clear();
+        state.live_only = true;
+        // A provider-only process observation must not override an indexed idle source.
+        assert_eq!(visible(&state), [1, 3]);
+        state.query = "title:alias tag:review -is:archived".into();
+        state.scope = ConversationScope::Cli;
+        state.provider = Some(SessionProvider::Codex);
+        state.project_filter = Some("/tmp/project".into());
+        state.pinned_only = true;
+        state.status = Some(SessionStatus::Waiting);
+        assert_eq!(visible(&state), [1]);
+        state.query = "tag:other".into();
+        assert!(visible(&state).is_empty());
+    }
+
+    #[test]
+    #[ignore = "manual timing of an unfiltered 2,048-session sidebar"]
+    fn workspace_projection_timing() {
+        let (mut state, index) = workspace_catalog(2048);
+        for (n, session) in state.catalog.sessions.iter().enumerate() {
+            state
+                .workspace
+                .rows
+                .get_mut(index.identity(session).unwrap())
+                .unwrap()
+                .pinned = n % 7 == 0;
+        }
+        let row_for = |session: &AgentSession| state.workspace.rows.get(index.identity(session)?);
+        // Original unfiltered path: clone and sort all shared rows, collect IDs,
+        // then sort catalog indices with a pair of source lookups per comparison.
+        let before = || {
+            let matching: HashSet<_> = state
+                .workspace_filter()
+                .project(&state.workspace.rows.values().cloned().collect::<Vec<_>>())
+                .into_iter()
+                .map(|row| row.id)
+                .collect();
+            let sessions = &state.catalog.sessions;
+            let mut rows: Vec<_> = (0..sessions.len())
+                .filter(|&i| matching.contains(&row_for(&sessions[i]).unwrap().id))
+                .collect();
+            rows.sort_by_key(|&i| {
+                (
+                    !row_for(&sessions[i]).unwrap().pinned,
+                    std::cmp::Reverse(sessions[i].updated_at_ms),
+                )
+            });
+            rows
+        };
+        let after = || state.workspace_visible_by(row_for);
+        assert_eq!(before(), after());
+        let measure = |project: &dyn Fn() -> Vec<usize>| {
+            let start = Instant::now();
+            for _ in 0..20 {
+                std::hint::black_box(project());
+            }
+            start.elapsed() / 20
+        };
+        eprintln!(
+            "CLI projection per build, original {:?}, borrowed {:?}",
+            measure(&before),
+            measure(&after)
+        );
+
+        let target = &state.catalog.sessions[2047];
+        let candidate = |s: &AgentSession| same_launch_target(s, target);
+        let full_lookup = || {
+            state
+                .workspace_visible_by(row_for)
+                .into_iter()
+                .find(|&i| candidate(&state.catalog.sessions[i]))
+        };
+        let single_lookup = || {
+            state
+                .workspace_candidates(row_for, candidate)?
+                .min_by_key(|item| state.workspace_order(item))
+                .map(|(i, _)| i)
+        };
+        assert_eq!(full_lookup(), Some(2047));
+        assert_eq!(single_lookup(), full_lookup());
+        let lookup_time = |lookup: &dyn Fn() -> Option<usize>| {
+            let start = Instant::now();
+            for _ in 0..50 {
+                std::hint::black_box(lookup());
+            }
+            start.elapsed() / 50
+        };
+        eprintln!(
+            "CLI reference check, full sidebar {:?}, single target {:?}",
+            lookup_time(&full_lookup),
+            lookup_time(&single_lookup),
+        );
+
+        // Deletion eligibility for idle shared rows, including index construction.
+        let catalog = &mut state.catalog;
+        catalog.live_processes = (1..=512)
+            .map(|pid| live(SessionProvider::Codex, &format!("native-{pid}"), pid))
+            .collect();
+        let scanned = || {
+            (0..catalog.sessions.len())
+                .filter(|&i| catalog.live_pids(&catalog.sessions[i]).is_empty())
+                .collect::<Vec<_>>()
+        };
+        let indexed = || {
+            let live = live_session_keys(catalog);
+            (0..catalog.sessions.len())
+                .filter(|&i| {
+                    let session = &catalog.sessions[i];
+                    !live.contains(&(session.provider, session.id.as_str()))
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(scanned(), indexed());
+        eprintln!(
+            "CLI process checks per build (512 processes), scanned {:?}, indexed {:?}",
+            measure(&scanned),
+            measure(&indexed)
+        );
     }
 
     #[test]
@@ -4355,8 +4937,10 @@ mod tests {
             ]
         };
         assert!(!frame(&first, pointer(true)).clicked());
-        assert!(!frame(&replacement, pointer(false)).clicked(),
-            "a catalog/library refresh must not transfer a pressed Resume control to another session");
+        assert!(
+            !frame(&replacement, pointer(false)).clicked(),
+            "a catalog/library refresh must not transfer a pressed Resume control to another session"
+        );
         assert!(!frame(&replacement, pointer(true)).clicked());
         assert!(frame(&replacement, pointer(false)).clicked());
     }

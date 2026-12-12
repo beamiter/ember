@@ -19,12 +19,22 @@
     {
       "source": "src/config_panel.rs",
       "marker": "pub struct ConfigPanel {",
-      "sha256": "dbc9f176f9991b2ea3645da1a44325faae314e368eca80300bf7ea02a1ab4f2c"
+      "sha256": "34f11e4664b2b2c07b85d100f1df468d0cf84d4b28c7197aeadee57158a7af03"
+    },
+    {
+      "source": "vendor/companion-host/src/lib.rs",
+      "marker": "#[derive(Debug, Default)]\npub struct CancelKeyLease {",
+      "sha256": "63f43a519e8f06151671b0eac22d0b59ce40ce9e46850fd6245af52b492f9c45"
+    },
+    {
+      "source": "vendor/companion-host/src/lib.rs",
+      "marker": "#[derive(Debug, Default)]\nenum CancelKeyState {",
+      "sha256": "31ad4b2904293b3e6f7b4541765c5c41215d0ea9bb592038543b6cb5589ae1c8"
     },
     {
       "source": "src/config_panel.rs",
       "marker": "    pub fn new() -> Self {",
-      "sha256": "c41c0c6ddcd2787204566ce157819a3c24d31c7f35a2226ee0081adcd8896638"
+      "sha256": "2050bd1323c2840a81c2ffad698b2a9b469cda14c685b4259835aec122f3e9d3"
     },
     {
       "source": "src/config_panel.rs",

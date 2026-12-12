@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Positive and adversarial integration-source cases for Files font ownership."""
 from pathlib import Path
+from itertools import combinations
 import re
 import unittest
 from production_wiring import (verify_files_font_group_wiring,
@@ -112,20 +113,32 @@ class WorkspaceFontWiring(unittest.TestCase):
         self.rejected(MAIN.replace('self.render_reference_rich_canvas(ui);',
                                    '/* self.render_reference_rich_canvas(ui); */'))
 
-    def test_trailing_comma_does_not_change_the_two_required_inputs(self):
-        pattern = r'(frame_pointer_input_blocked,\s*frame_selection_input_blocked),(\s*\);)'
+    def test_trailing_comma_does_not_change_the_three_required_inputs(self):
+        pattern = (r'(frame_pointer_input_blocked,\s*frame_selection_input_blocked,'
+                   r'\s*frame_companion_input_blocked),(\s*\);)')
         source, count = re.subn(pattern, r'\1\2', MAIN)
         self.assertEqual(count, 1)
         self.assertTrue(verify_workspace_font_group_wiring(source)['exclusive'])
 
-    def test_terminal_input_gates_cannot_be_disabled_or_swapped(self):
-        pattern = r'self\.render_terminal_content\(\s*ui,\s*ctx,\s*frame_pointer_input_blocked,\s*frame_selection_input_blocked,?\s*\);'
-        for pointer, selection in [('false', 'frame_selection_input_blocked'),
-                                   ('frame_pointer_input_blocked', 'false'),
-                                   ('frame_selection_input_blocked', 'frame_pointer_input_blocked')]:
-            with self.subTest(pointer=pointer, selection=selection):
-                self.rejected(re.sub(pattern,
-                    f'self.render_terminal_content(ui, ctx, {pointer}, {selection},);', MAIN))
+    def test_terminal_input_gates_cannot_be_disabled_removed_or_swapped(self):
+        gates = ['frame_pointer_input_blocked', 'frame_selection_input_blocked',
+                 'frame_companion_input_blocked']
+        pattern = (r'self\.render_terminal_content\(\s*ui,\s*ctx,\s*'
+                   + r',\s*'.join(gates) + r',?\s*\);')
+        self.assertEqual(len(re.findall(pattern, MAIN)), 1)
+
+        def reject_args(args):
+            with self.subTest(args=args):
+                call = f"self.render_terminal_content(ui, ctx, {', '.join(args)},);"
+                self.rejected(re.sub(pattern, call, MAIN))
+
+        for index in range(len(gates)):
+            reject_args(gates[:index] + ['false'] + gates[index + 1:])
+            reject_args(gates[:index] + gates[index + 1:])
+        for left, right in combinations(range(len(gates)), 2):
+            swapped = gates.copy()
+            swapped[left], swapped[right] = gates[right], gates[left]
+            reject_args(swapped)
 
     def test_content_must_be_registered_after_render(self):
         self.rejected(MAIN.replace('.register_workspace(workspace_rect, main_panel.inner, root_ui.layer_id());',
@@ -142,11 +155,11 @@ class OverlayFontZoomOrder(unittest.TestCase):
         self.assertEqual(verify_overlay_font_zoom_order(MAIN),
                          ('render_floating_panels', 'notebook_panel.show', 'render_vim9_dialog',
                           'render_workspace_cli_delete_confirmation',
-                          'render_window_close_confirmation', 'handle_font_zoom'))
+                          'render_terminal_close_confirmation', 'handle_font_zoom'))
 
     def test_comments_and_whitespace_are_not_layout_dependencies(self):
-        source = MAIN.replace('self.render_window_close_confirmation(ctx);',
-                              '/* dialog */ self . render_window_close_confirmation ( ctx ) ;')
+        source = MAIN.replace('self.render_terminal_close_confirmation(ctx);',
+                              '/* dialog */ self . render_terminal_close_confirmation ( ctx ) ;')
         self.assertEqual(verify_overlay_font_zoom_order(source)[-1], 'handle_font_zoom')
 
     def test_missing_or_duplicate_overlay_or_zoom_rejected(self):
@@ -156,14 +169,14 @@ class OverlayFontZoomOrder(unittest.TestCase):
                 self.rejected(MAIN.replace(call, '', 1))
                 self.rejected(MAIN.replace(call, call + call, 1))
 
-    def test_zoom_before_window_confirmation_rejected(self):
-        self.rejected(MAIN.replace('self.render_window_close_confirmation(ctx);',
+    def test_zoom_before_terminal_confirmation_rejected(self):
+        self.rejected(MAIN.replace('self.render_terminal_close_confirmation(ctx);',
                                    'self.handle_font_zoom(ctx);', 1).replace(
                                        'self.handle_font_zoom(ctx);\n    }',
-                                       'self.render_window_close_confirmation(ctx);\n    }', 1))
+                                       'self.render_terminal_close_confirmation(ctx);\n    }', 1))
 
     def test_comment_string_and_dead_block_cannot_supply_confirmation(self):
-        call = 'self.render_window_close_confirmation(ctx);'
+        call = 'self.render_terminal_close_confirmation(ctx);'
         for replacement in ['/* ' + call + ' */', 'let example = r#"' + call + '"#;',
                             'if false { ' + call + ' }']:
             with self.subTest(replacement=replacement):

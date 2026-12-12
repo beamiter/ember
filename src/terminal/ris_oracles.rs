@@ -88,6 +88,7 @@ impl TerminalState {
             osc5522: Default::default(),
             kitty_graphics,
             dirty_region,
+            keyboard_generation_base: 0,
             alternate_scroll_generation: Some(1),
             grid_version: 1,
             // IMPORTANT: row_versions must match grid.rows(), not the parameter 'rows'

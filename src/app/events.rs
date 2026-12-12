@@ -2,6 +2,7 @@
 
 use super::state::TerminalApp;
 use eframe::egui;
+use std::time::{Duration, Instant};
 
 /// Tracks a V press until its matching release across raw-input batches.
 ///
@@ -13,11 +14,74 @@ use eframe::egui;
 #[derive(Debug, Default)]
 pub struct PasteKeyState {
     v_press_pending_release: bool,
+    rejected: Option<(String, Instant)>,
 }
 
 impl PasteKeyState {
+    // Software-rendered frames can exceed 80 ms under load even when the
+    // compositor delivered both key events just a few milliseconds apart.
+    const SUBMIT_WINDOW: Duration = Duration::from_millis(150);
+
     pub fn reset(&mut self) {
-        self.v_press_pending_release = false;
+        if self.rejected.is_some() {
+            log::debug!(target: "ember::clipboard_route", "paste rejection lost input ownership");
+        }
+        *self = Self::default();
+    }
+
+    fn starts_input(event: &egui::Event) -> bool {
+        // Wayland can toggle composition between two physical keys without
+        // producing any new input.
+        if let egui::Event::Ime(ime) = event {
+            return matches!(ime,
+                egui::ImeEvent::Preedit { text, .. } | egui::ImeEvent::Commit(text)
+                if !text.is_empty());
+        }
+        matches!(
+            event,
+            egui::Event::Key { pressed: true, .. }
+                | egui::Event::Text(_)
+                | egui::Event::Paste(_)
+                | egui::Event::Copy
+                | egui::Event::Cut
+                | egui::Event::PointerButton { pressed: true, .. }
+                | egui::Event::WindowFocused(_)
+        )
+    }
+
+    pub(crate) fn rejected_paste(&mut self, session: &str, suffix: &[egui::Event], now: Instant) {
+        // A compositor may split a single fast paste-and-submit across
+        // redraws. Only arm if this batch did not already own the suffix.
+        self.rejected = (!suffix.iter().any(Self::starts_input)).then(|| (session.to_owned(), now));
+        log::debug!(target: "ember::clipboard_route", "paste rejected, awaiting submit={}", self.rejected.is_some());
+    }
+
+    pub(crate) fn filter_submit(
+        &mut self,
+        session: &str,
+        events: &mut Vec<egui::Event>,
+        now: Instant,
+    ) {
+        let Some((owner, rejected_at)) = &self.rejected else {
+            return;
+        };
+        let elapsed = now.duration_since(*rejected_at);
+        if owner != session || elapsed >= Self::SUBMIT_WINDOW {
+            log::debug!(target: "ember::clipboard_route", "paste rejection expired after {elapsed:?}, same owner={}", owner == session);
+            self.rejected = None;
+            return;
+        }
+        let Some(index) = events.iter().position(Self::starts_input) else {
+            return;
+        };
+        self.rejected = None;
+        let submit = matches!(&events[index], egui::Event::Key {
+            key: egui::Key::Enter, modifiers, pressed: true, ..
+        } if modifiers.is_none());
+        log::debug!(target: "ember::clipboard_route", "paste rejection after {elapsed:?}, withheld submit={submit}");
+        if submit {
+            events.remove(index);
+        }
     }
 }
 
@@ -463,7 +527,10 @@ pub fn key_to_string(key: egui::Key) -> Option<&'static str> {
 }
 
 pub fn build_keybinding_string(key: egui::Key, modifiers: egui::Modifiers) -> Option<String> {
-    let key_str = key_to_string(key)?;
+    Some(binding_for_symbol(key_to_string(key)?, modifiers))
+}
+
+pub(super) fn binding_for_symbol(key_str: &str, modifiers: egui::Modifiers) -> String {
     let mut buf = String::with_capacity(32);
 
     if modifiers.ctrl {
@@ -481,7 +548,7 @@ pub fn build_keybinding_string(key: egui::Key, modifiers: egui::Modifiers) -> Op
     }
 
     buf.push_str(key_str);
-    Some(buf)
+    buf
 }
 
 impl TerminalApp {
@@ -693,6 +760,52 @@ mod semantic_batch_tests {
             modifiers,
         }
     }
+    #[test]
+    fn refused_paste_catches_one_split_submit_and_keeps_releases() {
+        let mut state = PasteKeyState::default();
+        let now = Instant::now();
+        let release = key(egui::Key::V, false, ctrl(true));
+        let submit = key(egui::Key::Enter, true, egui::Modifiers::NONE);
+        state.rejected_paste("origin", &[], now);
+        let empty_commit = egui::Event::Ime(egui::ImeEvent::Commit(String::new()));
+        let mut events = vec![release.clone(), empty_commit.clone()];
+        state.filter_submit("origin", &mut events, now);
+        assert_eq!(events, [release, empty_commit]);
+        let mut events = vec![submit.clone(), submit.clone()];
+        state.filter_submit("origin", &mut events, now + Duration::from_millis(95));
+        state.filter_submit("origin", &mut events, now + Duration::from_millis(96));
+        assert_eq!(events, [submit]);
+    }
+
+    #[test]
+    fn refused_paste_never_claims_an_independent_submit() {
+        let mut state = PasteKeyState::default();
+        let now = Instant::now();
+        let submit = key(egui::Key::Enter, true, egui::Modifiers::NONE);
+        for (session, elapsed, suffix, preceding) in [
+            ("other", 1, vec![], vec![]),
+            ("origin", 150, vec![], vec![]),
+            ("origin", 1, vec![submit.clone()], vec![]),
+            ("origin", 1, vec![], vec![egui::Event::WindowFocused(false)]),
+            ("origin", 1, vec![], vec![egui::Event::Text("x".into())]),
+            ("origin", 1, vec![], vec![egui::Event::Paste("ok".into())]),
+            (
+                "origin",
+                1,
+                vec![],
+                vec![key(egui::Key::Enter, true, ctrl(false))],
+            ),
+        ] {
+            state.rejected_paste("origin", &suffix, now);
+            let mut events = preceding.clone();
+            state.filter_submit(session, &mut events, now + Duration::from_millis(elapsed));
+            assert_eq!(events, preceding);
+            let mut events = vec![submit.clone()];
+            state.filter_submit("origin", &mut events, now + Duration::from_millis(elapsed));
+            assert_eq!(events, [submit.clone()]);
+        }
+    }
+
     fn route(events: &mut Vec<egui::Event>, start: egui::Modifiers, preserve: bool) {
         let at_first = semantic_shortcut_modifiers(events, start);
         let recovered = semantic_paste_modifiers(events, at_first);

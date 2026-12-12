@@ -29,7 +29,7 @@ assert "let workspace_rect = root_ui.max_rect();" in main
 assert ".register_workspace(workspace_rect, main_panel.inner, root_ui.layer_id());" in main
 assert "self.render_reference_canvas_header(ui);" in main
 assert "ui.advance_cursor_after_rect(rect);" in workspace
-# The semantic guard below checks the exact renderer and both input gates,
+# The semantic guard below checks the exact renderer and all three input gates,
 # independently of rustfmt line wrapping.
 verify_workspace_font_group_wiring(main)
 # Files moves between a background dock and a modeless Area. Its measured
@@ -39,7 +39,7 @@ assert "theme::configure_workspace_text(ui.style_mut(), self.config.font_size);"
 assert "theme::configure_workspace_text(root_ui.style_mut(), self.config.effective_ui_font_size());" in main
 # Every overlay must establish its current-frame input owner before zoom is
 # drained. Pin the real executable tail, including Vim, CLI session deletion and
-# whole-window close confirmation, without allowing comments or dead blocks to satisfy it.
+# window/tab/pane close confirmation, without allowing comments or dead blocks to satisfy it.
 verify_overlay_font_zoom_order(main)
 assert "self.config.font_size" not in tabs
 assert "ctrl_wheel_zoom_delta" not in input_source

@@ -661,6 +661,18 @@ pub struct KeyEvent {
 }
 
 impl KeyEvent {
+    /// True when XKB produced text from a completed compose sequence.
+    pub fn is_composed(&self) -> bool {
+        #[cfg(any(x11_platform, wayland_platform))]
+        {
+            self.platform_specific.composed
+        }
+        #[cfg(not(any(x11_platform, wayland_platform)))]
+        {
+            false
+        }
+    }
+
     /// The logical key with modifiers removed, where the platform provides it.
     pub fn unmodified_key(&self) -> Option<&keyboard::Key> {
         #[cfg(any(windows_platform, macos_platform, x11_platform, wayland_platform, orbital_platform))]

@@ -624,6 +624,9 @@ pub struct TerminalState {
     // Dirty rectangle tracking for optimized rendering
     pub dirty_region: DirtyRegion,
 
+    // RIS constructs a fresh engine. Preserve keyboard lifetimes across it.
+    keyboard_generation_base: u64,
+
     // P4 优化：行版本化追踪
     alternate_scroll_generation: Option<u64>,
     pub grid_version: u64, // 全局网格版本号

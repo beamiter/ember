@@ -104,6 +104,20 @@ pub fn clamp_terminal_dimensions(cols: usize, rows: usize) -> (usize, usize) {
 }
 
 mod config_panel {
+mod companion_host {
+#[derive(Debug, Default)]
+pub struct CancelKeyLease {
+    state: CancelKeyState,
+}
+#[derive(Debug, Default)]
+enum CancelKeyState {
+    #[default]
+    Idle,
+    Held,
+    Released,
+    AwaitingRelease,
+}
+}
 use crate::config::{AppRendererType, Config, OrganismMotion, TabBarPosition};
 use crate::theme::Theme;
 use crate::jsh_remote::RemoteHostConfig;
@@ -175,6 +189,7 @@ impl RemoteHostDraft {
 pub struct ConfigPanel {
     pub is_open: bool,
     active_tab: ConfigTab,
+    escape_key: companion_host::CancelKeyLease,
     // 编辑中的临时值
     edit_font_size: f32,
     edit_ui_font_size: f32,
@@ -257,6 +272,7 @@ impl ConfigPanel {
         Self {
             is_open: false,
             active_tab: ConfigTab::Font,
+            escape_key: companion_host::CancelKeyLease::default(),
             edit_opacity: 1.0,
             edit_font_size: crate::config::DEFAULT_FONT_SIZE,
             edit_ui_font_size: crate::config::DEFAULT_FONT_SIZE,

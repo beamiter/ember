@@ -1142,6 +1142,19 @@ fn write_paste_to_session(
     Ok(true)
 }
 
+fn clipboard_text(clipboard: Option<&ClipboardManager>) -> Result<String, String> {
+    match clipboard
+        .ok_or("Clipboard is unavailable")?
+        .paste_contents()
+        .map_err(|error| format!("Paste failed: {error}"))?
+    {
+        ClipboardContent::Text(text) => Ok(text),
+        ClipboardContent::Binary(_) => {
+            Err("Image paste requires an OSC 5522-aware application".into())
+        }
+    }
+}
+
 fn paste_text_into_session(
     session: &mut Session,
     text: String,
@@ -3172,7 +3185,9 @@ impl TerminalApp {
                         < SHELL_STARTUP_GRACE
                 {
                     self.status_message = format!(
-                        "Shell failed to start (exit code {}). Check the `shell` setting in the config panel.", exit_code.unwrap());
+                        "Shell failed to start (exit code {}). Check the `shell` setting in the config panel.",
+                        exit_code.unwrap()
+                    );
                     if let Some(notice) = background_exit_notice.take() {
                         self.status_message.push(' ');
                         self.status_message.push_str(&notice);
@@ -3323,8 +3338,8 @@ impl TerminalApp {
                                 Err(backup_error) => {
                                     session_persistence_blocked = true;
                                     session_restore_notice = Some(format!(
-                                    "Session restore failed and was not overwritten: {backup_error}"
-                                ));
+                                        "Session restore failed and was not overwritten: {backup_error}"
+                                    ));
                                 }
                             }
                             None
@@ -6913,6 +6928,12 @@ impl eframe::App for TerminalApp {
         // leaving only V's release. Track real/semantic V presses across frames so only
         // a genuinely orphaned release restores the application-facing Ctrl+V event.
         if raw_input.focused && !ui_owns_clipboard {
+            let active = self.session_manager.get_active_session_mut();
+            self.paste_key_state.filter_submit(
+                &active.metadata.session_id,
+                &mut raw_input.events,
+                std::time::Instant::now(),
+            );
             restore_missing_image_paste_key_event(&mut raw_input.events, &mut self.paste_key_state);
         } else {
             self.paste_key_state.reset();
@@ -7283,6 +7304,7 @@ impl eframe::App for TerminalApp {
             // pointer edge that was over the drawer at the start of the frame.
             let inspector_owned_pointer_at_frame_start =
                 self.reference_inspector_drawer_owns_pointer(ctx);
+            let mut deferred_pastes = app::input::DeferredPastes::default();
             let (
                 keybinding_requested_close,
                 selection_postdates_terminal_input,
@@ -7293,6 +7315,7 @@ impl eframe::App for TerminalApp {
                 terminal_input_blocked || overlay_owned_input,
                 overlay_owned_input,
                 &frame_keyboard,
+                &mut deferred_pastes,
             );
             if keybinding_requested_close {
                 return;
@@ -7345,6 +7368,7 @@ impl eframe::App for TerminalApp {
             let pointer_targets_terminal = !ui_input_blocked
                 && !sidebar_resize_pointer_claimed
                 && !inspector_drawer_owns_pointer
+                && deferred_pastes.session_id.is_none()
                 && !app::input::semantic_paste_precedes_mouse_input(&self.frame_events)
                 && (terminal_mouse_press.is_some()
                     || ctx.input(|input| {
@@ -7437,6 +7461,11 @@ impl eframe::App for TerminalApp {
                 self.sync_terminal_focus(ctx, window_focused && !terminal_input_blocked);
             let session = self.session_manager.get_active_session_mut();
             let active_session_id = session.metadata.session_id.clone();
+            // The prefix belongs to the same pane as its deferred host paste.
+            // A focus change must not send either part to a different split.
+            if let Some(origin) = &deferred_pastes.session_id {
+                terminal_input_blocked |= !window_focused || origin != &active_session_id;
+            }
             let active_task_terminal = self
                 .task_manager
                 .task_and_role_for_terminal_session(&active_session_id)
@@ -7594,8 +7623,8 @@ impl eframe::App for TerminalApp {
                         }
                         // 应用不支持粘贴事件协议，需要特殊处理不同类型的内容
                         crate::debug_log!(
-                        "[PASTE] fallback: app doesn't support paste events, handling content directly"
-                    );
+                            "[PASTE] fallback: app doesn't support paste events, handling content directly"
+                        );
                         if let Some(clipboard) = &self.clipboard {
                             if let Ok(content) = clipboard.paste_contents() {
                                 match content {
@@ -7648,9 +7677,9 @@ impl eframe::App for TerminalApp {
                                             _bytes.len()
                                         );
                                         crate::debug_log!(
-                                        "[PASTE] refusing to send {} binary bytes as PTY input; app did not negotiate OSC 5522",
-                                        _bytes.len()
-                                    );
+                                            "[PASTE] refusing to send {} binary bytes as PTY input; app did not negotiate OSC 5522",
+                                            _bytes.len()
+                                        );
                                         self.status_message =
                                         "Image paste requires the application to support OSC 5522"
                                             .to_string();
@@ -7678,7 +7707,8 @@ impl eframe::App for TerminalApp {
                 // including Enter and IME lifecycle/commit events.
                 semantic_paste_claims_rest = true;
             }
-            let semantic_paste_blocks_pointer = accepted_paste_input
+            let semantic_paste_blocks_pointer = deferred_pastes.session_id.is_some()
+                || accepted_paste_input
                 || (!paste_confirmation_was_open && self.pending_paste_confirm.is_some());
             let terminal_keyboard_events = app::input::terminal_events_before_semantic_paste_claim(
                 &events_copy,
@@ -7720,9 +7750,12 @@ impl eframe::App for TerminalApp {
             // 复用缓冲区减少内存分配
             self.keyboard_input_buffer.clear();
             let mut held_keys = ui::HeldKittyKeys::default();
+            let mut native_keys = Default::default();
+            let mut key_flags = 0;
+            let mut paste_events = Vec::new();
             if !terminal_input_blocked || semantic_paste_claims_rest {
                 let (
-                    keyboard_enhancement_flags,
+                    (keyboard_enhancement_flags, keyboard_generation),
                     report_all_keys_mode,
                     xterm_modify_other_keys,
                     xterm_format_other_keys,
@@ -7734,7 +7767,7 @@ impl eframe::App for TerminalApp {
                 ) = {
                     let terminal = session.terminal.lock();
                     (
-                        terminal.keyboard_enhancement_flags(),
+                        terminal.keyboard_report_state(),
                         terminal.is_report_all_keys_enabled(),
                         terminal.xterm_modify_other_keys(),
                         terminal.xterm_format_other_keys(),
@@ -7751,7 +7784,8 @@ impl eframe::App for TerminalApp {
                 let input_renderer = active_pane_renderer_idx
                     .and_then(|index| self.pane_renderers.get(index))
                     .unwrap_or(&self.renderer);
-                let native_keys = if has_preedit {
+                key_flags = keyboard_enhancement_flags;
+                native_keys = if has_preedit {
                     Default::default()
                 } else {
                     frame_keyboard.route(
@@ -7763,7 +7797,7 @@ impl eframe::App for TerminalApp {
                 held_keys = self.kitty_keyboard.begin_batch(
                     &active_session_id,
                     keyboard_enhancement_flags,
-                    alt_screen,
+                    keyboard_generation,
                     window_focused && !has_preedit,
                 );
                 input_renderer.encode_native_keyboard_input(
@@ -7781,6 +7815,7 @@ impl eframe::App for TerminalApp {
                     alt_screen,
                     meta_sends_escape,
                     meta_sends_escape && ctx.input(|input| input.modifiers.alt),
+                    |event, offset, held| deferred_pastes.mark(event, offset, held),
                     &terminal_keyboard_events,
                 );
             } else {
@@ -7882,10 +7917,24 @@ impl eframe::App for TerminalApp {
             let mut terminal_write_error = None;
             let mut input_retry_overflow = cursor_move_retry_overflow;
             let mut keyboard_input_accepted = false;
+            // Flush each complete keyboard prefix before its explicit host
+            // paste. Never put pre-framed clipboard bytes in the retry FIFO.
+            let mut start = 0;
+            let mut withheld_suffix = false;
+            let all_pastes_marked = deferred_pastes.all_marked();
+            for boundary in deferred_pastes
+                .boundaries
+                .into_iter()
+                .map(Some)
+                .chain([None])
             {
-                if has_keyboard_input {
-                    keyboard_input_accepted = session.queue_input(&self.keyboard_input_buffer);
-                    input_retry_overflow |= !keyboard_input_accepted;
+                let end = boundary
+                    .as_ref()
+                    .map_or(self.keyboard_input_buffer.len(), |paste| paste.offset);
+                if start < end {
+                    let queued = session.queue_input(&self.keyboard_input_buffer[start..end]);
+                    keyboard_input_accepted |= queued;
+                    input_retry_overflow |= !queued;
                 }
                 let user_input_flush_blocked = crate::session_manager::user_input_flush_block(
                     &session.metadata.session_id,
@@ -7906,10 +7955,88 @@ impl eframe::App for TerminalApp {
                         }
                     }
                 }
+                let Some(paste) = boundary else {
+                    break;
+                };
+                paste_events.push(paste.event);
+                withheld_suffix = true;
+                if input_retry_overflow
+                    || terminal_write_error
+                        .as_ref()
+                        .is_some_and(|error| !error.is_backpressure())
+                    || self.pending_paste_confirm.is_some()
+                {
+                    break;
+                }
+                let result = paste.clipboard.and_then(|text| {
+                    paste_text_into_session(
+                        session,
+                        text,
+                        self.config.paste_confirm,
+                        PasteOrigin::Clipboard,
+                        false,
+                        user_input_flush_blocked,
+                        &mut self.pending_paste_confirm,
+                    )
+                    .map_err(|error| format!("Paste failed: {error}"))
+                });
+                match result {
+                    Ok(true) if self.pending_paste_confirm.is_none() => {
+                        accepted_paste_input = true;
+                        withheld_suffix = false;
+                        start = end;
+                    }
+                    Ok(true) => break,
+                    result => {
+                        // A failed read must not discard ownership of keys in
+                        // the accepted prefix or admit keys from its suffix.
+                        held_keys = paste.held;
+                        if self.pending_paste_confirm.is_none() {
+                            self.paste_key_state.rejected_paste(
+                                &active_session_id,
+                                &terminal_keyboard_events[paste.event + 1..],
+                                std::time::Instant::now(),
+                            );
+                        }
+                        let releases =
+                            held_keys.release_after_paste(&native_keys, paste.event, key_flags);
+                        if !releases.is_empty() && !session.queue_input(&releases) {
+                            input_retry_overflow = true;
+                        }
+                        self.status_message = result
+                            .err()
+                            .unwrap_or_else(|| "Clipboard contains no text".into());
+                        self.status_expires_at =
+                            Some(std::time::Instant::now() + Duration::from_secs(4));
+                        break;
+                    }
+                }
+            }
+            if all_pastes_marked
+                && accepted_paste_input
+                && !withheld_suffix
+                && !input_retry_overflow
+                && !terminal_input_blocked
+                && terminal_write_error
+                    .as_ref()
+                    .is_none_or(|error| error.is_backpressure())
+                && deferred_pastes.session_id.as_deref() == Some(active_session_id.as_str())
+            {
+                if let Some((command, following)) = deferred_pastes.editor_action {
+                    if let Some(editor) = self.vim9_editors.get_mut(&active_session_id) {
+                        editor.defer_vim9_action(ctx, command, following);
+                    }
+                }
+            }
+            if withheld_suffix {
+                terminal_input_blocked = true;
+                terminal_pointer_input_blocked = true;
             }
             let accepted_terminal_input =
                 keyboard_input_accepted || accepted_ime_input || accepted_paste_input;
-            if (!has_keyboard_input || keyboard_input_accepted)
+            if (!withheld_suffix || self.pending_paste_confirm.is_none())
+                && !input_retry_overflow
+                && (!has_keyboard_input || keyboard_input_accepted || withheld_suffix)
                 && terminal_write_error
                     .as_ref()
                     .is_none_or(|error| error.is_backpressure())
@@ -8078,8 +8205,8 @@ impl eframe::App for TerminalApp {
                         } else if code != 0 && uptime < SHELL_STARTUP_GRACE {
                             shell_startup_failed = true;
                             self.status_message = format!(
-                            "Shell failed to start (exit code {code}). Check the `shell` setting in the config panel."
-                        );
+                                "Shell failed to start (exit code {code}). Check the `shell` setting in the config panel."
+                            );
                             self.status_expires_at = None;
                         } else {
                             self.status_message = format!("Shell exited with code: {code}");
@@ -8273,8 +8400,12 @@ impl eframe::App for TerminalApp {
 
             // Step 9: 滚动处理
             // 优化：批量处理键盘滚动，只获取一次锁
-            if !ui_input_blocked {
-                for event in &terminal_keyboard_events {
+            if !ui_input_blocked && !withheld_suffix {
+                for (index, event) in terminal_keyboard_events.iter().enumerate() {
+                    // A custom PageUp/PageDown paste is already a host action.
+                    if paste_events.binary_search(&index).is_ok() {
+                        continue;
+                    }
                     let egui::Event::Key {
                         key,
                         modifiers,

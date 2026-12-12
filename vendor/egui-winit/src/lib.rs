@@ -155,6 +155,8 @@ pub struct NativeKeypadEvent {
 pub struct NativeTextKeyEvent {
     pub base: char,
     pub shifted: Option<char>,
+    /// Direct layout output including locks and Shift, excluding compose commits.
+    pub direct: Option<char>,
     pub physical_key: Option<egui::Key>,
 }
 
@@ -185,6 +187,18 @@ pub struct NativeKeyEvent {
     pub super_key: bool,
     pub caps_lock: bool,
     pub num_lock: bool,
+}
+
+impl NativeKeyEvent {
+    /// XKB can identify a physical key even when it has no portable KeyCode.
+    /// X11 keycode 8 maps to Xkb(0), including remapped virtual keyboards.
+    pub fn has_physical_identity(key: winit::keyboard::PhysicalKey) -> bool {
+        use winit::keyboard::{NativeKeyCode, PhysicalKey};
+        matches!(
+            key,
+            PhysicalKey::Code(_) | PhysicalKey::Unidentified(NativeKeyCode::Xkb(_))
+        )
+    }
 }
 
 /// Ordered keyboard annotations indexed into the corresponding raw input batch.
@@ -1149,11 +1163,21 @@ impl State {
                     self.record_native_key(event, first_event, physical_key);
                     return;
                 } else if is_paste_command(self.modifiers, active_key) {
-                    if let Some(contents) = self.clipboard.get() {
-                        let contents = contents.replace("\r\n", "\n");
-                        if !contents.is_empty() {
-                            self.egui_input.events.push(egui::Event::Paste(contents));
-                        }
+                    let contents = self.clipboard.get();
+                    if let Some(text) = contents.filter(|text| !text.is_empty()) {
+                        self.egui_input
+                            .events
+                            .push(egui::Event::Paste(text.replace("\r\n", "\n")));
+                    } else if keep_empty_paste_press(self.modifiers, active_key) {
+                        // Keep the host shortcut at its original position. An
+                        // empty semantic Paste could erase a text selection.
+                        self.egui_input.events.push(egui::Event::Key {
+                            key: active_key,
+                            physical_key,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: self.modifiers,
+                        });
                     }
                     self.record_native_key(event, first_event, physical_key);
                     return;
@@ -1207,7 +1231,7 @@ impl State {
     ) {
         use winit::keyboard::{Key, PhysicalKey};
 
-        let has_identity = matches!(event.physical_key, PhysicalKey::Code(_));
+        let has_identity = NativeKeyEvent::has_physical_identity(event.physical_key);
         let event_count = self.egui_input.events.len() - first_event;
         let (phase, kind) = if event.state == ElementState::Released {
             if !has_identity {
@@ -1629,22 +1653,35 @@ fn is_printable_char(chr: char) -> bool {
     !is_in_private_use_area && !chr.is_ascii_control()
 }
 
+// Ctrl+Alt letters must reach Ember's bindings and the terminal as key events.
+// Converting them to clipboard actions also intercepts layouts using AltGr.
+// Preserve the existing Command+Option behavior on macOS.
+fn clipboard_letter_modifier(modifiers: egui::Modifiers) -> bool {
+    modifiers.command && (!modifiers.alt || modifiers.mac_cmd)
+}
+
 fn is_cut_command(modifiers: egui::Modifiers, keycode: egui::Key) -> bool {
     keycode == egui::Key::Cut
-        || (modifiers.command && keycode == egui::Key::X)
+        || (clipboard_letter_modifier(modifiers) && keycode == egui::Key::X)
         || (cfg!(target_os = "windows") && modifiers.shift && keycode == egui::Key::Delete)
 }
 
 fn is_copy_command(modifiers: egui::Modifiers, keycode: egui::Key) -> bool {
     keycode == egui::Key::Copy
-        || (modifiers.command && keycode == egui::Key::C)
+        || (clipboard_letter_modifier(modifiers) && keycode == egui::Key::C)
         || (cfg!(target_os = "windows") && modifiers.ctrl && keycode == egui::Key::Insert)
 }
 
 fn is_paste_command(modifiers: egui::Modifiers, keycode: egui::Key) -> bool {
     keycode == egui::Key::Paste
-        || (modifiers.command && keycode == egui::Key::V)
+        || (clipboard_letter_modifier(modifiers) && keycode == egui::Key::V)
         || (cfg!(target_os = "windows") && modifiers.shift && keycode == egui::Key::Insert)
+}
+
+// Plain Ctrl+V keeps its application/image-paste routing. Only Ember's
+// explicit text-paste chord needs a host decision on a missing text offer.
+fn keep_empty_paste_press(modifiers: egui::Modifiers, key: egui::Key) -> bool {
+    key == egui::Key::V && modifiers.ctrl && modifiers.shift && !modifiers.alt && modifiers.command
 }
 
 fn translate_mouse_button(button: winit::event::MouseButton) -> Option<egui::PointerButton> {
@@ -1672,7 +1709,7 @@ impl PressedKeyIdentity {
     ) -> Option<egui::Key> {
         // An unidentified physical key need not uniquely identify a key.
         // Preserve the existing logical fallback instead of merging presses.
-        if !matches!(physical, winit::keyboard::PhysicalKey::Code(_)) {
+        if !NativeKeyEvent::has_physical_identity(physical) {
             return candidate;
         }
         if pressed {
@@ -1771,6 +1808,29 @@ mod ember_keyboard_fallback_tests {
     use super::*;
     use winit::keyboard::{Key, NamedKey, NativeKey};
 
+    #[test]
+    fn empty_text_offer_keeps_only_the_explicit_host_paste_press() {
+        let host = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            command: true,
+            ..Default::default()
+        };
+        assert!(keep_empty_paste_press(host, egui::Key::V));
+        assert!(!keep_empty_paste_press(host, egui::Key::Paste));
+        assert!(!keep_empty_paste_press(
+            egui::Modifiers {
+                shift: false,
+                ..host
+            },
+            egui::Key::V
+        ));
+        assert!(!keep_empty_paste_press(
+            egui::Modifiers { alt: true, ..host },
+            egui::Key::V
+        ));
+    }
+
     fn deliver_key(
         ctx: &egui::Context,
         keys: &mut PressedKeyIdentity,
@@ -1838,6 +1898,22 @@ mod ember_keyboard_fallback_tests {
     }
 
     #[test]
+    fn unmapped_xkb_keys_keep_distinct_repeat_and_release_identities() {
+        use winit::keyboard::{NativeKeyCode, PhysicalKey};
+        let xkb = |code| PhysicalKey::Unidentified(NativeKeyCode::Xkb(code));
+        assert!(NativeKeyEvent::has_physical_identity(xkb(0)));
+        let mut keys = PressedKeyIdentity::default();
+        let high = Some(egui::Key::F35);
+        let low = Some(egui::Key::F25);
+        assert_eq!(keys.resolve(xkb(0), high, true), high);
+        assert_eq!(keys.resolve(xkb(202), low, true), low);
+        assert_eq!(keys.resolve(xkb(0), low, true), high);
+        assert_eq!(keys.resolve(xkb(202), None, false), low);
+        assert_eq!(keys.resolve(xkb(0), None, false), high);
+        assert!(keys.0.is_empty());
+    }
+
+    #[test]
     fn unidentified_physical_keys_keep_independent_logical_fallbacks() {
         let mut keys = PressedKeyIdentity::default();
         let physical = winit::keyboard::PhysicalKey::Unidentified(
@@ -1896,6 +1972,43 @@ mod ember_keyboard_fallback_tests {
         }
         // The resolver intentionally does not take modifiers: Ctrl/Alt/Shift
         // cannot turn the same printable logical character into a control key.
+    }
+
+    #[test]
+    fn ctrl_alt_letters_bypass_clipboard_even_with_physical_fallback() {
+        use egui::{Key as K, Modifiers};
+        let ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let option_command = Modifiers {
+            mac_cmd: true,
+            command: true,
+            alt: true,
+            ..Default::default()
+        };
+        type Shortcut = fn(Modifiers, K) -> bool;
+        for (physical, text, named, shortcut) in [
+            (K::C, "с", K::Copy, is_copy_command as Shortcut),
+            (K::X, "ч", K::Cut, is_cut_command as Shortcut),
+            (K::V, "м", K::Paste, is_paste_command as Shortcut),
+        ] {
+            let key = resolve_logical_or_physical_key(&Key::Character(text.into()), Some(physical))
+                .unwrap();
+            assert_eq!(key, physical);
+            assert!(shortcut(option_command, key));
+            for shift in [false, true] {
+                let command = Modifiers { shift, ..ctrl };
+                let chord = Modifiers {
+                    alt: true,
+                    ..command
+                };
+                assert!(shortcut(command, key));
+                assert!(!shortcut(chord, key));
+                assert!(shortcut(chord, named));
+            }
+        }
     }
 
     #[test]
@@ -2081,10 +2194,11 @@ fn native_text_key_event(
         return None;
     }
     let base = printable_key_char(event.unmodified_key()?)?;
-    let shifted = if shift { printable_key_char(&event.logical_key) } else { None };
+    let logical = printable_key_char(&event.logical_key);
     Some(NativeTextKeyEvent {
         base,
-        shifted,
+        shifted: if shift { logical } else { None },
+        direct: if event.is_composed() { None } else { logical },
         physical_key,
     })
 }

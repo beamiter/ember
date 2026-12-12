@@ -203,6 +203,10 @@ impl KeyContext<'_> {
         let platform_specific = KeyEventExtra {
             text_with_all_modifiers,
             key_without_modifiers,
+            composed: matches!(
+                event.compose,
+                ComposeStatus::Accepted(xkb_compose_status::XKB_COMPOSE_COMPOSED)
+            ),
             caps_lock: modifiers.caps_lock,
             num_lock: modifiers.num_lock,
         };

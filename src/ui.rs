@@ -10,9 +10,9 @@ use crate::terminal::{
 use crate::theme::ThemeExt as _;
 use egui::{Color32, FontId, Response, Ui, Vec2};
 use jterm_engine::input::{
-    encode_kitty_text_press, kitty_named_report, KeyboardLocks, KittyEventType, KittyKeyReport,
-    Modifiers as WireModifiers, KITTY_DISAMBIGUATE, KITTY_REPORT_ALL_KEYS,
-    KITTY_REPORT_EVENT_TYPES,
+    encode_kitty_text_press, kitty_extended_function_report, kitty_named_report, KeyboardLocks,
+    KittyEventType, KittyKeyReport, Modifiers as WireModifiers, KITTY_DISAMBIGUATE,
+    KITTY_REPORT_ALL_KEYS, KITTY_REPORT_ALTERNATE_KEYS, KITTY_REPORT_EVENT_TYPES,
 };
 use lru::LruCache;
 use smallvec::SmallVec;
@@ -744,6 +744,8 @@ pub enum NativeKeyEncoding {
     Center,
     Kitty(Vec<u8>),
     Lifecycle(KittyRoutedEvent),
+    /// Keep the ordinary text path for press and repeat, but identify key-up.
+    TextRelease(winit::keyboard::PhysicalKey, KittyKeyReport),
     SuppressText,
 }
 
@@ -758,12 +760,45 @@ pub struct KittyRoutedEvent {
     pub associates_text: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct HeldKittyKeys(
     smallvec::SmallVec<[(winit::keyboard::PhysicalKey, KittyKeyReport); 8]>,
 );
 
 impl HeldKittyKeys {
+    /// After rejecting a paste only releases of keys from the accepted
+    /// prefix may still go to the PTY. Never introduce a new press here.
+    #[allow(dead_code, reason = "Used by the native application")]
+    pub(crate) fn release_after_paste(
+        &mut self,
+        keys: &[RoutedKeyPress],
+        boundary: usize,
+        flags: u16,
+    ) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for press in keys {
+            if self.is_empty() {
+                break;
+            }
+            if press.event > boundary {
+                if let NativeKeyEncoding::Lifecycle(key) = &press.encoding {
+                    if key.event == KittyEventType::Release {
+                        key.append(&mut bytes, self, flags, None);
+                    }
+                }
+            }
+        }
+        bytes
+    }
+
+    fn admit(&mut self, physical: winit::keyboard::PhysicalKey, report: KittyKeyReport) {
+        if let Some((_, held)) = self.0.iter_mut().find(|(key, _)| *key == physical) {
+            *held = report;
+        } else if eframe::NativeKeyEvent::has_physical_identity(physical) {
+            self.0.push((physical, report));
+        }
+    }
+
     #[allow(dead_code, reason = "Native keyboard state checks for held keys")]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -783,34 +818,33 @@ impl KittyRoutedEvent {
         flags: u16,
         text: Option<&str>,
     ) -> bool {
-        let held_index = held
-            .0
-            .iter()
-            .position(|(physical, _)| *physical == self.physical_key);
+        let held_index = |held: &HeldKittyKeys| {
+            held.0
+                .iter()
+                .position(|(physical, _)| *physical == self.physical_key)
+        };
         let report = match self.event {
             KittyEventType::Press => {
                 let Some(report) = self.report else {
                     return false;
                 };
-                if let Some(index) = held_index {
-                    held.0[index].1 = report;
-                } else if matches!(self.physical_key, winit::keyboard::PhysicalKey::Code(_)) {
-                    held.0.push((self.physical_key, report));
-                }
+                held.admit(self.physical_key, report);
                 report
             }
             KittyEventType::Repeat => {
                 let Some(repeat) = self.report else {
                     return false;
                 };
-                let Some(index) = held_index else {
+                let Some(index) = held_index(held) else {
                     // A shortcut, focus change or old mode can own the press.
                     return true;
                 };
                 held.0[index].1.with_repeat_alternate(repeat)
             }
             KittyEventType::Release => {
-                let Some(index) = held_index else { return true };
+                let Some(index) = held_index(held) else {
+                    return true;
+                };
                 held.0.swap_remove(index).1
             }
         };
@@ -833,6 +867,14 @@ impl RoutedKeyPress {
             NativeKeyEncoding::Application(sequence) => input.extend_from_slice(sequence),
             NativeKeyEncoding::Center => input.extend_from_slice(b"\x1b[E"),
             NativeKeyEncoding::Kitty(report) => input.extend_from_slice(report),
+            NativeKeyEncoding::TextRelease(physical, report) => {
+                if matches!(events.get(self.text.unwrap_or(self.event)),
+                    Some(egui::Event::Text(text)) if pty_text_payload(text).is_some())
+                {
+                    held.admit(*physical, *report);
+                }
+                return false;
+            }
             NativeKeyEncoding::SuppressText => {}
             NativeKeyEncoding::Lifecycle(key) => {
                 let text = if key.associates_text
@@ -903,13 +945,54 @@ fn consumed_key_name(key: egui::Key, modifiers: egui::Modifiers) -> String {
     parts.join("+")
 }
 
+// Keep logical and native keys in the same order without relying on either
+// toolkit's enum discriminants. These keys have no legacy terminal binding.
+pub(crate) const EXTENDED_FUNCTION_KEYS: [(winit::keyboard::NamedKey, egui::Key); 23] = {
+    use egui::Key;
+    use winit::keyboard::NamedKey as Native;
+    [
+        (Native::F13, Key::F13),
+        (Native::F14, Key::F14),
+        (Native::F15, Key::F15),
+        (Native::F16, Key::F16),
+        (Native::F17, Key::F17),
+        (Native::F18, Key::F18),
+        (Native::F19, Key::F19),
+        (Native::F20, Key::F20),
+        (Native::F21, Key::F21),
+        (Native::F22, Key::F22),
+        (Native::F23, Key::F23),
+        (Native::F24, Key::F24),
+        (Native::F25, Key::F25),
+        (Native::F26, Key::F26),
+        (Native::F27, Key::F27),
+        (Native::F28, Key::F28),
+        (Native::F29, Key::F29),
+        (Native::F30, Key::F30),
+        (Native::F31, Key::F31),
+        (Native::F32, Key::F32),
+        (Native::F33, Key::F33),
+        (Native::F34, Key::F34),
+        (Native::F35, Key::F35),
+    ]
+};
+
 fn kitty_named_key_press(
     key: egui::Key,
     modifiers: egui::Modifiers,
     flags: u16,
 ) -> Option<Vec<u8>> {
     let modifiers = normalized_modifiers(modifiers);
-    kitty_named_report(normalized_key(key), modifiers, flags)?.encode(
+    let report = match normalized_key(key) {
+        jterm_engine::input::Key::Unidentified => {
+            let index = EXTENDED_FUNCTION_KEYS
+                .iter()
+                .position(|&(_, logical)| logical == key)?;
+            kitty_extended_function_report(13 + index as u8, flags)?
+        }
+        key => kitty_named_report(key, modifiers, flags)?,
+    };
+    report.encode(
         KittyEventType::Press,
         modifiers,
         KeyboardLocks::default(),
@@ -2377,9 +2460,15 @@ impl TerminalRenderer {
         {
             let observation = format!(
                 "owner={} rows={} cols={} document={} offset={} follow={} translation={} anchor={:?}",
-                terminal as *const TerminalState as usize, viewport.rows(), viewport.columns(),
-                viewport.document_rows(), viewport.scroll_offset(), state.follows_bottom(),
-                frame.translation, viewport.first_raw_anchor_in_row(0));
+                terminal as *const TerminalState as usize,
+                viewport.rows(),
+                viewport.columns(),
+                viewport.document_rows(),
+                viewport.scroll_offset(),
+                state.follows_bottom(),
+                frame.translation,
+                viewport.first_raw_anchor_in_row(0)
+            );
             let key = egui::Id::new((
                 "reference-canvas-observation",
                 terminal as *const TerminalState as usize,
@@ -8071,6 +8160,7 @@ impl TerminalRenderer {
             alt_screen,
             meta_sends_escape,
             alt_held,
+            |_, _, _| false,
             events,
         );
     }
@@ -8092,6 +8182,7 @@ impl TerminalRenderer {
         alt_screen: bool,
         meta_sends_escape: bool,
         alt_held: bool,
+        mut deferred_paste: impl FnMut(usize, usize, &HeldKittyKeys) -> bool,
         events: &[egui::Event],
     ) {
         let report_all_keys =
@@ -8107,7 +8198,10 @@ impl TerminalRenderer {
             native_keys
         };
         let kitty_active = effective_keyboard_flags
-            & (KITTY_REPORT_ALL_KEYS | KITTY_REPORT_EVENT_TYPES | u16::from(KITTY_DISAMBIGUATE))
+            & (KITTY_REPORT_ALL_KEYS
+                | KITTY_REPORT_EVENT_TYPES
+                | KITTY_REPORT_ALTERNATE_KEYS
+                | u16::from(KITTY_DISAMBIGUATE))
             != 0;
 
         let mut encoded_text_index = None;
@@ -8115,6 +8209,9 @@ impl TerminalRenderer {
             .iter()
             .filter(|press| match press.encoding {
                 NativeKeyEncoding::Kitty(_) | NativeKeyEncoding::Lifecycle(_) => kitty_active,
+                NativeKeyEncoding::TextRelease(..) => {
+                    effective_keyboard_flags & KITTY_REPORT_EVENT_TYPES != 0
+                }
                 NativeKeyEncoding::SuppressText => report_all_keys,
                 _ => effective_keyboard_flags == 0,
             })
@@ -8196,6 +8293,12 @@ impl TerminalRenderer {
                     modifiers,
                     ..
                 } => {
+                    if deferred_paste(event_index, input.len(), held) {
+                        // Only suppress paired text from this physical press.
+                        // A later IME or text event is independent of Ctrl+V.
+                        encoded_text_index = native_press.and_then(|press| press.text);
+                        continue;
+                    }
                     if viewport_owns_page_key(*key, *modifiers, alt_screen)
                         || (native_press.is_none() && is_modifier_only_key(*key))
                     {
@@ -8396,7 +8499,10 @@ mod tests {
             egui::Rect::from_min_size(egui::pos2(100.0, 0.0), egui::vec2(80.0, 28.0)),
             false,
         );
-        assert!(block_action_has_focus(&ctx),"drawing a closed menu in the second pane must not release the first pane's keyboard owner");
+        assert!(
+            block_action_has_focus(&ctx),
+            "drawing a closed menu in the second pane must not release the first pane's keyboard owner"
+        );
         remember_reference_chrome_scope(
             &ctx,
             egui::Id::new("left-terminal"),
@@ -10602,6 +10708,40 @@ mod tests {
         release.append(&mut bytes, &mut held, 10, None);
         release.append(&mut bytes, &mut held, 10, None);
         assert_eq!(bytes, b"\x1b[13~\x1b[13;1:2~\x1b[13;1:3~");
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn refused_paste_only_releases_previously_admitted_keys() {
+        use jterm_engine::input::Key;
+        use winit::keyboard::{KeyCode, PhysicalKey};
+        let mut held = HeldKittyKeys::default();
+        let modifiers = WireModifiers::default();
+        let prior = PhysicalKey::Code(KeyCode::F3);
+        held.admit(prior, kitty_named_report(Key::F3, modifiers, 10).unwrap());
+        let routed = |event, code, phase| RoutedKeyPress {
+            event,
+            text: None,
+            before_event: false,
+            encoding: NativeKeyEncoding::Lifecycle(KittyRoutedEvent {
+                physical_key: PhysicalKey::Code(code),
+                event: phase,
+                report: kitty_named_report(Key::F2, modifiers, 10),
+                modifiers,
+                locks: KeyboardLocks::default(),
+                associates_text: false,
+            }),
+        };
+        let keys = [
+            routed(0, KeyCode::F3, KittyEventType::Release),
+            routed(2, KeyCode::F2, KittyEventType::Press),
+            routed(3, KeyCode::F2, KittyEventType::Release),
+            routed(4, KeyCode::F3, KittyEventType::Release),
+            routed(5, KeyCode::F3, KittyEventType::Release),
+        ];
+        assert!(held.release_after_paste(&keys[..3], 1, 10).is_empty());
+        assert!(held.contains(prior));
+        assert_eq!(held.release_after_paste(&keys, 1, 10), b"\x1b[13;1:3~");
         assert!(held.is_empty());
     }
 
@@ -13324,15 +13464,14 @@ mod block_spacing_tests {
             // Each empty output line is a real source row, not presentation
             // whitespace, and must survive the spacing change untouched.
             for entry in entries.iter().filter(|entry| !entry.live) {
-                assert!(
-                    (entry.span.first_row..=entry.span.last_row).any(|row| matches!(
+                assert!((entry.span.first_row..=entry.span.last_row).any(|row| {
+                    matches!(
                         viewport.row_kind(row),
                         Some(crate::terminal::ProjectedRowKind::Raw)
-                    ) && viewport.cells()
-                        [row]
+                    ) && viewport.cells()[row]
                         .iter()
-                        .all(|cell| cell.character == ' '))
-                );
+                        .all(|cell| cell.character == ' ')
+                }));
             }
             assert_eq!(
                 (
@@ -13841,12 +13980,13 @@ mod transcript_canvas_tests {
         // is independent from the positively identified CLI execution owner.
         let mut ordinary = TerminalState::new(40, 8);
         ordinary.process_input(b"\x1b[?1049h\x1b[?2026hGENERIC_ALT_SNAPSHOT\x1b[?2026l\x1b[?1049l");
-        assert!(ordinary.scrollback.iter().any(|line| line
-            .decompress()
-            .iter()
-            .map(|cell| cell.character)
-            .collect::<String>()
-            .contains("GENERIC_ALT_SNAPSHOT")));
+        assert!(ordinary.scrollback.iter().any(|line| {
+            line.decompress()
+                .iter()
+                .map(|cell| cell.character)
+                .collect::<String>()
+                .contains("GENERIC_ALT_SNAPSHOT")
+        }));
         ordinary.process_input(b"\x1b[?1049h\x1b[3J\x1b[?1049l");
         assert_eq!(
             ordinary.scrollback_len(),
@@ -14342,8 +14482,10 @@ mod transcript_canvas_tests {
             canvas.scroll(0.5, true);
             let subpixel =
                 renderer.canvas_viewport(&mut terminal, &policy, &mut state, &mut canvas, &ctx);
-            assert!(std::sync::Arc::ptr_eq(&after.cells_arc(), &subpixel.cells_arc()),
-                "fractional frames reuse the materialized cells instead of rebuilding the transcript");
+            assert!(
+                std::sync::Arc::ptr_eq(&after.cells_arc(), &subpixel.cells_arc()),
+                "fractional frames reuse the materialized cells instead of rebuilding the transcript"
+            );
             assert_eq!(renderer.canvas_geometry.translation, 16.25);
         }
     }
@@ -15460,7 +15602,14 @@ mod native_rich_render_gate {
             terminal.start_selection_projected(&viewport, point);
             terminal.update_selection_projected(&viewport, point);
             assert_eq!(terminal.copy_selection().as_deref(), Some(text));
-            println!("NATIVE_RICH_PAINT utf8_hex={} galley_glyphs={} physical_columns={width} hit_head=true copy_exact=true",text.as_bytes().iter().map(|b|format!("{b:02x}")).collect::<String>(),glyphs);
+            println!(
+                "NATIVE_RICH_PAINT utf8_hex={} galley_glyphs={} physical_columns={width} hit_head=true copy_exact=true",
+                text.as_bytes()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+                glyphs
+            );
         }
     }
 }

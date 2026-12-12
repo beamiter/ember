@@ -429,6 +429,7 @@ impl super::TerminalState {
             osc5522: Default::default(),
             kitty_graphics,
             dirty_region,
+            keyboard_generation_base: 0,
             alternate_scroll_generation: Some(1),
             grid_version: 1,
             // IMPORTANT: row_versions must match grid.rows(), not the parameter 'rows'
@@ -1434,6 +1435,7 @@ impl super::TerminalState {
         let direct_inline_cli = self.inline_cli_launch_floor.is_some();
         self.watch.prompt();
         let watch = std::mem::take(&mut self.watch);
+        let next_keyboard_generation = self.keyboard_report_state().1.wrapping_add(1);
         let wheel_generation = self
             .alternate_scroll_generation
             .and_then(|value| value.checked_add(1));
@@ -1487,6 +1489,7 @@ impl super::TerminalState {
         self.pty_window_pixels = pty_window_pixels;
         self.host_window_focused = host_window_focused;
         self.watch = watch;
+        self.keyboard_generation_base = next_keyboard_generation;
         self.alternate_scroll_generation = wheel_generation;
         self.pending_completed_command_outputs = pending_completed_command_outputs;
         self.consumed_command_ids = consumed_command_ids;
@@ -4649,6 +4652,16 @@ impl super::TerminalState {
 
     pub fn keyboard_enhancement_flags(&self) -> u16 {
         self.vt.protocol.keyboard_enhancement_flags()
+    }
+
+    /// Also detects screen or protocol transitions between two input batches
+    /// that leave the same flags visible to the UI.
+    pub fn keyboard_report_state(&self) -> (u16, u64) {
+        (
+            self.keyboard_enhancement_flags(),
+            self.keyboard_generation_base
+                .wrapping_add(self.vt.protocol.keyboard_report_generation()),
+        )
     }
 
     pub fn xterm_modify_other_keys(&self) -> u16 {
