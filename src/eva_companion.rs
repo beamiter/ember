@@ -266,6 +266,7 @@ pub(crate) struct EvaHost {
     memory_edit_target: Option<MemoryEditTarget>,
     memory_status: String,
     body: host::expressions::LiveBody,
+    metrics: crate::eva_glyphs::GridMetrics,
     cache: Option<(BodyStyle, std::sync::Arc<egui::Galley>)>,
     preview_cache: Option<(String, std::sync::Arc<egui::Galley>)>,
     expression: Option<(host::expressions::Playback, Instant)>,
@@ -395,6 +396,7 @@ impl Default for EvaHost {
             memory_edit_target: None,
             memory_status: String::new(),
             body: Default::default(),
+            metrics: Default::default(),
             cache: None,
             preview_cache: None,
             expression: None,
@@ -3744,6 +3746,11 @@ impl EvaHost {
         }
         // Never obscure composer, selection, IME, approvals, or uncertain space.
         let safe = crate::eva_glyphs::protected_region(safe, active, selecting);
+        if safe.is_some() && self.metrics.refresh(ui) {
+            self.cache = None;
+        }
+        let grid = safe.and_then(|r| self.metrics.grid_for(r));
+        let safe = safe.filter(|r| grid.is_some() || crate::eva_glyphs::label_fits(*r));
         let geometry = safe.map(|r| host::Rect {
             x: r.min.x as f64,
             y: r.min.y as f64,
@@ -3826,16 +3833,11 @@ impl EvaHost {
         } else {
             Motion::Animated
         };
-        let width = atlas::WIDTH as f32 * 6.6;
-        let height = atlas::HEIGHT as f32 * 11.0;
-        let compact = safe.width() < width || safe.height() < height;
-        if safe.width() < host::expressions::COMPACT_COLS as f32 * 6.6
-            || safe.height() < host::expressions::COMPACT_ROWS as f32 * 11.0
-        {
+        let Some(grid) = grid else {
             self.body.clear();
             self.cache = None;
-            // Below the compact glyph envelope only text can fit.
-            if safe.width() >= 100.0 && safe.height() >= 18.0 {
+            // Below the miniature glyph envelope only text can fit.
+            if crate::eva_glyphs::label_fits(safe) {
                 ui.painter().with_clip_rect(safe).text(
                     safe.right_bottom(),
                     egui::Align2::RIGHT_BOTTOM,
@@ -3853,9 +3855,9 @@ impl EvaHost {
                 self.trace.body_drawn(visible_motion, pose.key(), 0);
             }
             return;
-        }
+        };
         self.body
-            .update_body(request, work_pose, compact, local_calm_idle);
+            .update_grid(request, work_pose, grid, local_calm_idle);
         let Some(frame) = self.body.frame() else {
             return;
         };
@@ -3878,12 +3880,11 @@ impl EvaHost {
         let Some(rect) = crate::eva_glyphs::paint(ui, safe, galley) else {
             return;
         };
+        let label = host::expressions::display_label(frame);
         let response = ui
             .interact(rect, body_id, egui::Sense::click())
-            .on_hover_text(&frame.accessible_label);
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &frame.accessible_label)
-        });
+            .on_hover_text(label);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
         if response.clicked() {
             self.card = true;
         }
