@@ -41,6 +41,7 @@ impl ShellWriteSender {
 pub struct ShellSession {
     view: std::sync::Arc<parking_lot::Mutex<crate::terminal_attachment::TerminalViewAttachment>>,
     actor: SessionHandle<Pty>,
+    schedule: Option<crate::runtime_wake::OutputSchedule>,
     child_pid: i32,
     started_at: std::time::Instant,
     shell_program: Option<String>,
@@ -93,7 +94,7 @@ impl ShellSession {
         configured_shell: Option<&str>,
         command_argv: Option<&[String]>,
         pinned_cwd: Option<crate::pty::PinnedDirectory>,
-        repaint_ctx: WakeSink,
+        repaint_ctx: impl Into<crate::runtime_wake::ShellWake>,
     ) -> anyhow::Result<Self> {
         let (cols, rows) = clamp_terminal_dimensions(cols, rows);
         let shell_program = if command_argv.is_none() {
@@ -118,7 +119,8 @@ impl ShellSession {
             shell_program.as_deref().map(std::path::Path::new),
         );
         let started_at = std::time::Instant::now();
-        let actor = SessionHandle::start_ordered(pty, repaint_ctx)
+        let crate::runtime_wake::ShellWake { wake, schedule } = repaint_ctx.into();
+        let actor = SessionHandle::start_ordered(pty, wake)
             .map_err(|error| PtyLaunchError::ExecConfirmed(std::io::Error::other(error)))?;
         let runtime_epoch = actor
             .output_source()
@@ -133,6 +135,7 @@ impl ShellSession {
                 crate::terminal_attachment::TerminalViewAttachment::new(runtime_epoch),
             )),
             actor,
+            schedule,
             child_pid,
             started_at,
             shell_program,
@@ -161,6 +164,19 @@ impl ShellSession {
 
     pub fn has_pending_output(&self) -> bool {
         self.actor.has_pending_output()
+    }
+
+    /// Foreground scheduling never changes the actor's admission or byte budget.
+    pub fn begin_output_pass(&mut self, now: std::time::Instant, allow_batch: bool) {
+        if let Some(output) = self.schedule.as_mut() {
+            output.begin_pass(now, allow_batch);
+        }
+    }
+
+    pub fn output_repaint_delay(&self) -> std::time::Duration {
+        self.schedule
+            .as_ref()
+            .map_or(std::time::Duration::ZERO, |output| output.delay())
     }
 
     pub fn buffered_output_bytes(&self) -> usize {
@@ -351,6 +367,41 @@ mod tests {
                 None => {}
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_scheduling_never_admits_or_reorders_pty_data() {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let command = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "stty -echo; printf READY; read -r line; printf 'reply-%s' \"$line\"".into(),
+        ];
+        let wake = crate::runtime_wake::shell_wake(eframe::egui::Context::default());
+        let mut shell =
+            ShellSession::new_with_pinned_cwd(80, 24, None, None, None, Some(&command), None, wake)
+                .unwrap();
+        wait_for_ready(&mut shell, deadline);
+        // Silence after a non-echoing partial line must never fabricate input.
+        shell.write(b"abc").unwrap();
+        shell.begin_output_pass(Instant::now(), false);
+        assert!(!shell.has_pending_output());
+        shell.write(b"def\n").unwrap();
+        while !shell.has_pending_output() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        shell.begin_output_pass(Instant::now(), true);
+        assert!(shell.has_pending_output());
+        let held = shell.poll_output(4096, || false, |_, _| panic!("admission was closed"));
+        assert_eq!(held.bytes_applied, 0);
+        shell.begin_output_pass(Instant::now(), false);
+        assert_eq!(
+            read_until_exit(&mut shell, deadline),
+            (b"reply-abcdef".to_vec(), 0)
+        );
+        assert!(shell.output_finished());
     }
 
     #[cfg(unix)]

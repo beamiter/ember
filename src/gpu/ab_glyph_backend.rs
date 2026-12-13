@@ -1,6 +1,6 @@
 use super::font_backend::{
-    empty_glyph_region, prepopulate_ascii, subpixel_shift, AtlasGlyphKey, DirtyRect, FontBackend,
-    GlyphAtlas, GlyphRegion, GLYPH_PADDING,
+    empty_glyph_region, prepopulate_ascii, subpixel_shift, AtlasGlyphKey, CachedGlyph, DirtyRect,
+    FontBackend, GlyphAtlas, GlyphRegion, GLYPH_PADDING,
 };
 use ab_glyph::{point, Font, FontVec, GlyphId, PxScale, ScaleFont};
 use std::sync::Arc;
@@ -77,7 +77,7 @@ impl AbGlyphAtlas {
             .map(|(k, v)| (*k, *v))
             .collect();
         // LruCache::iter 从最近到最旧;反转后按最旧→最新重插,保持 LRU 顺序。
-        let mut unicode_entries: Vec<(AtlasGlyphKey, GlyphRegion)> = self
+        let mut unicode_entries: Vec<(AtlasGlyphKey, CachedGlyph)> = self
             .atlas
             .unicode_cache
             .iter()
@@ -88,8 +88,17 @@ impl AbGlyphAtlas {
         let old_size = self.atlas.size;
         let old_bitmap = self.atlas.clear(old_size);
 
-        for (key, region) in ascii_entries.into_iter().chain(unicode_entries) {
-            self.replace_glyph(&old_bitmap, old_size, key, region);
+        for (key, region) in ascii_entries {
+            self.replace_glyph(&old_bitmap, old_size, key, region, false);
+        }
+        for (key, glyph) in unicode_entries {
+            self.replace_glyph(
+                &old_bitmap,
+                old_size,
+                key,
+                glyph.region,
+                glyph.intrinsic_color,
+            );
         }
 
         self.atlas.mark_full_upload();
@@ -102,6 +111,7 @@ impl AbGlyphAtlas {
         old_size: u32,
         key: AtlasGlyphKey,
         region: GlyphRegion,
+        intrinsic_color: bool,
     ) {
         let glyph_w = region.width_px.round() as u32;
         let glyph_h = region.height_px.round() as u32;
@@ -142,7 +152,17 @@ impl AbGlyphAtlas {
             v1: (dst_y + glyph_h) as f32 / self.atlas.size as f32,
             ..region
         };
-        self.atlas.cache_insert(key, new_region);
+        if intrinsic_color {
+            self.atlas.unicode_cache.put(
+                key,
+                CachedGlyph {
+                    region: new_region,
+                    intrinsic_color,
+                },
+            );
+        } else {
+            self.atlas.cache_insert(key, new_region);
+        }
     }
 }
 
@@ -163,6 +183,15 @@ impl FontBackend for AbGlyphAtlas {
         let scaled_font = font.as_scaled(scale);
 
         let glyph_id = font.glyph_id(ch);
+        if glyph_id.0 == 0 {
+            if let Some(bitmap) = super::emoji::raster(ch, self.font_metrics()) {
+                let (w, h) = bitmap.padded_size();
+                let Some(rect) = self.ensure_space(w, h) else {
+                    return empty_glyph_region();
+                };
+                return bitmap.place(&mut self.atlas, rect, key);
+            }
+        }
         let (glyph_id, used_font): (GlyphId, &FontVec) = if glyph_id.0 == 0 && bold {
             let fallback_id = self.font_regular.glyph_id(ch);
             if fallback_id.0 != 0 {
@@ -301,6 +330,11 @@ impl FontBackend for AbGlyphAtlas {
             &mut self.view,
             &mut self.sampler,
         );
+    }
+
+    fn has_intrinsic_color(&self, ch: char, bold: bool, subpixel_offset: u8) -> bool {
+        self.atlas
+            .intrinsic_color(&AtlasGlyphKey::new(ch, bold, subpixel_offset))
     }
 
     fn backend_name(&self) -> &'static str {

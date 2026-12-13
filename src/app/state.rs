@@ -531,6 +531,9 @@ pub struct TerminalApp {
 
     // 自适应帧预算：根据帧时间动态调整每帧处理的字节数
     pub adaptive_frame_budget: usize,
+    /// Start of the last pass that actually filled the foreground PTY budget.
+    pub backlogged_frame: Option<std::time::Instant>,
+    pub(crate) output_redraw: Option<super::output_redraw::OutputRedraw>,
 
     // Config hot-reload
     pub config_last_check: std::time::Instant,
@@ -559,6 +562,10 @@ pub struct TerminalApp {
 impl TerminalApp {
     pub(crate) fn bump_active_session_epoch(&mut self) {
         self.cancel_terminal_ime();
+        self.backlogged_frame = None;
+        if let Some(redraw) = &mut self.output_redraw {
+            *redraw = Default::default();
+        }
         self.active_session_epoch = self.active_session_epoch.wrapping_add(1);
         if self.active_session_epoch == 0 {
             self.active_session_epoch = 1;

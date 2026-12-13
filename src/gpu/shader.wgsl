@@ -31,6 +31,10 @@ struct VertexOutput {
     @location(9) @interpolate(flat) fixed_row: u32,
 };
 
+// Underline style (bits 2..4), strikethrough and overline. These still
+// paint on blank cells and in the gaps of shaped runs.
+const DECORATIONS: u32 = (7u << 2u) | 32u | 128u;
+
 @vertex
 fn vs_main(
     @builtin(vertex_index) vertex_index: u32,
@@ -43,6 +47,19 @@ fn vs_main(
     @location(5) flags: u32,
     @location(6) glyph_offset: vec2<f32>,
 ) -> VertexOutput {
+    let foreground_pass = u.render_phase >= 0.5;
+    let has_glyph = (flags & 1u) != 0u;
+    let decorated = (flags & DECORATIONS) != 0u;
+    // Both passes share the same row-addressable instance buffer. Clip
+    // transparent fills and inkless cells before rasterization rather than
+    // shading every pixel in the viewport twice. Keep the background RGB
+    // for coverage correction even when its alpha is zero.
+    if select(bg_color.a == 0.0, !has_glyph && !decorated, foreground_pass) {
+        var empty: VertexOutput;
+        empty.position = vec4<f32>(2.0, 2.0, 0.0, 1.0);
+        return empty;
+    }
+
     // Generate quad vertices: two triangles
     var quad_x = array<f32, 6>(0.0, 1.0, 0.0, 0.0, 1.0, 1.0);
     var quad_y = array<f32, 6>(0.0, 0.0, 1.0, 1.0, 0.0, 1.0);
@@ -56,9 +73,7 @@ fn vs_main(
         cell_w = u.cell_width * 2.0;
     }
 
-    let has_glyph = (flags & 1u) != 0u;
     let glyph_size = (glyph_uv1 - glyph_uv0) * vec2<f32>(u.atlas_width, u.atlas_height);
-    let foreground_pass = u.render_phase >= 0.5;
 
     let grid_origin = vec2<f32>(f32(col_row.x) * u.cell_width, f32(col_row.y) * u.cell_height);
     let fixed = u.fixed_start_row >= 0.0 && f32(col_row.y) >= u.fixed_start_row;
@@ -162,6 +177,9 @@ fn corrected_coverage(cov: vec3<f32>, fg_lin: vec3<f32>, bg_lin: vec3<f32>) -> v
 // straight underline can otherwise jump one pixel between adjacent glyphs.
 // Both foreground blend paths use the same cell geometry and style rules.
 fn draws_decoration(in: VertexOutput) -> bool {
+    if (in.flags & DECORATIONS) == 0u {
+        return false;
+    }
     let local = (in.position.xy - in.cell_rect.xy) / in.cell_rect.zw;
     if any(local < vec2<f32>(0.0)) || any(local >= vec2<f32>(1.0)) {
         return false;

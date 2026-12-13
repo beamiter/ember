@@ -330,6 +330,33 @@ impl FontdueAtlas {
         }
     }
 
+    fn ensure_space(
+        &mut self,
+        padded_w: u32,
+        padded_h: u32,
+    ) -> Option<super::font_backend::DirtyRect> {
+        if let Some(rect) = self.atlas.allocate(padded_w, padded_h) {
+            Some(rect)
+        } else {
+            // Shaped glyphs have their own UVs. Rescale them with the atlas
+            // and discard runs that captured coordinates at the old size.
+            let glyphs = self.gid_cache.iter_mut().map(|(_, region)| region);
+            if !self.atlas.grow(glyphs) {
+                // Atlas is at max size and full. Request a compaction (rebuild) on
+                // the start of the next frame so churned/evicted glyphs reclaim
+                // their shelf space. Bump the generation immediately: the current
+                // CPU instance build must be discarded before a callback can paint
+                // it against the subsequently rebuilt atlas.
+                self.needs_compaction = true;
+                self.shape_cache.clear();
+                self.atlas.generation = self.atlas.generation.wrapping_add(1);
+                return None;
+            }
+            self.shape_cache.clear();
+            self.atlas.allocate(padded_w, padded_h)
+        }
+    }
+
     fn rasterize_and_place(
         &mut self,
         metrics: &fontdue::Metrics,
@@ -377,28 +404,8 @@ impl FontdueAtlas {
         let padded_w = glyph_w + GLYPH_PADDING * 2;
         let padded_h = glyph_h + GLYPH_PADDING * 2;
 
-        let rect = if let Some(rect) = self.atlas.allocate(padded_w, padded_h) {
-            rect
-        } else {
-            // Shaped glyphs have their own UVs. Rescale them with the atlas
-            // and discard runs that captured coordinates at the old size.
-            let glyphs = self.gid_cache.iter_mut().map(|(_, region)| region);
-            if !self.atlas.grow(glyphs) {
-                // Atlas is at max size and full. Request a compaction (rebuild) on
-                // the start of the next frame so churned/evicted glyphs reclaim
-                // their shelf space. Bump the generation immediately: the current
-                // CPU instance build must be discarded before a callback can paint
-                // it against the subsequently rebuilt atlas.
-                self.needs_compaction = true;
-                self.shape_cache.clear();
-                self.atlas.generation = self.atlas.generation.wrapping_add(1);
-                return empty_glyph_region();
-            }
-            self.shape_cache.clear();
-            let Some(rect) = self.atlas.allocate(padded_w, padded_h) else {
-                return empty_glyph_region();
-            };
-            rect
+        let Some(rect) = self.ensure_space(padded_w, padded_h) else {
+            return empty_glyph_region();
         };
 
         let bx = rect.x + GLYPH_PADDING;
@@ -534,6 +541,13 @@ impl FontBackend for FontdueAtlas {
 
         // If no glyph in primary font (or we want fallback for missing chars), try fallback fonts
         if !has_glyph && ch != ' ' && !ch.is_control() {
+            if let Some(bitmap) = super::emoji::raster(ch, self.font_metrics()) {
+                let (w, h) = bitmap.padded_size();
+                let Some(rect) = self.ensure_space(w, h) else {
+                    return empty_glyph_region();
+                };
+                return bitmap.place(&mut self.atlas, rect, key);
+            }
             for fb in &self.fallback_fonts {
                 if let Some((fb_metrics, fb_bitmap)) =
                     fb.rasterize(ch, self.font_size_px, use_subpixel)
@@ -637,6 +651,11 @@ impl FontBackend for FontdueAtlas {
             &mut self.view,
             &mut self.sampler,
         );
+    }
+
+    fn has_intrinsic_color(&self, ch: char, bold: bool, subpixel_offset: u8) -> bool {
+        self.atlas
+            .intrinsic_color(&AtlasGlyphKey::new(ch, bold, subpixel_offset))
     }
 
     fn backend_name(&self) -> &'static str {

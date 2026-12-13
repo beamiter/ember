@@ -68,6 +68,8 @@ mod persistence_file;
 mod preview_navigation;
 mod preview_syntax;
 mod pty;
+mod quick_select;
+mod quick_select_screen;
 mod reference_conversation_ui;
 mod reference_workspace;
 mod remote_desktop;
@@ -91,6 +93,7 @@ mod terminal_ime;
 mod theme;
 mod transcript_canvas;
 mod ui;
+mod underline;
 mod vim9_buffer;
 mod vim9_buffer_labels;
 mod vim9_ide;
@@ -732,6 +735,9 @@ fn configure_fonts_and_gpu(
             .filter_map(|name| fonts.font_data.get(name))
             .cloned()
             .collect();
+        if let Some(path) = fontconfig_match_family_file("Noto Color Emoji") {
+            gpu::emoji::register(path.into());
+        }
         let font_size_px = cfg.font_size * ctx.pixels_per_point();
         let atlas = create_font_backend(
             &render_state.device,
@@ -920,9 +926,17 @@ fn main() -> Result<(), eframe::Error> {
                         _ => None,
                     });
                 #[cfg(target_os = "linux")]
-                app.organism
-                    .eva
-                    .configure_native_x11_owner(native, cc.winit_window());
+                {
+                    app.organism
+                        .eva
+                        .configure_native_x11_owner(native, cc.winit_window());
+                    if native.is_some() {
+                        app.output_redraw = cc.wgpu_render_state.as_ref().and_then(|state| {
+                            let info = state.adapter.get_info();
+                            app::output_redraw::OutputRedraw::for_x11(info.backend, info.vendor)
+                        });
+                    }
+                }
                 app.init_desktop_sessions(native, &cc.egui_ctx);
                 Box::new(app) as Box<dyn eframe::App>
             })
@@ -3392,7 +3406,7 @@ impl TerminalApp {
             configured_shell.as_deref(),
             startup_argv.as_deref(),
             None,
-            crate::runtime_wake::egui_wake(repaint_ctx.clone()),
+            crate::runtime_wake::shell_wake(repaint_ctx.clone()),
         ) {
             Ok(session) => {
                 eprintln!("✓ Shell session started successfully");
@@ -3698,6 +3712,8 @@ impl TerminalApp {
             paste_key_state: Default::default(),
             keyboard_input_buffer: Vec::new(),
             adaptive_frame_budget: 65536, // 初始值 64KB
+            backlogged_frame: None,
+            output_redraw: None,
             config_last_check: std::time::Instant::now(),
             smooth_scroll_velocity: 0.0,
             smooth_scroll_pixel_offset: 0.0,
@@ -7183,10 +7199,6 @@ impl eframe::App for TerminalApp {
                 return;
             }
             let background_processed_bytes = background_pump.bytes_processed;
-            let active_output_budget = self
-                .adaptive_frame_budget
-                .saturating_sub(background_processed_bytes)
-                .max(1);
             let background_has_more = background_pump.has_more;
 
             // Collect events once per frame to avoid multiple clones
@@ -8066,6 +8078,17 @@ impl eframe::App for TerminalApp {
             if accepted_terminal_input || has_cursor_move_input {
                 self.last_activity_time = std::time::Instant::now();
             }
+            // Only a fully submitted interactive key may ask for an extra
+            // pass. A paste, IME commit, deferred suffix or retry must retain
+            // its normal admission order.
+            let submitted_key = keyboard_input_accepted
+                && !accepted_ime_input
+                && !accepted_paste_input
+                && !input_retry_overflow
+                && !withheld_suffix
+                && terminal_write_error.is_none()
+                && session.pending_input.is_empty()
+                && !active_protocol_responses.has_pending();
             if let Some(error) = terminal_write_error {
                 if error.is_backpressure() {
                     self.status_message = "Terminal input is busy; retrying…".to_string();
@@ -8084,18 +8107,39 @@ impl eframe::App for TerminalApp {
                 ctx.request_repaint_after(Duration::from_millis(10));
             }
 
-            // Force repaint if we have any keyboard/cursor input - ensures input renders immediately
-            if accepted_terminal_input || has_cursor_move_input {
+            // Ordinary keyboard input is handled by the post-paint check.
+            if accepted_paste_input || accepted_ime_input || has_cursor_move_input {
                 ctx.request_repaint();
             }
 
             // The shared output owner keeps any unparsed bytes with this PTY.
             // A paste confirmation opened during this batch also owns focus before
             // any following output can re-enable mode 1004.
+            let primary = {
+                let mut terminal = session.terminal.lock();
+                terminal.set_host_window_focused(
+                    active_terminal_focus_allowed && !terminal_input_blocked,
+                );
+                !terminal.is_alt_buffer_active()
+            };
+            let poll_at = std::time::Instant::now();
+            let uninterrupted = !accepted_terminal_input
+                && !has_cursor_move_input
+                && !has_keyboard_input
+                && session.pending_input.is_empty()
+                && self.frame_events.is_empty();
             session
-                .terminal
-                .lock()
-                .set_host_window_focused(active_terminal_focus_allowed && !terminal_input_blocked);
+                .shell
+                .begin_output_pass(poll_at, primary && uninterrupted);
+            let prior = self.backlogged_frame.take();
+            let active_output_budget = app::rendering::burst_frame_budget(
+                self.adaptive_frame_budget,
+                prior
+                    .filter(|_| uninterrupted && session.shell.has_pending_output())
+                    .map(|start| poll_at.saturating_duration_since(start)),
+            )
+            .saturating_sub(background_processed_bytes)
+            .max(1);
             let progress = if session.purpose == crate::session::SessionPurpose::RetainedCommand {
                 OutputProgress::default()
             } else {
@@ -8170,6 +8214,14 @@ impl eframe::App for TerminalApp {
             };
             let mut has_more_data = progress.has_more;
             let active_processed_bytes = progress.bytes_applied;
+            if uninterrupted
+                && has_more_data
+                && active_processed_bytes == active_output_budget
+                && !progress.parked
+                && progress.notice.is_none()
+            {
+                self.backlogged_frame = Some(poll_at);
+            }
             let trace_terminal_output = active_processed_bytes != 0
                 && log::log_enabled!(target: "eva_terminal_latency", log::Level::Trace);
             if trace_terminal_output {
@@ -9897,27 +9949,44 @@ impl eframe::App for TerminalApp {
 
             // channel 中还有未处理的数据时，立即请求下一帧继续处理
             if has_more_data || background_has_more {
-                ctx.request_repaint();
+                runtime_wake::repaint_output(ctx, Duration::ZERO);
             } else {
                 // Both pumps ran before rendering. Recheck for bytes that arrived
                 // during rendering, separate from output already drawn this pass.
-                let has_pending_data = {
-                    let session = self.session_manager.get_active_session_mut();
-                    session.purpose != crate::session::SessionPurpose::RetainedCommand
-                        && session.shell.has_pending_output()
-                };
+                let session = self.session_manager.get_active_session_mut();
+                let live = session.purpose != crate::session::SessionPurpose::RetainedCommand;
+                let has_pending_data = live && session.shell.has_pending_output();
+                if live
+                    && submitted_key
+                    && processed_bytes == 0
+                    && session.metadata.session_id == active_session_id
+                    && !output_followup_needed
+                    && !has_cursor_move_input
+                    && !has_mouse_input
+                {
+                    app::output_redraw::request_echo_pass(
+                        ctx,
+                        has_pending_data,
+                        self.output_redraw.as_mut(),
+                    );
+                }
 
-                // The current frame has already drawn the updated cursor. Wait
-                // for its next deadline unless another input or output is pending.
+                // PTY publication already wakes us, including for a delayed
+                // reply. A silent program needs no stream of keyboard paints.
                 let should_repaint = output_followup_needed
-                    || has_pending_data
-                    || has_keyboard_input
                     || has_cursor_move_input
                     || has_mouse_input
                     || self.debug_panel.is_open;
 
                 if should_repaint {
                     ctx.request_repaint();
+                } else if has_pending_data {
+                    let delay = self
+                        .session_manager
+                        .get_active_session_mut()
+                        .shell
+                        .output_repaint_delay();
+                    runtime_wake::repaint_output(ctx, delay);
                 } else if app_wants_cursor_visible {
                     let now = std::time::Instant::now();
                     let time_until_next =
@@ -9930,6 +9999,16 @@ impl eframe::App for TerminalApp {
                 } else {
                     // 安全网：1000ms 超时防止极端竞态
                     self.request_idle_repaint(ctx);
+                }
+            }
+
+            if !ctx.will_discard() {
+                if let Some(redraw) = &mut self.output_redraw {
+                    if let Some(wait) =
+                        redraw.after_frame(std::time::Instant::now(), active_processed_bytes != 0)
+                    {
+                        runtime_wake::repaint_output(ctx, wait);
+                    }
                 }
             }
 
@@ -13014,7 +13093,7 @@ mod tests {
                 }
             })
             .unwrap();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| ui.fonts_mut(|fonts| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| ui.fonts_mut(|fonts| {
             let family = egui::FontFamily::Name("reference-chrome-bold".into());
             let names = fonts.definitions().families[&family].clone();
             let proportional = fonts.definitions().families[&egui::FontFamily::Proportional].clone();
@@ -13027,6 +13106,7 @@ mod tests {
             assert!((550.0..565.0).contains(&bold), "shared 20px bold headline width={bold}");
             println!("REFERENCE_CHROME_FONT_PROOF faces={names:?} bold_file={bold_path} regular_file={regular_path} bold_width={bold} regular_width={regular}");
         }));
+        output.textures_delta.clear();
     }
 
     /// A fallback slot must stay empty when its font is missing.

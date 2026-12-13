@@ -444,6 +444,7 @@ pub fn key_to_string(key: egui::Key) -> Option<&'static str> {
         egui::Key::Escape => Some("escape"),
         egui::Key::Backspace => Some("backspace"),
         egui::Key::Tab => Some("tab"),
+        egui::Key::Space => Some("space"),
         egui::Key::ArrowUp => Some("up"),
         egui::Key::ArrowDown => Some("down"),
         egui::Key::ArrowLeft => Some("left"),
@@ -695,6 +696,31 @@ mod tests {
     }
 
     #[test]
+    fn quick_select_resolves_the_native_space_key_without_consuming_ctrl_space() {
+        let map = crate::keybindings::KeyBindings::default_bindings();
+        let launch = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            command: true,
+            ..Default::default()
+        };
+        let chord = build_keybinding_string(egui::Key::Space, launch).unwrap();
+        assert_eq!(
+            map.get_command(&chord),
+            Some(crate::keybindings::Command::QuickSelect)
+        );
+        assert!(crate::app::input::is_printable_key_for_test(
+            egui::Key::Space
+        ));
+        let ordinary = egui::Modifiers {
+            shift: false,
+            ..launch
+        };
+        let chord = build_keybinding_string(egui::Key::Space, ordinary).unwrap();
+        assert_eq!(map.get_command(&chord), None);
+    }
+
+    #[test]
     fn font_shortcuts_round_trip_from_egui_events_to_default_commands() {
         let bindings = crate::keybindings::KeyBindings::default_bindings();
         let ctrl = egui::Modifiers {
@@ -802,7 +828,7 @@ mod semantic_batch_tests {
             assert_eq!(events, preceding);
             let mut events = vec![submit.clone()];
             state.filter_submit("origin", &mut events, now + Duration::from_millis(elapsed));
-            assert_eq!(events, [submit.clone()]);
+            assert_eq!(events, std::slice::from_ref(&submit));
         }
     }
 

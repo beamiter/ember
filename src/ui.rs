@@ -1948,10 +1948,8 @@ pub struct TerminalRenderer {
     pub cached_links_terminal_ptr: usize,
 
     // Dirty-region rendering cache
-    cached_instances: std::sync::Arc<Vec<gpu::instance::CellInstance>>,
+    instance_rows: gpu::instance::InstanceRows,
     instance_revision: u64,
-    row_instance_offsets: std::sync::Arc<Vec<usize>>,
-    row_instance_counts: std::sync::Arc<Vec<usize>>,
     last_rendered_grid_version: u64,
     last_rendered_projection_layout_key: Option<ProjectionLayoutKey>,
     last_rendered_selection: Option<crate::terminal::Selection>,
@@ -1967,7 +1965,6 @@ pub struct TerminalRenderer {
     last_rendered_block_backdrop_hash: u64,
     dirty_rows: std::sync::Arc<Vec<bool>>,
     changed_rows_buffer: Vec<usize>,
-    row_instances_scratch: Vec<gpu::instance::CellInstance>,
     cached_atlas_w: f32,
     cached_atlas_h: f32,
     last_rendered_font_generation: (u64, u64),
@@ -2093,10 +2090,8 @@ impl TerminalRenderer {
             cached_links_projection_key: None,
             cached_links_terminal_ptr: usize::MAX,
             // Dirty-region rendering cache (initialized empty)
-            cached_instances: std::sync::Arc::new(Vec::new()),
+            instance_rows: gpu::instance::InstanceRows::default(),
             instance_revision: 0,
-            row_instance_offsets: std::sync::Arc::new(Vec::new()),
-            row_instance_counts: std::sync::Arc::new(Vec::new()),
             last_rendered_grid_version: 0,
             last_rendered_projection_layout_key: None,
             last_rendered_selection: None,
@@ -2110,7 +2105,6 @@ impl TerminalRenderer {
             last_rendered_block_backdrop_hash: 0,
             dirty_rows: std::sync::Arc::new(Vec::new()),
             changed_rows_buffer: Vec::new(),
-            row_instances_scratch: Vec::new(),
             cached_atlas_w: 1.0,
             cached_atlas_h: 1.0,
             last_rendered_font_generation: (0, 0),
@@ -2834,7 +2828,7 @@ impl TerminalRenderer {
     }
 
     pub fn invalidate_font_cache(&mut self) {
-        self.cached_instances = std::sync::Arc::new(Vec::new());
+        self.instance_rows = gpu::instance::InstanceRows::default();
         self.last_rendered_grid_version = 0;
     }
 
@@ -7054,7 +7048,8 @@ impl TerminalRenderer {
             h.finish()
         };
 
-        let need_full_rebuild = self.cached_instances.is_empty()
+        // An all-blank grid is a valid, reusable cache with zero instances.
+        let need_full_rebuild = self.instance_rows.counts.len() != rows
             || self.last_rendered_font_generation != font_generation_before
             || self.last_rendered_terminal_ptr != terminal_ptr
             || self.last_rendered_rows != rows
@@ -7139,185 +7134,75 @@ impl TerminalRenderer {
 
         let any_dirty = dirty_rows.iter().any(|&d| d);
         let ligatures = self.font_ligatures;
-        // 记录是否在脏行打补丁阶段触发了整表重建(宽字符出现/消失导致行实例数变化)。
-        // 一旦发生,后续行的偏移已整体平移,必须全量上传 GPU buffer;否则只传脏行会让
-        // buffer 残留旧布局,渲染错乱。
-        let mut did_full_relayout = false;
         let mut font_generation_after = font_generation_before;
-        if !any_dirty && !self.cached_instances.is_empty() {
-            // Nothing changed — reuse cached instances as-is
-        } else {
+        if any_dirty {
+            let mut renderer = render_state.renderer.write();
+            let gpu_res = match renderer
+                .callback_resources
+                .get_mut::<gpu::callback::GpuResources>()
             {
-                let mut renderer = render_state.renderer.write();
-                let gpu_res = match renderer
-                    .callback_resources
-                    .get_mut::<gpu::callback::GpuResources>()
-                {
-                    Some(r) => r,
-                    None => return false,
-                };
-                let (ascent, descent, advance) = gpu_res.atlas.font_metrics();
-                let (aw, ah) = gpu_res.atlas.atlas_dimensions();
-                self.cached_atlas_w = aw as f32;
-                self.cached_atlas_h = ah as f32;
-                let font_cell_width = advance;
-                let font_cell_height = ascent - descent;
-                // Round adjustments to integer pixels to prevent blur from linear filtering
-                let glyph_offset_x_adjust = ((target_cell_width - font_cell_width) * 0.5)
-                    .max(0.0)
-                    .round();
-                let glyph_offset_y_adjust = ((target_cell_height - font_cell_height) * 0.5)
-                    .max(0.0)
-                    .round();
+                Some(r) => r,
+                None => return false,
+            };
+            let (ascent, descent, advance) = gpu_res.atlas.font_metrics();
+            let (aw, ah) = gpu_res.atlas.atlas_dimensions();
+            self.cached_atlas_w = aw as f32;
+            self.cached_atlas_h = ah as f32;
+            let font_cell_width = advance;
+            let font_cell_height = ascent - descent;
+            // Round adjustments to integer pixels to prevent blur from linear filtering
+            let glyph_offset_x_adjust = ((target_cell_width - font_cell_width) * 0.5)
+                .max(0.0)
+                .round();
+            let glyph_offset_y_adjust = ((target_cell_height - font_cell_height) * 0.5)
+                .max(0.0)
+                .round();
 
-                let link_map: Vec<Vec<&crate::link::Link>> = if links.is_empty() {
-                    Vec::new()
-                } else {
-                    let mut map = vec![Vec::new(); rows];
-                    for link in links {
-                        if link.line < rows {
-                            map[link.line].push(link);
-                        }
-                    }
-                    map
-                };
-
-                let search_map = if has_search {
-                    search_map
-                        .get_or_insert_with(|| {
-                            viewport_search_map(terminal, viewport, &search_candidates, rows)
-                        })
-                        .as_slice()
-                } else {
-                    &[]
-                };
-
-                if need_full_rebuild {
-                    // Full rebuild: clear and rebuild all
-                    let instances = std::sync::Arc::make_mut(&mut self.cached_instances);
-                    let offsets = std::sync::Arc::make_mut(&mut self.row_instance_offsets);
-                    let counts = std::sync::Arc::make_mut(&mut self.row_instance_counts);
-                    instances.clear();
-                    offsets.clear();
-                    counts.clear();
-                    instances.reserve(rows * cols);
-
-                    for row_idx in 0..rows {
-                        let offset = instances.len();
-                        Self::build_row_instances(
-                            instances,
-                            gpu_res,
-                            grid,
-                            terminal,
-                            viewport,
-                            search_state,
-                            &link_map,
-                            search_map,
-                            hovered_link,
-                            &self.theme,
-                            default_bg,
-                            block_row_backdrops,
-                            has_search,
-                            glyph_offset_x_adjust,
-                            glyph_offset_y_adjust,
-                            ligatures,
-                            row_idx,
-                            cols,
-                        );
-                        let count = instances.len() - offset;
-                        offsets.push(offset);
-                        counts.push(count);
-                    }
-                } else {
-                    // Partial rebuild: only rebuild dirty rows
-                    let mut needs_relayout = false;
-                    let mut row_scratch = std::mem::take(&mut self.row_instances_scratch);
-
-                    for (row_idx, is_dirty) in dirty_rows.iter().copied().enumerate().take(rows) {
-                        if !is_dirty {
-                            continue;
-                        }
-
-                        // Build new instances for this row into reusable scratch buffer
-                        row_scratch.clear();
-                        Self::build_row_instances(
-                            &mut row_scratch,
-                            gpu_res,
-                            grid,
-                            terminal,
-                            viewport,
-                            search_state,
-                            &link_map,
-                            search_map,
-                            hovered_link,
-                            &self.theme,
-                            default_bg,
-                            block_row_backdrops,
-                            has_search,
-                            glyph_offset_x_adjust,
-                            glyph_offset_y_adjust,
-                            ligatures,
-                            row_idx,
-                            cols,
-                        );
-
-                        let old_count = self.row_instance_counts[row_idx];
-                        if row_scratch.len() != old_count {
-                            // Instance count changed (wide chars appeared/disappeared)
-                            // Fall back to full relayout
-                            needs_relayout = true;
-                            break;
-                        }
-
-                        // Patch in-place
-                        let offset = self.row_instance_offsets[row_idx];
-                        let instances = std::sync::Arc::make_mut(&mut self.cached_instances);
-                        instances[offset..offset + old_count].copy_from_slice(&row_scratch);
-                    }
-
-                    // Return scratch buffer for next frame
-                    self.row_instances_scratch = row_scratch;
-
-                    if needs_relayout {
-                        did_full_relayout = true;
-                        // Rebuild all from scratch
-                        let instances = std::sync::Arc::make_mut(&mut self.cached_instances);
-                        let offsets = std::sync::Arc::make_mut(&mut self.row_instance_offsets);
-                        let counts = std::sync::Arc::make_mut(&mut self.row_instance_counts);
-                        instances.clear();
-                        offsets.clear();
-                        counts.clear();
-                        instances.reserve(rows * cols);
-                        for row_idx in 0..rows {
-                            let offset = instances.len();
-                            Self::build_row_instances(
-                                instances,
-                                gpu_res,
-                                grid,
-                                terminal,
-                                viewport,
-                                search_state,
-                                &link_map,
-                                search_map,
-                                hovered_link,
-                                &self.theme,
-                                default_bg,
-                                block_row_backdrops,
-                                has_search,
-                                glyph_offset_x_adjust,
-                                glyph_offset_y_adjust,
-                                ligatures,
-                                row_idx,
-                                cols,
-                            );
-                            let count = instances.len() - offset;
-                            offsets.push(offset);
-                            counts.push(count);
-                        }
+            let link_map: Vec<Vec<&crate::link::Link>> = if links.is_empty() {
+                Vec::new()
+            } else {
+                let mut map = vec![Vec::new(); rows];
+                for link in links {
+                    if link.line < rows {
+                        map[link.line].push(link);
                     }
                 }
-                font_generation_after = gpu_res.font_content_generation();
-            } // drop renderer write lock
+                map
+            };
+
+            let search_map = if has_search {
+                search_map
+                    .get_or_insert_with(|| {
+                        viewport_search_map(terminal, viewport, &search_candidates, rows)
+                    })
+                    .as_slice()
+            } else {
+                &[]
+            };
+
+            self.instance_rows.update(dirty_rows, |instances, row_idx| {
+                Self::build_row_instances(
+                    instances,
+                    gpu_res,
+                    grid,
+                    terminal,
+                    viewport,
+                    search_state,
+                    &link_map,
+                    search_map,
+                    hovered_link,
+                    &self.theme,
+                    default_bg,
+                    block_row_backdrops,
+                    has_search,
+                    glyph_offset_x_adjust,
+                    glyph_offset_y_adjust,
+                    ligatures,
+                    row_idx,
+                    cols,
+                );
+            });
+            font_generation_after = gpu_res.font_content_generation();
         }
 
         // Rasterizing a missing glyph can grow or compact the atlas. Earlier
@@ -7330,8 +7215,8 @@ impl TerminalRenderer {
             return false;
         }
 
-        let partial_from_revision = (any_dirty && !need_full_rebuild && !did_full_relayout)
-            .then_some(self.instance_revision);
+        let partial_from_revision =
+            (any_dirty && !need_full_rebuild).then_some(self.instance_revision);
         if need_full_rebuild || any_dirty {
             self.instance_revision = self.instance_revision.wrapping_add(1);
         }
@@ -7367,7 +7252,7 @@ impl TerminalRenderer {
 
         let (atlas_w, atlas_h) = (self.cached_atlas_w, self.cached_atlas_h);
 
-        let instance_count = self.cached_instances.len() as u32;
+        let instance_count = self.instance_rows.instances.len() as u32;
         let frame_nr = ui.ctx().cumulative_frame_nr();
         // Mirror egui-wgpu's viewport rounding: it rounds each rect edge to the
         // physical-pixel grid before calling set_viewport. Deriving the px→NDC
@@ -7414,11 +7299,11 @@ impl TerminalRenderer {
         let background_callback = gpu::callback::GridBackgroundCallback {
             surface_id: self.gpu_surface_id,
             frame_nr,
-            instances: self.cached_instances.clone(),
+            instances: self.instance_rows.instances.clone(),
             uniforms: background_uniforms,
             instance_count,
-            row_offsets: self.row_instance_offsets.clone(),
-            row_counts: self.row_instance_counts.clone(),
+            row_offsets: self.instance_rows.offsets.clone(),
+            row_counts: self.instance_rows.counts.clone(),
             dirty_rows: self.dirty_rows.clone(),
             instance_revision: self.instance_revision,
             partial_from_revision,
@@ -7727,6 +7612,11 @@ impl TerminalRenderer {
                 }
                 None if has_glyph => {
                     let region = gpu_res.atlas.get_or_rasterize(cell.character, bold, 0);
+                    if !cell.character.is_ascii()
+                        && gpu_res.atlas.has_intrinsic_color(cell.character, bold, 0)
+                    {
+                        flags |= gpu::instance::CellInstance::FLAG_COLOR_GLYPH;
+                    }
                     if region.width_px > 0.0 && region.height_px > 0.0 {
                         (
                             region.u0,
@@ -7742,6 +7632,10 @@ impl TerminalRenderer {
                 }
                 None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
             };
+
+            if !gpu::instance::CellInstance::paints(flags, is_default_background) {
+                continue;
+            }
 
             let [fg_r, fg_g, fg_b, fg_a] = fg_color.to_srgba_unmultiplied();
             let [bg_r, bg_g, bg_b, _bg_a] = bg_color.to_srgba_unmultiplied();
@@ -8010,8 +7904,12 @@ impl TerminalRenderer {
                     }
                     found
                 };
-                let has_underline =
-                    cell.flags.underline() != crate::terminal::UnderlineStyle::None || is_link;
+                let underline = match cell.flags.underline() {
+                    crate::terminal::UnderlineStyle::None if is_link => {
+                        crate::terminal::UnderlineStyle::Single
+                    }
+                    style => style,
+                };
                 let has_strikethrough = cell.flags.strikethrough();
                 let is_wide = cell.flags.wide();
 
@@ -8078,9 +7976,16 @@ impl TerminalRenderer {
                         egui::Stroke::new(1.0, fg_color),
                     );
                 };
-                if has_underline {
-                    draw_line(y + line_height - 1.0);
-                }
+                crate::underline::segments(underline, cell_w, is_wide, |offset, dy, width| {
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(
+                            egui::pos2(cx + offset, y + snapped_height - 2.0 + dy),
+                            egui::vec2(width, 1.0),
+                        ),
+                        0.0,
+                        fg_color,
+                    );
+                });
                 if has_strikethrough {
                     draw_line(y + line_height / 2.0);
                 }

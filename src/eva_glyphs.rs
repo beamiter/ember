@@ -142,7 +142,7 @@ mod tests {
                     },
                     |ui| {
                         let before = ui.available_rect_before_wrap();
-                        let galley = shape(ui, &frame, skin, false);
+                        let galley = shape(ui, frame, skin, false);
                         assert_eq!(galley.text(), frame.lines().join("\n"));
                         assert!(galley.job.sections.len() < frame.cells.len() / 2);
                         let safe = Rect::from_min_size(

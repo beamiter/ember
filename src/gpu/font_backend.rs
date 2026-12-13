@@ -98,6 +98,14 @@ pub(super) fn prepopulate_ascii(backend: &mut impl FontBackend, bins: u8) {
     }
 }
 
+/// Pixel format belongs to the cached bitmap. Keep it out of the public
+/// geometry type so existing backends can keep returning ordinary coverage.
+#[derive(Clone, Copy)]
+pub(super) struct CachedGlyph {
+    pub region: GlyphRegion,
+    pub intrinsic_color: bool,
+}
+
 /// Both rasterizers use the same square RGBA atlas and shelf allocator.
 /// Backend-specific shaping caches and compaction policies stay with the fonts.
 pub(super) struct GlyphAtlas {
@@ -107,7 +115,7 @@ pub(super) struct GlyphAtlas {
     shelf_y: u32,
     shelf_height: u32,
     pub(super) ascii_cache: HashMap<AtlasGlyphKey, GlyphRegion>,
-    pub(super) unicode_cache: LruCache<AtlasGlyphKey, GlyphRegion>,
+    pub(super) unicode_cache: LruCache<AtlasGlyphKey, CachedGlyph>,
     pub(super) generation: u64,
     pub(super) dirty_rects: Vec<DirtyRect>,
     needs_full_upload: bool,
@@ -146,7 +154,7 @@ impl GlyphAtlas {
         if key.ch.is_ascii() {
             self.ascii_cache.get(key).copied()
         } else {
-            self.unicode_cache.get(key).copied()
+            self.unicode_cache.get(key).map(|glyph| glyph.region)
         }
     }
 
@@ -154,8 +162,20 @@ impl GlyphAtlas {
         if key.ch.is_ascii() {
             self.ascii_cache.insert(key, region);
         } else {
-            self.unicode_cache.put(key, region);
+            self.unicode_cache.put(
+                key,
+                CachedGlyph {
+                    region,
+                    intrinsic_color: false,
+                },
+            );
         }
+    }
+
+    pub(super) fn intrinsic_color(&self, key: &AtlasGlyphKey) -> bool {
+        self.unicode_cache
+            .peek(key)
+            .is_some_and(|glyph| glyph.intrinsic_color)
     }
 
     /// Reserve a padded region. A failed placement leaves the shelf intact.
@@ -228,8 +248,8 @@ impl GlyphAtlas {
             region.v1 *= scale;
         };
         self.ascii_cache.values_mut().for_each(rescale);
-        for (_, region) in self.unicode_cache.iter_mut() {
-            rescale(region);
+        for (_, glyph) in self.unicode_cache.iter_mut() {
+            rescale(&mut glyph.region);
         }
         extra.for_each(rescale);
         self.bitmap = bitmap;
@@ -284,6 +304,11 @@ pub struct ShapedGlyph {
 
 pub trait FontBackend: Send + Sync {
     fn get_or_rasterize(&mut self, ch: char, bold: bool, subpixel_offset: u8) -> GlyphRegion;
+    /// True for cached, full-color bitmaps which should bypass text tinting.
+    /// Call after rasterization with the same cache key.
+    fn has_intrinsic_color(&self, _ch: char, _bold: bool, _subpixel_offset: u8) -> bool {
+        false
+    }
     fn reset(&mut self, device: &wgpu::Device, queue: &wgpu::Queue);
     /// Re-target the atlas to a new pixel size, keeping the already-parsed
     /// fonts. Interactive zoom calls this instead of rebuilding the backend,
@@ -475,8 +500,18 @@ mod tests {
         };
         atlas.cache_insert(ascii, shaped);
         atlas.cache_insert(wide, shaped);
+        let emoji = AtlasGlyphKey::new('😀', false, 0);
+        atlas.unicode_cache.put(
+            emoji,
+            CachedGlyph {
+                region: shaped,
+                intrinsic_color: true,
+            },
+        );
         assert!(atlas.grow(std::iter::once(&mut shaped)));
         assert_eq!((atlas.size, atlas.generation), (4, 1));
+        assert!(atlas.intrinsic_color(&emoji));
+        assert!(!atlas.intrinsic_color(&wide));
         assert_eq!(&atlas.bitmap[..8], &original[..8]);
         assert_eq!(&atlas.bitmap[16..24], &original[8..]);
         assert!(atlas.bitmap[8..16]
@@ -487,6 +522,7 @@ mod tests {
         for region in [
             atlas.cached(&ascii).unwrap(),
             atlas.cached(&wide).unwrap(),
+            atlas.cached(&emoji).unwrap(),
             shaped,
         ] {
             assert_eq!(
@@ -501,6 +537,7 @@ mod tests {
         atlas.dirty_rects.push(next);
         atlas.clear(2);
         assert_eq!((atlas.size, atlas.generation), (2, 2));
+        assert!(!atlas.intrinsic_color(&emoji));
         assert!(atlas.cached(&ascii).is_none() && atlas.cached(&wide).is_none());
         assert!(!atlas.needs_full_upload && atlas.dirty_rects.is_empty());
         let first = atlas.allocate(2, 2).unwrap();

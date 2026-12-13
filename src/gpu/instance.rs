@@ -1,7 +1,8 @@
 use bytemuck::{Pod, Zeroable};
+use std::sync::Arc;
 
 /// Per-cell instance data for GPU rendering.
-/// Each visible terminal cell becomes one instance in the draw call.
+/// Empty cells on a transparent background need no instance.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct CellInstance {
@@ -42,7 +43,6 @@ impl CellInstance {
     // Documents the flags bit layout shared with the shader; not all are read from Rust.
     #[allow(dead_code)]
     pub const UNDERLINE_SHIFT: u32 = 2;
-    #[allow(dead_code)]
     pub const UNDERLINE_MASK: u32 = 0b111 << 2; // bits 2-4
     pub const UNDERLINE_SINGLE: u32 = 1 << 2;
     pub const UNDERLINE_DOUBLE: u32 = 2 << 2;
@@ -50,9 +50,17 @@ impl CellInstance {
     pub const UNDERLINE_DOTTED: u32 = 4 << 2;
     pub const UNDERLINE_DASHED: u32 = 5 << 2;
     pub const FLAG_STRIKETHROUGH: u32 = 32; // bit 5
-    #[allow(dead_code)]
     pub const FLAG_COLOR_GLYPH: u32 = 64; // bit 6
     pub const FLAG_OVERLINE: u32 = 128; // bit 7
+
+    #[inline]
+    pub fn paints(flags: u32, transparent_background: bool) -> bool {
+        let ink = Self::FLAG_HAS_GLYPH
+            | Self::UNDERLINE_MASK
+            | Self::FLAG_STRIKETHROUGH
+            | Self::FLAG_OVERLINE;
+        !transparent_background || flags & ink != 0
+    }
 
     pub fn vertex_buffer_layout() -> wgpu::VertexBufferLayout<'static> {
         wgpu::VertexBufferLayout {
@@ -131,4 +139,148 @@ pub struct GridUniforms {
     pub fixed_pixel_offset: f32,
     /// Rounded viewport origin in framebuffer pixels (for fragment coordinates).
     pub viewport_origin: [f32; 2],
+}
+
+/// A dense sequence of paintable instances, indexed by physical grid row.
+/// The previous frame may still own the three Arcs while the next is built.
+#[derive(Default)]
+pub(crate) struct InstanceRows {
+    pub instances: Arc<Vec<CellInstance>>,
+    pub offsets: Arc<Vec<usize>>,
+    pub counts: Arc<Vec<usize>>,
+    scratch: Vec<CellInstance>,
+}
+
+impl InstanceRows {
+    /// Build each changed row once. Equal-length edits patch in place.
+    /// After a length change, move the suffix in one pass, reusing clean
+    /// rows without reshaping them. The returned dirty spans cover every
+    /// instance whose GPU address may have changed.
+    pub fn update(
+        &mut self,
+        dirty: &mut [bool],
+        mut build: impl FnMut(&mut Vec<CellInstance>, usize),
+    ) {
+        let data = Arc::make_mut(&mut self.instances);
+        if dirty.iter().all(|&changed| changed) {
+            let offsets = Arc::make_mut(&mut self.offsets);
+            let counts = Arc::make_mut(&mut self.counts);
+            offsets.clear();
+            counts.clear();
+            data.clear();
+            for row in 0..dirty.len() {
+                let offset = data.len();
+                build(data, row);
+                offsets.push(offset);
+                counts.push(data.len() - offset);
+            }
+            return;
+        }
+
+        debug_assert_eq!(self.counts.len(), dirty.len());
+        let mut moved_from = None;
+        let scratch = &mut self.scratch;
+        scratch.clear();
+        for (row, changed) in dirty.iter_mut().enumerate() {
+            if !*changed && moved_from.is_none() {
+                continue;
+            }
+            let offset = self.offsets[row];
+            let count = self.counts[row];
+            let start = scratch.len();
+            if *changed {
+                build(scratch, row);
+            } else {
+                scratch.extend_from_slice(&data[offset..offset + count]);
+            }
+            let built = scratch.len() - start;
+            if moved_from.is_none() && built == count {
+                data[offset..offset + count].copy_from_slice(scratch);
+                scratch.clear();
+                continue;
+            }
+            let base = *moved_from.get_or_insert(offset);
+            Arc::make_mut(&mut self.offsets)[row] = base + start;
+            Arc::make_mut(&mut self.counts)[row] = built;
+            *changed = true;
+        }
+        if let Some(base) = moved_from {
+            data.truncate(base);
+            data.extend_from_slice(scratch);
+            scratch.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use CellInstance as Cell;
+
+    #[test]
+    fn only_empty_transparent_instances_can_be_omitted() {
+        for flags in 0..=255 {
+            assert!(Cell::paints(flags, false));
+            let ink = flags & (1 | 28 | 32 | 128) != 0;
+            assert_eq!(Cell::paints(flags, true), ink, "{flags:#010b}");
+        }
+    }
+
+    #[test]
+    fn sparse_edits_match_complete_rebuild_and_repair_shifted_upload_ranges() {
+        let mut cache = InstanceRows::default();
+        let mut expected = [const { Vec::new() }; 5];
+        let mut gpu = Vec::<u32>::new();
+        // Each shape describes five row lengths in 0..=3. Test all possible
+        // dirty masks, including simultaneous insertion and deletion.
+        for shape in 0u32..1024 {
+            for mask in 0..32 {
+                let mut dirty: [bool; 5] =
+                    std::array::from_fn(|r| cache.counts.is_empty() || mask & (1 << r) != 0);
+                let initial = dirty;
+                let held = Arc::clone(&cache.instances);
+                let before: Vec<_> = held.iter().map(|instance| instance.col).collect();
+                let mut calls = [0; 5];
+                cache.update(&mut dirty, |out, row| {
+                    calls[row] += 1;
+                    expected[row].clear();
+                    let width = (shape >> (row * 2)) & 3;
+                    for col in 0..width {
+                        let value = (shape << 12) | (mask << 7) | (row as u32 * 4 + col);
+                        expected[row].push(value);
+                        out.push(Cell {
+                            row: row as u32,
+                            col: value,
+                            ..Cell::zeroed()
+                        });
+                    }
+                });
+                assert!(held.iter().map(|cell| cell.col).eq(before));
+                let mut end = 0;
+                gpu.resize(cache.instances.len(), u32::MAX);
+                for row in 0..expected.len() {
+                    assert_eq!(calls[row], i32::from(initial[row]));
+                    assert_eq!(cache.offsets[row], end);
+                    assert_eq!(cache.counts[row], expected[row].len());
+                    let begin = end;
+                    end += cache.counts[row];
+                    for (slot, instance) in
+                        gpu[begin..end].iter_mut().zip(&cache.instances[begin..end])
+                    {
+                        assert_eq!(instance.row, row as u32);
+                        if dirty[row] {
+                            *slot = instance.col;
+                        }
+                    }
+                    assert_eq!(gpu[begin..end], expected[row]);
+                }
+                assert_eq!(end, cache.instances.len());
+                assert!(cache
+                    .instances
+                    .iter()
+                    .map(|cell| cell.col)
+                    .eq(gpu.iter().copied()));
+            }
+        }
+    }
 }

@@ -397,6 +397,9 @@ struct TerminalApp {
     ssh_files_follow: ssh_files_follow::State,
     active_session_epoch: u64,
     ime_cancelled_epochs: Vec<u64>,
+    backlogged_frame: Option<std::time::Instant>,
+    // Model only whether the enabled renderer has a redraw pending.
+    output_redraw: Option<bool>,
     sidebar_name_dialog: Option<()>,
     sidebar_delete_dialog: Option<()>,
     config: AppConfig,
@@ -428,6 +431,8 @@ fn setup() -> TerminalApp {
         ssh_files_follow: state,
         active_session_epoch: 11,
         ime_cancelled_epochs: vec![],
+        backlogged_frame: None,
+        output_redraw: None,
         sidebar_name_dialog: None,
         sidebar_delete_dialog: None,
         config: AppConfig {
@@ -460,9 +465,13 @@ fn combined_listing_commits_once_without_a_second_scan() {
 #[test]
 fn focus_change_during_listing_preserves_old_tree() {
     let mut app = setup();
+    app.backlogged_frame = Some(std::time::Instant::now());
+    app.output_redraw = Some(true);
     app.bump_active_session_epoch();
     assert_eq!(app.ime_cancelled_epochs, vec![11]);
     assert_eq!(app.active_session_epoch, 12);
+    assert!(app.backlogged_frame.is_none());
+    assert_eq!(app.output_redraw, Some(false));
     deliver(&mut app, listing());
     assert_eq!(app.sidebar.commits, 0);
     assert!(app.status.is_empty());

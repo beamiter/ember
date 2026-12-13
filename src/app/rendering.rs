@@ -45,6 +45,53 @@ fn block_search_history_status(ui: &mut egui::Ui, status: &str) -> egui::Respons
     response.on_hover_text(status)
 }
 
+fn quick_select_row(
+    ui: &mut egui::Ui,
+    item: &crate::quick_select::Item,
+    position: usize,
+    selected: bool,
+    compact: bool,
+) -> egui::Response {
+    let fill = if selected {
+        ui.visuals().selection.bg_fill
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    egui::Frame::NONE
+        .fill(fill)
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            let width = ui.available_width();
+            ui.set_min_width(width);
+            let label = egui::Label::new(egui::RichText::new(item.value.as_ref()).monospace())
+                .wrap()
+                .selectable(false);
+            let hint = egui::Label::new(egui::RichText::new(item.hint(position)).weak().small())
+                .selectable(false);
+            if compact {
+                ui.add(label);
+                ui.add(hint);
+            } else {
+                ui.horizontal_top(|ui| {
+                    let label_width = width * 0.72;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(label_width, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_min_width(label_width);
+                            ui.add(label);
+                        },
+                    );
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                        ui.add(hint);
+                    });
+                });
+            }
+        })
+        .response
+}
+
 // Find owns Enter/Shift+Enter for match navigation, not text submission.
 fn find_query_edit(ui: &mut egui::Ui, query: &mut String, refocus: bool) -> egui::Response {
     let id = ui.make_persistent_id("terminal-find-query");
@@ -2148,6 +2195,26 @@ fn block_search_row_widget_identity<'a>(
     }
 }
 
+/// Only consecutive, full, input-free polls can borrow time from a slow
+/// display. Keep the 4 ms parser estimate separate so the extra bytes never
+/// compound into later frames or follow an idle terminal into its next command.
+/// This changes one poll's byte allowance, never the reader or reply queues.
+pub(crate) fn burst_frame_budget(
+    nominal: usize,
+    backlogged_interval: Option<std::time::Duration>,
+) -> usize {
+    let nominal = nominal.clamp(MIN_FRAME_BUDGET, MAX_FRAME_BUDGET);
+    let Some(interval) =
+        backlogged_interval.filter(|d| *d <= std::time::Duration::from_millis(250))
+    else {
+        return nominal;
+    };
+    // Target half an observed frame, capped at three ordinary parser slices.
+    let target = (interval / 2).clamp(TARGET_PARSE_TIME, TARGET_PARSE_TIME * 3);
+    (nominal * target.as_micros() as usize / TARGET_PARSE_TIME.as_micros() as usize)
+        .min(MAX_FRAME_BUDGET)
+}
+
 /// Adjust the next PTY parsing budget from measured parser work, not from the
 /// interval between UI frames. The latter includes time spent completely idle
 /// and used to collapse the budget after a cursor-blink repaint.
@@ -3959,6 +4026,7 @@ impl TerminalApp {
 
         // 命令调色板 UI（中央弹窗）
         let mut clicked_palette_command = None;
+        let mut quick_copy = None;
         let mut hovered_palette_index = None;
         let mut accepted_ask_ai = None;
         let palette_pointer_moved = ctx.input(|input| input.pointer.delta() != egui::Vec2::ZERO);
@@ -3980,7 +4048,11 @@ impl TerminalApp {
                 .show(ctx, |ui| {
                     // 搜索输入框
                     ui.horizontal(|ui| {
-                        ui.label(if ask_ai_mode { "✨" } else { "🔍" });
+                        if self.command_palette.quick_select.is_some() {
+                            ui.strong("Quick Select");
+                        } else {
+                            ui.label(if ask_ai_mode { "✨" } else { "🔍" });
+                        }
                         self.command_palette.query_edit(ui);
                     });
 
@@ -3990,6 +4062,66 @@ impl TerminalApp {
                     let compact_palette = ui.available_width() < (26.0 * font_size).max(480.0)
                         || palette_height < 12.0 * font_size;
                     let list_height = (ui.available_height() - 1.8 * font_size).max(1.0);
+                    if self.command_palette.quick_select.is_some() {
+                        let scroll = self.command_palette.take_scroll_to_selected();
+                        let selected = self.command_palette.selected_index;
+                        let window = self.command_palette.window_id();
+                        let list_height = (list_height - 1.7 * font_size).max(1.0);
+                        let scroll = scroll || ctx.data_mut(|data| {
+                            let id = window.with("quick-select-size");
+                            let size = egui::vec2(palette_width, list_height);
+                            let changed = data.get_temp::<egui::Vec2>(id) != Some(size);
+                            data.insert_temp(id, size);
+                            changed
+                        });
+                        if let Some((_, picker)) = &self.command_palette.quick_select {
+                            egui::ScrollArea::vertical()
+                                .max_height(list_height)
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    if picker.len() == 0 {
+                                        ui.add_space(24.0);
+                                        ui.vertical_centered(|ui| {
+                                            ui.weak("No matching paths, URLs, addresses, hashes or UUIDs");
+                                        });
+                                    }
+                                    for (pos, (id, item)) in picker.results().enumerate() {
+                                        let active = pos == selected;
+                                        let row = quick_select_row(ui, item, pos, active, compact_palette);
+                                        if active && scroll {
+                                            row.scroll_to_me(Some(if row.rect.height() > list_height {
+                                                egui::Align::Min
+                                            } else {
+                                                egui::Align::Center
+                                            }));
+                                        }
+                                        let response = ui.interact(row.rect, window.with(("quick", id)), egui::Sense::click())
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        if response.hovered() && palette_pointer_moved {
+                                            hovered_palette_index = Some(pos);
+                                        }
+                                        if response.clicked() {
+                                            quick_copy = picker.copy_row(id);
+                                        }
+                                    }
+                                });
+                            ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.weak(picker.status());
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.add_enabled(picker.len() > 0, egui::Button::new("Copy matches"))
+                                        .on_hover_text("Copy all filtered results, one per line (Ctrl+Enter)")
+                                        .clicked() {
+                                        quick_copy = picker.copy_all();
+                                    }
+                                });
+                            });
+                            if !compact_palette {
+                                ui.small("↑↓ Navigate · Enter Copy · Ctrl+Enter Copy matches · Esc Close");
+                            }
+                        }
+                        return;
+                    }
                     let ask_ai_mode = self.command_palette.ask_ai_mode();
                     let ask_ai_request = self.command_palette.ask_ai_request();
                     let ask_ai_too_large = self.command_palette.ask_ai_request_too_large();
@@ -4290,6 +4422,9 @@ impl TerminalApp {
                     clicked_palette_command = Some(command);
                     accepted_ask_ai = None;
                 }
+                command_palette::PaletteAction::QuickCopy(value) => {
+                    quick_copy = Some(value);
+                }
                 command_palette::PaletteAction::AskAi(request) => {
                     accepted_ask_ai = Some(request);
                     clicked_palette_command = None;
@@ -4298,6 +4433,9 @@ impl TerminalApp {
         }
         if let Some(index) = hovered_palette_index {
             self.command_palette.selected_index = index;
+        }
+        if let Some(text) = quick_copy {
+            self.finish_quick_select(ctx, text);
         }
         if let Some(request) = accepted_ask_ai {
             self.command_palette.close();
@@ -8549,6 +8687,26 @@ mod tests {
             render_activated.get(),
             "a targeted AccessKit Click remains a render-owned activation"
         );
+    }
+
+    #[test]
+    fn slow_display_backlog_is_bounded_and_never_raises_the_default_budget() {
+        let base = 64 * 1024;
+        let interval = |ms| Some(std::time::Duration::from_millis(ms));
+        assert_eq!(burst_frame_budget(base, None), base);
+        assert_eq!(burst_frame_budget(base, interval(6)), base);
+        assert_eq!(burst_frame_budget(base, interval(16)), 2 * base);
+        assert_eq!(burst_frame_budget(base, interval(100)), 3 * base);
+        assert_eq!(burst_frame_budget(base, interval(251)), base);
+        assert_eq!(
+            burst_frame_budget(usize::MAX, interval(100)),
+            MAX_FRAME_BUDGET
+        );
+        assert_eq!(burst_frame_budget(0, None), MIN_FRAME_BUDGET);
+        let full = burst_frame_budget(base, interval(16));
+        let next = adapt_frame_budget(base, full, TARGET_PARSE_TIME * 2, true);
+        assert_eq!(next, base);
+        assert_eq!(burst_frame_budget(next, None), base);
     }
 
     #[test]

@@ -360,3 +360,56 @@ fn glyphs_with_different_bearings_share_a_baseline_at_half_pixel_rows() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires a wgpu adapter; run explicitly for GPU pixel validation"]
+fn intrinsic_color_uses_rgba_and_empty_neighbors_contribute_no_pixels() {
+    let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for dual in [false, true] {
+        for format in [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ] {
+            let fixture = Fixture::new(dual, format);
+            let ink = [22u8, 131, 242, 255];
+            let bitmap = ink.repeat(32 * 32);
+            upload_bitmap(&fixture.queue, &fixture.atlas_texture, &bitmap, 32, 32);
+            let uniform = GridUniforms {
+                viewport_width: 512.0,
+                viewport_height: 960.0,
+                cell_width: 10.0,
+                cell_height: 20.0,
+                atlas_width: 32.0,
+                atlas_height: 32.0,
+                render_phase: 1.0,
+                fixed_start_row: -1.0,
+                viewport_origin: [17.0, 19.0],
+                ..GridUniforms::zeroed()
+            };
+            let glyph = CellInstance {
+                row: 1,
+                col: 1,
+                glyph_u1: 0.5,
+                glyph_v1: 0.5,
+                fg_color: [255, 0, 0, 255],
+                flags: CellInstance::FLAG_HAS_GLYPH
+                    | CellInstance::FLAG_COLOR_GLYPH
+                    | CellInstance::FLAG_WIDE,
+                ..CellInstance::zeroed()
+            };
+            let empty = CellInstance {
+                col: 3,
+                flags: CellInstance::FLAG_WIDE,
+                ..glyph
+            };
+            let pixels = fixture.render(uniform, &[glyph, empty], format);
+            let rendered = pixels.get_pixel(30, 45).0;
+            assert!(
+                rendered.iter().zip(ink).all(|(&a, b)| a.abs_diff(b) <= 1),
+                "dual={dual}, format={format:?}, got {rendered:?}"
+            );
+            assert_eq!(pixels.get_pixel(50, 45).0, [0, 0, 0, 255]);
+            assert!(pixels == fixture.render(uniform, &[glyph], format));
+        }
+    }
+}

@@ -7,6 +7,7 @@ pub mod events;
 pub(crate) mod hosted_repair;
 pub mod input;
 pub(crate) mod mouse;
+pub(crate) mod output_redraw;
 pub mod rendering;
 mod repair_consent;
 pub mod state;

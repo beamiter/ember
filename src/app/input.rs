@@ -991,7 +991,8 @@ pub(crate) fn is_printable_key_for_test(key: egui::Key) -> bool {
 fn is_printable_key(key: egui::Key) -> bool {
     matches!(
         key,
-        egui::Key::A
+        egui::Key::Space
+            | egui::Key::A
             | egui::Key::B
             | egui::Key::C
             | egui::Key::D
@@ -1341,6 +1342,67 @@ fn block_selection_context_available(
     selection_targets_active_session: bool,
 ) -> bool {
     block_mode && block_canvas_visible && selection_targets_active_session
+}
+
+fn quick_select_digit(event: &egui::Event) -> Option<usize> {
+    use egui::Key;
+    let egui::Event::Key {
+        key,
+        pressed: true,
+        modifiers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    if !modifiers.alt || modifiers.ctrl || modifiers.shift || modifiers.command {
+        return None;
+    }
+    [
+        Key::Num1,
+        Key::Num2,
+        Key::Num3,
+        Key::Num4,
+        Key::Num5,
+        Key::Num6,
+        Key::Num7,
+        Key::Num8,
+        Key::Num9,
+    ]
+    .iter()
+    .position(|k| k == key)
+}
+
+// Some window systems deliver Alt+digit both as a key and as text. Strip
+// only its paired digit before TextEdit applies this batch to the filter.
+fn take_palette_keys(
+    events: &mut Vec<egui::Event>,
+    quick: bool,
+    mut take: impl FnMut(&egui::Event),
+) {
+    use egui::Event;
+    let mut pending_digit = None;
+    events.retain(|event| {
+        match event {
+            Event::Key { pressed: true, .. } => {
+                pending_digit = quick_select_digit(event)
+                    .filter(|_| quick)
+                    .map(|slot| b'1' + slot as u8);
+                if pending_digit.is_some() || command_palette_owns_key(event) {
+                    take(event);
+                    return false;
+                }
+            }
+            Event::Text(text) => {
+                if let Some(digit) = pending_digit.take() {
+                    return text.as_bytes() != [digit];
+                }
+            }
+            Event::Ime(_) | Event::Paste(_) | Event::WindowFocused(_) => pending_digit = None,
+            _ => {}
+        }
+        true
+    });
 }
 
 fn command_palette_owns_key(event: &egui::Event) -> bool {
@@ -2019,6 +2081,7 @@ impl TerminalApp {
                 }
             }
             keybindings::Command::EditCopy => self.copy_active_selection(),
+            keybindings::Command::QuickSelect => self.open_quick_select(ctx),
             keybindings::Command::EditPaste => {
                 self.paste_active_clipboard();
             }
@@ -2381,6 +2444,15 @@ impl TerminalApp {
         let query_id = self.command_palette.query_widget_id;
         self.command_palette.close();
         self.save_ui_history();
+        if command == keybindings::Command::QuickSelect {
+            self.restore_palette_focus(ctx);
+            if self.palette_source_is_current() {
+                self.open_quick_select(ctx);
+            } else {
+                self.set_status("The source pane changed. Reopen Quick Select.");
+            }
+            return false;
+        }
         if matches!(
             command,
             keybindings::Command::EvaAsk
@@ -2449,6 +2521,82 @@ impl TerminalApp {
             return false;
         }
         self.dispatch_command(ctx, command)
+    }
+
+    fn palette_source_is_current(&self) -> bool {
+        self.session_manager
+            .sessions()
+            .get(self.session_manager.active_index())
+            .is_some_and(|session| {
+                session.shell.view_attached()
+                    && Some(&session.metadata.session_id)
+                        == self.command_palette.organism_target.as_ref()
+            })
+    }
+
+    fn restore_palette_focus(&mut self, ctx: &egui::Context) {
+        ctx.memory_mut(|memory| {
+            if let Some(editor) = self.command_palette.query_widget_id.take() {
+                memory.surrender_focus(editor);
+            }
+            if let Some(previous) = self.command_palette.previous_focus.take() {
+                memory.request_focus(previous);
+            }
+        });
+    }
+
+    fn open_quick_select(&mut self, ctx: &egui::Context) {
+        let picker = self
+            .session_manager
+            .sessions()
+            .get(self.session_manager.active_index())
+            .filter(|session| session.shell.view_attached())
+            .and_then(|session| {
+                let frame = session.terminal_presentation.last_frame.as_ref()?;
+                let terminal = session.terminal.try_lock()?;
+                if !frame.viewport.is_available()
+                    || terminal.projection_unavailable().is_some()
+                    || frame.viewport.key().alt_screen != terminal.is_alt_buffer_active()
+                {
+                    return None;
+                }
+                Some(crate::quick_select::QuickSelect::from_frame(
+                    &frame.viewport,
+                    &terminal,
+                ))
+            });
+        let Some(picker) = picker else {
+            self.set_status("Quick Select needs a displayed terminal frame. Try again.");
+            return;
+        };
+        self.open_command_palette(ctx);
+        self.command_palette.quick_select = Some((self.active_session_epoch, picker));
+        self.command_palette.update_search_results();
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn finish_quick_select(&mut self, ctx: &egui::Context, text: String) {
+        let current = self.palette_source_is_current()
+            && self
+                .command_palette
+                .quick_select
+                .as_ref()
+                .is_some_and(|(epoch, _)| *epoch == self.active_session_epoch);
+        self.command_palette.close();
+        self.restore_palette_focus(ctx);
+        if !current {
+            self.set_status("The source pane changed. Reopen Quick Select.");
+            return;
+        }
+        match self
+            .clipboard
+            .as_ref()
+            .map(|clipboard| clipboard.copy(&text))
+        {
+            Some(Ok(())) => self.set_status(format!("Copied {} characters", text.chars().count())),
+            Some(Err(error)) => self.set_status(format!("Copy failed: {error}")),
+            None => self.set_status("Clipboard is unavailable"),
+        }
     }
 
     pub(crate) fn open_command_palette(&mut self, ctx: &egui::Context) {
@@ -2983,20 +3131,12 @@ impl TerminalApp {
 
         // Once the palette owns these presses, neither the underlying skin
         // settings nor a focused work-card composer may act on the same keys.
+        let quick = self.command_palette.quick_select.is_some();
         let mut palette_events = Vec::new();
-        self.frame_events.retain(|event| {
-            if command_palette_owns_key(event) {
-                palette_events.push(event.clone());
-                false
-            } else {
-                true
-            }
+        take_palette_keys(&mut self.frame_events, quick, |event| {
+            palette_events.push(event.clone());
         });
-        ctx.input_mut(|input| {
-            input
-                .events
-                .retain(|event| !command_palette_owns_key(event))
-        });
+        ctx.input_mut(|input| take_palette_keys(&mut input.events, quick, |_| {}));
         for evt in &palette_events {
             let egui::Event::Key {
                 key,
@@ -3009,12 +3149,14 @@ impl TerminalApp {
                 continue;
             };
             let ctrl_only = modifiers.ctrl && !modifiers.alt && !modifiers.shift;
+            if let Some(index) = quick_select_digit(evt).filter(|_| quick && !*repeat) {
+                self.command_palette.request_quick_slot(index);
+                break;
+            }
             match key {
                 egui::Key::Escape => {
                     self.command_palette.close();
-                    if let Some(previous) = self.command_palette.previous_focus.take() {
-                        ctx.memory_mut(|memory| memory.request_focus(previous));
-                    }
+                    self.restore_palette_focus(ctx);
                     // Cancellation owns the rest of this OS batch too. A
                     // later Enter must neither dispatch the old selection nor
                     // start an Ask-AI request after the palette has closed.
@@ -3032,7 +3174,14 @@ impl TerminalApp {
                 egui::Key::Enter => {
                     // Text/paste/IME in this batch has not reached TextEdit yet.
                     // Resolve against its final normalized query during rendering.
-                    self.command_palette.request_confirm();
+                    if quick {
+                        self.claim_enter_for_prompt_recall();
+                    }
+                    if quick && ctrl_only {
+                        self.command_palette.request_copy_matches();
+                    } else if !quick || modifiers.is_none() {
+                        self.command_palette.request_confirm();
+                    }
                     break;
                 }
                 _ => {}
@@ -4149,6 +4298,54 @@ mod tests {
         assert!(!command_palette_owns_key(&egui::Event::Ime(
             egui::ImeEvent::Commit("字".into())
         )));
+    }
+
+    #[test]
+    fn quick_select_removes_only_the_shortcuts_paired_digit() {
+        use egui::{Event, Key, Modifiers};
+        let digit = |modifiers| Event::Key {
+            key: Key::Num3,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let alt = digit(Modifiers::ALT);
+        let plain = digit(Modifiers::NONE);
+        let text = Event::Text("3".into());
+        let ime = Event::Ime(egui::ImeEvent::Commit("字".into()));
+        let mut events = vec![
+            alt.clone(),
+            text.clone(),
+            text.clone(),
+            alt.clone(),
+            plain.clone(),
+            text.clone(),
+            alt.clone(),
+            ime.clone(),
+            text.clone(),
+            alt.clone(),
+            Event::Text("path".into()),
+        ];
+        let original = events.clone();
+        take_palette_keys(&mut events, false, |_| {
+            panic!("command palette must ignore Alt+3")
+        });
+        assert_eq!(events, original);
+        let mut taken = Vec::new();
+        take_palette_keys(&mut events, true, |event| taken.push(event.clone()));
+        assert_eq!(taken, vec![alt; 4]);
+        assert_eq!(
+            events,
+            vec![
+                text.clone(),
+                plain,
+                text.clone(),
+                ime,
+                text,
+                Event::Text("path".into())
+            ]
+        );
     }
 
     #[test]

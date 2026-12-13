@@ -48,6 +48,7 @@ pub enum Command {
 
     // === 编辑操作 ===
     EditCopy,
+    QuickSelect,
     EditPaste,
 
     // === 搜索操作 ===
@@ -226,6 +227,7 @@ impl std::fmt::Display for Command {
             Command::SessionLast => write!(f, "session:last"),
             Command::SessionPrevActive => write!(f, "session:prev_active"),
             Command::EditCopy => write!(f, "edit:copy"),
+            Command::QuickSelect => write!(f, "edit:quick_select"),
             Command::EditPaste => write!(f, "edit:paste"),
             Command::SearchOpen => write!(f, "search:open"),
             Command::SearchClose => write!(f, "search:close"),
@@ -351,6 +353,7 @@ impl std::str::FromStr for Command {
             "session:last" => Ok(Command::SessionLast),
             "session:prev_active" => Ok(Command::SessionPrevActive),
             "edit:copy" => Ok(Command::EditCopy),
+            "edit:quick_select" => Ok(Command::QuickSelect),
             "edit:paste" => Ok(Command::EditPaste),
             "search:open" => Ok(Command::SearchOpen),
             "search:close" => Ok(Command::SearchClose),
@@ -513,6 +516,10 @@ impl KeyBindings {
         bindings
             .bindings
             .insert("ctrl+shift+c".to_string(), "edit:copy".to_string());
+        bindings.bindings.insert(
+            "ctrl+shift+space".to_string(),
+            "edit:quick_select".to_string(),
+        );
         bindings
             .bindings
             .insert("ctrl+shift+v".to_string(), "edit:paste".to_string());
@@ -862,6 +869,21 @@ impl Default for KeyBindings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_select_uses_the_family_chord_and_round_trips() {
+        let map = KeyBindings::default_bindings();
+        assert_eq!(
+            map.get_command("ctrl+shift+space"),
+            Some(Command::QuickSelect)
+        );
+        assert_eq!(map.get_command("ctrl+space"), None);
+        assert_eq!(Command::QuickSelect.to_string(), "edit:quick_select");
+        assert_eq!(
+            "edit:quick_select".parse::<Command>().unwrap(),
+            Command::QuickSelect
+        );
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]

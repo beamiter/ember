@@ -18,6 +18,7 @@ pub mod config;
 pub mod debug;
 mod delimited_reference;
 mod fold_preview;
+mod font_file;
 #[cfg(test)]
 mod font_zoom;
 pub mod glass_shell;
@@ -39,6 +40,8 @@ pub mod persistence_file;
 mod preview_navigation;
 mod preview_syntax;
 pub mod pty;
+#[allow(dead_code)] // Capture and presentation live in the native binary.
+mod quick_select;
 pub mod remote_fs;
 pub mod remote_picker;
 pub mod review_text;
@@ -56,6 +59,7 @@ pub mod terminal;
 pub mod theme;
 pub mod transcript_canvas;
 pub mod ui;
+mod underline;
 mod vim9_buffer;
 pub mod watch_adapter;
 pub mod windows_compat;

@@ -4115,16 +4115,18 @@ mod tests {
     fn expression_stage_small_windows_fit_below_close_and_reuse_glyphs() {
         for (width, height) in [(220.0, 160.0), (400.0, 300.0), (900.0, 640.0)] {
             let ctx = egui::Context::default();
-            let mut eva = EvaHost::default();
-            eva.expression = Some((
-                host::expressions::Playback::new(
-                    host::expressions::Expression::Happy,
-                    atlas::Skin::Cat,
-                    atlas::Motion::Static,
-                    false,
-                ),
-                Instant::now(),
-            ));
+            let mut eva = EvaHost {
+                expression: Some((
+                    host::expressions::Playback::new(
+                        host::expressions::Expression::Happy,
+                        atlas::Skin::Cat,
+                        atlas::Motion::Static,
+                        false,
+                    ),
+                    Instant::now(),
+                )),
+                ..Default::default()
+            };
             let input = || egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,

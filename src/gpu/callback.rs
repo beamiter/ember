@@ -33,11 +33,9 @@ fn log_missing_resources(site: &str) {
 pub struct GpuResources {
     pub atlas: Box<dyn FontBackend>,
     pub pipeline: GridPipeline,
+    /// Aliases of the RGBA atlas, kept in sync when its texture changes.
     pub color_atlas_view: wgpu::TextureView,
     pub color_atlas_sampler: wgpu::Sampler,
-    // Retained to keep the GPU texture alive (color_atlas_view borrows from it); never read directly.
-    #[allow(dead_code)]
-    color_atlas_texture: wgpu::Texture,
     atlas_gen: u64,
     font_resource_generation: u64,
     draw_surfaces: HashMap<GridSurfaceId, DrawSurfaceEntry>,
@@ -76,40 +74,28 @@ impl GpuResources {
     // clipping/minimization without churning allocations.
     const SURFACE_RETENTION_FRAMES: u64 = 120;
 
-    pub fn new(atlas: Box<dyn FontBackend>, pipeline: GridPipeline, device: &wgpu::Device) -> Self {
-        let color_atlas_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("color_atlas_placeholder"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let color_atlas_view =
-            color_atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let color_atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("color_atlas_sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-
+    pub fn new(
+        atlas: Box<dyn FontBackend>,
+        pipeline: GridPipeline,
+        _device: &wgpu::Device,
+    ) -> Self {
+        let (view, sampler) = atlas.gpu_resources();
         GpuResources {
+            color_atlas_view: view.clone(),
+            color_atlas_sampler: sampler.clone(),
             atlas,
             pipeline,
-            color_atlas_view,
-            color_atlas_sampler,
-            color_atlas_texture,
             atlas_gen: 0,
             font_resource_generation: 1,
             draw_surfaces: HashMap::new(),
         }
+    }
+
+    fn rebind_atlas(&mut self) {
+        let (view, sampler) = self.atlas.gpu_resources();
+        self.color_atlas_view = view.clone();
+        self.color_atlas_sampler = sampler.clone();
+        self.atlas_gen = self.atlas_gen.wrapping_add(1);
     }
 
     /// Replace the shared font/pipeline generation after a runtime font or
@@ -119,7 +105,7 @@ impl GpuResources {
     pub fn replace_font_resources(&mut self, atlas: Box<dyn FontBackend>, pipeline: GridPipeline) {
         self.atlas = atlas;
         self.pipeline = pipeline;
-        self.atlas_gen = self.atlas_gen.wrapping_add(1);
+        self.rebind_atlas();
         self.font_resource_generation = self.font_resource_generation.wrapping_add(1);
         self.draw_surfaces.clear();
     }
@@ -135,8 +121,9 @@ impl GpuResources {
         let old_tex_size = self.atlas.atlas_dimensions();
         self.atlas.ensure_uploaded(device, queue);
         let new_tex_size = self.atlas.atlas_dimensions();
-        if old_tex_size != new_tex_size || self.atlas.take_needs_rebind() {
-            self.atlas_gen = self.atlas_gen.wrapping_add(1);
+        let needs_rebind = self.atlas.take_needs_rebind();
+        if old_tex_size != new_tex_size || needs_rebind {
+            self.rebind_atlas();
         }
     }
 

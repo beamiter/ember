@@ -113,7 +113,9 @@ pub struct CommandPalette {
     /// One-shot keyboard/query scroll intent; pointer and wheel retain control.
     scroll_to_selected: bool,
     /// Resolve Enter only after the query widget applies this frame's edits.
-    confirm_requested: bool,
+    confirm_requested: Option<Confirmation>,
+    /// Frozen results and the exact active-session generation that owns them.
+    pub(crate) quick_select: Option<(u64, crate::quick_select::QuickSelect)>,
     query_preedit: bool,
 }
 
@@ -122,6 +124,13 @@ pub struct CommandPalette {
 pub enum PaletteAction {
     Command(crate::keybindings::Command),
     AskAi(String),
+    QuickCopy(String),
+}
+
+enum Confirmation {
+    Selected,
+    Slot(usize),
+    AllMatches,
 }
 
 impl CommandPalette {
@@ -145,7 +154,8 @@ impl CommandPalette {
             max_recent: 10,
             matcher,
             scroll_to_selected: true,
-            confirm_requested: false,
+            confirm_requested: None,
+            quick_select: None,
             query_preedit: false,
         }
     }
@@ -228,6 +238,12 @@ impl CommandPalette {
                 CommandCategory::Edit,
                 "Copy selected text to clipboard",
                 crate::keybindings::Command::EditCopy,
+            ),
+            CommandInfo::new(
+                "Quick Select",
+                CommandCategory::Edit,
+                "Copy paths, URLs, addresses, hashes and UUIDs from this pane",
+                crate::keybindings::Command::QuickSelect,
             ),
             CommandInfo::new(
                 "Paste",
@@ -869,7 +885,8 @@ impl CommandPalette {
         self.query_widget_id = None;
         self.previous_focus = None;
         self.is_open = true;
-        self.confirm_requested = false;
+        self.confirm_requested = None;
+        self.quick_select = None;
         self.query_preedit = false;
         self.needs_focus = true;
         self.search_query.clear();
@@ -889,7 +906,7 @@ impl CommandPalette {
     /// backspace) in front of the prefix must not silently drop the user back
     /// into ordinary command matching.
     pub fn ask_ai_request(&self) -> Option<String> {
-        if self.ask_ai_input_too_large {
+        if self.quick_select.is_some() || self.ask_ai_input_too_large {
             return None;
         }
         let rest = self.search_query.trim_start().strip_prefix('?')?;
@@ -907,13 +924,16 @@ impl CommandPalette {
     /// True as soon as the query starts with `?`, even before the request is
     /// non-empty, so the overlay can switch to the Ask-AI affordance.
     pub fn ask_ai_mode(&self) -> bool {
-        self.search_query.trim_start().starts_with('?')
+        self.quick_select.is_none() && self.search_query.trim_start().starts_with('?')
     }
 
     /// An Ask-AI request past the request budget. The affordance fails closed
     /// (no row to accept) and the overlay says why, rather than sending a
     /// request whose middle core would elide — forge's behaviour.
     pub fn ask_ai_request_too_large(&self) -> bool {
+        if self.quick_select.is_some() {
+            return false;
+        }
         self.ask_ai_input_too_large
             || self
                 .search_query
@@ -925,11 +945,26 @@ impl CommandPalette {
     /// 关闭调色板
     pub fn close(&mut self) {
         self.is_open = false;
-        self.confirm_requested = false;
+        self.confirm_requested = None;
+        if self.quick_select.take().is_some() {
+            self.search_query.clear();
+        }
     }
 
     pub fn request_confirm(&mut self) {
-        self.confirm_requested = self.is_open;
+        self.confirm_requested = self.is_open.then_some(Confirmation::Selected);
+    }
+
+    pub fn request_quick_slot(&mut self, position: usize) {
+        if self.quick_select.is_some() && position < 9 {
+            self.confirm_requested = Some(Confirmation::Slot(position));
+        }
+    }
+
+    pub fn request_copy_matches(&mut self) {
+        if self.quick_select.is_some() {
+            self.confirm_requested = Some(Confirmation::AllMatches);
+        }
     }
 
     /// Candidate Return belongs to the query editor, including a commit and
@@ -980,7 +1015,19 @@ impl CommandPalette {
     }
 
     pub fn take_confirm_action(&mut self) -> Option<PaletteAction> {
-        if !std::mem::take(&mut self.confirm_requested) || !self.is_open {
+        let confirmation = self.confirm_requested.take()?;
+        if !self.is_open {
+            return None;
+        }
+        if let Some((_, picker)) = &self.quick_select {
+            let text = match confirmation {
+                Confirmation::Selected => picker.copy_at(self.selected_index),
+                Confirmation::Slot(position) => picker.copy_at(position),
+                Confirmation::AllMatches => picker.copy_all(),
+            };
+            return text.map(PaletteAction::QuickCopy);
+        }
+        if !matches!(confirmation, Confirmation::Selected) {
             return None;
         }
         if self.ask_ai_mode() {
@@ -994,7 +1041,11 @@ impl CommandPalette {
     pub fn query_edit(&mut self, ui: &mut egui::Ui) -> egui::Response {
         let response = ui.add(
             egui::TextEdit::singleline(&mut self.search_query)
-                .hint_text("Search commands... (? asks AI)")
+                .hint_text(if self.quick_select.is_some() {
+                    "Filter by text or type (URL, Path, Hash, Address, UUID)…"
+                } else {
+                    "Search commands... (? asks AI)"
+                })
                 .desired_width(ui.available_width())
                 .return_key(None),
         );
@@ -1016,7 +1067,9 @@ impl CommandPalette {
     pub fn set_query(&mut self, query: impl Into<String>) {
         let query = query.into();
         self.ask_ai_input_too_large = false;
-        self.search_query = if let Some(request) = query.trim_start().strip_prefix('?') {
+        self.search_query = if self.quick_select.is_some() {
+            bound_input_line(&query, MAX_PALETTE_QUERY_BYTES)
+        } else if let Some(request) = query.trim_start().strip_prefix('?') {
             let request = request.trim();
             self.ask_ai_input_too_large = request.len() > MAX_AI_QUERY_BYTES;
             if self.ask_ai_input_too_large {
@@ -1040,6 +1093,10 @@ impl CommandPalette {
     pub fn update_search_results(&mut self) {
         self.search_results.clear();
         self.selected_index = 0;
+        if let Some((_, picker)) = &mut self.quick_select {
+            picker.filter(&self.search_query);
+            return;
+        }
 
         // `?` switches to Ask-AI mode: the fixed command list is replaced by
         // the single AI row, mirroring anvil's palette mode switch.
@@ -1091,19 +1148,25 @@ impl CommandPalette {
         }
     }
 
+    fn result_count(&self) -> usize {
+        self.quick_select
+            .as_ref()
+            .map_or_else(|| self.search_results.len(), |(_, picker)| picker.len())
+    }
+
     /// 选择下一个命令
     pub fn select_next(&mut self) {
-        if !self.search_results.is_empty() {
-            self.selected_index = (self.selected_index + 1) % self.search_results.len();
+        if self.result_count() > 0 {
+            self.selected_index = (self.selected_index + 1) % self.result_count();
             self.scroll_to_selected = true;
         }
     }
 
     /// 选择上一个命令
     pub fn select_prev(&mut self) {
-        if !self.search_results.is_empty() {
+        if self.result_count() > 0 {
             self.selected_index = if self.selected_index == 0 {
-                self.search_results.len() - 1
+                self.result_count() - 1
             } else {
                 self.selected_index - 1
             };
@@ -1112,7 +1175,7 @@ impl CommandPalette {
     }
 
     pub fn select_page(&mut self, delta: isize) {
-        let len = self.search_results.len();
+        let len = self.result_count();
         if len == 0 {
             self.selected_index = 0;
             return;
@@ -1128,15 +1191,15 @@ impl CommandPalette {
     }
 
     pub fn select_first(&mut self) {
-        if !self.search_results.is_empty() {
+        if self.result_count() > 0 {
             self.selected_index = 0;
             self.scroll_to_selected = true;
         }
     }
 
     pub fn select_last(&mut self) {
-        if !self.search_results.is_empty() {
-            self.selected_index = self.search_results.len() - 1;
+        if self.result_count() > 0 {
+            self.selected_index = self.result_count() - 1;
             self.scroll_to_selected = true;
         }
     }
@@ -1190,6 +1253,49 @@ impl Default for CommandPalette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_select_confirms_after_edits_without_ai_or_history() {
+        let mut palette = CommandPalette::new();
+        palette.open();
+        let mut picker = crate::quick_select::QuickSelect::new();
+        picker.scan("/tmp/a https://example.test/?x=1 ./b");
+        palette.quick_select = Some((11, picker));
+        palette.update_search_results();
+        assert_eq!(palette.get_selected_command(), None);
+        palette.select_prev();
+        assert_eq!(palette.selected_index, 2);
+        palette.request_confirm();
+        palette.set_query("?x=");
+        assert!(!palette.ask_ai_mode());
+        assert_eq!(palette.ask_ai_request(), None);
+        assert_eq!(
+            palette.take_confirm_action(),
+            Some(PaletteAction::QuickCopy("https://example.test/?x=1".into()))
+        );
+        palette.request_quick_slot(1);
+        palette.set_query("path");
+        assert_eq!(
+            palette.take_confirm_action(),
+            Some(PaletteAction::QuickCopy("./b".into()))
+        );
+        palette.request_copy_matches();
+        assert_eq!(
+            palette.take_confirm_action(),
+            Some(PaletteAction::QuickCopy("/tmp/a\n./b".into()))
+        );
+        palette.request_confirm();
+        palette.set_query("no hits");
+        assert_eq!(palette.take_confirm_action(), None);
+        palette.request_copy_matches();
+        palette.close();
+        assert!(palette.quick_select.is_none());
+        assert!(palette.search_query.is_empty());
+        palette.open();
+        assert_eq!(palette.take_confirm_action(), None);
+        assert!(palette.get_selected_command().is_some());
+        assert!(palette.recent_commands_snapshot().is_empty());
+    }
 
     #[test]
     fn query_ime_owns_candidate_return_but_releases_a_fresh_confirm() {
@@ -1735,6 +1841,7 @@ mod tests {
             Command::SessionLast,
             Command::SessionPrevActive,
             Command::EditCopy,
+            Command::QuickSelect,
             Command::EditPaste,
             Command::SearchOpen,
             Command::SearchClose,

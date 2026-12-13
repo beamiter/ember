@@ -1272,7 +1272,7 @@ impl SessionManager {
             self.configured_shell.as_deref(),
             command_argv.as_deref(),
             pinned_cwd,
-            crate::runtime_wake::egui_wake(self.repaint_ctx.clone()),
+            crate::runtime_wake::shell_wake(self.repaint_ctx.clone()),
         )
         .map_err(|error| format!("{error:#}"))?;
         let mut terminal = self.new_terminal_state(cols, rows);
@@ -1517,7 +1517,7 @@ impl SessionManager {
                 self.configured_shell.as_deref(),
                 None,
                 None,
-                crate::runtime_wake::egui_wake(self.repaint_ctx.clone()),
+                crate::runtime_wake::shell_wake(self.repaint_ctx.clone()),
             );
             if let Err(error) = &shell_result {
                 if cwd_ref.is_some() && ShellSession::failed_working_directory(error) {
@@ -1532,7 +1532,7 @@ impl SessionManager {
                         self.configured_shell.as_deref(),
                         None,
                         None,
-                        crate::runtime_wake::egui_wake(self.repaint_ctx.clone()),
+                        crate::runtime_wake::shell_wake(self.repaint_ctx.clone()),
                     );
                 }
             }

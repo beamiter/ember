@@ -4075,7 +4075,7 @@ impl super::TerminalState {
         (grid_row < self.vt.screen.grid.rows()).then(|| self.vt.screen.grid[grid_row].to_vec())
     }
 
-    pub(super) fn absolute_row_is_wrapped(&self, absolute_row: usize) -> Option<bool> {
+    pub(crate) fn absolute_row_is_wrapped(&self, absolute_row: usize) -> Option<bool> {
         if absolute_row < self.scrollback.len() {
             return self
                 .scrollback
