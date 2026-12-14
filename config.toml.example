@@ -18,6 +18,9 @@ eva_companion_enabled = true
 # ascii_organism_enabled = false
 # Default for new local tabs (Ctrl+Shift+T): shell, block, unified or chat.
 # terminal_mode = "block"
+# The command palette can open a one-off Shell, Block, Unified or Chat tab.
+# Optional keybinding IDs: session:new_shell, session:new_block,
+# session:new_unified, session:new_chat (no default shortcuts).
 
 # Drag the navigation/inspector edge grips to resize; double-click resets the
 # adaptive default. Widths use logical points and are saved when a drag ends.

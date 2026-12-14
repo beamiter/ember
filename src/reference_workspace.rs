@@ -829,17 +829,6 @@ impl TerminalApp {
         }
     }
 
-    /// Use the shell's canvas color on the native grid as well as the history inset.
-    pub(crate) fn reference_terminal_theme(&self) -> theme::Theme {
-        let mut theme = self.current_theme.clone();
-        let [r, g, b, _] = shell::token::TERMINAL;
-        theme.terminal.background = [r, g, b];
-        theme.terminal.foreground = [239, 245, 255];
-        theme.terminal.cursor = color::ACCENT;
-        theme.tabbar.active_border = color::ACCENT;
-        theme
-    }
-
     pub(crate) fn render_reference_topbar(&mut self, root: &mut egui::Ui) {
         if !self.reference_navigation_is_compact(root.ctx()) {
             self.reference_inspector.navigation_drawer = false;

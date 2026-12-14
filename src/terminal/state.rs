@@ -398,6 +398,7 @@ impl super::TerminalState {
             scrollback: RetainedHistory::default(),
             selection: None,
             projected_selection: None,
+            word_selection_origin: None,
             inline_text_selection: None,
             selection_link_text: None,
             selection_revision: 1,
@@ -6870,6 +6871,7 @@ impl super::TerminalState {
     }
 
     pub fn clear_text_selection(&mut self) {
+        self.word_selection_origin = None;
         self.selection_link_text = None;
         let raw = self.selection.take();
         let projected = self.projected_selection.take();
@@ -7172,6 +7174,7 @@ impl super::TerminalState {
         viewport: &ProjectedViewport,
         display_pos: (usize, usize),
     ) {
+        self.word_selection_origin = None;
         if self.native_rich_enabled && !self.native_grapheme_view_current(viewport) {
             return;
         }
@@ -7191,6 +7194,7 @@ impl super::TerminalState {
         viewport: &ProjectedViewport,
         display_pos: (usize, usize),
     ) {
+        self.word_selection_origin = None;
         if self.projection_unavailable().is_some() || !viewport.is_available() {
             return;
         }
@@ -7334,6 +7338,125 @@ impl super::TerminalState {
         row: usize,
         col: usize,
     ) {
+        self.word_selection_origin = None;
+        self.select_word_at_projected_inner(viewport, row, col);
+        self.remember_word_selection_origin();
+    }
+
+    pub fn extend_line_selection_projected(&mut self, viewport: &ProjectedViewport, row: usize) {
+        let Some(line) = viewport.cells().get(row) else {
+            return;
+        };
+        let right = line.len().saturating_sub(1);
+        if viewport.is_transformed() {
+            let Some(origin) = self.projected_selection.as_ref() else {
+                return;
+            };
+            let Some(point) = Self::projected_selection_point(viewport, (row, 0)) else {
+                return;
+            };
+            let before = point.point.0 < origin.anchor.point.0;
+            self.update_selection_projected(viewport, (row, if before { 0 } else { right }));
+        } else if let Some(origin) = self.selection {
+            let before = viewport.legacy_absolute_row(row) < origin.anchor.0;
+            self.update_selection_projected(viewport, (row, if before { 0 } else { right }));
+        }
+    }
+
+    pub fn remember_word_selection_origin(&mut self) {
+        self.word_selection_origin = Some((
+            self.grid_version,
+            self.selection,
+            self.projected_selection.clone(),
+        ));
+    }
+
+    pub fn extend_word_selection_projected(
+        &mut self,
+        viewport: &ProjectedViewport,
+        row: usize,
+        col: usize,
+    ) {
+        if self.word_selection_origin.is_none() {
+            self.remember_word_selection_origin();
+        }
+        let Some((version, raw, projected)) = self.word_selection_origin.clone() else {
+            return;
+        };
+        if version != self.grid_version
+            || !viewport.is_available()
+            || self.projection_unavailable().is_some()
+        {
+            self.clear_text_selection();
+            return;
+        }
+        let Some((start, end)) = self.word_span_in_projected_view(viewport, row, col) else {
+            return;
+        };
+        if let Some(origin) = projected {
+            let Some(revision) = self.projected_selection_plan_revision(viewport) else {
+                self.clear_text_selection();
+                return;
+            };
+            if origin.plan_revision != revision {
+                self.clear_text_selection();
+                return;
+            }
+            let (Some(first), Some(last)) = (
+                Self::projected_selection_point(viewport, start),
+                Self::projected_selection_point(viewport, end),
+            ) else {
+                return;
+            };
+            if let Some(composer) = viewport.chat_composer_rows() {
+                if let Some(dock) = viewport.view_document_row(composer.start) {
+                    let surface = origin.anchor.point.0 >= dock;
+                    if (first.point.0 >= dock) != surface || (last.point.0 >= dock) != surface {
+                        return;
+                    }
+                }
+            }
+            let (left, right) = if origin.anchor.point <= origin.active.point {
+                (origin.anchor, origin.active)
+            } else {
+                (origin.active, origin.anchor)
+            };
+            let mut selected = origin;
+            if first.point < left.point {
+                selected.anchor = right;
+                selected.active = first;
+            } else {
+                selected.anchor = left;
+                selected.active = last;
+            }
+            self.set_projected_selection(selected);
+        } else if let Some(origin) = raw {
+            let first = (viewport.legacy_absolute_row(start.0), start.1);
+            let last = (viewport.legacy_absolute_row(end.0), end.1);
+            let left = origin.anchor.min(origin.active);
+            let right = origin.anchor.max(origin.active);
+            self.set_raw_selection(if first < left {
+                Selection {
+                    anchor: right,
+                    active: first,
+                    mode: SelectionMode::Normal,
+                }
+            } else {
+                Selection {
+                    anchor: left,
+                    active: last,
+                    mode: SelectionMode::Normal,
+                }
+            });
+        }
+    }
+
+    fn select_word_at_projected_inner(
+        &mut self,
+        viewport: &ProjectedViewport,
+        row: usize,
+        col: usize,
+    ) {
         if self.projection_unavailable().is_some() || !viewport.is_available() {
             return;
         }
@@ -7342,9 +7465,7 @@ impl super::TerminalState {
                 self.clear_text_selection();
                 return;
             };
-            let Some((start, end)) =
-                Self::word_span_in_view(viewport.cells(), viewport.row_wrapped(), row, col)
-            else {
+            let Some((start, end)) = self.word_span_in_projected_view(viewport, row, col) else {
                 return;
             };
             let (Some(anchor), Some(active)) = (
@@ -7363,13 +7484,13 @@ impl super::TerminalState {
             ));
             return;
         }
-        self.select_word_in_view(
-            viewport.cells(),
-            viewport.row_wrapped(),
-            row,
-            col,
-            |display_row| viewport.legacy_absolute_row(display_row),
-        );
+        if let Some((start, end)) = self.word_span_in_projected_view(viewport, row, col) {
+            self.set_raw_selection(Selection {
+                anchor: (viewport.legacy_absolute_row(start.0), start.1),
+                active: (viewport.legacy_absolute_row(end.0), end.1),
+                mode: SelectionMode::Normal,
+            });
+        }
     }
 
     fn select_word_in_view(
@@ -7380,7 +7501,8 @@ impl super::TerminalState {
         col: usize,
         to_absolute_row: impl Fn(usize) -> usize,
     ) {
-        let Some((anchor, active)) = Self::word_span_in_view(visible, wrapped, row, col) else {
+        let Some((anchor, active)) = Self::word_span_in_view(visible, wrapped, &[], row, col)
+        else {
             return;
         };
         self.set_raw_selection(Selection {
@@ -7390,9 +7512,24 @@ impl super::TerminalState {
         });
     }
 
+    fn word_span_in_projected_view(
+        &self,
+        viewport: &ProjectedViewport,
+        row: usize,
+        col: usize,
+    ) -> Option<((usize, usize), (usize, usize))> {
+        let plan = self
+            .projection_plan_cache
+            .as_ref()
+            .map(|(_, plan)| plan.as_ref());
+        let margins = self.projected_link_wrap_margins(viewport, plan);
+        Self::word_span_in_view(viewport.cells(), viewport.row_wrapped(), &margins, row, col)
+    }
+
     fn word_span_in_view(
         visible: &[Vec<TerminalCell>],
         wrapped: &[bool],
+        margins: &[jterm_engine::WrapMargin],
         row: usize,
         col: usize,
     ) -> Option<((usize, usize), (usize, usize))> {
@@ -7416,76 +7553,23 @@ impl super::TerminalState {
         {
             logical_end_row += 1;
         }
-        let mut logical_cells =
-            Vec::with_capacity((logical_end_row - logical_start_row + 1).saturating_mul(cols));
-        for logical_row in visible
-            .iter()
-            .take(logical_end_row.saturating_add(1))
-            .skip(logical_start_row)
-        {
-            logical_cells.extend_from_slice(logical_row);
-        }
-        let logical_col = (row - logical_start_row)
-            .saturating_mul(cols)
-            .saturating_add(start_col);
-
-        if let Some((left, right)) = Self::select_extended_token_span(&logical_cells, logical_col) {
-            let first_row = logical_start_row + left / cols;
-            let last_row = logical_start_row + right / cols;
-            return Some(((first_row, left % cols), (last_row, right % cols)));
-        }
-
-        let ch = line[start_col].character;
-        let class = char_class(ch);
-
-        // Expand left
-        let mut left = start_col;
-        while left > 0 {
-            let prev = left - 1;
-            let c = line[prev].character;
-            if line[prev].flags.wide_continuation() {
-                left = prev;
-                continue;
-            }
-            if char_class(c) != class {
-                break;
-            }
-            left = prev;
-        }
-
-        // Expand right
-        let mut right = start_col;
-        loop {
-            let next = if line[right].flags.wide() {
-                right + 2
-            } else {
-                right + 1
-            };
-            if next >= cols {
-                break;
-            }
-            if line[next].flags.wide_continuation() {
-                // shouldn't happen after a non-wide char, but skip
-                if next + 1 < cols {
-                    if char_class(line[next + 1].character) != class {
-                        break;
-                    }
-                    right = next + 1;
+        let mut logical_cells = Vec::new();
+        let mut points = Vec::new();
+        for index in logical_start_row..=logical_end_row {
+            for (column, cell) in visible[index].iter().enumerate() {
+                if index < logical_end_row
+                    && column + 1 == visible[index].len()
+                    && margins.get(index) == Some(&jterm_engine::WrapMargin::SyntheticGap)
+                {
                     continue;
                 }
-                break;
+                logical_cells.push(cell.clone());
+                points.push((index, column));
             }
-            if char_class(line[next].character) != class {
-                break;
-            }
-            right = next;
         }
-        // If the selected end is a wide char, include its continuation cell
-        if line[right].flags.wide() && right + 1 < cols {
-            right += 1;
-        }
-
-        Some(((row, left), (row, right)))
+        let logical_col = points.iter().position(|point| *point == (row, start_col))?;
+        let (left, right) = word_cell_span(&logical_cells, logical_col)?;
+        Some((points[left], points[right]))
     }
 
     #[allow(dead_code)] // Public library compatibility; UI uses the projected variant.
@@ -7501,6 +7585,7 @@ impl super::TerminalState {
     }
 
     pub fn select_line_at_projected(&mut self, viewport: &ProjectedViewport, row: usize) {
+        self.word_selection_origin = None;
         if self.projection_unavailable().is_some() || !viewport.is_available() {
             return;
         }
@@ -7586,6 +7671,7 @@ impl super::TerminalState {
         });
     }
 
+    #[cfg(test)]
     pub(super) fn select_extended_token_span(
         line: &[TerminalCell],
         start_col: usize,
@@ -7753,6 +7839,7 @@ impl super::TerminalState {
         link: &crate::link::Link,
         links: &[crate::link::Link],
     ) {
+        self.word_selection_origin = None;
         let (start, end) = link.selection_bounds(links);
         self.start_selection_projected(viewport, start);
         if start != end {

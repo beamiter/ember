@@ -1812,6 +1812,8 @@ pub struct TerminalRenderer {
     /// This locks Shift bypass through release and prevents a renderer reused
     /// by another tab/pane from applying an in-flight drag to the new terminal.
     local_selection_terminal: Option<usize>,
+    last_selection_press: Option<(usize, egui::Pos2, f64, u8)>,
+    selection_drag_count: u8,
     retained_selection_released: bool,
     pub scrollbar_visibility: crate::config::ScrollbarVisibility,
     pub theme: crate::theme::Theme,
@@ -2021,6 +2023,8 @@ impl TerminalRenderer {
             scrollbar_terminal: None,
             scrollbar_input_frame: None,
             local_selection_terminal: None,
+            last_selection_press: None,
+            selection_drag_count: 1,
             retained_selection_released: false,
             scrollbar_visibility,
             theme,
@@ -5608,7 +5612,7 @@ impl TerminalRenderer {
             bg.r(),
             bg.g(),
             bg.b(),
-            (self.opacity * crate::glass_shell::token::TERMINAL[3] as f32) as u8,
+            (self.opacity.clamp(0.0, 1.0) * 255.0) as u8,
         );
         let mut background_rect = rect;
         if let Some(composer) = viewport.chat_composer_rows() {
@@ -5680,35 +5684,8 @@ impl TerminalRenderer {
         } else {
             Self::projected_summary_rows(terminal, &viewport)
         };
-        if self.chat_mode && terminal.colors.background_override().is_none() {
-            let history_end = viewport
-                .chat_composer_rows()
-                .map_or(rows, |range| range.start);
-            let cells = std::sync::Arc::make_mut(&mut grid);
-            let [r, g, b] = jterm_core::reference_shell::color::TERMINAL;
-            let [fr, fg, fb] = jterm_core::reference_shell::color::CHROME_TEXT;
-            for (row_index, row) in cells.iter_mut().enumerate().take(history_end) {
-                if self.chat_command_bubbles
-                    && (!matches!(
-                        viewport.row_kind(row_index),
-                        Some(crate::terminal::ProjectedRowKind::Raw)
-                    ) || viewport
-                        .chat_command_spans()
-                        .iter()
-                        .any(|span| span.rows.contains(&row_index)))
-                {
-                    continue;
-                }
-                for cell in row {
-                    if cell.background == crate::terminal::Color::Default {
-                        cell.background = crate::terminal::Color::Rgb(r, g, b);
-                    }
-                    if cell.foreground == crate::terminal::Color::Default {
-                        cell.foreground = crate::terminal::Color::Rgb(fr, fg, fb);
-                    }
-                }
-            }
-        }
+        // Resolve default cells through the same theme and OSC palette
+        // as Shell. Do not copy and recolor every history row in card views.
         let mut block_chrome = (!retained)
             .then(|| self.block_chrome_snapshot(terminal, &viewport, rows))
             .flatten();
@@ -6378,15 +6355,42 @@ impl TerminalRenderer {
         {
             if let Some(pos) = click_pos.filter(|pos| pos.x < scrollbar_x) {
                 let point = selection_point(pos);
+                let now = ctx.input(|input| input.time);
+                let delay =
+                    ctx.options(|options| options.input_options.max_double_click_delay) as f64;
+                let count = self
+                    .last_selection_press
+                    .filter(|(owner, previous, time, _)| {
+                        *owner == rendered_terminal
+                            && now >= *time
+                            && now - *time <= delay
+                            && previous.distance(pos) <= 6.0
+                    })
+                    .map_or(1, |(_, _, _, count)| if count >= 3 { 1 } else { count + 1 });
+                self.last_selection_press = Some((rendered_terminal, pos, now, count));
+                self.selection_drag_count = if modifiers.alt { 1 } else { count };
                 let mode = if modifiers.alt {
                     crate::terminal::SelectionMode::Block
                 } else {
                     crate::terminal::SelectionMode::Normal
                 };
-                let snapshot =
-                    !modifiers.ctrl && terminal.start_inline_text_selection(&viewport, point, mode);
+                let snapshot = self.selection_drag_count == 1
+                    && !modifiers.ctrl
+                    && terminal.start_inline_text_selection(&viewport, point, mode);
                 if !snapshot && interaction_enabled {
-                    if modifiers.alt {
+                    if self.selection_drag_count >= 3 {
+                        terminal.select_line_at_projected(&viewport, point.0);
+                    } else if self.selection_drag_count == 2 {
+                        if let Some(link) = links.iter().find(|link| {
+                            link.line == point.0
+                                && (link.col_start..link.col_end).contains(&point.1)
+                        }) {
+                            terminal.select_link_in_projection(&viewport, link, links);
+                            terminal.remember_word_selection_origin();
+                        } else {
+                            terminal.select_word_at_projected(&viewport, point.0, point.1);
+                        }
+                    } else if modifiers.alt {
                         terminal.start_block_selection_projected(&viewport, point);
                     } else {
                         terminal.start_selection_projected(&viewport, point);
@@ -6414,7 +6418,14 @@ impl TerminalRenderer {
                 } else if interaction_enabled {
                     // The press already belongs to this terminal. Clamp the
                     // endpoint even when the drag crosses its scrollbar.
-                    terminal.update_selection_projected(&viewport, selection_point(pos));
+                    let point = selection_point(pos);
+                    if self.selection_drag_count == 2 {
+                        terminal.extend_word_selection_projected(&viewport, point.0, point.1);
+                    } else if self.selection_drag_count >= 3 {
+                        terminal.extend_line_selection_projected(&viewport, point.0);
+                    } else {
+                        terminal.update_selection_projected(&viewport, point);
+                    }
                     if primary_released {
                         terminal.normalize_link_selection(&viewport, links);
                     }

@@ -640,12 +640,7 @@ impl TerminalRenderer {
         (!has_cards && visible.intersects(caret)).then_some(visible)
     }
 
-    fn chat_card_fill(&self, entry: &BlockChromeEntry, card: ChatCard) -> Color32 {
-        if card.composer {
-            let mut surface = crate::glass_shell::token::COMPOSER;
-            surface[3] = (surface[3] as f32 * self.opacity.clamp(0.0, 1.0)) as u8;
-            return crate::glass_shell::rgba(surface);
-        }
+    fn chat_card_fill(&self, entry: &BlockChromeEntry, card: ChatCard, base: Color32) -> Color32 {
         if self.chat_command_bubbles
             && chat_output_is_quiet(
                 card.command,
@@ -657,10 +652,10 @@ impl TerminalRenderer {
         {
             return Color32::TRANSPARENT;
         }
-        if !card.command && !entry.selected && !entry.active {
-            let mut surface = crate::glass_shell::token::TERMINAL;
-            surface[3] = (surface[3] as f32 * self.opacity.clamp(0.0, 1.0)) as u8;
-            return crate::glass_shell::rgba(surface);
+        if card.composer || (!card.command && !entry.selected && !entry.active) {
+            return Color32::from_rgba_unmultiplied(
+                base.r(), base.g(), base.b(), (255.0 * self.opacity.clamp(0.0, 1.0)) as u8,
+            );
         }
         let color = if card.command {
             self.block_accent_color()
@@ -669,8 +664,6 @@ impl TerminalRenderer {
         };
         let alpha = if card.command {
             62
-        } else if card.composer {
-            15
         } else if entry.selected {
             24
         } else {
@@ -700,7 +693,7 @@ impl TerminalRenderer {
                     continue;
                 }
                 let radius = chat_card_rounding(card);
-                let fill = self.chat_card_fill(entry, card);
+                let fill = self.chat_card_fill(entry, card, base_bg);
                 painter.rect_filled(card.rect, radius, fill);
                 let top = ((card.rect.top() - content.top()) / self.line_height)
                     .ceil()
@@ -1411,18 +1404,18 @@ mod tests {
                 .find(|card| !card.command && !card.composer)
                 .unwrap();
             assert_eq!(
-                renderer.chat_card_fill(entry, card) == Color32::TRANSPARENT,
+                renderer.chat_card_fill(entry, card, Color32::WHITE) == Color32::TRANSPARENT,
                 exit_code == 0
             );
             entry.selected = true;
-            assert_ne!(renderer.chat_card_fill(entry, card), Color32::TRANSPARENT);
+            assert_ne!(renderer.chat_card_fill(entry, card, Color32::WHITE), Color32::TRANSPARENT);
             entry.selected = false;
             entry.active = true;
-            assert_ne!(renderer.chat_card_fill(entry, card), Color32::TRANSPARENT);
+            assert_ne!(renderer.chat_card_fill(entry, card, Color32::WHITE), Color32::TRANSPARENT);
             entry.active = false;
             renderer.chat_command_bubbles = false;
             assert_ne!(
-                renderer.chat_card_fill(entry, card),
+                renderer.chat_card_fill(entry, card, Color32::WHITE),
                 Color32::TRANSPARENT,
                 "Block retains its output card surface"
             );

@@ -57,6 +57,7 @@ impl TerminalState {
             scrollback: RetainedHistory::default(),
             selection: None,
             projected_selection: None,
+            word_selection_origin: None,
             inline_text_selection: None,
             selection_link_text: None,
             selection_revision: 1,

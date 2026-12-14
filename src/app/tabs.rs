@@ -699,6 +699,14 @@ impl TerminalApp {
         Some(tab_idx)
     }
 
+    /// Explicit palette/binding choice affects only a successfully created tab.
+    pub(crate) fn new_tab_with_mode(&mut self, mode: crate::config::TerminalMode) {
+        if self.new_tab().is_some() {
+            self.tabs.set_active_presentation(mode);
+            self.sync_tab_presentation();
+        }
+    }
+
     /// 关闭指定会话,并同步修正分屏窗格保存的 session_idx,避免删除后索引错位。
     /// 返回是否真的关闭了会话。
     ///

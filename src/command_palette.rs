@@ -203,6 +203,30 @@ impl CommandPalette {
                 crate::keybindings::Command::SessionNew,
             ),
             CommandInfo::new(
+                "New Shell tab",
+                CommandCategory::Session,
+                "Open a local Shell tab without changing the new-tab default",
+                crate::keybindings::Command::SessionNewShell,
+            ),
+            CommandInfo::new(
+                "New Block tab",
+                CommandCategory::Session,
+                "Open a local Block tab without changing the new-tab default",
+                crate::keybindings::Command::SessionNewBlock,
+            ),
+            CommandInfo::new(
+                "New Unified tab",
+                CommandCategory::Session,
+                "Open a local Unified tab without changing the new-tab default",
+                crate::keybindings::Command::SessionNewUnified,
+            ),
+            CommandInfo::new(
+                "New Chat tab",
+                CommandCategory::Session,
+                "Open a local Chat tab without changing the new-tab default",
+                crate::keybindings::Command::SessionNewChat,
+            ),
+            CommandInfo::new(
                 "Close Tab",
                 CommandCategory::Session,
                 "Close the current tab and every pane in it",
@@ -1957,5 +1981,65 @@ mod tests {
                 .pretty_bindings_for(&entry.command.to_string()),
             vec!["Ctrl+Shift+Alt+T".to_string()]
         );
+    }
+}
+
+#[cfg(test)]
+mod new_tab_mode_tests {
+    use super::*;
+    #[test]
+    fn new_tab_mode_palette_contract() {
+        use crate::config::TerminalMode;
+        use crate::keybindings::{Command, KeyBindings};
+        let palette = CommandPalette::new();
+        let choices: Vec<_> = palette
+            .all_commands()
+            .iter()
+            .filter_map(|item| {
+                item.command
+                    .new_tab_mode()
+                    .map(|mode| (item.name.as_str(), mode, item.command.clone()))
+            })
+            .collect();
+        assert_eq!(
+            choices
+                .iter()
+                .map(|(label, mode, _)| (*label, *mode))
+                .collect::<Vec<_>>(),
+            vec![
+                ("New Shell tab", TerminalMode::Shell),
+                ("New Block tab", TerminalMode::Block),
+                ("New Unified tab", TerminalMode::Unified),
+                ("New Chat tab", TerminalMode::Chat),
+            ]
+        );
+        let mut filtered = CommandPalette::new();
+        filtered.open();
+        for (label, _, command) in &choices {
+            filtered.set_query(*label);
+            assert_eq!(filtered.get_selected_command(), Some(command.clone()));
+        }
+        let bindings = KeyBindings::default_bindings();
+        assert_eq!(
+            bindings.get_command("ctrl+shift+t"),
+            Some(Command::SessionNew)
+        );
+        for default in TerminalMode::PRESENTATIONS {
+            for (_, requested, command) in &choices {
+                let id = command.to_string();
+                assert_eq!(id.parse::<Command>().unwrap(), *command);
+                assert!(bindings.pretty_bindings_for(&id).is_empty());
+                let mut tabs = crate::tab_manager::TabManager::new(0);
+                assert_eq!(tabs.active_presentation(default), default);
+                tabs.set_active_presentation(TerminalMode::Unified);
+                tabs.insert_tab_after_active(1);
+                tabs.set_active_presentation(*requested);
+                assert_eq!(tabs.active_presentation(default), *requested);
+                tabs.insert_tab_after_active(2);
+                assert_eq!(tabs.active_presentation(default), default);
+                tabs.set_active(0);
+                assert_eq!(tabs.active_presentation(default), TerminalMode::Unified);
+            }
+        }
     }
 }

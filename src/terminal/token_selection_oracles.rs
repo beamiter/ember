@@ -140,6 +140,7 @@ fn physical_cells(text: &str) -> Vec<TerminalCell> {
 
 #[test]
 fn shared_token_spans_match_frozen_native_cells_at_every_boundary() {
+    let refined = refined_token_contract();
     for text in [
         "",
         "plain_word",
@@ -170,7 +171,7 @@ fn shared_token_spans_match_frozen_native_cells_at_every_boundary() {
             for cursor in (0..=line.len().saturating_add(1)).chain(std::iter::once(usize::MAX)) {
                 assert_eq!(
                     TerminalState::select_extended_token_span(line, cursor),
-                    TerminalState::frozen_extended_token_span(line, cursor),
+                    expected_token_span(line, cursor, refined),
                     "text={text:?} width={width} cursor={cursor}"
                 );
             }
@@ -180,6 +181,7 @@ fn shared_token_spans_match_frozen_native_cells_at_every_boundary() {
 
 #[test]
 fn shared_token_classification_preserves_native_admission() {
+    let refined = refined_token_contract();
     for ch in (0..=127)
         .filter_map(char::from_u32)
         .chain("目录é界🙂\u{301}\u{17d8}\u{00a0}\u{200d}".chars())
@@ -193,8 +195,102 @@ fn shared_token_classification_preserves_native_admission() {
             .collect();
         assert_eq!(
             TerminalState::select_extended_token_span(&row, 2),
-            TerminalState::frozen_extended_token_span(&row, 2),
+            expected_token_span(&row, 2, refined),
             "{ch:?}"
+        );
+    }
+}
+
+// Release pins still expose the frozen policy. Detect this one documented
+// policy transition once, then enforce one complete contract for every case.
+fn refined_token_contract() -> bool {
+    let probe = physical_cells("a/.");
+    match TerminalState::select_extended_token_span(&probe, 2) {
+        None => true,
+        Some((0, 2)) => false,
+        other => panic!("unexpected token policy probe: {other:?}"),
+    }
+}
+
+fn expected_token_span(
+    line: &[TerminalCell],
+    column: usize,
+    refined: bool,
+) -> Option<(usize, usize)> {
+    if !refined {
+        return TerminalState::frozen_extended_token_span(line, column);
+    }
+    let cell = line.get(column)?;
+    let head = if cell.flags.wide_continuation() {
+        let previous = column.checked_sub(1)?;
+        if !line[previous].flags.wide() {
+            return None;
+        }
+        previous
+    } else {
+        column
+    };
+    // The combining acute accent in the fixtures now belongs to its
+    // word. Substitute one admitted non-separator for the frozen scanner
+    // without changing physical offsets or teaching it the new policy.
+    let mut normalized = line.to_vec();
+    for cell in &mut normalized {
+        if cell.character == '\u{301}' {
+            cell.character = '_';
+        }
+    }
+    let (left, mut right) = TerminalState::frozen_extended_token_span(&normalized, head)?;
+    let drive = right == left + 1
+        && line[left].character.is_ascii_alphabetic()
+        && line[right].character == ':';
+    if !drive {
+        while right >= left && matches!(line[right].character, '.' | ':' | '?') {
+            right = right.checked_sub(1)?;
+        }
+    }
+    (column <= right).then_some((left, right))
+}
+
+#[test]
+fn token_policy_deltas_are_limited_to_wide_heads_sentence_suffixes_and_combining_marks() {
+    let refined = refined_token_contract();
+    for (text, column, legacy, updated) in [
+        ("界/a", 1, None, Some((0, 3))),
+        ("a/.", 2, Some((0, 2)), None),
+        ("a/:", 2, Some((0, 2)), None),
+        ("a/?", 2, Some((0, 2)), None),
+        ("e\u{301}/file", 1, None, Some((0, 6))),
+        ("a/\u{301}", 2, None, Some((0, 2))),
+    ] {
+        let row = physical_cells(text);
+        assert_eq!(
+            TerminalState::frozen_extended_token_span(&row, column),
+            legacy,
+            "frozen {text}"
+        );
+        let expected = if refined { updated } else { legacy };
+        assert_eq!(
+            expected_token_span(&row, column, refined),
+            expected,
+            "adapter {text}"
+        );
+        assert_eq!(
+            TerminalState::select_extended_token_span(&row, column),
+            expected,
+            "shared {text}"
+        );
+    }
+    // Internal punctuation and drive locations retain their complete tokens.
+    for text in [
+        "C:",
+        "src/main.rs:42",
+        "https://host/path?a=1&b=2",
+        "--flag=value",
+    ] {
+        let row = physical_cells(text);
+        assert_eq!(
+            TerminalState::select_extended_token_span(&row, 0),
+            Some((0, row.len() - 1))
         );
     }
 }

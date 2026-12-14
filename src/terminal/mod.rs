@@ -35,30 +35,67 @@ pub enum ChatInputAction {
     Interrupt { sequence: u64 },
 }
 
-/// Character class for word selection boundaries.
-#[derive(PartialEq)]
-enum CharClass {
-    Word,
-    Whitespace,
-    Symbol,
-}
-
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-fn is_whitespace_char(c: char) -> bool {
-    c == ' ' || c == '\t' || c == '\0'
-}
-
-fn char_class(c: char) -> CharClass {
-    if is_word_char(c) {
-        CharClass::Word
-    } else if is_whitespace_char(c) {
-        CharClass::Whitespace
-    } else {
-        CharClass::Symbol
+/// Keep the pinned engine API while using its token policy and atomic wide cells.
+fn word_cell_span(line: &[TerminalCell], column: usize) -> Option<(usize, usize)> {
+    let head = |column: usize| -> Option<usize> {
+        let cell = line.get(column)?;
+        if cell.flags.wide_continuation() {
+            let previous = column.checked_sub(1)?;
+            line[previous].flags.wide().then_some(previous)
+        } else {
+            Some(column)
+        }
+    };
+    let start = head(column)?;
+    if let Some(span) = jterm_engine::selection::extended_token_span(line, start) {
+        return Some(span);
     }
+    let clicked = line[start].character;
+    let same = |column: usize| {
+        let value = line[column].character;
+        if clicked.is_alphanumeric() || clicked == '_' {
+            value.is_alphanumeric() || value == '_'
+        } else if clicked.is_whitespace() || clicked == '\0' {
+            value.is_whitespace() || value == '\0'
+        } else {
+            value == clicked
+        }
+    };
+    let mut left = start;
+    while left > 0 {
+        let Some(previous) = head(left - 1) else {
+            break;
+        };
+        if !same(previous) {
+            break;
+        }
+        left = previous;
+    }
+    let mut right = start;
+    loop {
+        let width = if line[right].flags.wide()
+            && line
+                .get(right + 1)
+                .is_some_and(|cell| cell.flags.wide_continuation())
+        {
+            2
+        } else {
+            1
+        };
+        let next = right + width;
+        if next >= line.len() || line[next].flags.wide_continuation() || !same(next) {
+            break;
+        }
+        right = next;
+    }
+    if line[right].flags.wide()
+        && line
+            .get(right + 1)
+            .is_some_and(|cell| cell.flags.wide_continuation())
+    {
+        right += 1;
+    }
+    Some((left, right))
 }
 
 const XTERM_VERSION_RESPONSE: &[u8] = b"\x1bP>|VTE(7802)\x1b\\";
@@ -574,6 +611,7 @@ pub struct TerminalState {
     pub scrollback: RetainedHistory<ScrollbackLine>,
     pub selection: Option<Selection>,
     projected_selection: Option<ProjectedSelection>,
+    word_selection_origin: Option<(u64, Option<Selection>, Option<ProjectedSelection>)>,
     inline_text_selection: Option<InlineTextSelection>,
     selection_link_text: Option<(String, String, bool)>,
     selection_revision: u64,

@@ -2054,6 +2054,12 @@ impl TerminalApp {
             keybindings::Command::SessionNew => {
                 self.new_tab();
             }
+            command @ (keybindings::Command::SessionNewShell
+            | keybindings::Command::SessionNewBlock
+            | keybindings::Command::SessionNewUnified
+            | keybindings::Command::SessionNewChat) => {
+                self.new_tab_with_mode(command.new_tab_mode().expect("explicit tab mode"));
+            }
             keybindings::Command::SessionClose => {
                 // 关 tab 连带关掉它所有的分屏窗格。
                 let active_tab = self.tabs.active_index();

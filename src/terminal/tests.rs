@@ -10837,3 +10837,54 @@ fn kitty_published_frame_budget_survives_ris_until_last_owner_release() {
         .parse_graphics_payload("Ga=t,f=32,s=1,v=1,i=101;BQYHCA==")
         .unwrap();
 }
+
+#[test]
+fn double_click_word_drag_shrinks_and_reverses_from_original_word() {
+    let mut terminal = TerminalState::new(48, 4);
+    terminal.process_input(b"zero one two three");
+    let view = terminal.projected_viewport(HistoryProjection::identity(), true);
+    terminal.select_word_at_projected(&view, 0, 6);
+    assert_eq!(terminal.copy_selection().as_deref(), Some("one"));
+    terminal.extend_word_selection_projected(&view, 0, 15);
+    assert_eq!(terminal.copy_selection().as_deref(), Some("one two three"));
+    terminal.extend_word_selection_projected(&view, 0, 10);
+    assert_eq!(terminal.copy_selection().as_deref(), Some("one two"));
+    terminal.extend_word_selection_projected(&view, 0, 1);
+    assert_eq!(terminal.copy_selection().as_deref(), Some("zero one"));
+    terminal.extend_word_selection_projected(&view, 0, 6);
+    assert_eq!(terminal.copy_selection().as_deref(), Some("one"));
+}
+
+#[test]
+fn double_click_wide_cjk_punctuation_and_wrapped_url() {
+    let mut terminal = TerminalState::new(48, 4);
+    terminal.process_input("😀abc 中文测试 !!!???".as_bytes());
+    let view = terminal.projected_viewport(HistoryProjection::identity(), true);
+    for (column, expected) in [(3, "abc"), (7, "中文测试"), (16, "!!!"), (19, "???")] {
+        terminal.select_word_at_projected(&view, 0, column);
+        assert_eq!(
+            terminal.copy_selection().as_deref(),
+            Some(expected),
+            "column={column}"
+        );
+    }
+    let mut terminal = TerminalState::new(12, 7);
+    terminal.process_input(b"see https://example.com/path?a=1&b=2 now");
+    let view = terminal.projected_viewport(HistoryProjection::identity(), true);
+    terminal.select_word_at_projected(&view, 2, 3);
+    assert_eq!(
+        terminal.copy_selection().as_deref(),
+        Some("https://example.com/path?a=1&b=2")
+    );
+}
+
+#[test]
+fn double_click_word_drag_rejects_changed_grid() {
+    let mut terminal = TerminalState::new(48, 4);
+    terminal.process_input(b"one two three");
+    let view = terminal.projected_viewport(HistoryProjection::identity(), true);
+    terminal.select_word_at_projected(&view, 0, 1);
+    terminal.process_batch(b" changed");
+    terminal.extend_word_selection_projected(&view, 0, 10);
+    assert!(terminal.copy_selection().is_none());
+}

@@ -25,6 +25,8 @@ claimed.
 打开远程主机选择或配置提示，**New shell** 在新标签中打开终端。
 可用空间不足时显示精简提示。开始输入后，引导会自动消失。
 
+Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取路径和行号、网址、命令参数或中文词段。按住第二次点击向两侧拖动，可以整词扩展或缩回选区。
+
 ## Agent Workspace
 
 左侧常驻会话导航统一列出 CLI 会话、共享 API 对话、任务和普通终端。点击后在中央打开对应的真实终端或原生对话；API 草稿、历史、置顶和阅读位置由共享存储管理。CLI 会话可用 **Ctrl+]** 脱离，并在另一终端界面重新连接同一受管 PTY。任务视图默认开启，显式关闭配置仍保留。
@@ -301,6 +303,12 @@ their shells running. Switching tabs restores each open tab’s view.
 - **Block** groups commands into cards above the live prompt.
 - **Unified** retains command navigation in a continuous terminal.
 - **Chat** shows command bubbles above the live prompt.
+
+The command palette also offers **New Shell tab**, **New Block tab**,
+**New Unified tab** and **New Chat tab** for a one-off local tab. These actions
+keep the current tab and saved default intact. Optional keybinding IDs are
+`session:new_shell`, `session:new_block`, `session:new_unified` and
+`session:new_chat`, with no default shortcuts.
 
 Set `terminal_mode` to `shell`, `block`, `unified` or `chat`. Older `normal` and
 `block_mode` settings retain their existing Block behavior.

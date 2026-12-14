@@ -39,6 +39,11 @@ pub enum Command {
     Vim9PreviousProblem,
     // === 会话管理 ===
     SessionNew,
+    SessionNewShell,
+    SessionNewBlock,
+    SessionNewUnified,
+    SessionNewChat,
+
     SessionClose,
     SessionNext,
     SessionPrev,
@@ -220,6 +225,10 @@ impl std::fmt::Display for Command {
             Command::Vim9NextProblem => write!(f, "ide:next_problem"),
             Command::Vim9PreviousProblem => write!(f, "ide:previous_problem"),
             Command::SessionNew => write!(f, "session:new"),
+            Command::SessionNewShell => write!(f, "session:new_shell"),
+            Command::SessionNewBlock => write!(f, "session:new_block"),
+            Command::SessionNewUnified => write!(f, "session:new_unified"),
+            Command::SessionNewChat => write!(f, "session:new_chat"),
             Command::SessionClose => write!(f, "session:close"),
             Command::SessionNext => write!(f, "session:next"),
             Command::SessionPrev => write!(f, "session:prev"),
@@ -347,6 +356,10 @@ impl std::str::FromStr for Command {
             "ide:next_problem" => Ok(Command::Vim9NextProblem),
             "ide:previous_problem" => Ok(Command::Vim9PreviousProblem),
             "session:new" => Ok(Command::SessionNew),
+            "session:new_shell" => Ok(Command::SessionNewShell),
+            "session:new_block" => Ok(Command::SessionNewBlock),
+            "session:new_unified" => Ok(Command::SessionNewUnified),
+            "session:new_chat" => Ok(Command::SessionNewChat),
             "session:close" => Ok(Command::SessionClose),
             "session:next" => Ok(Command::SessionNext),
             "session:prev" => Ok(Command::SessionPrev),
@@ -1587,5 +1600,19 @@ mod tests {
         );
         // 解析失败时原样返回，帮助面板不因坏键位崩掉。
         assert_eq!(KeyBindings::prettify_binding("ctrl+bogus"), "ctrl+bogus");
+    }
+}
+
+impl Command {
+    /// Presentation requested by an explicit one-off new-tab command.
+    pub fn new_tab_mode(&self) -> Option<crate::config::TerminalMode> {
+        use crate::config::TerminalMode;
+        match self {
+            Self::SessionNewShell => Some(TerminalMode::Shell),
+            Self::SessionNewBlock => Some(TerminalMode::Block),
+            Self::SessionNewUnified => Some(TerminalMode::Unified),
+            Self::SessionNewChat => Some(TerminalMode::Chat),
+            _ => None,
+        }
     }
 }

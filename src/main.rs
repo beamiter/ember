@@ -6677,7 +6677,7 @@ impl TerminalApp {
         self.observe_reference_shell(ctx);
         self.render_reference_topbar(root_ui);
         let mode = self.config.effective_terminal_mode();
-        let terminal_theme = self.reference_terminal_theme();
+        let terminal_theme = &self.current_theme;
         self.renderer.theme = terminal_theme.clone();
         self.renderer.select_presentation(mode);
         for renderer in &mut self.pane_renderers {
@@ -7112,7 +7112,7 @@ impl eframe::App for TerminalApp {
             // Terminals answer OSC 10/11/12/4 and DSR 996 from the theme colours;
             // a no-op unless the theme changed or a session has not seen it yet.
             self.session_manager.set_terminal_default_colors(
-                session_manager::terminal_default_colors(&self.reference_terminal_theme()),
+                session_manager::terminal_default_colors(&self.current_theme),
             );
             self.poll_task_creation(ctx);
             self.catch_up_native_agent_after_focus(ctx);
