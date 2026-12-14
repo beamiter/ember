@@ -293,11 +293,17 @@ mouse reports and click-to-place-cursor use retained raw-cell origins. Dragging
 between independently scrolled history and the composer does not select the
 hidden text between them. Explicit ANSI styling remains authoritative.
 
-`terminal_mode` accepts `normal`, `block`, or `chat` and overrides the legacy
-`block_mode` boolean. When absent, `block_mode` continues to work exactly as
-before; defaults and existing configuration files are unchanged.
-The setting applies to the whole window, including its panes; changing it keeps
-existing PTYs and queued native input. Per-pane mixed modes are not offered.
+In Settings → Advanced → **New tab · Ctrl+Shift+T**, choose the default for new local
+tabs. The top bar switches the current tab and its split panes while keeping
+their shells running. Switching tabs restores each open tab’s view.
+
+- **Shell** uses the native grid and an inline prompt.
+- **Block** groups commands into cards above the live prompt.
+- **Unified** retains command navigation in a continuous terminal.
+- **Chat** shows command bubbles above the live prompt.
+
+Set `terminal_mode` to `shell`, `block`, `unified` or `chat`. Older `normal` and
+`block_mode` settings retain their existing Block behavior.
 
 See [Chat mode usage and acceptance checks](docs/chat-mode.md) for fallback details
 and the explicit real-PTY test.
@@ -493,7 +499,7 @@ settings are saved. Hand-edited values are validated on startup and hot reload;
 unsafe dimensions and non-finite/out-of-range numeric values are normalized.
 
 Font sizes are independent: `ui_font_size` controls the sidebar and top bar;
-`font_size` controls terminal content in Normal, Block and Chat modes, including
+`font_size` controls terminal content in all four modes, including
 all split panes. Both use logical points, bounded to 8–72. Old configs that omit
 `ui_font_size` inherit their existing `font_size` once when loaded, preserving
 their appearance; subsequent zoom and settings saves keep the two sizes separate.

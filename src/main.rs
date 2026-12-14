@@ -3500,8 +3500,7 @@ impl TerminalApp {
         renderer.font_ligatures = cfg.font_ligatures;
         renderer.set_native_rich_font_family(cfg.get_font_family());
         renderer.click_moves_cursor = cfg.click_moves_cursor;
-        renderer.block_mode = cfg.command_cards_enabled();
-        renderer.chat_mode = cfg.chat_mode_enabled();
+        renderer.select_presentation(cfg.effective_terminal_mode());
         renderer.block_compact = cfg.block_compact;
         renderer.gpu_rendering = cfg.gpu_rendering;
         renderer.wgpu_render_state = wgpu_render_state.clone();
@@ -3726,7 +3725,22 @@ impl TerminalApp {
         })
     }
 
+    fn sync_tab_presentation(&mut self) {
+        let mode = self
+            .tabs
+            .active_presentation(self.config.default_terminal_mode());
+        if self.config.active_tab_mode != Some(mode) {
+            self.config.active_tab_mode = Some(mode);
+            self.renderer.select_presentation(mode);
+            for renderer in &mut self.pane_renderers {
+                renderer.select_presentation(mode);
+            }
+            self.force_resize_session = true;
+        }
+    }
+
     fn apply_runtime_config(&mut self, ctx: &egui::Context) {
+        self.sync_tab_presentation();
         crate::pty::set_auto_vim_gui(self.config.vim9.auto_gui);
         self.osc52_read_allowed
             .store(self.config.osc52_clipboard_read, Ordering::Release);
@@ -3774,8 +3788,8 @@ impl TerminalApp {
         self.renderer
             .set_native_rich_font_family(self.config.get_font_family());
         self.renderer.click_moves_cursor = self.config.click_moves_cursor;
-        self.renderer.block_mode = self.config.command_cards_enabled();
-        self.renderer.chat_mode = self.config.chat_mode_enabled();
+        self.renderer
+            .select_presentation(self.config.effective_terminal_mode());
         self.renderer.block_compact = self.config.block_compact;
         self.renderer.gpu_rendering = runtime_uses_wgpu && self.config.gpu_rendering;
         self.renderer.sync_font_metrics(ctx);
@@ -3791,8 +3805,7 @@ impl TerminalApp {
             renderer.font_ligatures = self.config.font_ligatures;
             renderer.set_native_rich_font_family(self.config.get_font_family());
             renderer.click_moves_cursor = self.config.click_moves_cursor;
-            renderer.block_mode = self.config.command_cards_enabled();
-            renderer.chat_mode = self.config.chat_mode_enabled();
+            renderer.select_presentation(self.config.effective_terminal_mode());
             renderer.block_compact = self.config.block_compact;
             renderer.gpu_rendering = runtime_uses_wgpu && self.config.gpu_rendering;
             renderer.sync_font_metrics(ctx);
@@ -6659,25 +6672,18 @@ impl TerminalApp {
             self.clear_workspace_drag();
         }
 
-        // One shared native workspace shell surrounds both presentations.
-        // The existing terminal renderer still owns every PTY cell and input.
-        let terminal_theme = self.reference_terminal_theme();
-        self.renderer.theme = terminal_theme.clone();
-        self.renderer.chat_mode = self.config.chat_mode_enabled();
-        self.renderer.block_mode = true;
-        self.renderer.continuous_block = !self.config.chat_mode_enabled();
-        self.renderer.glass_chat_requested = self.config.chat_mode_enabled();
-        self.renderer.chat_command_bubbles = self.config.chat_mode_enabled();
-        for renderer in &mut self.pane_renderers {
-            renderer.theme = terminal_theme.clone();
-            renderer.chat_mode = self.config.chat_mode_enabled();
-            renderer.block_mode = true;
-            renderer.continuous_block = !self.config.chat_mode_enabled();
-            renderer.glass_chat_requested = self.config.chat_mode_enabled();
-            renderer.chat_command_bubbles = self.config.chat_mode_enabled();
-        }
+        // Resolve the active tab again after a mode-button press, before sizing its PTY.
+        self.sync_tab_presentation();
         self.observe_reference_shell(ctx);
         self.render_reference_topbar(root_ui);
+        let mode = self.config.effective_terminal_mode();
+        let terminal_theme = self.reference_terminal_theme();
+        self.renderer.theme = terminal_theme.clone();
+        self.renderer.select_presentation(mode);
+        for renderer in &mut self.pane_renderers {
+            renderer.theme = terminal_theme.clone();
+            renderer.select_presentation(mode);
+        }
         self.render_reference_optional_controls(root_ui);
         self.render_reference_rail(root_ui);
         self.render_reference_navigation_scrim(root_ui);

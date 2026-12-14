@@ -338,11 +338,7 @@ impl TerminalApp {
         let size = ctx.viewport_rect().size();
         let state = format!(
             "presentation={} logical={}x{} dpr={}",
-            if self.config.chat_mode_enabled() {
-                "Chat"
-            } else {
-                "Block"
-            },
+            self.config.effective_terminal_mode().label(),
             size.x,
             size.y,
             ctx.pixels_per_point()
@@ -1003,9 +999,9 @@ impl TerminalApp {
                     0.0
                 };
                 let settings_left = bounds.right() - 8.0 - 32.0 - 6.0 - 32.0 - eva_reserve;
-                let pair_left = settings_left - 8.0 - 2.0 * mode_width - 6.0;
-                let mode_left = if pair_left >= 104.0 {
-                    pair_left
+                let row_left = settings_left - 8.0 - 4.0 * mode_width - 3.0 * 4.0;
+                let mode_left = if row_left >= 104.0 {
+                    row_left
                 } else {
                     settings_left - 8.0 - 32.0
                 };
@@ -1090,20 +1086,15 @@ impl TerminalApp {
                     ui.spacing_mut().button_padding.x = 6.0;
                 }
                 let mut requested_mode = None;
-                if settings.left() - 8.0 - 2.0 * mode_width - 6.0 >= 104.0 {
-                    for (i, mode, label) in [
-                        (0, config::TerminalMode::Chat, "Chat"),
-                        (1, config::TerminalMode::Block, "Block"),
-                    ] {
+                let active = self.config.effective_terminal_mode();
+                if row_left >= 104.0 {
+                    for (i, mode) in config::TerminalMode::PRESENTATIONS.into_iter().enumerate() {
+                        let label = mode.label();
                         let r = egui::Rect::from_min_size(
-                            egui::pos2(
-                                settings.left() - 8.0 - mode_width - i as f32 * (mode_width + 6.0),
-                                control_top,
-                            ),
+                            egui::pos2(row_left + i as f32 * (mode_width + 4.0), control_top),
                             egui::vec2(mode_width, button_h),
                         );
-                        let selected =
-                            (mode == config::TerminalMode::Chat) == self.config.chat_mode_enabled();
+                        let selected = mode == active;
                         let response = ui.put(
                             r,
                             egui::Button::new(
@@ -1136,7 +1127,7 @@ impl TerminalApp {
                                 .fill(shell::rgba(shell::token::ACCENT_TOP))
                                 .corner_radius(shell::CONTROL_RADIUS),
                         )
-                        .on_hover_text("Terminal presentation: Chat or Block");
+                        .on_hover_text(format!("Terminal presentation · {}", active.label()));
                     mode.widget_info(|| {
                         egui::WidgetInfo::labeled(
                             egui::WidgetType::Button,
@@ -1153,12 +1144,9 @@ impl TerminalApp {
                     let popup = egui::Popup::menu(&mode)
                         .style(crate::theme::configure_popup_style)
                         .show(|ui| {
-                            for (value, label) in [
-                                (config::TerminalMode::Chat, "Chat"),
-                                (config::TerminalMode::Block, "Block"),
-                            ] {
-                                let selected = (value == config::TerminalMode::Chat)
-                                    == self.config.chat_mode_enabled();
+                            for value in config::TerminalMode::PRESENTATIONS {
+                                let label = value.label();
+                                let selected = value == active;
                                 if ui.selectable_label(selected, label).clicked() && !selected {
                                     requested_mode = Some(value);
                                     ui.close();
@@ -1174,12 +1162,11 @@ impl TerminalApp {
                     );
                 }
                 if let Some(mode) = requested_mode {
-                    self.config.terminal_mode = Some(mode);
-                    self.apply_runtime_config(ui.ctx());
-                    self.force_resize_session = true;
+                    self.tabs.set_active_presentation(mode);
+                    self.sync_tab_presentation();
+                    self.clear_block_selection();
                     self.return_focus_to_terminal(ui.ctx());
-                    self.config_panel.sync_from_config(&self.config);
-                    self.schedule_config_save();
+                    ui.ctx().request_repaint();
                 }
                 ui.spacing_mut().button_padding = mode_padding;
                 let search_right = mode_left - 12.0;
@@ -1993,11 +1980,7 @@ impl TerminalApp {
             redact,
             4096,
         );
-        let mode = if self.config.chat_mode_enabled() {
-            "Chat"
-        } else {
-            "Block"
-        };
+        let mode = self.config.effective_terminal_mode().label();
         let fields = [
             ("PRESENTATION", mode.to_owned()),
             ("DIRECTORY", displayed_cwd.clone()),
@@ -2535,11 +2518,10 @@ impl TerminalApp {
             );
             detail.add(
                 egui::Label::new(
-                    RichText::new(if self.config.chat_mode_enabled() {
-                        "Chat session · Local"
-                    } else {
-                        "Block session · Local"
-                    })
+                    RichText::new(format!(
+                        "{} session · Local",
+                        self.config.effective_terminal_mode().label()
+                    ))
                     .size(11.0 * scale)
                     .color(rgb(color::CHROME_MUTED)),
                 )
@@ -2676,9 +2658,9 @@ mod reference_panel_tests {
                     crate::glass_shell::Layout::for_size(width, 850.0).with_chrome_font_size(font);
                 let settings_left = width - 8.0 - 32.0 - 6.0 - 32.0;
                 let mode_width = crate::glass_shell::MODE_CONTROL_MIN_WIDTH * scale.max(1.0);
-                let pair_left = settings_left - 8.0 - 2.0 * mode_width - 6.0;
-                let mode_left = if pair_left >= 104.0 {
-                    pair_left
+                let row_left = settings_left - 8.0 - 4.0 * mode_width - 3.0 * 4.0;
+                let mode_left = if row_left >= 104.0 {
+                    row_left
                 } else {
                     settings_left - 8.0 - 32.0
                 };

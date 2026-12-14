@@ -2633,6 +2633,7 @@ impl TerminalApp {
             self.select_tab_and_suspend_canvas(tab_idx);
             self.layout_mut().focus_session(index);
         }
+        self.sync_tab_presentation();
         self.force_resize_session = true;
         self.smooth_scroll_velocity = 0.0;
         self.smooth_scroll_pixel_offset = 0.0;

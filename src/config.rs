@@ -117,9 +117,30 @@ impl<'de> Deserialize<'de> for OrganismMotion {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminalMode {
+    /// Older settings used Normal for what became the default Block view.
     Normal,
+    #[serde(alias = "vte")]
+    Shell,
     Block,
+    Unified,
     Chat,
+}
+
+impl TerminalMode {
+    pub const PRESENTATIONS: [Self; 4] = [Self::Shell, Self::Block, Self::Unified, Self::Chat];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal | Self::Block => "Block",
+            Self::Shell => "Shell",
+            Self::Unified => "Unified",
+            Self::Chat => "Chat",
+        }
+    }
+
+    pub fn docked(self) -> bool {
+        matches!(self, Self::Block | Self::Chat)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -389,9 +410,12 @@ pub struct Config {
     #[serde(default = "default_block_mode")]
     pub block_mode: bool,
 
-    /// Optional family-wide presentation override. Chat uses the existing PTY.
+    /// Saved default for new local tabs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_mode: Option<TerminalMode>,
+    /// Mirror of the active tab for input, layout and painting. Never persist it.
+    #[serde(skip)]
+    pub active_tab_mode: Option<TerminalMode>,
 
     /// Denser visual treatment for command cards. Ember keeps its native
     /// continuous terminal grid (and therefore the exact PTY cell geometry)
@@ -657,18 +681,20 @@ fn default_font_ligatures() -> bool {
 }
 
 impl Config {
-    pub fn effective_terminal_mode(&self) -> TerminalMode {
-        // Persisted Normal/false values remain readable, but all non-Chat
-        // sessions now join the one retained Block presentation. Backend
-        // choice is no longer a third public display mode.
+    pub fn default_terminal_mode(&self) -> TerminalMode {
         match self.terminal_mode {
-            Some(TerminalMode::Chat) => TerminalMode::Chat,
-            Some(TerminalMode::Block | TerminalMode::Normal) | None => TerminalMode::Block,
+            Some(TerminalMode::Normal) | None => TerminalMode::Block,
+            Some(mode) => mode,
         }
     }
 
+    pub fn effective_terminal_mode(&self) -> TerminalMode {
+        self.active_tab_mode
+            .unwrap_or_else(|| self.default_terminal_mode())
+    }
+
     pub fn command_cards_enabled(&self) -> bool {
-        self.effective_terminal_mode() != TerminalMode::Normal
+        self.effective_terminal_mode() != TerminalMode::Shell
     }
 
     pub fn chat_mode_enabled(&self) -> bool {
@@ -742,6 +768,7 @@ impl Default for Config {
             click_moves_cursor: default_click_moves_cursor(),
             block_mode: default_block_mode(),
             terminal_mode: None,
+            active_tab_mode: None,
             block_compact: false,
             command_history_enabled: default_command_history_enabled(),
             command_history_path: None,
@@ -2522,6 +2549,8 @@ mod chat_mode_config_tests {
             assert_eq!(old.terminal_mode, None);
             for (value, expected) in [
                 ("normal", TerminalMode::Normal),
+                ("shell", TerminalMode::Shell),
+                ("unified", TerminalMode::Unified),
                 ("block", TerminalMode::Block),
                 ("chat", TerminalMode::Chat),
             ] {
@@ -2529,19 +2558,19 @@ mod chat_mode_config_tests {
                     "block_mode = {legacy}\nterminal_mode = \"{value}\"\n"
                 ))
                 .unwrap();
-                let presentation = if expected == TerminalMode::Chat {
-                    TerminalMode::Chat
-                } else {
+                let presentation = if expected == TerminalMode::Normal {
                     TerminalMode::Block
+                } else {
+                    expected
                 };
                 assert_eq!(config.effective_terminal_mode(), presentation);
                 assert_eq!(
                     config.block_mode, legacy,
                     "never rewrite the user's legacy preference"
                 );
-                assert!(
+                assert_eq!(
                     config.command_cards_enabled(),
-                    "legacy raw modes must retain the canvas after migration"
+                    expected != TerminalMode::Shell
                 );
                 let saved = toml::to_string(&config).unwrap();
                 let loaded: Config = toml::from_str(&saved).unwrap();
@@ -2560,6 +2589,32 @@ mod chat_mode_config_tests {
                 toml::from_str::<Config>(&format!("terminal_mode = \"{value}\"\n")).is_err(),
                 "{value}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod presentation_defaults {
+    use super::*;
+
+    #[test]
+    fn changing_a_live_tab_never_overwrites_the_default() {
+        for mode in TerminalMode::PRESENTATIONS {
+            let saved = mode.label().to_ascii_lowercase();
+            let mut config: Config = toml::from_str(&format!("terminal_mode = '{saved}'")).unwrap();
+            for live in TerminalMode::PRESENTATIONS {
+                config.active_tab_mode = Some(live);
+                assert_eq!(config.effective_terminal_mode(), live);
+                assert_eq!(config.default_terminal_mode(), mode);
+                let text = toml::to_string(&config).unwrap();
+                assert!(!text.contains("active_tab_mode"));
+                assert_eq!(
+                    toml::from_str::<Config>(&text)
+                        .unwrap()
+                        .effective_terminal_mode(),
+                    mode
+                );
+            }
         }
     }
 }

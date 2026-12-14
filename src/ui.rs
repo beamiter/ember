@@ -1859,6 +1859,7 @@ pub struct TerminalRenderer {
     pub continuous_block: bool,
     /// Native column reservation follows requested Chat, including its long-input fallback.
     pub glass_chat_requested: bool,
+    requested_mode: crate::config::TerminalMode,
     /// Distinct conversation presentation; never changes terminal input ownership.
     pub chat_mode: bool,
     /// Independent from the native composer dock: Block retains left-aligned cells.
@@ -2046,6 +2047,7 @@ impl TerminalRenderer {
             block_mode: true,
             continuous_block: false,
             glass_chat_requested: false,
+            requested_mode: crate::config::TerminalMode::Block,
             chat_mode: false,
             chat_command_bubbles: true,
             chat_controls_enabled: false,
@@ -2114,6 +2116,20 @@ impl TerminalRenderer {
         }
     }
 
+    pub fn select_presentation(&mut self, mode: crate::config::TerminalMode) {
+        use crate::config::TerminalMode;
+        self.requested_mode = mode;
+        self.block_mode = mode != TerminalMode::Shell;
+        self.continuous_block = mode == TerminalMode::Unified;
+        self.glass_chat_requested = mode == TerminalMode::Chat;
+        self.chat_mode = self.glass_chat_requested;
+        self.chat_command_bubbles = self.glass_chat_requested;
+        if !mode.docked() {
+            self.foreground_footer_rect = None;
+            self.projection_view_rows = None;
+        }
+    }
+
     /// One projection band includes the toolbar and its actual native-padding gap.
     /// Select only a presentation. Long real input falls back intact to native rows.
     pub fn configure_glass_presentation(
@@ -2122,6 +2138,10 @@ impl TerminalRenderer {
         terminal: &TerminalState,
         outer_height: f32,
     ) {
+        if !self.requested_mode.docked() {
+            self.select_presentation(self.requested_mode);
+            return;
+        }
         let limit = crate::glass_shell::editable_input_limit_with_height(
             outer_height,
             self.line_height,
@@ -2162,6 +2182,9 @@ impl TerminalRenderer {
         outer: egui::Rect,
     ) -> egui::Rect {
         self.configure_glass_presentation(self.glass_chat_requested, terminal, outer.height());
+        if !self.requested_mode.docked() {
+            return outer;
+        }
         let foreground = !self.chat_mode || !terminal.chat_surface().composer_docked();
         let (_, presentation, footer) = reference_terminal_rects_with_height(
             outer,
@@ -6525,7 +6548,7 @@ impl TerminalRenderer {
             );
         }
 
-        if !self.glass_chat_requested
+        if self.requested_mode == crate::config::TerminalMode::Block
             && !retained
             && native_buffer.is_none()
             && viewport.scroll_offset() == 0
@@ -8529,6 +8552,28 @@ mod tests {
                     }
                     previous_grid = Some(grid);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn four_presentations_reset_renderer_state_on_each_switch() {
+        use crate::config::TerminalMode;
+        let mut renderer = TerminalRenderer::new(
+            14.0,
+            8.0,
+            1.0,
+            crate::config::ScrollbarVisibility::Auto,
+            crate::theme::Theme::default(),
+        );
+        for previous in TerminalMode::PRESENTATIONS {
+            for mode in TerminalMode::PRESENTATIONS {
+                renderer.select_presentation(previous);
+                renderer.select_presentation(mode);
+                assert_eq!(renderer.block_mode, mode != TerminalMode::Shell);
+                assert_eq!(renderer.continuous_block, mode == TerminalMode::Unified);
+                assert_eq!(renderer.chat_command_bubbles, mode == TerminalMode::Chat);
+                assert_eq!(renderer.requested_mode.docked(), mode.docked());
             }
         }
     }

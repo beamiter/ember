@@ -2266,11 +2266,7 @@ impl TerminalApp {
             renderer.opacity = self.renderer.opacity;
             renderer.font_ligatures = self.renderer.font_ligatures;
             renderer.click_moves_cursor = self.renderer.click_moves_cursor;
-            renderer.block_mode = self.renderer.block_mode;
-            renderer.continuous_block = self.renderer.continuous_block;
-            renderer.glass_chat_requested = self.renderer.glass_chat_requested;
-            renderer.chat_mode = self.renderer.chat_mode;
-            renderer.chat_command_bubbles = self.renderer.chat_command_bubbles;
+            renderer.select_presentation(self.config.effective_terminal_mode());
             renderer.block_compact = self.renderer.block_compact;
             renderer.gpu_rendering = self.renderer.gpu_rendering;
             renderer.wgpu_render_state = self.renderer.wgpu_render_state.clone();
@@ -3153,10 +3149,11 @@ impl TerminalApp {
         // Native size is independent of docking and input length. Resolve the
         // presentation below, after resize has reflowed the real prompt rows.
         // Both stages use the same compact/adaptive chrome allocation.
+        let docked = self.config.effective_terminal_mode().docked();
         let single_pty_rect = crate::ui::reference_terminal_rects_with_height(
             available_rect,
-            true,
-            true,
+            docked,
+            docked,
             tools_height,
         )
         .0;
@@ -3258,8 +3255,8 @@ impl TerminalApp {
                 }
                 let pty_rect = crate::ui::reference_terminal_rects_with_height(
                     pane_outer_rect,
-                    true,
-                    true,
+                    docked,
+                    docked,
                     tools_height,
                 )
                 .0;

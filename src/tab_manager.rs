@@ -29,6 +29,8 @@ pub struct TabFlags {
 
 /// One tab: its private pane layout plus the flags the user set on it.
 struct Tab {
+    /// A live presentation follows the whole split through moves and pinning.
+    presentation: Option<crate::config::TerminalMode>,
     layout: LayoutManager,
     flags: TabFlags,
 }
@@ -36,6 +38,7 @@ struct Tab {
 impl Tab {
     fn new(layout: LayoutManager) -> Self {
         Tab {
+            presentation: None,
             layout,
             flags: TabFlags::default(),
         }
@@ -65,7 +68,11 @@ impl TabManager {
     ) -> Self {
         let tabs: Vec<Tab> = layouts
             .into_iter()
-            .map(|(layout, flags)| Tab { layout, flags })
+            .map(|(layout, flags)| Tab {
+                layout,
+                flags,
+                presentation: None,
+            })
             .collect();
         if tabs.is_empty() {
             return TabManager::new(fallback_session_idx);
@@ -158,6 +165,18 @@ impl TabManager {
     /// 返回引用而不是 Option——渲染路径每帧都要用它。
     pub fn active_layout(&self) -> &LayoutManager {
         &self.tabs[self.active.min(self.tabs.len() - 1)].layout
+    }
+
+    pub fn active_presentation(
+        &mut self,
+        default: crate::config::TerminalMode,
+    ) -> crate::config::TerminalMode {
+        let index = self.active.min(self.tabs.len() - 1);
+        *self.tabs[index].presentation.get_or_insert(default)
+    }
+
+    pub fn set_active_presentation(&mut self, mode: crate::config::TerminalMode) {
+        self.tabs[self.active].presentation = Some(mode);
     }
 
     pub fn active_layout_mut(&mut self) -> &mut LayoutManager {
@@ -1025,5 +1044,23 @@ mod tests {
         assert_eq!(tabs.sessions_in(0), vec![0]);
         assert_eq!(tabs.sessions_in(1), vec![2]);
         assert_eq!(tabs.sessions_in(2), vec![3]);
+    }
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::*;
+    use crate::config::TerminalMode::*;
+    #[test]
+    fn a_new_tab_uses_the_default_without_replacing_its_neighbor() {
+        let mut tabs = TabManager::new(0);
+        assert_eq!(tabs.active_presentation(Block), Block);
+        tabs.set_active_presentation(Unified);
+        let next = tabs.insert_tab_after_active(1);
+        tabs.set_active(next);
+        assert_eq!(tabs.active_presentation(Chat), Chat);
+        tabs.set_active_presentation(Shell);
+        tabs.set_active(0);
+        assert_eq!(tabs.active_presentation(Chat), Unified);
     }
 }

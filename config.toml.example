@@ -16,6 +16,7 @@
 eva_companion_enabled = true
 # Legacy local organism is only used with Shared Eva disabled.
 # ascii_organism_enabled = false
+# Default for new local tabs (Ctrl+Shift+T): shell, block, unified or chat.
 # terminal_mode = "block"
 
 # Drag the navigation/inspector edge grips to resize; double-click resets the

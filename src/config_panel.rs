@@ -1764,6 +1764,42 @@ impl ConfigPanel {
     fn render_advanced_tab(&mut self, ui: &mut egui::Ui, actions: &mut Vec<ConfigAction>) {
         ui.label(RichText::new("Advanced Settings").strong().size(14.0));
         ui.separator();
+        use crate::config::TerminalMode;
+        let mut mode = match self.edit_terminal_mode {
+            Some(TerminalMode::Normal) | None => TerminalMode::Block,
+            Some(mode) => mode,
+        };
+        let old_mode = mode;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("New tab · Ctrl+Shift+T");
+            egui::ComboBox::from_id_salt("terminal-mode")
+                .popup_style(crate::theme::configure_popup_style.into())
+                .selected_text(mode.label())
+                .show_ui(ui, |ui| {
+                    for choice in TerminalMode::PRESENTATIONS {
+                        ui.selectable_value(&mut mode, choice, choice.label());
+                    }
+                });
+        });
+        if mode != old_mode {
+            self.edit_terminal_mode = Some(mode);
+            self.has_changes = true;
+        }
+        if mode == crate::config::TerminalMode::Chat {
+            ui.label("Conversation transcript with a docked live shell. Tab, history, multiline input and interactive programs keep their native PTY.");
+        }
+        if ui
+            .add_enabled(
+                mode.docked(),
+                egui::Checkbox::new(&mut self.edit_block_compact, "Compact spacing"),
+            )
+            .changed()
+        {
+            self.has_changes = true;
+        }
+
+        ui.separator();
+
         if ui
             .checkbox(
                 &mut self.edit_agent_workspace_enabled,
@@ -1855,43 +1891,6 @@ impl ConfigPanel {
             .checkbox(
                 &mut self.edit_bottom_bar,
                 "Show the bottom status bar (cwd, git, last command)",
-            )
-            .changed()
-        {
-            self.has_changes = true;
-        }
-
-        let mut mode = self.edit_terminal_mode.unwrap_or(if self.edit_block_mode {
-            crate::config::TerminalMode::Block
-        } else {
-            crate::config::TerminalMode::Normal
-        });
-        let old_mode = mode;
-        ui.horizontal(|ui| {
-            ui.label("Terminal mode");
-            egui::ComboBox::from_id_salt("terminal-mode")
-                .popup_style(crate::theme::configure_popup_style.into())
-                .selected_text(match mode {
-                    crate::config::TerminalMode::Normal => "Block",
-                    crate::config::TerminalMode::Block => "Block",
-                    crate::config::TerminalMode::Chat => "Chat",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut mode, crate::config::TerminalMode::Block, "Block");
-                    ui.selectable_value(&mut mode, crate::config::TerminalMode::Chat, "Chat");
-                });
-        });
-        if mode != old_mode {
-            self.edit_terminal_mode = Some(mode);
-            self.has_changes = true;
-        }
-        if mode == crate::config::TerminalMode::Chat {
-            ui.label("Conversation transcript with a docked live shell. Tab, history, multiline input and interactive programs keep their native PTY.");
-        }
-        if ui
-            .add_enabled(
-                mode != crate::config::TerminalMode::Normal,
-                egui::Checkbox::new(&mut self.edit_block_compact, "Compact spacing"),
             )
             .changed()
         {
