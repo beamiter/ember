@@ -654,7 +654,10 @@ impl TerminalRenderer {
         }
         if card.composer || (!card.command && !entry.selected && !entry.active) {
             return Color32::from_rgba_unmultiplied(
-                base.r(), base.g(), base.b(), (255.0 * self.opacity.clamp(0.0, 1.0)) as u8,
+                base.r(),
+                base.g(),
+                base.b(),
+                (255.0 * self.opacity.clamp(0.0, 1.0)) as u8,
             );
         }
         let color = if card.command {
@@ -1408,10 +1411,16 @@ mod tests {
                 exit_code == 0
             );
             entry.selected = true;
-            assert_ne!(renderer.chat_card_fill(entry, card, Color32::WHITE), Color32::TRANSPARENT);
+            assert_ne!(
+                renderer.chat_card_fill(entry, card, Color32::WHITE),
+                Color32::TRANSPARENT
+            );
             entry.selected = false;
             entry.active = true;
-            assert_ne!(renderer.chat_card_fill(entry, card, Color32::WHITE), Color32::TRANSPARENT);
+            assert_ne!(
+                renderer.chat_card_fill(entry, card, Color32::WHITE),
+                Color32::TRANSPARENT
+            );
             entry.active = false;
             renderer.chat_command_bubbles = false;
             assert_ne!(

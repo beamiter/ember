@@ -15,7 +15,7 @@ class WorkspaceProfileTests(unittest.TestCase):
         image = Image.new('RGB', (1400, 950), (9, 19, 35))
         rect = glass.mode_slot(dict(x=0, y=0, width=1400, height=950), mode)
         draw = ImageDraw.Draw(image)
-        draw.rounded_rectangle((rect['x'], rect['y'], rect['x']+rect['width']-1, rect['y']+rect['height']-1), radius=6, fill=(62,108,255))
+        draw.rounded_rectangle((rect['x'], rect['y'], rect['x']+rect['width']-1, rect['y']+rect['height']-1), radius=6, fill=(69,105,207))
         draw.text((rect['x']+7, rect['y']+6), mode.title(), fill=(239,245,255))
         return image
 

@@ -1093,7 +1093,7 @@ impl TerminalApp {
                             )
                             .truncate()
                             .fill(if selected {
-                                Color32::from_rgb(69, 105, 207)
+                                shell::rgba(shell::MODE_SELECTED)
                             } else {
                                 Color32::from_rgb(33, 46, 67)
                             })
@@ -1152,6 +1152,7 @@ impl TerminalApp {
                 }
                 if let Some(mode) = requested_mode {
                     self.tabs.set_active_presentation(mode);
+                    self.schedule_session_save();
                     self.sync_tab_presentation();
                     self.clear_block_selection();
                     self.return_focus_to_terminal(ui.ctx());

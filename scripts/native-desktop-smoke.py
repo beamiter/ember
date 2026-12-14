@@ -42,9 +42,8 @@ def sentinel_command(sentinel):
 
 def presentation_mode(value):
     """Current public presentation, including the persisted legacy alias."""
-    if value == 'normal':
-        return 'block'
-    if value in ('block', 'chat'):
+    value = {'normal': 'block', 'vte': 'shell'}.get(value, value)
+    if value in ('shell', 'block', 'unified', 'chat'):
         return value
     raise RuntimeError('Unknown terminal presentation: ' + str(value))
 
@@ -123,17 +122,20 @@ def settings_mode_selector(rows, current):
     hx, hy, _, hh = bounds(heading)
     heading_bottom = max(hy + hh, bounds(suffix)[1] + bounds(suffix)[3])
     labels = [(a, b) for a in rows for b in rows
-              if a['text'] == 'Terminal' and b['text'] == 'mode'
+              if (a['text'], b['text']) in (('Terminal', 'mode'), ('New', 'tab'))
               and heading_bottom < bounds(a)[1] <= heading_bottom + 32 * max(hh, bounds(suffix)[3])
               and abs(bounds(a)[0] - hx) <= max(hh, bounds(a)[3])
               and same_row(a, b)
               and 0 <= bounds(b)[0] - (bounds(a)[0] + bounds(a)[2]) <= min(bounds(a)[3], bounds(b)[3])]
     if len(labels) != 1:
-        raise RuntimeError('Missing or ambiguous Settings Terminal mode label')
+        raise RuntimeError('Missing or ambiguous Settings new-tab mode label')
     label = labels[0][1]
     x, _, w, h = bounds(label)
+    # The four-mode UI prints the shortcut between New tab and its value.
+    # Match the two exact label words without using OCR of the key chord.
+    minimum, maximum = (6, 14) if label['text'] == 'tab' else (0, 4)
     values = [r for r in rows if r['text'] == current and same_row(r, label)
-              and 0 <= bounds(r)[0] - (x + w) <= 4 * h]
+              and minimum * h <= bounds(r)[0] - (x + w) <= maximum * h]
     if len(values) != 1:
         raise RuntimeError('Missing or ambiguous Settings mode value')
     return values[0]
@@ -147,13 +149,13 @@ def settings_mode_popup(rows, selector, mode):
         raise RuntimeError('Invalid native Settings selector bounds')
     matches = [r for r in rows if r['text'] == name
                and abs(int(r['left']) - x) <= 100
-               and y + height <= int(r['top']) <= y + 8 * height]
+               and y + height <= int(r['top']) <= y + 14 * height]
     if len(matches) != 1:
         raise RuntimeError('Missing or ambiguous native mode popup item')
     return matches[0]
 
 
-def settings_mode_popup_region(selector, owned):
+def settings_mode_popup_region(selector, owned, *, choices=2):
     """Crop the existing admissible popup area from its observed selector.
 
     The original target predicate remains authoritative. A symmetric100px
@@ -163,7 +165,7 @@ def settings_mode_popup_region(selector, owned):
     x, y, width, height = (int(selector[k]) for k in ('left', 'top', 'width', 'height'))
     if min(width, height) <= 0:
         raise RuntimeError('Invalid native Settings selector bounds')
-    region = dict(x=x-100, y=y+height, width=200+2*width, height=7*height)
+    region = dict(x=x-100, y=y+height, width=200+2*width, height=(1 + 3 * choices) * height)
     if (region['x'] < owned['x'] or region['y'] < owned['y'] or
             region['x']+region['width'] > owned['x']+owned['width'] or
             region['y']+region['height'] > owned['y']+owned['height']):
@@ -245,10 +247,11 @@ def settings_popup_profile_metadata(native_ui_profile):
         return {'profile': native_ui_profile, 'border_rgb': [60, 60, 60],
                 'minimum_contiguous_rows': '2 * selector height'}
     if native_ui_profile == 'glass-v1':
-        return {'profile': native_ui_profile, 'popup_revision': 'opaque-body-v3',
-                'body_rgb': [16, 24, 37], 'selected_rgb': [37, 56, 101], 'body_width': 98,
+        return {'profile': native_ui_profile, 'popup_revision': 'four-modes-v4',
+                'body_rgb': [16, 24, 37], 'selected_rgb': [45, 63, 94], 'body_width': 98,
                 'minimum_height': '2 * selector height', 'minimum_body_density': 0.8,
-                'calibration': SETTINGS_GLASS_POPUP_PROVENANCE.copy()}
+                'observed_four_mode_body': {'width': 98, 'height': 137},
+                'legacy_calibration': SETTINGS_GLASS_POPUP_PROVENANCE.copy()}
     raise RuntimeError('Unknown native Settings popup observation profile')
 
 
@@ -275,7 +278,7 @@ def glass_settings_mode_popup_plane(pixels, region, selector):
     surface = Image.frombytes('RGB', (width, height), pixels)
     channels = ImageChops.difference(surface, Image.new('RGB', surface.size, (16,24,37))).split()
     mask = ImageChops.lighter(ImageChops.lighter(channels[0], channels[1]), channels[2]).point([255] + [0] * 255)
-    selected_channels = ImageChops.difference(surface, Image.new('RGB', surface.size, (37,56,101))).split()
+    selected_channels = ImageChops.difference(surface, Image.new('RGB', surface.size, (45,63,94))).split()
     selected = ImageChops.lighter(ImageChops.lighter(selected_channels[0], selected_channels[1]), selected_channels[2]).point([255] + [0] * 255)
     painted = ImageChops.lighter(mask, selected)
     raw = mask.tobytes()
@@ -668,7 +671,7 @@ PS1='\[\e]133;A\a\]EMBER_SMOKE> \[\e]133;B\a\]'
         if popup_selector is not None:
             if not label.endswith('-mode-menu'):
                 raise RuntimeError('Popup ROI is limited to an observed Settings mode menu')
-            admissible = settings_mode_popup_region(popup_selector, r)
+            admissible = settings_mode_popup_region(popup_selector, r, choices=4)
             pixels = self.run(['convert',str(source),'-crop',
                        f"{admissible['width']}x{admissible['height']}+{admissible['x']}+{admissible['y']}",
                        '+repage','-colorspace','sRGB','-alpha','off','-depth','8','RGB:-'],capture_output=True).stdout
@@ -741,7 +744,25 @@ PS1='\[\e]133;A\a\]EMBER_SMOKE> \[\e]133;B\a\]'
                  'Settings persisted mode ' + new)
         self.key('o', ('ctrl', 'shift'))
         time.sleep(0.5)
-        self.screenshot(new + '-live-switch')
+        # Settings controls new tabs. Verify that the original PTY kept its
+        # presentation, then use the toolbar to change the live projection.
+        from PIL import Image
+        import native_glass_profile as glass
+        if self.backend == 'x11':
+            self.recovery_window = self.app_window()
+        owned = glass.owned_window(self)
+        def check_mode(label, expected):
+            self.screenshot(label)
+            with Image.open(self.out / (label + '.png')) as frame:
+                result = glass.header_paint(frame, owned['rect'], expected)
+            if glass.owned_window(self) != owned:
+                raise RuntimeError('Mode selection changed the owned terminal window')
+            (self.out / (label + '.json')).write_text(json.dumps(result, indent=2))
+        check_mode(new + '-default-saved', old)
+        if old != new:
+            slot = glass.mode_slot(owned['rect'], new)
+            self.click(slot['x'] + slot['width']//2, slot['y'] + slot['height']//2)
+        check_mode(new + '-live-switch', new)
 
     def wait_for_wayland_clipboard(self, owner, expected, deadline):
         observed = b''
@@ -953,8 +974,8 @@ PS1='\[\e]133;A\a\]EMBER_SMOKE> \[\e]133;B\a\]'
         self.find_clipboard_ownership(identity, 'initial-normal')
         assert self.command('normal-paste', paste=True) == identity
         # Legacy Normal is still a startup configuration positive control; its
-        # visible presentation is Block. Only the two current public choices
-        # are selected through the actual Settings popup.
+        # visible presentation is Block. Exercise both the saved new-tab
+        # preference and live mode selection on the same shell.
         old = presentation_mode('normal')
         for mode in ('chat', 'block'):
             self.switch_mode(old, mode)

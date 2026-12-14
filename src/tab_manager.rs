@@ -61,19 +61,7 @@ impl TabManager {
 
     /// 从恢复出来的布局重建。空列表会退化成 `new(fallback_session_idx)`，
     /// 因为「零个 tab」不是一个可渲染的状态。
-    fn from_layouts(
-        layouts: impl IntoIterator<Item = (LayoutManager, TabFlags)>,
-        active: usize,
-        fallback_session_idx: usize,
-    ) -> Self {
-        let tabs: Vec<Tab> = layouts
-            .into_iter()
-            .map(|(layout, flags)| Tab {
-                layout,
-                flags,
-                presentation: None,
-            })
-            .collect();
+    fn from_layouts(tabs: Vec<Tab>, active: usize, fallback_session_idx: usize) -> Self {
         if tabs.is_empty() {
             return TabManager::new(fallback_session_idx);
         }
@@ -110,23 +98,24 @@ impl TabManager {
             if saved_active_tab == Some(saved_index) {
                 restored_active_tab = Some(layouts.len());
             }
-            layouts.push((
+            layouts.push(Tab {
                 layout,
-                TabFlags {
+                presentation: snapshot.presentation,
+                flags: TabFlags {
                     pinned: snapshot.pinned,
                     marked: snapshot.marked,
                     private_title: snapshot.private_title,
                 },
-            ));
+            });
         }
 
         let mut adopted: std::collections::HashSet<usize> = layouts
             .iter()
-            .flat_map(|(tab, _)| tab.session_indices())
+            .flat_map(|tab| tab.layout.session_indices())
             .collect();
         for session_idx in 0..session_ids.len() {
             if adopted.insert(session_idx) {
-                layouts.push((LayoutManager::new(session_idx), TabFlags::default()));
+                layouts.push(Tab::new(LayoutManager::new(session_idx)));
             }
         }
 
@@ -135,7 +124,7 @@ impl TabManager {
             .or_else(|| {
                 layouts
                     .iter()
-                    .position(|(tab, _)| tab.contains_session(active_session_idx))
+                    .position(|tab| tab.layout.contains_session(active_session_idx))
             })
             .unwrap_or(0);
         Self::from_layouts(layouts, active, active_session_idx)
@@ -157,8 +146,18 @@ impl TabManager {
     }
 
     /// 每个 tab 的布局与它的标记状态，按 tab 顺序。持久化按这个顺序写出。
-    pub fn layouts(&self) -> impl Iterator<Item = (&LayoutManager, TabFlags)> {
-        self.tabs.iter().map(|tab| (&tab.layout, tab.flags))
+    pub fn layouts(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &LayoutManager,
+            TabFlags,
+            Option<crate::config::TerminalMode>,
+        ),
+    > {
+        self.tabs
+            .iter()
+            .map(|tab| (&tab.layout, tab.flags, tab.presentation))
     }
 
     /// 当前 tab 的布局。`active` 始终被维持在合法范围内，因此这里可以
@@ -702,6 +701,7 @@ mod tests {
             LayoutSnapshot {
                 root,
                 focused_session_id: focused.map(str::to_string),
+                presentation: None,
                 pinned: false,
                 marked: false,
                 private_title: false,
@@ -716,8 +716,10 @@ mod tests {
             let mut marked = tab(pane("session-1"), Some("session-1"));
             marked.marked = true;
             marked.private_title = true;
+            marked.presentation = Some(crate::config::TerminalMode::Unified);
             let mut pinned = tab(pane("session-2"), Some("session-2"));
             pinned.pinned = true;
+            pinned.presentation = Some(crate::config::TerminalMode::Chat);
             plain.pinned = false;
 
             let tabs = TabManager::restore(&[plain, marked, pinned], &ids(3), 1, Some(1));
@@ -729,6 +731,11 @@ mod tests {
             assert_eq!(tabs.sessions_in(2), vec![1]);
             assert!(tabs.flags(2).marked);
             assert!(tabs.flags(2).private_title);
+            use crate::config::TerminalMode::{Chat, Unified};
+            assert_eq!(
+                tabs.layouts().map(|(_, _, mode)| mode).collect::<Vec<_>>(),
+                [Some(Chat), None, Some(Unified)]
+            );
             assert_eq!(tabs.marked_tabs(), vec![2]);
             // 重排跟着「用户上次看的那个 tab」走，而不是停在原来的序号上。
             assert_eq!(tabs.active_focused_session(), Some(1));

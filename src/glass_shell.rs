@@ -33,6 +33,7 @@ pub const COMPOSER_TERMINAL_MIN_AVAILABLE: f32 = 280.0;
 pub const MODE_CONTROL_HEIGHT: f32 = 28.0;
 pub const MODE_CONTROL_TOP: f32 = 7.0;
 pub const MODE_CONTROL_MIN_WIDTH: f32 = 67.0;
+pub const MODE_SELECTED: [u8; 4] = [69, 105, 207, 255];
 /// Space reserved for the default-enabled Eva companion topbar control.
 pub const EVA_CONTROL_RESERVE: f32 = 38.0;
 pub const SELECTED_RAIL_SIZE: f32 = 32.0;

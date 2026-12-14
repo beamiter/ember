@@ -214,7 +214,7 @@ fn sessions_snapshot_for_persistence(
     let original_active_tab = tabs.active_index();
     let mut active_tab = None;
     let mut kept_tabs = Vec::new();
-    for (original_index, (tab, flags)) in tabs.layouts().enumerate() {
+    for (original_index, (tab, flags, presentation)) in tabs.layouts().enumerate() {
         // 含非常驻会话窗格的 tab 整页跳过：任务元数据是运行时专有的，把
         // 窗格塞进快照只会在重启后冒出一个指向别处的重复页。被跳过页里
         // 的交互会话在恢复时按孤儿各自落到单窗格 tab。
@@ -232,6 +232,7 @@ fn sessions_snapshot_for_persistence(
         snapshot.pinned = flags.pinned;
         snapshot.marked = flags.marked;
         snapshot.private_title = flags.private_title;
+        snapshot.presentation = presentation;
         if original_index == original_active_tab {
             active_tab = Some(kept_tabs.len());
         }

@@ -44,15 +44,30 @@ class PublicPresentationTests(unittest.TestCase):
         self.assertEqual(desktop.presentation_mode('normal'), 'block')
         self.assertEqual(desktop.presentation_mode('block'), 'block')
         self.assertEqual(desktop.presentation_mode('chat'), 'chat')
+        self.assertEqual(desktop.presentation_mode('shell'), 'shell')
+        self.assertEqual(desktop.presentation_mode('vte'), 'shell')
+        self.assertEqual(desktop.presentation_mode('unified'), 'unified')
 
     def test_unknown_presentation_stops_before_any_real_input(self):
-        for old, new in [('vte', 'chat'), ('block', 'shell'), ('unknown', 'normal')]:
+        for old, new in [('bad', 'chat'), ('block', 'unknown'), ('unknown', 'normal')]:
             with self.subTest(old=old, new=new):
                 calls = []
                 smoke = SimpleNamespace(key=lambda *args: calls.append(args))
                 with self.assertRaisesRegex(RuntimeError, 'Unknown terminal presentation'):
                     desktop.Smoke.switch_mode(smoke, old, new)
                 self.assertEqual(calls, [])
+
+    def test_new_tab_label_scopes_the_four_mode_setting_below_advanced(self):
+        for name in ('Shell', 'Block', 'Unified', 'Chat'):
+            value = word(name, 528, 256)
+            rows = [word('Advanced', 355, 221, 68), word('Settings', 429, 221, 56),
+                    word('New', 356, 256, 29), word('tab', 390, 255, 23, 11),
+                    value, word(name, 1010, 66)]
+            self.assertIs(desktop.settings_mode_selector(rows, name), value)
+            with self.assertRaises(RuntimeError):
+                desktop.settings_mode_selector(rows + [value.copy()], name)
+            with self.assertRaises(RuntimeError):
+                desktop.settings_mode_selector(rows[:-2], name)
 
     def test_popup_ignores_same_mode_in_toolbar_and_selector(self):
         selector = word('Block', 480, 520)

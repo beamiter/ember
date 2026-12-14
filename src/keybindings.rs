@@ -879,6 +879,20 @@ impl Default for KeyBindings {
     }
 }
 
+impl Command {
+    /// Presentation requested by an explicit one-off new-tab command.
+    pub fn new_tab_mode(&self) -> Option<crate::config::TerminalMode> {
+        use crate::config::TerminalMode;
+        match self {
+            Self::SessionNewShell => Some(TerminalMode::Shell),
+            Self::SessionNewBlock => Some(TerminalMode::Block),
+            Self::SessionNewUnified => Some(TerminalMode::Unified),
+            Self::SessionNewChat => Some(TerminalMode::Chat),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1600,19 +1614,5 @@ mod tests {
         );
         // 解析失败时原样返回，帮助面板不因坏键位崩掉。
         assert_eq!(KeyBindings::prettify_binding("ctrl+bogus"), "ctrl+bogus");
-    }
-}
-
-impl Command {
-    /// Presentation requested by an explicit one-off new-tab command.
-    pub fn new_tab_mode(&self) -> Option<crate::config::TerminalMode> {
-        use crate::config::TerminalMode;
-        match self {
-            Self::SessionNewShell => Some(TerminalMode::Shell),
-            Self::SessionNewBlock => Some(TerminalMode::Block),
-            Self::SessionNewUnified => Some(TerminalMode::Unified),
-            Self::SessionNewChat => Some(TerminalMode::Chat),
-            _ => None,
-        }
     }
 }

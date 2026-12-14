@@ -198,6 +198,7 @@ impl LayoutManager {
             pinned: false,
             marked: false,
             private_title: false,
+            presentation: None,
         })
     }
 
@@ -1307,6 +1308,7 @@ mod tests {
             pinned: false,
             marked: false,
             private_title: false,
+            presentation: None,
         };
         let session_ids = vec!["alpha".to_string(), "beta".to_string()];
         let restored = LayoutManager::try_from_snapshot(&snapshot, &session_ids, Some(1)).unwrap();
@@ -1370,6 +1372,7 @@ mod tests {
                 pinned: false,
                 marked: false,
                 private_title: false,
+                presentation: None,
             };
             let mut restored =
                 LayoutManager::try_from_snapshot(&snapshot, &["a".into(), "b".into()], None)
@@ -1392,6 +1395,7 @@ mod tests {
             pinned: false,
             marked: false,
             private_title: false,
+            presentation: None,
         };
         let session_ids = vec!["alpha".to_string(), "beta".to_string()];
 

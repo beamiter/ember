@@ -91,6 +91,7 @@ mod ssh_files_follow;
 mod tab_manager;
 mod terminal;
 mod terminal_ime;
+mod terminal_launch;
 mod theme;
 mod transcript_canvas;
 mod ui;
@@ -821,8 +822,9 @@ fn main() -> Result<(), eframe::Error> {
         app_version: env!("CARGO_PKG_VERSION"),
     });
 
-    // Load configuration
-    let cfg = config::Config::load();
+    let launch = terminal_launch::Launch::current();
+    let mut cfg = config::Config::load();
+    cfg.active_tab_mode = launch.mode;
 
     let renderer = match cfg.app_renderer {
         config::AppRendererType::Glow => eframe::Renderer::Glow,
@@ -907,6 +909,7 @@ fn main() -> Result<(), eframe::Error> {
 
             TerminalApp::new(
                 &cfg_clone,
+                launch.no_restore,
                 cc.egui_ctx.clone(),
                 cc.wgpu_render_state.clone(),
             )
@@ -3290,6 +3293,7 @@ impl TerminalApp {
 
     fn new(
         cfg: &config::Config,
+        no_restore: bool,
         repaint_ctx: egui::Context,
         wgpu_render_state: Option<egui_wgpu::RenderState>,
     ) -> std::result::Result<Self, String> {
@@ -3322,11 +3326,13 @@ impl TerminalApp {
 
         let mut session_restore_notice = None;
         let mut session_recovery = None;
-        let mut session_persistence_blocked = startup_editor.is_some();
+        let mut session_persistence_blocked = no_restore || startup_editor.is_some();
 
         // 仅在首个实例且配置允许时恢复会话。损坏文件先移到旁路备份；
         // 若备份失败则禁止本进程保存，绝不让新建的单会话覆盖原始证据。
-        let saved_snapshot = if cfg.restore_session && is_first_instance && startup_editor.is_none()
+        let saved_snapshot = if cfg.restore_session
+            && is_first_instance
+            && !session_persistence_blocked
         {
             match cfg.resolved_session_history_path() {
                 Ok(path) => {
@@ -3512,12 +3518,15 @@ impl TerminalApp {
             .iter()
             .map(|session| session.metadata.session_id.clone())
             .collect();
-        let tabs = tab_manager::TabManager::restore(
+        let mut tabs = tab_manager::TabManager::restore(
             &saved_tab_layouts,
             &restored_session_ids,
             session_manager.active_index(),
             saved_active_tab,
         );
+        if let Some(mode) = cfg.active_tab_mode {
+            tabs.set_active_presentation(mode);
+        }
         if let Some(focused_idx) = tabs.active_focused_session() {
             session_manager.switch_session(focused_idx);
         }

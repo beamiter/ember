@@ -313,6 +313,13 @@ keep the current tab and saved default intact. Optional keybinding IDs are
 Set `terminal_mode` to `shell`, `block`, `unified` or `chat`. Older `normal` and
 `block_mode` settings retain their existing Block behavior.
 
+Session restore remembers each tab's mode, including its split panes.
+Use `ember --mode chat` to select the initial tab's presentation for this
+launch. Shell, Block, Unified and Chat all accept the same lowercase names
+as `terminal_mode`. Ctrl+Shift+T still uses the saved preference.
+`ember --mode shell --no-restore` starts a fresh window and leaves your
+saved session untouched.
+
 See [Chat mode usage and acceptance checks](docs/chat-mode.md) for fallback details
 and the explicit real-PTY test.
 

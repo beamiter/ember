@@ -1367,15 +1367,9 @@ impl super::TerminalState {
     }
 
     pub(crate) fn sync_output_timeout_delay(&self) -> Option<std::time::Duration> {
-        let sync = &self.vt.sync_output;
-        sync.started.filter(|_| sync.active).map(|started| {
-            // The Ember profile releases synchronized output after one second.
-            std::time::Duration::from_secs(1).saturating_sub(
-                self.sync_output_clock
-                    .now()
-                    .saturating_duration_since(started),
-            )
-        })
+        self.vt
+            .sync_output
+            .timeout_delay_with(|| self.sync_output_clock.now())
     }
 
     pub(super) fn apply_sync_end(
@@ -7534,42 +7528,40 @@ impl super::TerminalState {
         col: usize,
     ) -> Option<((usize, usize), (usize, usize))> {
         let line = visible.get(row)?;
-        let cols = line.len();
-        if col >= cols || cols == 0 {
-            return None;
+        line.get(col)?;
+        let mut first = row;
+        while first > 0 && wrapped.get(first - 1) == Some(&true) {
+            first -= 1;
         }
-        let mut start_col = col;
-        if line[start_col].flags.wide_continuation() && start_col > 0 {
-            start_col -= 1;
+        let mut last = row;
+        while last + 1 < visible.len() && wrapped.get(last) == Some(&true) {
+            last += 1;
         }
-        let mut logical_start_row = row;
-        while logical_start_row > 0 && wrapped.get(logical_start_row - 1).copied().unwrap_or(false)
-        {
-            logical_start_row -= 1;
+        // A single row needs no temporary cells or coordinate table.
+        if first == last {
+            let (left, right) = jterm_engine::selection::word_span(line, col)?;
+            return Some(((row, left), (row, right)));
         }
-        let mut logical_end_row = row;
-        while logical_end_row + 1 < visible.len()
-            && wrapped.get(logical_end_row).copied().unwrap_or(false)
-        {
-            logical_end_row += 1;
-        }
-        let mut logical_cells = Vec::new();
-        let mut points = Vec::new();
-        for index in logical_start_row..=logical_end_row {
-            for (column, cell) in visible[index].iter().enumerate() {
-                if index < logical_end_row
-                    && column + 1 == visible[index].len()
-                    && margins.get(index) == Some(&jterm_engine::WrapMargin::SyntheticGap)
-                {
-                    continue;
-                }
-                logical_cells.push(cell.clone());
-                points.push((index, column));
+        // Only row starts are needed to map the engine's inclusive span back
+        // to the viewport. A wide glyph's synthetic wrap gap has no source.
+        let mut cells = Vec::new();
+        let mut offsets = Vec::with_capacity(last - first + 1);
+        for (index, line) in visible.iter().enumerate().take(last + 1).skip(first) {
+            let gap =
+                index < last && margins.get(index) == Some(&jterm_engine::WrapMargin::SyntheticGap);
+            let width = line.len().saturating_sub(usize::from(gap));
+            if index == row && col >= width {
+                return None;
             }
+            offsets.push(cells.len());
+            cells.extend_from_slice(&line[..width]);
         }
-        let logical_col = points.iter().position(|point| *point == (row, start_col))?;
-        let (left, right) = word_cell_span(&logical_cells, logical_col)?;
-        Some((points[left], points[right]))
+        let (left, right) = jterm_engine::selection::word_span(&cells, offsets[row - first] + col)?;
+        let point = |column| {
+            let index = offsets.partition_point(|&start| start <= column) - 1;
+            (first + index, column - offsets[index])
+        };
+        Some((point(left), point(right)))
     }
 
     #[allow(dead_code)] // Public library compatibility; UI uses the projected variant.
@@ -7679,6 +7671,34 @@ impl super::TerminalState {
         jterm_engine::selection::extended_token_span(line, start_col)
     }
 
+    // Word hit testing joins across a certified wide-glyph gap. Use the same
+    // source-aware copy path in the live grid and in projected views. A
+    // printed space still separates the words and survives a drag across it.
+    fn current_word_selection(&self) -> bool {
+        self.word_selection_origin
+            .as_ref()
+            .is_some_and(|(version, _, _)| *version == self.grid_version)
+    }
+
+    fn selection_source_row(
+        &self,
+        row: usize,
+    ) -> Result<
+        jterm_engine::native_rich_text::NativeRichRow<'_>,
+        jterm_engine::native_rich_text::CopyError,
+    > {
+        use jterm_engine::{native_rich_text::NativeRichRow, MAX_TERMINAL_COLS};
+        if row < self.scrollback.len() {
+            NativeRichRow::retained(&self.scrollback[row], MAX_TERMINAL_COLS)
+        } else {
+            NativeRichRow::live(
+                &self.vt.screen.grid,
+                row - self.scrollback.len(),
+                MAX_TERMINAL_COLS,
+            )
+        }
+    }
+
     fn copy_projected_selection(&self) -> Option<String> {
         if self.projection_failure.is_some() {
             return None;
@@ -7706,6 +7726,9 @@ impl super::TerminalState {
         // sharing a source used by multiple visible fragments.
         let mut history_cache: Option<(usize, Vec<TerminalCell>)> = None;
         let mut hard_break_pending = false;
+        let use_source = self.native_rich_enabled
+            || (selection.mode == SelectionMode::Normal && self.current_word_selection());
+        let mut source_cache = None;
         for document_row in start.0..=end.0 {
             let planned = plan.row(document_row)?;
             let (selected_left, selected_right) = if selection.mode == SelectionMode::Block {
@@ -7761,50 +7784,26 @@ impl super::TerminalState {
                 }
                 let source_absolute =
                     self.projection_source_to_absolute(slice.source.absolute_row)?;
-                let source = if source_absolute < self.scrollback.len() {
-                    if history_cache.as_ref().map(|(row, _)| *row) != Some(source_absolute) {
-                        history_cache = Some((
-                            source_absolute,
-                            self.scrollback.get(source_absolute)?.decompress(),
-                        ));
-                    }
-                    history_cache.as_ref()?.1.as_slice()
-                } else {
-                    let grid_row = slice.source.absolute_row;
-                    let grid_row = self
-                        .projection_source_to_absolute(grid_row)?
-                        .checked_sub(self.scrollback.len())?;
-                    if grid_row >= self.vt.screen.grid.rows() {
-                        return None;
-                    }
-                    &self.vt.screen.grid[grid_row]
-                };
                 let source_start = slice
                     .source
                     .col_start
                     .checked_add(overlap_start - slice_start)?;
                 let source_end = source_start.checked_add(overlap_end - overlap_start)?;
-                if self.native_rich_enabled {
-                    if let Some(origin) = slice.origin {
-                        if self.raw_row_id_at_absolute(source_absolute) != Some(origin.row) {
-                            return None;
-                        }
+                if use_source {
+                    if source_cache.as_ref().map(|(row, _)| *row) != Some(source_absolute) {
+                        source_cache = Some((
+                            source_absolute,
+                            self.selection_source_row(source_absolute).ok()?,
+                        ));
                     }
-                    use jterm_engine::native_rich_text::NativeRichRow;
-                    let rich = if source_absolute < self.scrollback.len() {
-                        NativeRichRow::retained(
-                            &self.scrollback[source_absolute],
-                            jterm_engine::MAX_TERMINAL_COLS,
-                        )
-                        .ok()?
-                    } else {
-                        NativeRichRow::live(
-                            &self.vt.screen.grid,
-                            source_absolute - self.scrollback.len(),
-                            jterm_engine::MAX_TERMINAL_COLS,
-                        )
-                        .ok()?
-                    };
+                    let rich = &source_cache.as_ref()?.1;
+                    if source_end > rich.columns()
+                        || slice
+                            .origin
+                            .is_some_and(|origin| rich.row_id() != origin.row)
+                    {
+                        return None;
+                    }
                     result.push_str(
                         &rich
                             .copy_columns(
@@ -7815,6 +7814,21 @@ impl super::TerminalState {
                     );
                     continue;
                 }
+                let source = if source_absolute < self.scrollback.len() {
+                    if history_cache.as_ref().map(|(row, _)| *row) != Some(source_absolute) {
+                        history_cache = Some((
+                            source_absolute,
+                            self.scrollback.get(source_absolute)?.decompress(),
+                        ));
+                    }
+                    history_cache.as_ref()?.1.as_slice()
+                } else {
+                    let grid_row = source_absolute - self.scrollback.len();
+                    if grid_row >= self.vt.screen.grid.rows() {
+                        return None;
+                    }
+                    &self.vt.screen.grid[grid_row]
+                };
                 for cell in source.get(source_start..source_end)? {
                     if !cell.flags.wide_continuation() {
                         result.push(cell.character);
@@ -7827,7 +7841,7 @@ impl super::TerminalState {
                 hard_break_pending = false;
             }
         }
-        if self.native_rich_enabled && result.len() > 1024 * 1024 {
+        if use_source && result.len() > 1024 * 1024 {
             return None;
         }
         Some(result)
@@ -7978,101 +7992,50 @@ impl super::TerminalState {
         if self.projected_selection.is_some() {
             return self.copy_projected_selection();
         }
-        if self.native_rich_enabled {
-            let sel = self.selection?;
-            let (first, last) = if sel.anchor <= sel.active {
-                (sel.anchor, sel.active)
-            } else {
-                (sel.active, sel.anchor)
-            };
-            let total = self.scrollback.len() + self.vt.screen.grid.rows();
-            let mut out = String::new();
-            for row in first.0..last.0.saturating_add(1).min(total) {
-                use jterm_engine::native_rich_text::NativeRichRow;
-                let view = if row < self.scrollback.len() {
-                    NativeRichRow::retained(&self.scrollback[row], jterm_engine::MAX_TERMINAL_COLS)
-                        .ok()?
-                } else {
-                    NativeRichRow::live(
-                        &self.vt.screen.grid,
-                        row - self.scrollback.len(),
-                        jterm_engine::MAX_TERMINAL_COLS,
-                    )
-                    .ok()?
-                };
-                let (left, right) = if sel.mode == SelectionMode::Block {
-                    (
-                        sel.anchor.1.min(sel.active.1),
-                        sel.anchor.1.max(sel.active.1),
-                    )
-                } else {
-                    (
-                        if row == first.0 { first.1 } else { 0 },
-                        if row == last.0 {
-                            last.1
-                        } else {
-                            self.vt.screen.grid.cols().saturating_sub(1)
-                        },
-                    )
-                };
-                let mut text = view
-                    .copy_columns(
-                        left..right.saturating_add(1),
-                        1024 * 1024 - out.len().min(1024 * 1024),
-                    )
-                    .ok()?;
-                if !preserve_soft_spaces
-                    && sel.mode != SelectionMode::Block
-                    && view.wrapped()
-                    && row < last.0
-                {
-                    text.truncate(text.trim_end_matches(' ').len());
-                }
-                out.push_str(&text);
-                if row < last.0 && (sel.mode == SelectionMode::Block || !view.wrapped()) {
-                    if out.len() == 1024 * 1024 {
-                        return None;
-                    }
-                    out.push('\n');
-                }
-            }
-            return Some(out);
+        use jterm_engine::selection::{SelectionCopy, SelectionRange, SoftWrapSpaces};
+        let scrollback_len = self.scrollback.len();
+        let total_rows = scrollback_len + self.vt.screen.grid.rows();
+        let sel = self.selection?;
+        let rectangular = sel.mode == SelectionMode::Block;
+        let word = !rectangular && self.current_word_selection();
+        let spaces = if preserve_soft_spaces || word {
+            SoftWrapSpaces::Preserve
+        } else {
+            SoftWrapSpaces::Trim
+        };
+        if self.native_rich_enabled || word {
+            return SelectionRange::new(sel.anchor, sel.active, total_rows, rectangular)
+                .copy_native_rich(self.vt.screen.grid.cols(), spaces, 1024 * 1024, |row| {
+                    self.selection_source_row(row)
+                })
+                .ok();
         }
-        self.selection.map(|sel| {
-            use jterm_engine::selection::{SelectionCopy, SoftWrapSpaces};
-            let scrollback_len = self.scrollback.len();
-            let spaces = if preserve_soft_spaces {
-                SoftWrapSpaces::Preserve
+        let mut copied = SelectionCopy::new(
+            sel.anchor,
+            sel.active,
+            self.vt.screen.grid.row_len(),
+            total_rows,
+            rectangular,
+            spaces,
+        );
+        for row in copied.rows() {
+            if row < scrollback_len {
+                let line = self.scrollback[row].decompress();
+                copied.push_row(row, &line, self.scrollback[row].is_wrapped);
             } else {
-                SoftWrapSpaces::Trim
-            };
-            let mut copied = SelectionCopy::new(
-                sel.anchor,
-                sel.active,
-                self.vt.screen.grid.row_len(),
-                scrollback_len + self.vt.screen.grid.rows(),
-                sel.mode == SelectionMode::Block,
-                spaces,
-            );
-            for row in copied.rows() {
-                if row < scrollback_len {
-                    let line = self.scrollback[row].decompress();
-                    copied.push_row(row, &line, self.scrollback[row].is_wrapped);
-                } else {
-                    let grid_row = row - scrollback_len;
-                    let wrapped = self
-                        .vt
-                        .screen
-                        .grid
-                        .row_wrapped
-                        .get(grid_row)
-                        .copied()
-                        .unwrap_or(false);
-                    copied.push_row(row, &self.vt.screen.grid[grid_row], wrapped);
-                }
+                let grid_row = row - scrollback_len;
+                let wrapped = self
+                    .vt
+                    .screen
+                    .grid
+                    .row_wrapped
+                    .get(grid_row)
+                    .copied()
+                    .unwrap_or(false);
+                copied.push_row(row, &self.vt.screen.grid[grid_row], wrapped);
             }
-            copied.finish()
-        })
+        }
+        Some(copied.finish())
     }
 
     pub fn scroll(&mut self, lines: isize) {

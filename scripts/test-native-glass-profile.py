@@ -30,7 +30,7 @@ class GlassProfileTests(unittest.TestCase):
         image = Image.new('RGB', (1660, 1024), (17, 33, 71))
         r = g.mode_slot(self.owned, mode)
         draw=ImageDraw.Draw(image)
-        draw.rounded_rectangle((r['x'],r['y'],r['x']+r['width']-1,r['y']+r['height']-1), radius=6, fill=(62,108,255))
+        draw.rounded_rectangle((r['x'],r['y'],r['x']+r['width']-1,r['y']+r['height']-1), radius=6, fill=(69,105,207))
         draw.text((r['x']+12,r['y']+10),mode.title(),fill=(239,245,255))
         return image
 
@@ -38,42 +38,42 @@ class GlassProfileTests(unittest.TestCase):
         p = g.layout(dict(x=0,y=0,width=1612,height=976))
         self.assertEqual(p['header'], dict(x=0,y=0,width=1612,height=42))
         self.assertEqual(p['center'], dict(x=328,y=91,width=994,height=875))
-        self.assertEqual(p['terminal'], dict(x=356,y=101,width=938,height=821))
-        self.assertEqual(p['native_body'], dict(x=356,y=101,width=938,height=834))
+        self.assertEqual(p['terminal'], dict(x=338,y=101,width=974,height=821))
+        self.assertEqual(p['native_body'], dict(x=338,y=101,width=974,height=834))
         self.assertEqual(p['native_body']['y']+p['native_body']['height'],935)
 
     def test_revision3_domains_register_native_rows_and_columns_at_the_same_cell_size(self):
         current = g.layout(dict(x=0,y=0,width=1612,height=976))['terminal']
         previous = dict(width=859,height=648)
         # Compare real observation space at unchanged 8px columns/18px rows.
-        self.assertEqual((current['width']//8, current['height']//18), (117, 45))
-        self.assertEqual(current['width']//8 - previous['width']//8, 10)
+        self.assertEqual((current['width']//8, current['height']//18), (121, 45))
+        self.assertEqual(current['width']//8 - previous['width']//8, 14)
         self.assertEqual(current['height']//18 - previous['height']//18, 9)
 
     def test_compact_mode_slots_keep_touch_targets_inside_the_topbar(self):
         for width in (700, 959, 960, 1179, 1180, 1279, 1280, 1612):
             owned = dict(x=24,y=25,width=width,height=704)
             topbar = g.layout(owned)['header']
-            block, chat = [g.mode_slot(owned, mode) for mode in ('block', 'chat')]
-            for slot in (block, chat):
+            slots = [g.mode_slot(owned, mode) for mode in ('shell', 'block', 'unified', 'chat')]
+            for slot in slots:
                 self.assertTrue(g.contained(slot, topbar))
-                self.assertEqual((slot['width'], slot['height']), (52, 26))
-            self.assertEqual(chat['x'] - block['x'] - block['width'], 6)
+                self.assertEqual((slot['width'], slot['height']), (67, 26))
+            for left, right in zip(slots, slots[1:]):
+                self.assertEqual(right['x'] - left['x'] - left['width'], 4)
 
     def test_default_eva_reserve_matches_independently_captured_mode_coordinates(self):
         owned = dict(x=0, y=25, width=1280, height=875)
-        self.assertEqual(g.mode_slot(owned, 'block'), dict(x=1046, y=33, width=52, height=26))
-        # These literal paint bounds are independent of mode_slot: the real
-        # b600737 Wayland recovery image's selected Block surface starts here.
+        self.assertEqual(g.mode_slot(owned, 'block'), dict(x=947, y=33, width=67, height=26))
+        # Literal bounds keep the expected paint independent of the locator.
         image = Image.new('RGB', (1280, 900), (15, 24, 38))
         draw = ImageDraw.Draw(image)
-        draw.rounded_rectangle((1045, 34, 1094, 59), radius=6, fill=(62,108,255))
-        draw.text((1057, 42), 'Block', fill=(239,245,255))
+        draw.rounded_rectangle((948, 34, 1012, 57), radius=6, fill=(69,105,207))
+        draw.text((960, 42), 'Block', fill=(239,245,255))
         self.assertEqual(g.header_paint(image, owned, 'block')['selected_mode'], 'block')
         # The previous observation domain (no Eva reserve) cannot stand in
         # for a real default-enabled frame, even though it partly overlaps.
         old = Image.new('RGB', (1280, 900), (15, 24, 38))
-        ImageDraw.Draw(old).rounded_rectangle((1084, 33, 1135, 58), radius=6, fill=(62,108,255))
+        ImageDraw.Draw(old).rounded_rectangle((985, 33, 1051, 58), radius=6, fill=(69,105,207))
         with self.assertRaises(RuntimeError):
             g.header_paint(old, owned, 'block')
 
@@ -89,7 +89,7 @@ class GlassProfileTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):g.layout(bad)
 
     def test_selected_mode_is_real_paint_independent_of_background(self):
-        for mode in ('block','chat'):
+        for mode in ('shell','block','unified','chat'):
             image=self.frame(mode)
             self.assertEqual(g.header_paint(image,self.owned,mode)['selected_mode'],mode)
             self.assertEqual(g.header_paint(image,self.owned)['selected_mode'],mode)
@@ -101,13 +101,13 @@ class GlassProfileTests(unittest.TestCase):
             draw=ImageDraw.Draw(image)
             r=g.mode_slot(self.owned,'block')
             if case in ('missing','old','one-pixel','partial'):
-                draw.rectangle((r['x'],r['y'],r['x']+r['width']-1,r['y']+r['height']-1),fill=(15,23,38) if case=='old' else (0,0,0))
-            if case=='one-pixel':draw.point((r['x']+5,r['y']+5),fill=(62,108,255))
-            if case=='partial':draw.rectangle((r['x'],r['y'],r['x']+20,r['y']+40),fill=(62,108,255))
+                draw.rectangle((r['x'],r['y'],r['x']+r['width']-1,r['y']+r['height']-1),fill=(62,108,255) if case=='old' else (0,0,0))
+            if case=='one-pixel':draw.point((r['x']+5,r['y']+5),fill=(69,105,207))
+            if case=='partial':draw.rectangle((r['x'],r['y'],r['x']+20,r['y']+40),fill=(69,105,207))
             if case=='duplicate':
-                c=g.mode_slot(self.owned,'chat');draw.rounded_rectangle((c['x'],c['y'],c['x']+c['width']-1,c['y']+c['height']-1),radius=6,fill=(62,108,255))
+                c=g.mode_slot(self.owned,'chat');draw.rounded_rectangle((c['x'],c['y'],c['x']+c['width']-1,c['y']+c['height']-1),radius=6,fill=(69,105,207))
             if case=='foreign':
-                draw.rectangle((r['x'],r['y'],r['x']+r['width']-1,r['y']+r['height']-1),fill=(0,0,0));draw.rectangle((2,2,100,50),fill=(62,108,255))
+                draw.rectangle((r['x'],r['y'],r['x']+r['width']-1,r['y']+r['height']-1),fill=(0,0,0));draw.rectangle((2,2,100,50),fill=(69,105,207))
             with self.subTest(case=case),self.assertRaises(RuntimeError):g.header_paint(image,self.owned)
 
     def test_unknown_profile_and_offscreen_window_reject(self):
@@ -137,7 +137,7 @@ class SyntheticSmoke:
         self.captures.append(label)
         image=Image.new('RGB',(1280,900),(21,34,61));draw=ImageDraw.Draw(image)
         r=g.mode_slot(self.rect,'block')
-        draw.rounded_rectangle((r['x'],r['y'],r['x']+r['width']-1,r['y']+r['height']-1),radius=6,fill=(62,108,255))
+        draw.rounded_rectangle((r['x'],r['y'],r['x']+r['width']-1,r['y']+r['height']-1),radius=6,fill=(69,105,207))
         draw.text((r['x']+12,r['y']+10),'Block',fill=(239,245,255))
         if self.present:
             chip = self.chip_box()

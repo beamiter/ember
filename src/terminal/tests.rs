@@ -10879,6 +10879,47 @@ fn double_click_wide_cjk_punctuation_and_wrapped_url() {
 }
 
 #[test]
+fn double_click_projected_word_omits_only_the_synthetic_wide_gap() {
+    for written in [false, true] {
+        for projected in [false, true] {
+            let mut terminal = TerminalState::new(20, 5);
+            let seam = if written { " " } else { "" };
+            terminal.process_input(format!("{}src/{seam}目录/文件.rs", " ".repeat(15)).as_bytes());
+            let mut policy = ProjectionPolicy::new();
+            policy.set_retain_identity_canvas(projected);
+            let view = terminal.projected_viewport_with_state(
+                HistoryProjection::identity(),
+                true,
+                &policy,
+                &mut ProjectionViewState::new(),
+            );
+            assert_eq!(view.is_transformed(), projected);
+            assert!(view.row_wrapped()[0]);
+            // The same blank-looking last column is either a word separator
+            // printed by the program or a cell skipped to fit the next glyph.
+            for (point, separate) in [((0, 17), "src/"), ((1, 1), "目录/文件.rs")] {
+                terminal.select_word_at_projected(&view, point.0, point.1);
+                assert_eq!(
+                    terminal.copy_selection().as_deref(),
+                    Some(if written {
+                        separate
+                    } else {
+                        "src/目录/文件.rs"
+                    }),
+                    "written={written}, point={point:?}"
+                );
+            }
+            terminal.select_word_at_projected(&view, 0, 17);
+            terminal.extend_word_selection_projected(&view, 1, 1);
+            assert_eq!(
+                terminal.copy_selection(),
+                Some(format!("src/{seam}目录/文件.rs"))
+            );
+        }
+    }
+}
+
+#[test]
 fn double_click_word_drag_rejects_changed_grid() {
     let mut terminal = TerminalState::new(48, 4);
     terminal.process_input(b"one two three");

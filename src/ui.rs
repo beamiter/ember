@@ -6356,8 +6356,7 @@ impl TerminalRenderer {
             if let Some(pos) = click_pos.filter(|pos| pos.x < scrollbar_x) {
                 let point = selection_point(pos);
                 let now = ctx.input(|input| input.time);
-                let delay =
-                    ctx.options(|options| options.input_options.max_double_click_delay) as f64;
+                let delay = ctx.options(|options| options.input_options.max_double_click_delay);
                 let count = self
                     .last_selection_press
                     .filter(|(owner, previous, time, _)| {
@@ -13156,32 +13155,26 @@ mod tests {
             crate::config::ScrollbarVisibility::Auto,
             crate::theme::Theme::default(),
         );
-        // Color32 stores PREMULTIPLIED bytes, so compare the unmultiplied
-        // source hue the painter was actually asked for.
-        let hue = |color: Color32| {
-            let [r, g, b, _] = color.to_srgba_unmultiplied();
-            (r, g, b)
-        };
-        let close = |left: (u8, u8, u8), right: (u8, u8, u8)| {
-            left.0.abs_diff(right.0) <= 2
-                && left.1.abs_diff(right.1) <= 2
-                && left.2.abs_diff(right.2) <= 2
+        // Check the exact premultiplied bytes. Dividing by low alpha to
+        // reconstruct the hue loses several levels even on a perfect match.
+        let tinted = |color: Color32, alpha| {
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
         };
         for outcome in [
             crate::block_mode::BlockOutcome::Failed(1),
             crate::block_mode::BlockOutcome::Unknown,
         ] {
-            let expected = hue(renderer.block_outcome_color(outcome));
+            let expected = renderer.block_outcome_color(outcome);
             let resting = renderer.block_card_overlay(&chrome_entry(outcome, false));
             let hovered = renderer.block_card_overlay(&chrome_entry(outcome, true));
             // Same hue as the resting outcome wash...
-            assert!(close(hue(hovered), expected), "{:?}", hue(hovered));
+            assert_eq!(hovered, tinted(expected, 40));
             // ...and hover only ever adds emphasis, never removes it.
             assert!(hovered.a() >= resting.a());
 
             let (_, resting_border) = renderer.block_card_border(&chrome_entry(outcome, false));
             let (_, hovered_border) = renderer.block_card_border(&chrome_entry(outcome, true));
-            assert!(close(hue(hovered_border), expected));
+            assert_eq!(hovered_border, tinted(expected, 61));
             assert!(hovered_border.a() > resting_border.a());
         }
 

@@ -124,11 +124,11 @@ class GlassPopupPlaneTests(unittest.TestCase):
  def test_exact_selected_row_fill_counts_as_real_body_without_lower_density(self):
   from PIL import Image,ImageDraw
   image=Image.frombytes('RGB',(self.region()['width'],self.region()['height']),self.pixels())
-  ImageDraw.Draw(image).rectangle((102,45,187,72),fill=(37,56,101))
+  ImageDraw.Draw(image).rectangle((102,45,187,72),fill=(45,63,94))
   self.assertEqual(self.observe(image.tobytes()),dict(x=503,y=516,width=98,height=62))
-  ImageDraw.Draw(image).rectangle((102,45,187,72),fill=(37,56,102))
+  ImageDraw.Draw(image).rectangle((102,45,187,72),fill=(45,63,95))
   self.assertIsNone(self.observe(image.tobytes()))
-  self.assertIsNone(self.observe(self.pixels(color=(37,56,101))))
+  self.assertIsNone(self.observe(self.pixels(color=(45,63,94))))
  def test_two_independent_menu_bodies_remain_ambiguous(self):
   with self.assertRaisesRegex(RuntimeError,'Ambiguous'):
    self.observe(self.pixels(box=(96,1,194,24),extra=(96,40,194,63)))
@@ -146,7 +146,8 @@ class GlassPopupPlaneTests(unittest.TestCase):
   self.assertEqual(metadata['body_rgb'],[16,24,37])
   self.assertEqual(metadata['body_width'],98)
   self.assertEqual(metadata['minimum_body_density'],0.8)
-  calibration=metadata['calibration']
+  self.assertEqual(metadata['selected_rgb'],[45,63,94])
+  calibration=metadata['legacy_calibration']
   self.assertEqual(calibration['source_commit'],'913207036767934bbd71594eea5eb8b3e1c49bd7')
   self.assertEqual(calibration['source_image_sha256'],'5cafe3ed3d82991668a4c90acc10901f334ccfc6577936b10aa8c05aab08866a')
   self.assertEqual(calibration['cross_backend_image_sha256'],'6e5b40097f7b028ec128e5683aa2be6b5ac1111ff739572959f1b17412d190b8')

@@ -11,6 +11,8 @@ import re
 import tomllib
 
 NAME = 'glass-v1'
+MODES = ('shell', 'block', 'unified', 'chat')
+SELECTED = (69, 105, 207)
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -23,9 +25,8 @@ def selected(smoke):
 
 def fixture_mode(smoke):
     value = tomllib.loads(smoke.config.read_text()).get('terminal_mode', 'block')
-    if value == 'normal':
-        value = 'block'
-    if value not in ('block', 'chat'):
+    value = {'normal': 'block', 'vte': 'shell'}.get(value, value)
+    if value not in MODES:
         raise RuntimeError('Unregistered glass fixture presentation')
     return value
 
@@ -101,8 +102,8 @@ def registration():
     names += adapter_names
     if any(name not in tokens or not tokens[name].is_integer() for name in names):
         raise RuntimeError('Unregistered nonintegral glass geometry tokens')
-    accent = re.search(r'^pub const ACCENT_TOP: \[u8; 4\] = \[([^]]+)\];$', data.decode(), re.M)
-    if accent is None or [int(v.strip()) for v in accent[1].split(',')] != [62,108,255,255]:
+    accent = re.search(r'^pub const MODE_SELECTED: \[u8; 4\] = \[([^]]+)\];$', adapter, re.M)
+    if accent is None or [int(v.strip()) for v in accent[1].split(',')] != [*SELECTED, 255]:
         raise RuntimeError('Unregistered opaque glass selected-control palette')
     return {name: int(tokens[name]) for name in names}, {
         'profile': NAME, 'tokens_source': str(source.relative_to(ROOT)),
@@ -161,13 +162,13 @@ def layout(owned):
 
 
 def mode_slot(owned, mode):
-    if mode not in ('block', 'chat'):
+    if mode not in MODES:
         raise RuntimeError('Unregistered glass mode for paint witness')
     layout(owned)
     t, _ = registration()
     settings_x = owned['width'] - 8 - 32 - 6 - 32 - t['EVA_CONTROL_RESERVE']
     width, height = t['MODE_CONTROL_MIN_WIDTH'], t['TOOL_BUTTON_HEIGHT']
-    x = settings_x - 8 - width - (width + 6 if mode == 'block' else 0)
+    x = settings_x - 8 - width - (len(MODES) - 1 - MODES.index(mode)) * (width + 4)
     # Registered fixtures use the default 14pt UI font and default-enabled Eva.
     # Production chrome_control_height(14) resolves to TOOL_BUTTON_HEIGHT.
     y = (t['TOPBAR_HEIGHT'] - height) // 2
@@ -177,7 +178,7 @@ def mode_slot(owned, mode):
 def header_paint(image, owned, mode=None):
     """Positive opaque selected-control paint; independent of desktop RGB.
 
-    Scan only two preregistered slots, not token text. Exactly one must have
+    Inspect all four registered mode slots. Exactly one must have
     the source's selected blue surface. No alpha tolerance or pixel repair.
     """
     domains = layout(owned)
@@ -185,10 +186,10 @@ def header_paint(image, owned, mode=None):
         raise RuntimeError('Glass owned window outside screenshot')
     observed = []
     records = {}
-    for candidate in ('block', 'chat'):
+    for candidate in MODES:
         r = mode_slot(owned, candidate)
         crop = image.convert('RGB').crop((r['x'], r['y'], r['x']+r['width'], r['y']+r['height']))
-        count = sum(pixel == (62,108,255) for pixel in crop.getdata())
+        count = sum(pixel == SELECTED for pixel in crop.getdata())
         area = r['width']*r['height']
         records[candidate] = dict(rectangle=r, exact_selected_blue=count, area=area)
         if count > area*0.95:

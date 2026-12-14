@@ -44,6 +44,9 @@ pub struct LayoutSnapshot {
     /// Whether tab chrome should redact the real title.
     #[serde(default)]
     pub private_title: bool,
+    /// The tab owns its presentation. Absent in older snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<crate::config::TerminalMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -200,6 +203,7 @@ enum SnapshotField {
     Pinned,
     Marked,
     PrivateTitle,
+    Presentation,
     Unknown,
 }
 
@@ -241,6 +245,7 @@ impl serde::de::Visitor<'_> for SnapshotFieldVisitor {
             "pinned" => SnapshotField::Pinned,
             "marked" => SnapshotField::Marked,
             "private_title" => SnapshotField::PrivateTitle,
+            "presentation" => SnapshotField::Presentation,
             _ => SnapshotField::Unknown,
         })
     }
@@ -1134,6 +1139,7 @@ struct RawTabLayout<'de> {
     pinned: bool,
     marked: bool,
     private_title: bool,
+    presentation: Option<crate::config::TerminalMode>,
 }
 
 struct RawTabLayoutSeed<'a> {
@@ -1166,6 +1172,7 @@ impl<'de> serde::de::Visitor<'de> for RawTabLayoutSeed<'_> {
         let mut pinned = None;
         let mut marked = None;
         let mut private_title = None;
+        let mut presentation = None;
         while let Some(key) = map.next_key::<SnapshotField>()? {
             match key {
                 SnapshotField::Root => {
@@ -1192,6 +1199,23 @@ impl<'de> serde::de::Visitor<'de> for RawTabLayoutSeed<'_> {
                     }
                     marked = Some(map.next_value::<bool>()?);
                 }
+                SnapshotField::Presentation => {
+                    if presentation.is_some() {
+                        return Err(A::Error::duplicate_field("presentation"));
+                    }
+                    // A newer client may write a mode this one cannot render.
+                    // Keep the tree and focus without retaining arbitrary text.
+                    let raw = map.next_value::<&serde_json::value::RawValue>()?;
+                    use crate::config::TerminalMode;
+                    presentation = Some(if raw.get().len() <= 64 {
+                        match serde_json::from_str::<TerminalMode>(raw.get()) {
+                            Ok(TerminalMode::Normal) => Some(TerminalMode::Block),
+                            result => result.ok(),
+                        }
+                    } else {
+                        None
+                    });
+                }
                 SnapshotField::PrivateTitle => {
                     if private_title.is_some() {
                         return Err(A::Error::duplicate_field("private_title"));
@@ -1209,6 +1233,7 @@ impl<'de> serde::de::Visitor<'de> for RawTabLayoutSeed<'_> {
             pinned: pinned.unwrap_or(false),
             marked: marked.unwrap_or(false),
             private_title: private_title.unwrap_or(false),
+            presentation: presentation.flatten(),
         })
     }
 }
@@ -1240,6 +1265,7 @@ fn decode_tab(
         pinned: staged.pinned,
         marked: staged.marked,
         private_title: staged.private_title,
+        presentation: staged.presentation,
     })
 }
 
@@ -1743,6 +1769,7 @@ impl SessionsSnapshot {
                         pinned: tab.pinned,
                         marked: tab.marked,
                         private_title: tab.private_title,
+                        presentation: tab.presentation,
                     });
                 }
                 // 空 tab 不是可渲染的状态，整个丢掉；它的会话会在启动时
@@ -2030,6 +2057,35 @@ pub fn ensure_session_history_dir(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn saved_presentation_round_trips_with_the_tab_and_ignores_unknown_modes() {
+        use crate::config::TerminalMode::{Block, Chat, Shell, Unified};
+        let legacy = r#"{"version":4,"sessions":[{"name":"tab","tags":[],"session_id":"session-a"}],"tabs":[{"root":{"kind":"pane","session_id":"session-a"},"pinned":true}]}"#;
+        let (original, _) = decode_bounded_snapshot(legacy).unwrap();
+        assert_eq!(original.tabs[0].presentation, None);
+        for (wire, expected) in [
+            ("shell", Some(Shell)),
+            ("vte", Some(Shell)),
+            ("block", Some(Block)),
+            ("normal", Some(Block)),
+            ("unified", Some(Unified)),
+            ("chat", Some(Chat)),
+            ("future", None),
+            (&"x".repeat(1024), None),
+        ] {
+            let raw = legacy.replace(
+                r#""pinned":true"#,
+                &format!(r#""pinned":true,"presentation":"{wire}""#),
+            );
+            let (saved, _) = decode_bounded_snapshot(&raw).unwrap();
+            assert!(saved.tabs[0].pinned);
+            assert_eq!(saved.tabs[0].presentation, expected);
+            let (again, _) =
+                decode_bounded_snapshot(&serde_json::to_string(&saved).unwrap()).unwrap();
+            assert_eq!(again.tabs[0].presentation, expected);
+        }
+    }
+
+    #[test]
     fn diagnostic_write_failures_do_not_escape() {
         struct FailingSink(std::io::ErrorKind);
         impl std::io::Write for FailingSink {
@@ -2164,6 +2220,7 @@ mod tests {
             pinned: false,
             marked: false,
             private_title: false,
+            presentation: None,
         };
         let snapshot =
             SessionsSnapshot::from_snapshots(snapshots, Some(1), vec![layout.clone()], Some(0));
@@ -2303,6 +2360,7 @@ mod tests {
             pinned: false,
             marked: false,
             private_title: false,
+            presentation: None,
         };
         let mut snapshot = SessionsSnapshot::from_snapshots(
             vec![SessionSnapshot {
@@ -2352,6 +2410,7 @@ mod tests {
                     pinned: false,
                     marked: false,
                     private_title: false,
+                    presentation: None,
                 })
                 .collect();
             let mut snapshot = SessionsSnapshot::from_snapshots(sessions, Some(0), tabs, active);
@@ -2379,6 +2438,7 @@ mod tests {
                 pinned: false,
                 marked: false,
                 private_title: false,
+                presentation: None,
             }],
             Some(9),
         );
@@ -2512,6 +2572,7 @@ mod tests {
                 pinned: false,
                 marked: false,
                 private_title: false,
+                presentation: None,
             }],
             Some(0),
         );
@@ -2994,6 +3055,7 @@ mod tests {
                     pinned: false,
                     marked: false,
                     private_title: false,
+                    presentation: None,
                 }
             })
             .collect();
