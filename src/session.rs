@@ -257,6 +257,8 @@ pub struct Session {
     pub terminal: Arc<ParkingMutex<TerminalState>>,
     pub shell: ShellSession,
     pub purpose: SessionPurpose,
+    /// Pane-local empty state. Renderers can be reused by another session.
+    pub(crate) entry: EntryPhase,
     /// Short-lived process cwd for tab and window titles only.
     tab_process_cwd: ParkingMutex<Option<(Instant, Option<String>)>>,
     /// Visual-only classification for the Block toolbar's foreground fallback.
@@ -284,6 +286,14 @@ pub struct Session {
     /// `bell_should_notify` spacing is per pane, not global.
     #[allow(dead_code)] // binary app reads this when draining BEL
     pub last_bell_toast: Option<std::time::Instant>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryPhase {
+    Welcome,
+    #[allow(dead_code)] // Only the desktop binary renders the compact hint.
+    Compact,
+    Dismissed,
 }
 
 impl Session {
@@ -421,6 +431,9 @@ impl Session {
         }
         let queued = append_bounded_input(&mut self.pending_input, input, PENDING_INPUT_BYTE_CAP);
         if queued {
+            if !input.is_empty() {
+                self.entry = EntryPhase::Dismissed;
+            }
             self.terminal.lock().note_user_input(input);
         }
         queued
@@ -483,6 +496,7 @@ impl Session {
             },
         );
         if accepted {
+            self.entry = EntryPhase::Dismissed;
             terminal.note_user_input(bytes);
             terminal.note_chat_input_accepted(action);
         }
@@ -535,6 +549,7 @@ impl Session {
             terminal,
             shell,
             purpose: SessionPurpose::Interactive,
+            entry: EntryPhase::Welcome,
             tab_process_cwd: ParkingMutex::default(),
             block_foreground: ParkingMutex::default(),
             pending_input: Vec::new(),

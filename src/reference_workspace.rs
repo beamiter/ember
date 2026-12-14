@@ -255,7 +255,7 @@ fn paint_topbar_title(
     let color = shell::rgba(shell::token::TEXT);
     let galley =
         ui.painter()
-            .layout_no_wrap("Ember".into(), FontId::proportional(10.0 * scale), color);
+            .layout_no_wrap("Ember".into(), FontId::proportional(16.0 * scale), color);
     let rect = egui::Rect::from_min_size(
         egui::pos2(132.0, (titlebar_height - galley.size().y) * 0.5),
         galley.size(),
@@ -833,11 +833,11 @@ impl TerminalApp {
         }
     }
 
-    /// The surrounding workspace is dark; both native presentations share
-    /// the light document and white PTY-owned composer.
+    /// Use the shell's canvas color on the native grid as well as the history inset.
     pub(crate) fn reference_terminal_theme(&self) -> theme::Theme {
         let mut theme = self.current_theme.clone();
-        theme.terminal.background = [4, 10, 21];
+        let [r, g, b, _] = shell::token::TERMINAL;
+        theme.terminal.background = [r, g, b];
         theme.terminal.foreground = [239, 245, 255];
         theme.terminal.cursor = color::ACCENT;
         theme.tabbar.active_border = color::ACCENT;
@@ -1017,9 +1017,12 @@ impl TerminalApp {
                 if bounds.width() > 470.0 && brand.right() <= identity_right {
                     product_identity(ui, brand, "ember");
                 }
-                if bounds.width() > 700.0 {
-                    let _ = paint_topbar_title(ui, layout.titlebar.height, scale, identity_right);
-                }
+                let search_left = if bounds.width() > 700.0 {
+                    paint_topbar_title(ui, layout.titlebar.height, scale, identity_right)
+                        .map_or(132.0, |rect| rect.right() + 20.0)
+                } else {
+                    132.0
+                };
                 let button_h = shell::chrome_control_height(self.config.effective_ui_font_size());
                 let control_top = (layout.titlebar.height - button_h) * 0.5;
                 let toggle_w = 32.0;
@@ -1105,15 +1108,15 @@ impl TerminalApp {
                             r,
                             egui::Button::new(
                                 RichText::new(label)
-                                    .size(10.0 * scale)
+                                    .size(12.0 * scale)
                                     .color(shell::rgba(shell::token::TEXT)),
                             )
                             .truncate()
-                            .fill(shell::rgba(if selected {
-                                shell::token::ACCENT_TOP
+                            .fill(if selected {
+                                Color32::from_rgb(69, 105, 207)
                             } else {
-                                shell::token::BUTTON
-                            }))
+                                Color32::from_rgb(33, 46, 67)
+                            })
                             .stroke(Stroke::new(1.0, shell::rgba(shell::token::BORDER)))
                             .corner_radius(shell::CONTROL_RADIUS),
                         );
@@ -1179,12 +1182,15 @@ impl TerminalApp {
                     self.schedule_config_save();
                 }
                 ui.spacing_mut().button_padding = mode_padding;
-                let search_right = settings.left() - 8.0 - 2.0 * mode_width - 6.0 - 12.0;
-                if bounds.width() >= 1250.0 && search_right > 600.0 {
-                    let width = (bounds.width() * 0.3).min(360.0).min(search_right - 260.0);
+                let search_right = mode_left - 12.0;
+                let space = search_right - search_left;
+                if space >= 280.0 * scale.max(1.0) {
+                    let width = (bounds.width() - 560.0).clamp(280.0, 440.0).min(space);
                     let r = egui::Rect::from_min_size(
                         egui::pos2(
-                            ((bounds.width() - width) * 0.5).min(search_right - width),
+                            ((bounds.width() - width) * 0.5)
+                                .min(search_right - width)
+                                .max(search_left),
                             control_top,
                         ),
                         egui::vec2(width, button_h),
@@ -1199,7 +1205,7 @@ impl TerminalApp {
                         .put(
                             r,
                             egui::Button::new("")
-                                .fill(shell::rgba(shell::token::BUTTON))
+                                .fill(Color32::from_rgb(14, 22, 37))
                                 .stroke(Stroke::new(1.0, shell::rgba(shell::token::BORDER)))
                                 .corner_radius(shell::CONTROL_RADIUS),
                         )
@@ -1222,7 +1228,7 @@ impl TerminalApp {
                     let shortcut_galley = (scale <= 1.0).then(|| {
                         ui.painter().layout_no_wrap(
                             shortcut,
-                            FontId::monospace(8.5 * scale),
+                            FontId::monospace(11.0 * scale),
                             shell::rgba(shell::token::TEXT),
                         )
                     });
@@ -1237,12 +1243,12 @@ impl TerminalApp {
                     ui.painter().with_clip_rect(caption).text(
                         r.left_center() + egui::vec2(32.0, 0.0),
                         egui::Align2::LEFT_CENTER,
-                        if scale > 1.0 {
+                        if caption.width() < 234.0 * scale {
                             "Search"
                         } else {
-                            "Search commands, files, tools…"
+                            "Search commands, files, sessions…"
                         },
-                        FontId::proportional(10.0 * scale),
+                        FontId::proportional(12.0 * scale),
                         shell::rgba(shell::token::MUTED_TEXT),
                     );
                     if let Some(galley) = shortcut_galley {
@@ -1269,6 +1275,24 @@ impl TerminalApp {
                             pill_rect.center().y - galley.size().y * 0.5,
                         );
                         painter.galley(position, galley, shell::rgba(shell::token::TEXT));
+                    }
+                } else if space >= 32.0 {
+                    let r = egui::Rect::from_min_size(
+                        egui::pos2(search_right - 32.0, control_top),
+                        egui::vec2(32.0, button_h),
+                    );
+                    let button = ui.put(
+                        r,
+                        egui::Button::new("").fill(shell::rgba(shell::token::BUTTON)),
+                    );
+                    icon(
+                        ui,
+                        egui::Rect::from_center_size(r.center(), egui::Vec2::splat(16.0)),
+                        Icon::Search,
+                        shell::rgba(shell::token::TEXT),
+                    );
+                    if button.on_hover_text("Command palette").clicked() {
+                        self.open_command_palette(ui.ctx());
                     }
                 }
             });
@@ -1408,6 +1432,10 @@ impl TerminalApp {
             ui,
             self.config.effective_ui_font_size() / config::DEFAULT_FONT_SIZE,
         );
+        let scale = self.config.effective_ui_font_size() / config::DEFAULT_FONT_SIZE;
+        for font in ui.style_mut().text_styles.values_mut() {
+            font.size = 12.0 * scale;
+        }
         let enabled = self.config.agent_workspace_enabled;
         let mut menu_ids = Vec::new();
         ui.horizontal_wrapped(|ui| {
@@ -1576,7 +1604,8 @@ impl TerminalApp {
     }
 
     pub(crate) fn render_reference_spaces(&mut self, ui: &mut egui::Ui) {
-        if !self.config.agent_workspace_enabled {
+        // The sample destinations have no live navigation action.
+        if !conversation::fixture_enabled() || !self.config.agent_workspace_enabled {
             return;
         }
         let scale = self.config.effective_ui_font_size() / config::DEFAULT_FONT_SIZE;
@@ -1994,7 +2023,7 @@ impl TerminalApp {
         for (label, value) in &fields {
             ui.label(
                 RichText::new(*label)
-                    .size(9.0 * scale)
+                    .size(11.0 * scale)
                     .color(rgb(color::CHROME_MUTED)),
             );
             ui.add(egui::Label::new(RichText::new(value).size(9.0 * scale)).wrap())
@@ -2469,7 +2498,7 @@ impl TerminalApp {
             [rect.left_bottom(), rect.right_bottom()],
             Stroke::new(1.0, rgb(color::LIGHT_BORDER)),
         );
-        shell::bounded_ui_at(ui, rect.shrink2(egui::vec2(28.0, 8.0)), |ui| {
+        shell::bounded_ui_at(ui, rect.shrink2(egui::vec2(14.0, 8.0)), |ui| {
             ui.visuals_mut().override_text_color = Some(rgb(color::CANVAS_TEXT));
             let origin = ui.max_rect().min;
             let title_width = (ui.available_width()
@@ -2511,7 +2540,7 @@ impl TerminalApp {
                     } else {
                         "Block session · Local"
                     })
-                    .size(9.0 * scale)
+                    .size(11.0 * scale)
                     .color(rgb(color::CHROME_MUTED)),
                 )
                 .truncate()
@@ -2669,7 +2698,7 @@ mod reference_panel_tests {
                 let measured = ctx.fonts_mut(|fonts| {
                     fonts.layout_no_wrap(
                         "Ember".into(),
-                        egui::FontId::proportional(10.0 * scale),
+                        egui::FontId::proportional(16.0 * scale),
                         egui::Color32::WHITE,
                     )
                 });

@@ -1830,6 +1830,8 @@ pub struct TerminalRenderer {
     /// Geometry belongs to the terminal that painted it, not the renderer slot.
     last_content_terminal: Option<usize>,
     pub workspace_outer_rect: Option<egui::Rect>,
+    /// Blank history in this frame only. Never includes the native prompt.
+    pub(crate) entry_area: Option<egui::Rect>,
     /// Authenticated buffer text/GUI styles. Terminal cells remain only the
     /// compatibility surface outside this frame's buffer rectangle.
     pub native_vim9_frame: Option<std::sync::Arc<jterm_core::vim9::Vim9RenderFrame>>,
@@ -2026,6 +2028,7 @@ impl TerminalRenderer {
             last_content_rect: None,
             last_content_terminal: None,
             workspace_outer_rect: None,
+            entry_area: None,
             native_vim9_frame: None,
             native_vim9_input_snapshot: None,
             native_vim9_font_size: None,
@@ -5429,6 +5432,7 @@ impl TerminalRenderer {
         self.retained_selection_released = false;
         self.companion_surface = None;
         self.workspace_outer_rect = Some(rect);
+        self.entry_area = None;
         self.chat_input_action = None;
         let initial_scroll_offset = terminal.scroll_offset;
         let pixels_per_point = ui.ctx().pixels_per_point().max(0.1);
@@ -6521,37 +6525,22 @@ impl TerminalRenderer {
             );
         }
 
-        if !self.glass_chat_requested {
-            if let Some(composer) = viewport.chat_composer_rows() {
-                let empty_history = viewport
+        if !self.glass_chat_requested
+            && !retained
+            && native_buffer.is_none()
+            && viewport.scroll_offset() == 0
+            && terminal.command_records().len() == 1
+            && terminal.preedit_text.is_empty()
+            && terminal.prompt_input_is_empty()
+            && viewport.chat_composer_rows().is_some_and(|composer| {
+                viewport
                     .cells()
                     .iter()
                     .take(composer.start)
-                    .all(|row| row.iter().all(|cell| cell.character.is_whitespace()));
-                if empty_history && background_rect.height() > 100.0 {
-                    let hint = egui::Rect::from_min_max(
-                        background_rect.min + egui::vec2(12.0, 12.0),
-                        egui::pos2(background_rect.right() - 12.0, background_rect.top() + 76.0),
-                    );
-                    painter.rect_filled(hint, 8.0, Color32::from_white_alpha(8));
-                    for (offset, text, size) in [
-                        (-10.0, "Finished commands become reusable cards here.", 10.0),
-                        (
-                            10.0,
-                            "Click a card header to select · Right-click for actions",
-                            9.0,
-                        ),
-                    ] {
-                        painter.with_clip_rect(hint).text(
-                            hint.center() + egui::vec2(0.0, offset),
-                            egui::Align2::CENTER_CENTER,
-                            text,
-                            FontId::proportional(size),
-                            crate::glass_shell::rgba(crate::glass_shell::token::MUTED_TEXT),
-                        );
-                    }
-                }
-            }
+                    .all(|row| row.iter().all(|cell| cell.character.is_whitespace()))
+            })
+        {
+            self.entry_area = Some(background_rect);
         }
 
         self.draw_reference_foreground_footer(ui, terminal);

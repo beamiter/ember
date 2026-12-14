@@ -43,6 +43,7 @@ mod observer;
 mod observer_identity;
 mod observer_window;
 pub(crate) mod terminal_attachment;
+mod terminal_entry;
 mod terminal_focus;
 mod terminal_views;
 use jterm_core::jterm_remote_client as jwm_remote_session;

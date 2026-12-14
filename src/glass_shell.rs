@@ -1076,7 +1076,7 @@ mod tests {
                 l.composer.width,
                 l.composer.height
             ),
-            (356.0, 930.0, 938.0, 36.0)
+            (338.0, 930.0, 974.0, 36.0)
         );
         let hidden = l.without_inspector();
         assert_eq!(hidden.center.width - l.center.width, 290.0);

@@ -1734,7 +1734,7 @@ fn draw_block_workspace(
         {
             action = Some(BlockWorkspaceAction::Deselect);
         }
-    } else if inner.width() >= 650.0 {
+    } else if inner.width() >= 650.0 && snapshot.completed_count > 0 {
         for (label, command, tip) in [
             (
                 "Previous",
@@ -1747,10 +1747,7 @@ fn draw_block_workspace(
                 "Select a newer completed block",
             ),
         ] {
-            if fits(row, label)
-                && block_workspace_control(row, focus, label, snapshot.completed_count > 0, tip)
-                    .clicked()
-            {
+            if fits(row, label) && block_workspace_control(row, focus, label, true, tip).clicked() {
                 action = Some(BlockWorkspaceAction::Command(command));
             }
         }
@@ -1791,7 +1788,7 @@ fn draw_block_workspace(
     } else if !snapshot.status.is_empty() {
         snapshot.status.clone()
     } else if snapshot.completed_count == 0 {
-        "Run a command to create a block".to_owned()
+        "Live · 0 commands".to_owned()
     } else if snapshot.prompt_ready {
         "Prompt ready".to_owned()
     } else {
@@ -3673,6 +3670,44 @@ impl TerminalApp {
                     &self.hovered_link,
                     single_presentation_rect,
                 );
+                if let Some(area) = self.renderer.entry_area {
+                    if session.purpose == crate::session::SessionPurpose::Interactive
+                        && session.entry != crate::session::EntryPhase::Dismissed
+                    {
+                        let action = crate::terminal_entry::show(
+                            ui,
+                            area,
+                            &session_id,
+                            session.entry,
+                            &self.keybindings,
+                            self.config.effective_ui_font_size() / crate::config::DEFAULT_FONT_SIZE,
+                            terminal_interaction_enabled,
+                        );
+                        if let Some(action) = action {
+                            drop(terminal_guard);
+                            match action {
+                                crate::terminal_entry::Action::Focus => {
+                                    session.entry = crate::session::EntryPhase::Compact;
+                                    self.return_focus_to_terminal(ctx);
+                                }
+                                crate::terminal_entry::Action::Remote => {
+                                    self.dispatch_command(
+                                        ctx,
+                                        crate::keybindings::Command::RemotePicker,
+                                    );
+                                }
+                                crate::terminal_entry::Action::New => {
+                                    self.dispatch_command(
+                                        ctx,
+                                        crate::keybindings::Command::SessionNew,
+                                    );
+                                }
+                            }
+                            ctx.request_repaint();
+                            return;
+                        }
+                    }
+                }
                 copy_retained_terminal_selection(
                     &mut self.renderer,
                     &terminal_guard,

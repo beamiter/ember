@@ -18,6 +18,13 @@ The project is under active development. It is useful as a daily terminal for
 testing, but compatibility with every TUI and escape sequence is not yet
 claimed.
 
+## 启动与输入
+
+打开空白 Block 终端就可以直接输入，第一条命令仍由底部的 Shell 处理。
+点击 **Use this shell** 可收起欢迎区，继续使用当前终端。**Connect over SSH**
+打开远程主机选择或配置提示，**New shell** 在新标签中打开终端。
+可用空间不足时显示精简提示。开始输入后，引导会自动消失。
+
 ## Agent Workspace
 
 左侧常驻会话导航统一列出 CLI 会话、共享 API 对话、任务和普通终端。点击后在中央打开对应的真实终端或原生对话；API 草稿、历史、置顶和阅读位置由共享存储管理。CLI 会话可用 **Ctrl+]** 脱离，并在另一终端界面重新连接同一受管 PTY。任务视图默认开启，显式关闭配置仍保留。
