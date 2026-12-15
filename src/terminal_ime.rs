@@ -106,6 +106,12 @@ impl Ownership {
         !matches!(self.composition, Composition::Idle)
     }
 
+    /// An empty preedit or a cancelled owner may still have a late commit
+    /// to quarantine. Neither should disable fresh navigation indefinitely.
+    pub fn has_visible_preedit(&self) -> bool {
+        matches!(self.composition, Composition::Active { empty: false })
+    }
+
     /// A preedit first observed after a pointer ownership boundary has no
     /// proven terminal recipient. Keep its eventual Commit quarantined too.
     pub fn reject_unowned_preedit(&mut self) {

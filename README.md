@@ -1225,8 +1225,9 @@ Defaults include:
 | --- | --- |
 | New session | `Ctrl+Shift+T` |
 | Close focused pane and its session | `Ctrl+Shift+W` |
-| Next / previous session | `Ctrl+Tab` / `Ctrl+Shift+Tab` (`Ctrl+PageDown` / `Ctrl+PageUp`) |
-| Sessions 1–8 / last session | `Ctrl+1`…`Ctrl+8` / `Ctrl+9` |
+| Next / previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab` (`Ctrl+PageDown` / `Ctrl+PageUp`) |
+| Tabs 1–8 / last tab | `Ctrl+1`…`Ctrl+8` / `Ctrl+9` |
+| Switch to last used tab | `Ctrl+Alt+P` |
 | Last active session | `Ctrl+\`` |
 | Copy / paste | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
 | Search | `Ctrl+Shift+F` |
@@ -1314,6 +1315,12 @@ are not bindable commands, they are also listed verbatim in the `Ctrl+Shift+/`
 help panel, and every unbound command there (and in the command palette) now
 shows the `block:*`-style id to write in `keybindings.toml` instead of the
 word “unbound”.
+
+`Ctrl+Alt+P` (`session:recent`) alternates between the two most recently
+visited tabs in this window. It skips closed tabs and returns to the focused
+pane of each split, even after pinning or reordering. Switching panes within
+a tab only updates the separate **Last Active Session** history. Tab visits
+start fresh when the window opens.
 
 Bindings in `~/.config/ember/keybindings.toml` override defaults. The file is
 a flat TOML table:

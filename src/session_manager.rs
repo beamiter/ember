@@ -478,6 +478,22 @@ pub fn get_foreground_command(shell_pid: i32) -> Option<String> {
     jterm_core::process::process_comm(foreground_pgid)
 }
 
+/// Preserve both ends of the session toggle across temporary tab previews.
+pub struct SessionFocusHistory {
+    pub(crate) origin: String,
+    previous: Option<String>,
+}
+
+impl SessionFocusHistory {
+    fn previous_after(self, final_session: &str) -> Option<String> {
+        if self.origin == final_session {
+            self.previous
+        } else {
+            Some(self.origin)
+        }
+    }
+}
+
 /// SessionManager - 管理所有终端会话
 pub struct SessionManager {
     sessions: Vec<Session>,
@@ -1347,6 +1363,26 @@ impl SessionManager {
         }
     }
 
+    /// Snapshot the active and previous sessions before previewing other tabs.
+    pub fn capture_focus_history(&self) -> Option<SessionFocusHistory> {
+        Some(SessionFocusHistory {
+            origin: self
+                .sessions
+                .get(self.active_index)?
+                .metadata
+                .session_id
+                .clone(),
+            previous: self.previous_session_id.clone(),
+        })
+    }
+
+    /// Commit only the final focus change, ignoring intermediate previews.
+    pub fn finish_focus_preview(&mut self, before: Option<SessionFocusHistory>) {
+        if let (Some(before), Some(active)) = (before, self.sessions.get(self.active_index)) {
+            self.previous_session_id = before.previous_after(&active.metadata.session_id);
+        }
+    }
+
     /// Resolve the most recently left session without mutating activation.
     /// Callers must route the returned index through TerminalApp's single
     /// activation path so focus authority epochs cannot miss the switch.
@@ -1620,6 +1656,19 @@ fn refreshed_unseen_output(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recent_tab_hover_only_commits_the_final_session_transition() {
+        let before = || super::SessionFocusHistory {
+            origin: "B".into(),
+            previous: Some("A".into()),
+        };
+        // Cancelling a preview of C or moving B into a split in C leaves
+        // B focused. Moving a background source D instead really leaves B.
+        assert_eq!(before().previous_after("B").as_deref(), Some("A"));
+        assert_eq!(before().previous_after("D").as_deref(), Some("B"));
+        assert_eq!(before().previous_after("C").as_deref(), Some("B"));
+    }
+
     use super::{
         background_pump_order, bell_sets_unseen, refreshed_unseen_output,
         restored_or_fresh_session_id, retry_pending_input, user_input_flush_block,

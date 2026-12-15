@@ -49,6 +49,7 @@ pub enum Command {
     SessionPrev,
     SessionJump(usize), // 跳转到第 N 个会话 (0-8)
     SessionLast,        // 浏览器语义：Ctrl+9 跳到最后一个会话
+    SessionRecent,      // 最近访问的另一个标签页，保留该标签内的窗格焦点
     SessionPrevActive,  // 在最近两个会话间快速来回(类似 Vim Ctrl+^)
 
     // === 编辑操作 ===
@@ -234,6 +235,7 @@ impl std::fmt::Display for Command {
             Command::SessionPrev => write!(f, "session:prev"),
             Command::SessionJump(n) => write!(f, "session:jump:{}", n),
             Command::SessionLast => write!(f, "session:last"),
+            Command::SessionRecent => write!(f, "session:recent"),
             Command::SessionPrevActive => write!(f, "session:prev_active"),
             Command::EditCopy => write!(f, "edit:copy"),
             Command::QuickSelect => write!(f, "edit:quick_select"),
@@ -364,6 +366,7 @@ impl std::str::FromStr for Command {
             "session:next" => Ok(Command::SessionNext),
             "session:prev" => Ok(Command::SessionPrev),
             "session:last" => Ok(Command::SessionLast),
+            "session:recent" => Ok(Command::SessionRecent),
             "session:prev_active" => Ok(Command::SessionPrevActive),
             "edit:copy" => Ok(Command::EditCopy),
             "edit:quick_select" => Ok(Command::QuickSelect),
@@ -510,6 +513,9 @@ impl KeyBindings {
         bindings
             .bindings
             .insert("ctrl+pageup".to_string(), "session:prev".to_string());
+        bindings
+            .bindings
+            .insert("ctrl+alt+p".to_string(), "session:recent".to_string());
         bindings
             .bindings
             .insert("ctrl+`".to_string(), "session:prev_active".to_string());
@@ -1220,6 +1226,7 @@ mod tests {
 
         for command in [
             Command::SessionLast,
+            Command::SessionRecent,
             Command::PaneFocusLeft,
             Command::PaneFocusRight,
             Command::PaneFocusUp,
@@ -1352,6 +1359,7 @@ mod tests {
             ("ctrl+shift+tab", Command::SessionPrev),
             ("ctrl+pagedown", Command::SessionNext),
             ("ctrl+pageup", Command::SessionPrev),
+            ("ctrl+alt+p", Command::SessionRecent),
             ("ctrl+shift+o", Command::ConfigToggle),
             ("ctrl+backslash", Command::SidebarToggle),
             // 家族契约：Ctrl+Shift+Alt+A 是 AI 聊天面板（anvil/forge/frost
@@ -1537,6 +1545,40 @@ mod tests {
                 Some(resize)
             );
         }
+    }
+
+    #[test]
+    fn recent_tab_binding_is_independent_of_pane_history_and_can_be_overridden() {
+        let mut bindings = KeyBindings::default_bindings();
+        assert_eq!(
+            bindings.pretty_bindings_for("session:recent"),
+            ["Ctrl+Alt+P"]
+        );
+        let overrides = KeyBindings {
+            bindings: HashMap::from([
+                ("Alt+Control+P".into(), "session:new".into()),
+                ("Ctrl+F8".into(), "session:recent".into()),
+            ]),
+        };
+        assert!(bindings.merge_user_bindings(overrides).is_empty());
+        assert_eq!(
+            bindings.get_command("ctrl+alt+p"),
+            Some(Command::SessionNew)
+        );
+        assert_eq!(
+            bindings.get_command("ctrl+f8"),
+            Some(Command::SessionRecent)
+        );
+        assert_eq!(
+            bindings.get_command("ctrl+`"),
+            Some(Command::SessionPrevActive)
+        );
+        assert!(bindings
+            .merge_user_bindings(KeyBindings {
+                bindings: HashMap::from([("ctrl+f8".into(), "none".into())]),
+            })
+            .is_empty());
+        assert!(bindings.pretty_bindings_for("session:recent").is_empty());
     }
 
     #[test]

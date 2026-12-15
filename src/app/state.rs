@@ -275,7 +275,7 @@ pub struct TerminalApp {
     /// Stable identity of the tab that was active when a tab drag began.
     /// Hover activation is only a preview: cancellation, an invalid drop, or
     /// loss of window focus restores this tab even if indices moved meanwhile.
-    pub tab_drag_origin_active_session_id: Option<String>,
+    pub(crate) tab_drag_origin_history: Option<crate::session_manager::SessionFocusHistory>,
     /// 拖拽起点在拖拽方向上的坐标:顶部栏取 x,侧边栏取 y。两处列表现在可以
     /// 同帧显示,所以必须配合 [`Self::tab_drag_origin`] 才有意义。
     pub drag_start_pos: Option<f32>,
@@ -367,6 +367,8 @@ pub struct TerminalApp {
 
     // Keybindings
     pub keybindings: keybindings::KeyBindings,
+    /// Keep a dispatched recent-tab chord owned when its modifiers lift first.
+    pub(crate) held_recent_tab_key: Option<egui::Key>,
 
     // Command palette
     pub command_palette: command_palette::CommandPalette,

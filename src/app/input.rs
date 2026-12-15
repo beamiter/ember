@@ -796,7 +796,7 @@ fn ordered_key_presses_with_native_keys(
 ) -> OrderedKeyBatch {
     let mut batch = OrderedKeyBatch::default();
     let mut terminal_input_before = false;
-    let mut printable_press_awaiting_text = false;
+    let mut paired_text_index = None;
     let mut ime_commits_before = Vec::new();
 
     for (event_index, event) in events.iter().enumerate() {
@@ -809,9 +809,7 @@ fn ordered_key_presses_with_native_keys(
                 pressed: true,
                 ..
             } => {
-                // If the previous printable press emitted no Text event, a new
-                // press ends that possible pairing.
-                printable_press_awaiting_text = is_printable_key(*key);
+                paired_text_index = paired_bound_text(events, event_index);
                 let lookup = |key| {
                     build_keybinding_string(key, *modifiers)
                         .and_then(|chord| bindings.get_command(&chord))
@@ -839,6 +837,14 @@ fn ordered_key_presses_with_native_keys(
                         None
                     }
                 });
+                // Some layouts report AltGr as Ctrl+Alt. A paired character
+                // belongs to the current editor or terminal, not a tab switch.
+                let command = command.filter(|command| {
+                    !(*command == keybindings::Command::SessionRecent
+                        && modifiers.ctrl
+                        && modifiers.alt
+                        && matches!(events.get(event_index + 1), Some(egui::Event::Text(text)) if !text.is_empty()))
+                });
                 batch.presses.push(OrderedKeyPress {
                     event_index,
                     event: event.clone(),
@@ -853,12 +859,7 @@ fn ordered_key_presses_with_native_keys(
             // egui normally emits Key then Text for one printable press. The
             // Key already determines whether that input was consumed or must
             // reach the PTY; do not treat its paired Text as a later action.
-            egui::Event::Text(text) if printable_press_awaiting_text => {
-                printable_press_awaiting_text = false;
-                if text.is_empty() {
-                    continue;
-                }
-            }
+            egui::Event::Text(_) if paired_text_index == Some(event_index) => {}
             egui::Event::Text(text) if !text.is_empty() => terminal_input_before = true,
             // Paste is delivered later in update, possibly through the OSC
             // paste protocol, so later commands cannot overtake it.
@@ -1012,7 +1013,9 @@ enum OrderedPressOutcome {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct OrderedDispatchResult {
-    consumed: Vec<(egui::Key, egui::Modifiers)>,
+    /// Original event indices, not just chords. An AltGr character and a
+    /// shortcut can have identical key and modifier fields in the same frame.
+    consumed: Vec<usize>,
     close_requested: bool,
     claimed_rest: bool,
 }
@@ -1027,15 +1030,15 @@ fn dispatch_ordered_key_presses(
         match dispatch(press, index - result.consumed.len()) {
             OrderedPressOutcome::Ignored => {}
             OrderedPressOutcome::Consumed => {
-                result.consumed.push((press.key, press.modifiers));
+                result.consumed.push(press.event_index);
             }
             OrderedPressOutcome::ClaimRest => {
-                result.consumed.push((press.key, press.modifiers));
+                result.consumed.push(press.event_index);
                 result.claimed_rest = true;
                 break;
             }
             OrderedPressOutcome::CloseViewport => {
-                result.consumed.push((press.key, press.modifiers));
+                result.consumed.push(press.event_index);
                 result.close_requested = true;
                 break;
             }
@@ -1120,6 +1123,68 @@ fn withhold_paste_suffix(events: &mut Vec<egui::Event>, boundary: usize) {
     });
 }
 
+/// egui emits Key and its Text consecutively. Never search past a release,
+/// an IME event or any other boundary for an unrelated text-only input.
+fn paired_bound_text(events: &[egui::Event], key_index: usize) -> Option<usize> {
+    match events.get(key_index..)? {
+        [egui::Event::Key {
+            key, pressed: true, ..
+        }, egui::Event::Text(_), ..]
+            if is_printable_key(*key) =>
+        {
+            Some(key_index + 1)
+        }
+        _ => None,
+    }
+}
+
+fn remove_handled_frame_events(
+    events: &mut Vec<egui::Event>,
+    presses: Vec<usize>,
+    mut handled: Vec<usize>,
+) {
+    // Resolve pairs before removing anything. Removing an IME commit first
+    // could make an unrelated Text appear adjacent to a shortcut.
+    for index in presses {
+        handled.push(index);
+        handled.extend(paired_bound_text(events, index));
+    }
+    handled.sort_unstable();
+    handled.dedup();
+    for index in handled.into_iter().rev() {
+        events.remove(index);
+    }
+}
+
+/// Find and the ordered router hold separate copies of the frame. Earlier
+/// shortcuts may already have been removed from the editor, so locate this
+/// exact occurrence by counting identical presses still to come.
+fn consume_widget_press(
+    events: &mut Vec<egui::Event>,
+    frame: &[egui::Event],
+    press: &OrderedKeyPress,
+) {
+    let later = frame[press.event_index + 1..]
+        .iter()
+        .filter(|event| **event == press.event)
+        .count();
+    let Some((index, _)) = events
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, event)| **event == press.event)
+        .nth(later)
+    else {
+        return;
+    };
+    if let Some(text) = paired_bound_text(frame, press.event_index) {
+        if events.get(index + 1) == frame.get(text) {
+            events.remove(index + 1);
+        }
+    }
+    events.remove(index);
+}
+
 /// Remove one handled key press and the text event generated by that same
 /// printable key. Without consuming both halves, a user binding such as
 /// `alt+x = "config:toggle"` could open Settings and still type text. Do not
@@ -1143,22 +1208,10 @@ fn consume_bound_key_event(
     }) else {
         return;
     };
+    if let Some(index) = paired_bound_text(events, key_index) {
+        events.remove(index);
+    }
     events.remove(key_index);
-
-    if !is_printable_key(key) {
-        return;
-    }
-    let mut index = key_index;
-    while index < events.len() {
-        match &events[index] {
-            egui::Event::Text(_) => {
-                events.remove(index);
-                break;
-            }
-            egui::Event::Key { pressed: true, .. } => break,
-            _ => index += 1,
-        }
-    }
 }
 
 /// Legacy viewport scrolling is intentionally limited to PageUp/PageDown.
@@ -1497,6 +1550,7 @@ fn workspace_navigation_shortcut(
             command,
             keybindings::Command::SessionNext
                 | keybindings::Command::SessionPrev
+                | keybindings::Command::SessionRecent
                 | keybindings::Command::PaneFocusNext
                 | keybindings::Command::PaneFocusPrev
                 | keybindings::Command::PaneFocusLeft
@@ -1504,6 +1558,44 @@ fn workspace_navigation_shortcut(
                 | keybindings::Command::PaneFocusUp
                 | keybindings::Command::PaneFocusDown
         )
+}
+
+fn recent_tab_owns_repeat(held: &mut Option<egui::Key>, event: &egui::Event) -> bool {
+    if let egui::Event::Key {
+        key,
+        repeat,
+        pressed,
+        ..
+    } = event
+    {
+        if *held == Some(*key) {
+            if *pressed && *repeat {
+                return true;
+            }
+            // Also handle a release and a fresh press in one OS batch.
+            *held = None;
+        }
+    }
+    false
+}
+
+fn recent_tab_key_blocked(
+    ctx: &egui::Context,
+    event: &egui::Event,
+    terminal_ime: &crate::terminal_ime::Ownership,
+    find_query: Option<egui::Id>,
+) -> bool {
+    // A held toggle would bounce between tabs at the OS repeat rate. Leave
+    // the whole composition batch with its owner, including a final commit.
+    matches!(event, egui::Event::Key { repeat: true, .. })
+        || terminal_ime.has_visible_preedit()
+        || ctx.input(|input| {
+            input
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Ime(_)))
+        })
+        || find_query.is_some_and(|id| find_ime_owns_navigation(ctx, id))
 }
 
 impl TerminalApp {
@@ -2142,6 +2234,14 @@ impl TerminalApp {
             keybindings::Command::SessionLast => {
                 if let Some(last_tab) = self.tabs.len().checked_sub(1) {
                     self.activate_tab(last_tab);
+                }
+            }
+            keybindings::Command::SessionRecent => {
+                self.clear_workspace_drag();
+                if let Some(tab_idx) = self.tabs.recent_tab_index() {
+                    self.activate_tab(tab_idx);
+                } else {
+                    self.set_status("No other recently used tab");
                 }
             }
             keybindings::Command::SessionPrevActive => {
@@ -3002,6 +3102,8 @@ impl TerminalApp {
     }
 
     fn activate_previous_session(&mut self) -> bool {
+        // A dwell preview must be rolled back before resolving pane history.
+        self.clear_workspace_drag();
         let Some(index) = self.session_manager.previous_active_index() else {
             return false;
         };
@@ -3777,6 +3879,15 @@ impl TerminalApp {
                 terminal_input_seen = true;
                 selection_postdates_terminal_input = false;
             }
+            // A held binding can become Ctrl+P or printable 'p' once Alt or
+            // Ctrl lifts. Discard those repeats before resolving any new
+            // command, including their paired text in a focused Find field.
+            if recent_tab_owns_repeat(&mut self.held_recent_tab_key, &press.event) {
+                ctx.input_mut(|input| {
+                    consume_widget_press(&mut input.events, &self.frame_events, press)
+                });
+                return OrderedPressOutcome::Consumed;
+            }
             // Editor shortcuts are contextual: shell sessions keep every
             // existing terminal binding, and a native text field keeps its
             // own editing keys. Use the same ordered router as other commands
@@ -3803,14 +3914,29 @@ impl TerminalApp {
                     build_keybinding_string(press.key, press.modifiers).unwrap_or_default(),
                     command
                 );
+                if command == keybindings::Command::SessionRecent
+                    && (!focused
+                        || recent_tab_key_blocked(
+                            ctx,
+                            &press.event,
+                            &self.terminal_ime,
+                            self.find_query_focus_id
+                                .filter(|_| workspace_navigation_from_find),
+                        ))
+                {
+                    return OrderedPressOutcome::Consumed;
+                }
                 if workspace_navigation_from_find
                     && workspace_navigation_shortcut(&command, press.modifiers)
                 {
+                    if command == keybindings::Command::SessionRecent {
+                        self.held_recent_tab_key = Some(press.key);
+                    }
                     // Only the search target changes. Leave the editor's
                     // pending text, composition and selection with Find.
                     self.dispatch_command(ctx, command);
                     ctx.input_mut(|input| {
-                        consume_bound_key_event(&mut input.events, press.key, press.modifiers)
+                        consume_widget_press(&mut input.events, &self.frame_events, press)
                     });
                     return OrderedPressOutcome::Consumed;
                 }
@@ -3900,6 +4026,9 @@ impl TerminalApp {
                 }
 
                 let selection_before = self.block_selection.clone();
+                if command == keybindings::Command::SessionRecent {
+                    self.held_recent_tab_key = Some(press.key);
+                }
                 if terminal_paste {
                     // Successful leading pastes leave later host shortcuts
                     // available. A rejected paste owns the remaining input.
@@ -3988,6 +4117,9 @@ impl TerminalApp {
             }
         });
 
+        self.held_recent_tab_key = self
+            .held_recent_tab_key
+            .filter(|key| ctx.input(|input| input.key_down(*key)));
         if !terminal_input_blocked && !dispatch.claimed_rest && !dispatch.close_requested {
             for commit in &batch.trailing_ime_commits {
                 if !ime_commit_can_queue_now(terminal_input_seen, commit) {
@@ -4046,20 +4178,26 @@ impl TerminalApp {
             dispatch.consumed.pop();
         }
 
-        // Remove admitted IME commits and host-owned paired text in reverse
-        // order so the remaining event positions stay stable.
-        handled_event_indices.sort_unstable();
-        handled_event_indices.dedup();
-        for event_index in handled_event_indices.into_iter().rev() {
-            self.frame_events.remove(event_index);
-        }
-        for (key, modifiers) in dispatch.consumed {
-            consume_bound_key_event(&mut self.frame_events, key, modifiers);
-            if find_open_at_start && matches!(key, egui::Key::Enter | egui::Key::F3) {
-                // A configured Find shortcut already handled this press.
-                ctx.input_mut(|input| consume_bound_key_event(&mut input.events, key, modifiers));
+        if find_open_at_start {
+            for &index in &dispatch.consumed {
+                if let egui::Event::Key {
+                    key: key @ (egui::Key::Enter | egui::Key::F3),
+                    modifiers,
+                    ..
+                } = &self.frame_events[index]
+                {
+                    // A configured Find shortcut already handled this press.
+                    ctx.input_mut(|input| {
+                        consume_bound_key_event(&mut input.events, *key, *modifiers)
+                    });
+                }
             }
         }
+        remove_handled_frame_events(
+            &mut self.frame_events,
+            dispatch.consumed,
+            handled_event_indices,
+        );
         let menu_requested =
             self.renderer
                 .block_context_menu_requested(ctx.cumulative_frame_nr())
@@ -4284,10 +4422,141 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recent_tab_hold_keeps_modifier_release_repeats_out_of_the_new_pty() {
+        use egui::{Event, Key, Modifiers};
+        let mut held = Some(Key::P);
+        let mut events = vec![
+            key_repeat(Key::P, Modifiers::CTRL),
+            key_repeat(Key::P, Modifiers::NONE),
+            Event::Text("p".into()),
+            key_press(Key::X, Modifiers::NONE),
+            Event::Text("x".into()),
+            key_press(Key::P, Modifiers::NONE),
+            Event::Text("p".into()),
+        ];
+        let batch = ordered_key_presses(&events, &keybindings::KeyBindings::default());
+        let mut widget = events.clone();
+        let result = dispatch_ordered_key_presses(&batch.presses, |press, _| {
+            if recent_tab_owns_repeat(&mut held, &press.event) {
+                consume_widget_press(&mut widget, &events, press);
+                OrderedPressOutcome::Consumed
+            } else {
+                OrderedPressOutcome::Ignored
+            }
+        });
+        remove_handled_frame_events(&mut events, result.consumed, Vec::new());
+        assert_eq!(widget, events);
+        assert_eq!(held, None);
+        assert_eq!(
+            events,
+            [
+                key_press(Key::X, Modifiers::NONE),
+                Event::Text("x".into()),
+                key_press(Key::P, Modifiers::NONE),
+                Event::Text("p".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn recent_tab_consumes_only_its_own_press_between_altgr_and_text_only_input() {
+        use egui::{Event, Key, Modifiers};
+        let modifiers = Modifiers::CTRL | Modifiers::ALT;
+        let press = key_press(Key::P, modifiers);
+        let release = key_release(Key::P, modifiers);
+        let mut events = vec![
+            press.clone(),
+            Event::Text("π".into()),
+            release.clone(),
+            press.clone(),
+            release.clone(),
+            Event::Text("雪".into()),
+            press.clone(),
+            Event::Text("π".into()),
+        ];
+        let batch = ordered_key_presses(&events, &keybindings::KeyBindings::default());
+        assert!(batch.presses[2].terminal_input_before);
+        let mut widget = events.clone();
+        let result = dispatch_ordered_key_presses(&batch.presses, |press, _| {
+            if press.command == Some(keybindings::Command::SessionRecent) {
+                consume_widget_press(&mut widget, &events, press);
+                OrderedPressOutcome::Consumed
+            } else {
+                OrderedPressOutcome::Ignored
+            }
+        });
+        assert_eq!(result.consumed, [3]);
+        remove_handled_frame_events(&mut events, result.consumed, Vec::new());
+        assert_eq!(widget, events);
+        assert_eq!(
+            events,
+            [
+                press.clone(),
+                Event::Text("π".into()),
+                release.clone(),
+                release,
+                Event::Text("雪".into()),
+                press,
+                Event::Text("π".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn removing_an_admitted_ime_commit_does_not_pair_later_text_with_a_shortcut() {
+        use egui::{Event, ImeEvent, Key, Modifiers};
+        let mut events = vec![
+            key_press(Key::P, Modifiers::CTRL | Modifiers::ALT),
+            Event::Ime(ImeEvent::Commit("中".into())),
+            Event::Text("雪".into()),
+        ];
+        remove_handled_frame_events(&mut events, vec![0], vec![1]);
+        assert_eq!(events, [Event::Text("雪".into())]);
+    }
+
+    #[test]
+    fn recent_tab_key_respects_altgr_repeats_and_ime_ownership() {
+        use crate::terminal_ime::{Event, Owner, Ownership};
+        use egui::{Key, Modifiers};
+        let ctx = egui::Context::default();
+        let modifiers = Modifiers::CTRL | Modifiers::ALT;
+        let press = key_press(Key::P, modifiers);
+        let batch = ordered_key_presses(
+            &[press.clone(), press.clone(), egui::Event::Text("π".into())],
+            &keybindings::KeyBindings::default(),
+        );
+        assert_eq!(
+            batch.presses[0].command,
+            Some(keybindings::Command::SessionRecent)
+        );
+        assert_eq!(batch.presses[1].command, None);
+        let mut ime = Ownership::default();
+        ime.sync(Some(Owner {
+            epoch: 0,
+            instance: 1,
+        }));
+        assert!(!recent_tab_key_blocked(&ctx, &press, &ime, None));
+        assert!(recent_tab_key_blocked(
+            &ctx,
+            &key_repeat(Key::P, modifiers),
+            &ime,
+            None
+        ));
+        assert!(ime.admit(Event::Preedit { empty: false }));
+        assert!(recent_tab_key_blocked(&ctx, &press, &ime, None));
+        assert!(ime.admit(Event::Preedit { empty: true }));
+        assert!(!recent_tab_key_blocked(&ctx, &press, &ime, None));
+    }
+
+    #[test]
     fn workspace_navigation_keeps_plain_editor_keys_with_the_editor() {
         use keybindings::Command;
 
-        for command in [Command::PaneFocusLeft, Command::SessionNext] {
+        for command in [
+            Command::PaneFocusLeft,
+            Command::SessionNext,
+            Command::SessionRecent,
+        ] {
             assert!(!workspace_navigation_shortcut(
                 &command,
                 egui::Modifiers::NONE,
@@ -5400,9 +5669,7 @@ mod tests {
                     OrderedPressOutcome::Ignored
                 }
             });
-            for (key, modifiers) in result.consumed {
-                consume_bound_key_event(&mut events, key, modifiers);
-            }
+            remove_handled_frame_events(&mut events, result.consumed, Vec::new());
             if has_target {
                 assert!(events.is_empty(), "handled chord must not leak paired text");
             } else {
@@ -6694,7 +6961,7 @@ mod tests {
             }
         });
         assert_eq!(trace, ["open-palette"]);
-        assert_eq!(result.consumed, [(egui::Key::P, ctrl_shift)]);
+        assert_eq!(result.consumed, [0]);
     }
 
     #[test]
@@ -6898,6 +7165,15 @@ mod tests {
                 |ui| {
                     ui.memory_mut(|m| m.request_focus(id));
                     busy = find_ime_owns_navigation(ui.ctx(), id);
+                    assert_eq!(
+                        recent_tab_key_blocked(
+                            ui.ctx(),
+                            &key_press(egui::Key::P, egui::Modifiers::CTRL | egui::Modifiers::ALT),
+                            &crate::terminal_ime::Ownership::default(),
+                            Some(id),
+                        ),
+                        busy
+                    );
                     ui.add(
                         egui::TextEdit::singleline(&mut query)
                             .id(id)

@@ -2,6 +2,7 @@
 
 use super::commands::CommandTarget;
 use super::state::{TabDragOrigin, TerminalApp};
+use crate::session_manager::SessionFocusHistory;
 use crate::tab_manager::TabFlags;
 use crate::theme::ThemeExt as _;
 use eframe::egui;
@@ -358,8 +359,8 @@ impl TerminalApp {
     /// sidebar ever sees the release.
     fn clear_tab_drag(&mut self, origin: TabDragOrigin) {
         if self.tab_drag_origin == Some(origin) {
-            let restore_session_id = self.reset_tab_drag_state();
-            self.restore_tab_drag_origin(restore_session_id);
+            let before = self.reset_tab_drag_state();
+            self.restore_tab_drag_origin(before);
         }
     }
 
@@ -367,12 +368,12 @@ impl TerminalApp {
     /// Unlike cancellation, this discards the hover-preview origin.
     fn finish_tab_drag(&mut self, origin: TabDragOrigin) {
         if self.tab_drag_origin == Some(origin) {
-            self.reset_tab_drag_state();
+            let before = self.reset_tab_drag_state();
+            self.session_manager.finish_focus_preview(before);
         }
     }
 
-    fn reset_tab_drag_state(&mut self) -> Option<String> {
-        let restore_session_id = self.tab_drag_origin_active_session_id.take();
+    fn reset_tab_drag_state(&mut self) -> Option<SessionFocusHistory> {
         self.dragging_tab = None;
         self.dragging_tab_session_id = None;
         self.tab_drag_pointer_origin = None;
@@ -380,29 +381,24 @@ impl TerminalApp {
         self.tab_drag_hover_started_at = None;
         self.drag_start_pos = None;
         self.tab_drag_origin = None;
-        restore_session_id
+        self.tab_drag_origin_history.take()
     }
 
-    fn restore_tab_drag_origin(&mut self, session_id: Option<String>) {
-        let restore_tab = session_id
-            .as_deref()
-            .and_then(|session_id| self.session_manager.index_of(session_id))
+    fn restore_tab_drag_origin(&mut self, before: Option<SessionFocusHistory>) {
+        let restore_tab = before
+            .as_ref()
+            .and_then(|history| self.session_manager.index_of(&history.origin))
             .and_then(|session_idx| self.tabs.tab_of_session(session_idx))
             .filter(|&tab_idx| tab_idx != self.tabs.active_index());
         if let Some(tab_idx) = restore_tab {
-            self.activate_tab(tab_idx);
+            self.preview_tab(tab_idx);
         }
-    }
-
-    fn active_tab_session_id(&self) -> Option<String> {
-        self.tabs
-            .active_focused_session()
-            .and_then(|session_idx| self.session_manager.sessions().get(session_idx))
-            .map(|session| session.metadata.session_id.clone())
+        self.session_manager.finish_focus_preview(before);
     }
 
     pub(crate) fn finish_workspace_drag(&mut self) {
-        self.reset_tab_drag_state();
+        let before = self.reset_tab_drag_state();
+        self.session_manager.finish_focus_preview(before);
         self.pane_drag = None;
         self.dragging_divider = None;
     }
@@ -420,7 +416,7 @@ impl TerminalApp {
         self.tab_drag_pointer_origin = Some(pointer);
         self.tab_drag_hover_session_id = None;
         self.tab_drag_hover_started_at = None;
-        self.tab_drag_origin_active_session_id = self.active_tab_session_id();
+        self.tab_drag_origin_history = self.session_manager.capture_focus_history();
         self.drag_start_pos = Some(match origin {
             TabDragOrigin::TopBar => pointer.x,
             TabDragOrigin::Sidebar => pointer.y,
@@ -493,17 +489,17 @@ impl TerminalApp {
         };
         let elapsed = started_at.elapsed();
         if elapsed >= TAB_DRAG_HOVER_ACTIVATE_DELAY {
-            self.activate_tab(target_tab_idx);
+            self.preview_tab(target_tab_idx);
         } else {
             ctx.request_repaint_after(TAB_DRAG_HOVER_ACTIVATE_DELAY - elapsed);
         }
     }
 
     pub(crate) fn clear_workspace_drag(&mut self) {
-        let restore_session_id = self.reset_tab_drag_state();
+        let before = self.reset_tab_drag_state();
         self.pane_drag = None;
         self.dragging_divider = None;
-        self.restore_tab_drag_origin(restore_session_id);
+        self.restore_tab_drag_origin(before);
     }
 
     /// 当前 tab 的窗格布局。所有分屏操作都作用在它上面,因此不会波及其他 tab。
@@ -610,6 +606,16 @@ impl TerminalApp {
         }
         self.force_resize_session = true;
         true
+    }
+
+    /// Route the preview through normal pane, canvas and Find synchronization.
+    /// Preselecting it makes both activation calls a no-op for visit history.
+    fn preview_tab(&mut self, tab_idx: usize) {
+        if tab_idx < self.tabs.len() && tab_idx != self.tabs.active_index() {
+            self.suspend_active_tab_canvas();
+            self.tabs.preview(tab_idx);
+        }
+        self.activate_tab(tab_idx);
     }
 
     fn activate_tab_from_click(&mut self, tab_idx: usize) -> bool {
@@ -1401,12 +1407,15 @@ impl TerminalApp {
             .and_then(|session| session.metadata.custom_name.clone());
         let private_title = self.tabs.flags(tab_idx).private_title;
         let original = self.tabs.active_index();
-        self.activate_tab(tab_idx);
+        let before = self.session_manager.capture_focus_history();
+        self.preview_tab(tab_idx);
         let mode = self.config.effective_terminal_mode();
         let Some(new_tab) = self.new_tab() else {
-            self.activate_tab(original);
+            self.preview_tab(original);
+            self.session_manager.finish_focus_preview(before);
             return;
         };
+        self.session_manager.finish_focus_preview(before);
         self.tabs.set_active_presentation(mode);
         self.sync_tab_presentation();
         if let Some(name) = custom_name {

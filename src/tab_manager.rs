@@ -29,6 +29,9 @@ pub struct TabFlags {
 
 /// One tab: its private pane layout plus the flags the user set on it.
 struct Tab {
+    /// Window-local visit order. Zero means restored but not yet visited.
+    /// This moves with the layout even when its focused pane is replaced.
+    last_visit: u64,
     /// A live presentation follows the whole split through moves and pinning.
     presentation: Option<crate::config::TerminalMode>,
     layout: LayoutManager,
@@ -38,6 +41,7 @@ struct Tab {
 impl Tab {
     fn new(layout: LayoutManager) -> Self {
         Tab {
+            last_visit: 0,
             presentation: None,
             layout,
             flags: TabFlags::default(),
@@ -48,25 +52,24 @@ impl Tab {
 pub struct TabManager {
     tabs: Vec<Tab>,
     active: usize,
+    visit_clock: u64,
 }
 
 impl TabManager {
     /// 单 tab、单窗格的初始状态。
     pub fn new(session_idx: usize) -> Self {
-        TabManager {
-            tabs: vec![Tab::new(LayoutManager::new(session_idx))],
-            active: 0,
-        }
+        Self::from_layouts(vec![Tab::new(LayoutManager::new(session_idx))], 0)
     }
 
-    /// 从恢复出来的布局重建。空列表会退化成 `new(fallback_session_idx)`，
-    /// 因为「零个 tab」不是一个可渲染的状态。
-    fn from_layouts(tabs: Vec<Tab>, active: usize, fallback_session_idx: usize) -> Self {
-        if tabs.is_empty() {
-            return TabManager::new(fallback_session_idx);
-        }
+    /// Start a fresh visit history for a nonempty set of live layouts.
+    fn from_layouts(tabs: Vec<Tab>, active: usize) -> Self {
         let active = active.min(tabs.len() - 1);
-        let mut manager = TabManager { tabs, active };
+        let mut manager = TabManager {
+            tabs,
+            active,
+            visit_clock: 0,
+        };
+        manager.record_visit();
         // A snapshot written before pinning existed — or hand-edited — can
         // interleave pinned and unpinned tabs. Restoring re-establishes the
         // invariant instead of showing an order the app itself never produces.
@@ -99,6 +102,7 @@ impl TabManager {
                 restored_active_tab = Some(layouts.len());
             }
             layouts.push(Tab {
+                last_visit: 0,
                 layout,
                 presentation: snapshot.presentation,
                 flags: TabFlags {
@@ -119,6 +123,9 @@ impl TabManager {
             }
         }
 
+        if layouts.is_empty() {
+            return Self::new(active_session_idx);
+        }
         let active = restored_active_tab
             // 没记录活跃 tab（或它已失效）时跟着活跃会话走。
             .or_else(|| {
@@ -127,7 +134,7 @@ impl TabManager {
                     .position(|tab| tab.layout.contains_session(active_session_idx))
             })
             .unwrap_or(0);
-        Self::from_layouts(layouts, active, active_session_idx)
+        Self::from_layouts(layouts, active)
     }
 
     pub fn len(&self) -> usize {
@@ -143,6 +150,21 @@ impl TabManager {
 
     pub fn active_index(&self) -> usize {
         self.active
+    }
+
+    fn record_visit(&mut self) {
+        self.visit_clock += 1;
+        self.tabs[self.active].last_visit = self.visit_clock;
+    }
+
+    /// Only live tabs participate, so removing a tab also forgets its visit.
+    pub fn recent_tab_index(&self) -> Option<usize> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter(|(index, tab)| *index != self.active && tab.last_visit != 0)
+            .max_by_key(|(_, tab)| tab.last_visit)
+            .map(|(index, _)| index)
     }
 
     /// 每个 tab 的布局与它的标记状态，按 tab 顺序。持久化按这个顺序写出。
@@ -278,6 +300,16 @@ impl TabManager {
     }
 
     pub fn set_active(&mut self, tab_idx: usize) -> bool {
+        if !self.preview(tab_idx) {
+            return false;
+        }
+        self.record_visit();
+        true
+    }
+
+    /// Dwell during a drag and staging a duplicate can show a tab briefly.
+    /// Neither is a user visit, including when restoring the original tab.
+    pub fn preview(&mut self, tab_idx: usize) -> bool {
         if tab_idx >= self.tabs.len() || tab_idx == self.active {
             return false;
         }
@@ -323,6 +355,7 @@ impl TabManager {
         self.tabs
             .insert(at, Tab::new(LayoutManager::new(session_idx)));
         self.active = at;
+        self.record_visit();
         at
     }
 
@@ -332,12 +365,16 @@ impl TabManager {
         if tab_idx >= self.tabs.len() || self.tabs.len() <= 1 {
             return false;
         }
+        let removed_active = tab_idx == self.active;
         self.tabs.remove(tab_idx);
         if tab_idx < self.active {
             self.active -= 1;
         }
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
+        }
+        if removed_active {
+            self.record_visit();
         }
         true
     }
@@ -447,6 +484,7 @@ impl TabManager {
         // A drag must never act as an implicit "Show Title Details".
         self.tabs[target_tab_idx].flags.private_title |= source.flags.private_title;
         self.active = target_tab_idx;
+        self.record_visit();
         true
     }
 
@@ -482,6 +520,7 @@ impl TabManager {
         promoted.flags.private_title = source.flags.private_title;
         self.tabs.insert(inserted_at, promoted);
         self.active = inserted_at;
+        self.record_visit();
         // A promoted tab starts unpinned. Keep the existing invariant that all
         // pinned tabs lead while preserving `active` by identity.
         self.reorder_pinned_first();
@@ -518,6 +557,76 @@ mod tests {
         tabs.active_layout_mut()
             .split(session_idx, true)
             .expect("split");
+    }
+
+    fn switch_recent(tabs: &mut TabManager) -> usize {
+        let index = tabs.recent_tab_index().expect("another visited tab");
+        assert!(tabs.set_active(index));
+        tabs.active_focused_session().unwrap()
+    }
+
+    #[test]
+    fn recent_tab_follows_visits_through_pinning_reorder_and_close() {
+        let mut tabs = TabManager::new(0);
+        assert_eq!(tabs.recent_tab_index(), None);
+        tabs.insert_tab_after_active(1);
+        tabs.insert_tab_after_active(2);
+        tabs.insert_tab_after_active(3);
+        assert!(tabs.set_active(0));
+        assert!(!tabs.set_active(0));
+        assert!(!tabs.set_active(99));
+        tabs.toggle_pinned(3);
+        tabs.reorder(1, 3);
+        assert_eq!(switch_recent(&mut tabs), 3);
+        assert_eq!(switch_recent(&mut tabs), 0);
+        assert!(tabs.remove_tab(0)); // pinned session 3
+        tabs.on_session_removed(3);
+        assert_eq!(switch_recent(&mut tabs), 2);
+        // Closing active session 2 selects its neighbor, session 0. The
+        // remaining older visit is session 1, despite the compacted indices.
+        assert!(tabs.remove_tab(tabs.active_index()));
+        tabs.on_session_removed(2);
+        assert_eq!(tabs.active_focused_session(), Some(0));
+        assert_eq!(switch_recent(&mut tabs), 1);
+    }
+
+    #[test]
+    fn recent_tab_keeps_split_focus_and_forgets_a_merged_source() {
+        let mut tabs = TabManager::new(0);
+        tabs.insert_tab_after_active(1);
+        split_active(&mut tabs, 2);
+        assert!(tabs.active_layout_mut().focus_session(1));
+        assert!(tabs.active_layout_mut().toggle_focused_pane_zoom());
+        assert_eq!(switch_recent(&mut tabs), 0);
+        assert_eq!(switch_recent(&mut tabs), 1);
+        assert!(tabs.active_layout().is_zoomed());
+        assert!(tabs.promote_split_pane_to_tab(1));
+        assert_eq!(switch_recent(&mut tabs), 2);
+        assert!(tabs.move_single_pane_tab_to_split(1, 2, crate::layout::PaneDropDirection::Right));
+        assert_eq!(tabs.active_focused_session(), Some(1));
+        assert_eq!(switch_recent(&mut tabs), 0);
+        // The last focused pane closes offscreen. Its surviving sibling is
+        // still in the recent tab even after the global session indices shift.
+        tabs.on_session_removed(1);
+        assert_eq!(switch_recent(&mut tabs), 1);
+        assert_eq!(tabs.sessions_in(tabs.active_index()), [1]);
+    }
+
+    #[test]
+    fn recent_tab_skips_previews_and_unvisited_restored_tabs() {
+        let ids = ["a".into(), "b".into(), "c".into()];
+        let mut tabs = TabManager::restore(&[], &ids, 0, None);
+        assert_eq!(tabs.recent_tab_index(), None);
+        assert!(tabs.set_active(2));
+        assert!(tabs.preview(1));
+        assert!(!tabs.set_active(1)); // same-tab focus synchronization
+        assert!(tabs.preview(2));
+        assert_eq!(switch_recent(&mut tabs), 0);
+        // Staging a duplicate of a background tab keeps the actual origin.
+        assert!(tabs.preview(1));
+        tabs.insert_tab_after_active(3);
+        assert_eq!(switch_recent(&mut tabs), 0);
+        assert_eq!(switch_recent(&mut tabs), 3);
     }
 
     #[test]

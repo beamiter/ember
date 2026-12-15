@@ -251,6 +251,12 @@ impl CommandPalette {
                 crate::keybindings::Command::SessionLast,
             ),
             CommandInfo::new(
+                "Switch to last used tab",
+                CommandCategory::Session,
+                "Return to the most recent other tab and its focused pane",
+                crate::keybindings::Command::SessionRecent,
+            ),
+            CommandInfo::new(
                 "Last Active Session",
                 CommandCategory::Session,
                 "Switch back to the most recently focused pane, in whichever tab it lives",
@@ -1863,6 +1869,7 @@ mod tests {
             Command::SessionNext,
             Command::SessionPrev,
             Command::SessionLast,
+            Command::SessionRecent,
             Command::SessionPrevActive,
             Command::EditCopy,
             Command::QuickSelect,
