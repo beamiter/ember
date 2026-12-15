@@ -215,17 +215,16 @@ fn sessions_snapshot_for_persistence(
     let mut active_tab = None;
     let mut kept_tabs = Vec::new();
     for (original_index, (tab, flags, presentation)) in tabs.layouts().enumerate() {
-        // 含非常驻会话窗格的 tab 整页跳过：任务元数据是运行时专有的，把
-        // 窗格塞进快照只会在重启后冒出一个指向别处的重复页。被跳过页里
-        // 的交互会话在恢复时按孤儿各自落到单窗格 tab。
-        if tab.session_indices().into_iter().any(|index| {
-            session_manager.sessions().get(index).is_none_or(|session| {
-                session.purpose != crate::session::SessionPurpose::Interactive
-            })
-        }) {
-            continue;
-        }
-        let Some(mut snapshot) = tab.to_snapshot(&session_ids) else {
+        // Discard task leaves without orphaning their interactive siblings.
+        // Orphan adoption would silently undo the tab's title privacy and mode.
+        let Some(mut snapshot) = tab.restorable_snapshot(&session_ids, |index| {
+            session_manager
+                .sessions()
+                .get(index)
+                .is_some_and(|session| {
+                    session.purpose == crate::session::SessionPurpose::Interactive
+                })
+        }) else {
             continue;
         };
         // 固定/标记是 tab 级别的状态，布局快照本身不知道它们。
@@ -241,9 +240,19 @@ fn sessions_snapshot_for_persistence(
     if active_tab.is_none() && !kept_tabs.is_empty() {
         active_tab = Some(0);
     }
+    // If a task held focus, prefer a surviving shell in its own tab. The
+    // legacy session index and the tab's focused leaf should name the same PTY.
+    let active_index = active_tab
+        .and_then(|index| kept_tabs[index].focused_session_id.as_deref())
+        .and_then(|id| {
+            snapshots
+                .iter()
+                .position(|s| s.session_id.as_deref() == Some(id))
+        })
+        .or_else(|| session_manager.restorable_active_index());
     session_persistence::SessionsSnapshot::from_snapshots(
         snapshots,
-        session_manager.restorable_active_index(),
+        active_index,
         kept_tabs,
         active_tab,
     )
@@ -1153,5 +1162,32 @@ mod tests {
         // 活动下标全部重映射到过滤后的幸存空间。
         assert_eq!(snapshot.active_tab, Some(1));
         assert_eq!(snapshot.active_index, Some(1));
+
+        // A transient pane in a split must not turn the surviving live shell
+        // into an unprotected orphan, even when the transient pane has focus.
+        assert!(tabs.toggle_private_title(2));
+        tabs.set_active_presentation(crate::config::TerminalMode::Chat);
+        assert!(tabs.move_single_pane_tab_to_split(
+            task.session_index,
+            second.session_index,
+            crate::layout::PaneDropDirection::Right,
+        ));
+        assert!(manager.switch_session(task.session_index));
+        let mixed = sessions_snapshot_for_persistence(&manager, &tabs);
+        assert_eq!(mixed.sessions.len(), 2);
+        assert_eq!(mixed.tabs.len(), 2);
+        assert_eq!(mixed.tabs[1].root, snapshot.tabs[1].root);
+        assert_eq!(
+            mixed.tabs[1].focused_session_id,
+            snapshot.tabs[1].focused_session_id
+        );
+        assert!(mixed.tabs[1].private_title);
+        assert_eq!(
+            mixed.tabs[1].presentation,
+            Some(crate::config::TerminalMode::Chat)
+        );
+        assert_eq!(mixed.active_tab, Some(1));
+        assert_eq!(mixed.active_index, Some(1));
+        assert_eq!(tabs.active_focused_session(), Some(task.session_index));
     }
 }

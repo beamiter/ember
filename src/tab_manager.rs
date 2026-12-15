@@ -190,6 +190,31 @@ impl TabManager {
             .unwrap_or_default()
     }
 
+    /// The workspace lists sessions individually, including zoom-hidden
+    /// siblings. Resolve all private members in one pass over the tab layouts.
+    pub fn private_sessions(&self) -> std::collections::HashSet<usize> {
+        self.tabs
+            .iter()
+            .filter(|tab| tab.flags.private_title)
+            .flat_map(|tab| tab.layout.panes.iter().map(|pane| pane.session_idx))
+            .collect()
+    }
+
+    /// A zoomed tab still has background sessions. Ignore stale activity flags
+    /// from visible panes, including the one currently filling a zoomed tab.
+    pub fn has_unseen_output(&self, index: usize, mut unseen: impl FnMut(usize) -> bool) -> bool {
+        let Some(tab) = self.tabs.get(index) else {
+            return false;
+        };
+        if index == self.active && !tab.layout.is_zoomed() {
+            return false;
+        }
+        tab.layout
+            .panes
+            .iter()
+            .any(|pane| (index != self.active || !pane.focused) && unseen(pane.session_idx))
+    }
+
     /// 已标记的 tab 序号，升序。「关闭已标记标签页」以此为准。
     pub fn marked_tabs(&self) -> Vec<usize> {
         self.tabs
@@ -412,12 +437,15 @@ impl TabManager {
 
         // The source had exactly one leaf and the target has already adopted
         // it, so removing the now-redundant tab cannot drop a session or PTY.
-        self.tabs.remove(source_tab_idx);
+        let source = self.tabs.remove(source_tab_idx);
         let target_tab_idx = if source_tab_idx < target_tab_idx {
             target_tab_idx - 1
         } else {
             target_tab_idx
         };
+        // All panes share the destination presentation and title policy.
+        // A drag must never act as an implicit "Show Title Details".
+        self.tabs[target_tab_idx].flags.private_title |= source.flags.private_title;
         self.active = target_tab_idx;
         true
     }
@@ -448,8 +476,11 @@ impl TabManager {
         }
 
         let inserted_at = (source_tab_idx + 1).min(self.tabs.len());
-        self.tabs
-            .insert(inserted_at, Tab::new(LayoutManager::new(session_idx)));
+        let source = &self.tabs[source_tab_idx];
+        let mut promoted = Tab::new(LayoutManager::new(session_idx));
+        promoted.presentation = source.presentation;
+        promoted.flags.private_title = source.flags.private_title;
+        self.tabs.insert(inserted_at, promoted);
         self.active = inserted_at;
         // A promoted tab starts unpinned. Keep the existing invariant that all
         // pinned tabs lead while preserving `active` by identity.
@@ -644,6 +675,77 @@ mod tests {
             .collect();
         all.sort_unstable();
         assert_eq!(all, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn private_split_moves_keep_titles_hidden_and_use_the_destination_mode() {
+        use crate::config::TerminalMode::{Chat, Shell, Unified};
+        use crate::layout::PaneDropDirection;
+        for (source, target) in [(0, 1), (1, 0)] {
+            let mut tabs = TabManager::new(0);
+            tabs.insert_tab_after_active(1);
+            tabs.set_active(source);
+            tabs.set_active_presentation(Shell);
+            tabs.toggle_private_title(source);
+            tabs.set_active(target);
+            tabs.set_active_presentation(Chat);
+            assert!(tabs.move_single_pane_tab_to_split(source, target, PaneDropDirection::Right));
+            assert!(tabs.flags(0).private_title);
+            assert_eq!(tabs.active_presentation(Unified), Chat);
+            assert_eq!(tabs.active_focused_session(), Some(source));
+
+            tabs.toggle_pinned(0);
+            tabs.toggle_marked(0);
+            assert!(tabs.active_layout_mut().toggle_focused_pane_zoom());
+            assert_eq!(tabs.private_sessions(), [0, 1].into());
+            assert!(tabs.promote_split_pane_to_tab(source));
+            assert_eq!(tabs.active_presentation(Unified), Chat);
+            assert_eq!(
+                tabs.flags(1),
+                TabFlags {
+                    private_title: true,
+                    ..Default::default()
+                }
+            );
+            assert!(tabs.flags(0).pinned && tabs.flags(0).marked);
+            assert!(tabs.flags(0).private_title);
+            assert!(!tabs.toggle_private_title(1));
+            assert_eq!(tabs.private_sessions(), [target].into());
+            tabs.insert_tab_after_active(2);
+            assert_eq!(tabs.active_presentation(Unified), Unified);
+            assert_eq!(tabs.flags(tabs.active_index()), TabFlags::default());
+        }
+    }
+
+    #[test]
+    fn private_destination_stays_private_and_invalid_drop_does_not_change_other_tabs() {
+        use crate::layout::PaneDropDirection;
+        let mut tabs = TabManager::new(0);
+        tabs.toggle_private_title(0);
+        split_active(&mut tabs, 1);
+        tabs.insert_tab_after_active(2);
+        assert!(!tabs.move_single_pane_tab_to_split(1, 2, PaneDropDirection::Left));
+        assert!(!tabs.flags(1).private_title);
+        assert!(tabs.move_single_pane_tab_to_split(2, 1, PaneDropDirection::Left));
+        assert!(tabs.flags(0).private_title);
+        assert_eq!(tabs.private_sessions(), [0, 1, 2].into());
+    }
+
+    #[test]
+    fn zoomed_tab_badges_only_hidden_pane_activity() {
+        let mut tabs = TabManager::new(0);
+        split_active(&mut tabs, 1);
+        assert!(!tabs.has_unseen_output(0, |_| true));
+        assert!(tabs.active_layout_mut().toggle_focused_pane_zoom());
+        assert!(tabs.has_unseen_output(0, |index| index == 0));
+        assert!(!tabs.has_unseen_output(0, |index| index == 1));
+        assert!(tabs.active_layout_mut().focus_session(0));
+        assert!(!tabs.has_unseen_output(0, |index| index == 0));
+        assert!(tabs.has_unseen_output(0, |index| index == 1));
+        tabs.insert_tab_after_active(2);
+        assert!(tabs.has_unseen_output(0, |index| index == 0));
+        assert!(!tabs.has_unseen_output(1, |_| true));
+        assert!(!tabs.has_unseen_output(2, |_| true));
     }
 
     #[test]

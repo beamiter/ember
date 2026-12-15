@@ -42,6 +42,16 @@ pub struct PaneStatus {
     pub git: Option<RepoMeta>,
 }
 
+impl PaneStatus {
+    /// A neutral title for all pane chrome without probing process metadata.
+    pub fn private() -> Self {
+        Self {
+            title: "Private".into(),
+            ..Self::default()
+        }
+    }
+}
+
 /// Per-session status cache keyed by the stable session ID rather than the
 /// session index: indices shift when a tab is closed or reordered, which would
 /// otherwise show one pane's directory in another pane's header.
@@ -445,6 +455,14 @@ mod tests {
         );
         assert_eq!(abbreviate_prefix("/etc", "/home/user"), "/etc");
         assert_eq!(abbreviate_prefix("/etc", ""), "/etc");
+    }
+
+    #[test]
+    fn private_header_omits_directory_git_and_foreground_command() {
+        let status = PaneStatus::private();
+        assert_eq!(status.title, "Private");
+        assert_eq!(detail_text(&status), "");
+        assert!(status.cwd.is_none() && status.git.is_none());
     }
 
     #[test]

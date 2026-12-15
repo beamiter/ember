@@ -592,7 +592,11 @@ impl TerminalApp {
                 return;
             };
             let session_id = session.metadata.session_id.clone();
-            let session_title = Self::session_cwd_title(session);
+            let session_title = if self.tabs.flags(self.tabs.active_index()).private_title {
+                "Private".to_owned()
+            } else {
+                Self::session_cwd_title(session)
+            };
             let pending_input = !session.pending_input.is_empty();
             let terminal = session.terminal.lock();
             // The journal is keyed by the *shell's* session, which is only the

@@ -185,9 +185,43 @@ impl LayoutManager {
         &self,
         session_ids: &[String],
     ) -> Option<crate::session_persistence::LayoutSnapshot> {
-        let root = Self::snapshot_node(&self.tree, session_ids)?;
+        self.snapshot_tree(&self.tree, session_ids)
+    }
+
+    /// Remove runtime-only sessions from a copy using the same divider
+    /// collapse rules as closing a pane. Keep the live tree untouched.
+    pub fn restorable_snapshot(
+        &self,
+        session_ids: &[String],
+        keep: impl Fn(usize) -> bool,
+    ) -> Option<crate::session_persistence::LayoutSnapshot> {
+        let mut tree = None;
+        for pane in &self.panes {
+            if !keep(pane.session_idx)
+                && !tree
+                    .get_or_insert_with(|| self.tree.clone())
+                    .remove_leaf(pane.session_idx)
+            {
+                // The last remaining pane is transient too.
+                return None;
+            }
+        }
+        match tree {
+            Some(tree) => self.snapshot_tree(&tree, session_ids),
+            None => self.to_snapshot(session_ids),
+        }
+    }
+
+    fn snapshot_tree(
+        &self,
+        tree: &PaneTree,
+        session_ids: &[String],
+    ) -> Option<crate::session_persistence::LayoutSnapshot> {
+        let root = Self::snapshot_node(tree, session_ids)?;
         let focused_session_id = self
             .focused_session_idx()
+            .filter(|&idx| tree.contains_session(idx))
+            .or_else(|| tree.leaves().first().copied())
             .and_then(|idx| session_ids.get(idx))
             .cloned();
         // Tab 级别的标记由 TabManager 拥有，布局本身不知道它们；调用方在
@@ -1220,6 +1254,29 @@ mod tests {
             .split_session_at(10, 10, PaneDropDirection::Right)
             .is_err());
         assert_eq!(top.session_indices(), before);
+    }
+
+    #[test]
+    fn restorable_snapshot_prunes_only_transient_leaves_even_when_zoomed() {
+        let mut layout = LayoutManager::new(0);
+        layout.split(1, true).unwrap();
+        layout.split(2, false).unwrap();
+        layout.split(3, false).unwrap();
+        assert!(layout.toggle_focused_pane_zoom());
+        let ids = ["first", "task", "second", "editor"].map(str::to_owned);
+        let keep = |i| matches!(i, 0 | 2);
+        let saved = layout.restorable_snapshot(&ids, keep).unwrap();
+        assert_eq!(saved.focused_session_id.as_deref(), Some("first"));
+        let restored = LayoutManager::try_from_snapshot(&saved, &ids, None).unwrap();
+        assert_eq!(restored.session_indices(), [0, 2]);
+        assert_eq!(restored.focused_session_idx(), Some(0));
+        assert!(layout.is_zoomed());
+        assert_eq!(layout.session_indices(), [0, 1, 2, 3]);
+        assert_eq!(layout.focused_session_idx(), Some(3));
+        assert!(layout.restorable_snapshot(&ids, |_| false).is_none());
+        assert!(layout.focus_session(2));
+        let saved = layout.restorable_snapshot(&ids, keep).unwrap();
+        assert_eq!(saved.focused_session_id.as_deref(), Some("second"));
     }
 
     #[test]

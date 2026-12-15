@@ -185,6 +185,32 @@ impl SearchState {
             })
     }
 
+    fn results_current(
+        &self,
+        terminal: &crate::terminal::TerminalState,
+        session_idx: usize,
+        session_id: &str,
+    ) -> bool {
+        self.results_grid_version == Some(terminal.get_grid_version())
+            && self.results_session_idx == Some(session_idx)
+            && self.results_session_id.as_deref() == Some(session_id)
+            && self.criteria_current()
+    }
+
+    /// A prompt redraw may replace a hit before the deferred Find refresh.
+    /// A retained frame can also predate a freshly scanned live terminal.
+    pub fn can_present(
+        &self,
+        terminal: &crate::terminal::TerminalState,
+        session_idx: usize,
+        session_id: &str,
+        frame_version: u64,
+    ) -> bool {
+        self.is_open
+            && self.results_grid_version == Some(frame_version)
+            && self.results_current(terminal, session_idx, session_id)
+    }
+
     /// Recheck an explicit action under the same terminal lock used to apply it.
     /// Do not follow the index-zero fallback when the user's chosen hit is gone.
     pub fn validated_match(
@@ -194,11 +220,9 @@ impl SearchState {
         session_id: &str,
         policy_revision: u64,
     ) -> Option<SearchMatch> {
-        let stale = self.results_grid_version != Some(terminal.get_grid_version())
-            || self.results_session_idx != Some(session_idx)
-            || self.results_session_id.as_deref() != Some(session_id)
-            || !self.criteria_current();
-        if stale && !self.refresh_for_terminal(terminal, session_idx, session_id, policy_revision) {
+        if !self.results_current(terminal, session_idx, session_id)
+            && !self.refresh_for_terminal(terminal, session_idx, session_id, policy_revision)
+        {
             return None;
         }
         self.matches.get(self.current_match_index).copied()
@@ -959,6 +983,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn find_paint_rejects_overwrites_and_held_frames_without_forcing_a_rescan() {
+        let mut terminal = crate::terminal::TerminalState::new(24, 4);
+        terminal.process_batch(b"needle");
+        let mut state = SearchState::new();
+        state.open();
+        state.set_query("needle");
+        state.refresh_for_terminal(&terminal, 0, "one", 0);
+        let held = terminal.get_grid_version();
+        assert!(state.can_present(&terminal, 0, "one", held));
+        terminal.process_batch(b"\rhidden");
+        let current = terminal.get_grid_version();
+        assert!(!state.can_present(&terminal, 0, "one", current));
+        assert!(!state.can_present(&terminal, 0, "one", held));
+        assert_eq!(state.matches.len(), 1);
+        state.refresh_for_terminal(&terminal, 0, "one", 0);
+        assert!(state.matches.is_empty());
+        terminal.process_batch(b"\rneedle");
+        state.refresh_for_terminal(&terminal, 0, "one", 0);
+        assert!(!state.can_present(&terminal, 0, "one", held));
+        assert!(state.can_present(&terminal, 0, "one", terminal.get_grid_version()));
+    }
+
+    #[test]
+    fn find_paint_requires_the_same_pane_and_query() {
+        let mut terminal = crate::terminal::TerminalState::new(24, 4);
+        terminal.process_batch(b"needle");
+        let version = terminal.get_grid_version();
+        let mut state = SearchState::new();
+        state.open();
+        state.set_query("needle");
+        state.refresh_for_terminal(&terminal, 1, "one", 0);
+        assert!(state.can_present(&terminal, 1, "one", version));
+        assert!(!state.can_present(&terminal, 0, "one", version));
+        assert!(!state.can_present(&terminal, 1, "other", version));
+        state.case_sensitive = true;
+        assert!(!state.can_present(&terminal, 1, "one", version));
+        state.case_sensitive = false;
+        state.close();
+        assert!(!state.can_present(&terminal, 1, "one", version));
     }
 
     #[test]

@@ -556,13 +556,9 @@ impl TerminalApp {
             .unwrap_or_default()
     }
 
-    /// 非活跃 tab 的活动指示:它任意一个窗格有未读输出就点亮。活跃 tab 的
-    /// 窗格全部可见,不需要指示。
+    /// Include hidden siblings when the active tab is zoomed.
     pub fn tab_has_unseen_output(&self, tab_idx: usize) -> bool {
-        if tab_idx == self.tabs.active_index() {
-            return false;
-        }
-        self.tabs.sessions_in(tab_idx).into_iter().any(|idx| {
+        self.tabs.has_unseen_output(tab_idx, |idx| {
             self.session_manager
                 .sessions()
                 .get(idx)
@@ -997,7 +993,7 @@ impl TerminalApp {
                                 // 后台 tab 有未查看输出时用圆点提醒;固定/标记
                                 // 各占一个前缀符号,与 anvil 的 tab-pinned /
                                 // tab-marked 样式同义。
-                                let marker = if !is_active && *unseen { "•" } else { " " };
+                                let marker = if *unseen { "•" } else { " " };
                                 let pin = if flags.pinned { "◆" } else { "" };
                                 let mark = if flags.marked { "★" } else { "" };
                                 // 拖拽中的源 tab 略微淡化
@@ -1404,10 +1400,15 @@ impl TerminalApp {
             .and_then(|idx| self.session_manager.sessions().get(idx))
             .and_then(|session| session.metadata.custom_name.clone());
         let private_title = self.tabs.flags(tab_idx).private_title;
+        let original = self.tabs.active_index();
         self.activate_tab(tab_idx);
+        let mode = self.config.effective_terminal_mode();
         let Some(new_tab) = self.new_tab() else {
+            self.activate_tab(original);
             return;
         };
+        self.tabs.set_active_presentation(mode);
+        self.sync_tab_presentation();
         if let Some(name) = custom_name {
             self.apply_rename(new_tab, name);
         }
@@ -2533,9 +2534,8 @@ impl TerminalApp {
                 }
             }
 
-            // 后台 tab 有未查看输出:在标题左侧画 accent 小圆点提示。
-            // 活跃 tab 已是聚焦态,无需额外提示。
-            let has_unseen = !is_active && tab_unseen.get(i).copied().unwrap_or(false);
+            // A zoomed tab can have unread output from hidden siblings.
+            let has_unseen = tab_unseen.get(i).copied().unwrap_or(false);
             let text_left_x = if has_unseen {
                 let dot_center = egui::pos2(tab_rect_item.left() + 8.0, tab_rect_item.center().y);
                 clipped_painter.circle_filled(dot_center, 2.5, tb_accent);

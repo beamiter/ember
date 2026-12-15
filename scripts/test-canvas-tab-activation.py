@@ -31,6 +31,7 @@ def main():
     tabs = (root / 'src/app/tabs.rs').read_text()
     input_source = (root / 'src/app/input.rs').read_text()
     activation = extract(tabs, '    pub(super) fn select_tab_and_suspend_canvas(')
+    activation += '\n' + extract(tabs, '    fn suspend_active_tab_canvas(')
     # Verify the real entry points use this transition, not just the test double.
     assert 'self.select_tab_and_suspend_canvas(tab_idx)' in extract(tabs, '    pub fn activate_tab(')
     assert 'self.select_tab_and_suspend_canvas(tab_idx)' in extract(input_source, '    pub fn activate_session(')

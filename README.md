@@ -317,7 +317,23 @@ keep the current tab and saved default intact. Optional keybinding IDs are
 Set `terminal_mode` to `shell`, `block`, `unified` or `chat`. Older `normal` and
 `block_mode` settings retain their existing Block behavior.
 
+**Duplicate** and dragging a pane out to its own tab keep the source view
+mode. Dropping a tab into another split uses the destination's mode. A dot in
+the terminal list marks unseen output, including output from panes hidden by
+zoom.
+
+**Hide Title Details** replaces the tab and window titles with “Private”. It
+also hides terminal names in the workspace list and Commands heading, and
+omits directories, branches and running commands from split headers and the
+optional status bar. Merging tabs keeps details hidden if either tab was
+private. Detaching a pane preserves this choice on both tabs. This setting
+covers labels only. Terminal output, explicit directory views, rename fields
+and saved session data can still contain sensitive information.
+
 Session restore remembers each tab's mode, including its split panes.
+When a tab mixes shells with temporary task panes, only the shells return.
+They keep their split layout and title privacy.
+
 Use `ember --mode chat` to select the initial tab's presentation for this
 launch. Shell, Block, Unified and Chat all accept the same lowercase names
 as `terminal_mode`. Ctrl+Shift+T still uses the saved preference.

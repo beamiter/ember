@@ -4149,10 +4149,10 @@ impl TerminalApp {
         }
     }
 
-    /// 处理 IME 生命周期/预编辑状态与窗口标题。非空 Commit 的实际
+    /// 处理 IME 生命周期和预编辑状态。非空 Commit 的实际
     /// 入队由 `handle_keybindings` 按原始事件顺序完成，这样新打开的 modal
     /// 可以截断其后的 commit，而其前的 commit 已先进入 session FIFO。
-    pub fn handle_ime_events(&mut self, ctx: &egui::Context) -> bool {
+    pub fn handle_ime_events(&mut self) -> bool {
         let session = self.session_manager.get_active_session_mut();
 
         // Step 1: 处理 IME 事件
@@ -4196,11 +4196,13 @@ impl TerminalApp {
         }
         // 使用 terminal 持久状态判断是否有预编辑，而不是帧局部变量
         // 这样即使跨帧也能正确抑制 Text 事件
-        let has_preedit = {
-            let terminal = session.terminal.lock();
-            !terminal.preedit_text.is_empty()
-        };
+        let terminal = session.terminal.lock();
+        !terminal.preedit_text.is_empty()
+    }
 
+    /// Update after tab and privacy actions, even if a text field or dialog
+    /// owns keyboard input and terminal IME processing was skipped.
+    pub(crate) fn sync_window_title(&mut self, ctx: &egui::Context) {
         let title = self.tab_title(self.tabs.active_index());
         let window_title = format!(
             "Ember · {}",
@@ -4210,7 +4212,6 @@ impl TerminalApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(window_title.clone()));
             self.last_window_title = window_title;
         }
-        has_preedit
     }
 
     /// Apply pointer-owned zoom after layout, independently of keyboard focus.

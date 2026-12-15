@@ -2285,6 +2285,11 @@ impl TerminalApp {
         session_idx: usize,
         now: std::time::Instant,
     ) -> crate::pane_header::PaneStatus {
+        // This feeds both split headers and the optional bottom bar. Bypass
+        // the cache too: the tab may have been made private this very frame.
+        if self.tabs.flags(self.tabs.active_index()).private_title {
+            return crate::pane_header::PaneStatus::private();
+        }
         let Some(session) = self.session_manager.sessions().get(session_idx) else {
             return crate::pane_header::PaneStatus::default();
         };
@@ -3198,11 +3203,11 @@ impl TerminalApp {
 
         // 多窗格支持：如果有多于一个窗格，则进行分屏渲染
         let mut reattach_views = Vec::new();
+        let inactive_search = crate::search::SearchState::default();
         if self.layout().panes().len() > 1 {
             // 获取所有窗格信息
             let panes = self.layout().panes().to_vec();
             let divider_rects = self.layout().divider_rects_snapshot();
-            let inactive_search = crate::search::SearchState::default();
 
             // 每个窗格顶部让出一条状态栏；终端内容渲染在它下方的矩形里，
             // 于是 shell 的 grid 尺寸、鼠标坐标映射、链接命中都基于同一个
@@ -3348,7 +3353,13 @@ impl TerminalApp {
                     let links = renderer.cached_links.clone();
                     let pane_cursor_visible = terminal_guard.is_projected_cursor_visible(&viewport)
                         && (!pane.focused || self.cursor_visible);
-                    let pane_search = if pane.focused {
+                    let pane_search = if pane.focused
+                        && self.search_state.can_present(
+                            &terminal_guard,
+                            session_idx,
+                            &session.metadata.session_id,
+                            projection_key.grid_version,
+                        ) {
                         &self.search_state
                     } else {
                         &inactive_search
@@ -3582,6 +3593,7 @@ impl TerminalApp {
         } else {
             // 单窗格渲染（原有逻辑）
             {
+                let session_idx = self.session_manager.active_index();
                 let session = self.session_manager.get_active_session_mut();
                 let session_id = session.metadata.session_id.clone();
                 let block_selection = self
@@ -3656,13 +3668,23 @@ impl TerminalApp {
                     .shell
                     .foreground_pgid()
                     .map(|foreground| (session.shell.get_child_pid(), foreground));
+                let pane_search = if self.search_state.can_present(
+                    &terminal_guard,
+                    session_idx,
+                    &session_id,
+                    projection_key.grid_version,
+                ) {
+                    &self.search_state
+                } else {
+                    &inactive_search
+                };
                 self.renderer.render_in_rect(
                     ui,
                     &mut terminal_guard,
                     terminal_interaction_enabled,
                     terminal_interaction_enabled,
                     self.cursor_visible,
-                    &self.search_state,
+                    pane_search,
                     &self.cached_links,
                     &self.hovered_link,
                     single_presentation_rect,
@@ -3892,6 +3914,8 @@ impl TerminalApp {
         };
         if search_needs_refresh {
             self.refresh_search_matches();
+            // Terminal content was painted before the floating panel refreshed.
+            ctx.request_repaint();
         } else if let Some(delay) = delayed_refresh {
             ctx.request_repaint_after(delay);
         }

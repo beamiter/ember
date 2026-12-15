@@ -25,7 +25,7 @@ def method(src,name):
 methods=[]
 for name in ['fn ime_batch_interaction_pos(', 'pub(crate) fn split_terminal_wheel_pane_at(', 'fn current_terminal_ime_owner(', 'pub(crate) fn cancel_terminal_ime(', 'fn sync_terminal_ime_owner(', 'pub(crate) fn prepare_terminal_ime_input(', 'pub(crate) fn discard_stale_frame_ime(', 'fn queue_ordered_ime_commit(']:
  methods.append(method(s,name).replace('crate::debug_log!', 'println!').replace('log::warn!', 'println!'))
-h=method(s,'pub fn handle_ime_events(');h=h[:h.index('        let title = self.tab_title(')]+'has_preedit\n}';methods.append(h.replace('crate::debug_log!', 'println!'))
+methods.append(method(s,'pub fn handle_ime_events(').replace('crate::debug_log!', 'println!'))
 sw=method((root/'src/session_manager.rs').read_text(),'pub fn switch_session(')
 ui_source=(root/'src/ui.rs').read_text()
 renderer_hit=method(ui_source,'pub(crate) fn live_content_contains(')
@@ -79,7 +79,7 @@ struct App{last_pointer_pos:Option<Pos>,layout:Layout,session_manager:Manager,pa
 impl App{fn layout(&self)->&Layout{&self.layout}fn clear_block_selection(&mut self){}fn terminal_input_blocked(&self,_:&egui::Context)->bool{self.blocked}fn block_chrome_owns_keyboard(&self,_:&egui::Context)->bool{false}fn active_terminal_is_read_only(&self)->bool{false} METHODS
 fn reference_inspector_drawer_rect(&self, _: &egui::Context) -> Option<Rect> { None }
 fn switch(&mut self,index:usize){assert!(self.session_manager.switch_session(index));self.cancel_terminal_ime();self.active_session_epoch+=1;}
-fn frame(&mut self,mut events:Vec<egui::Event>)->Vec<egui::Event>{events.retain(|event|{if let egui::Event::Key{pressed,..}=event{!self.native_enter_ownership.observe(*pressed)}else{true}});let ctx=egui::Context::default();ctx.input_mut(|i|i.pointer.latest=self.last_pointer_pos);let mut raw=egui::RawInput{focused:true,events};{let raw_input=&mut raw;PREAMBLE}self.prepare_terminal_ime_input(&ctx,&mut raw);self.frame_events=raw.events.clone();self.discard_stale_frame_ime();if !self.blocked{self.handle_ime_events(&ctx);}raw.events}
+fn frame(&mut self,mut events:Vec<egui::Event>)->Vec<egui::Event>{events.retain(|event|{if let egui::Event::Key{pressed,..}=event{!self.native_enter_ownership.observe(*pressed)}else{true}});let ctx=egui::Context::default();ctx.input_mut(|i|i.pointer.latest=self.last_pointer_pos);let mut raw=egui::RawInput{focused:true,events};{let raw_input=&mut raw;PREAMBLE}self.prepare_terminal_ime_input(&ctx,&mut raw);self.frame_events=raw.events.clone();self.discard_stale_frame_ime();if !self.blocked{self.handle_ime_events();}raw.events}
 }
 fn app() -> App {
     let sessions: Vec<_> = ["A", "B"].into_iter().map(|id| Session {

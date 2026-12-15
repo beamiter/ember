@@ -2883,22 +2883,31 @@ impl TerminalApp {
         ui.add_space(8.0);
         ui.weak("TERMINALS");
         let mut shell_choice = None;
-        for terminal in self.session_manager.sessions() {
+        self.refresh_unseen_flags_for_visible_panes();
+        let private = self.tabs.private_sessions();
+        for (index, terminal) in self.session_manager.sessions().iter().enumerate() {
             let id = &terminal.metadata.session_id;
             if self.agent_sessions.opened.values().any(|bound| bound == id) {
                 continue;
             }
             let selected = !self.ai_chat_panel.is_open
                 && self.agent_sessions.workspace_task.is_none()
-                && self.session_manager.index_of(id) == Some(self.session_manager.active_index());
-            let title = terminal.metadata.custom_name.clone().unwrap_or_else(|| {
-                terminal
-                    .terminal
-                    .lock()
-                    .current_working_dir
-                    .clone()
-                    .unwrap_or_else(|| "Terminal".into())
-            });
+                && index == self.session_manager.active_index();
+            let mut title = if private.contains(&index) {
+                "Private".to_owned()
+            } else {
+                terminal.metadata.custom_name.clone().unwrap_or_else(|| {
+                    terminal
+                        .terminal
+                        .lock()
+                        .current_working_dir
+                        .clone()
+                        .unwrap_or_else(|| "Terminal".into())
+                })
+            };
+            if terminal.metadata.unseen_output {
+                title.insert_str(0, "• ");
+            }
             let response = ui
                 .add(
                     egui::Button::selectable(

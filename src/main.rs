@@ -6782,6 +6782,7 @@ impl TerminalApp {
         self.render_workspace_cli_delete_confirmation(ctx);
         self.render_terminal_close_confirmation(ctx);
         self.handle_font_zoom(ctx);
+        self.sync_window_title(ctx);
     }
 
     // adjust_frame_budget moved to app::rendering module
@@ -7270,7 +7271,7 @@ impl eframe::App for TerminalApp {
                     .clear_preedit();
                 false
             } else {
-                self.handle_ime_events(ctx)
+                self.handle_ime_events()
             };
 
             // Step 2: 处理快捷键 - 使用可配置的快捷键系统。
