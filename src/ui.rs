@@ -70,6 +70,43 @@ struct ViewportSearchMatch {
     col_end: usize,
 }
 
+/// Both renderers visit columns in increasing order, possibly skipping wide
+/// continuations or covered cells. Keep the union of hits and the active hit
+/// separately so a preceding, overlapping literal cannot mask the active one.
+struct RowHighlights<'a> {
+    remaining: &'a [ViewportSearchMatch],
+    active: Option<SearchMatch>,
+    end: usize,
+    active_end: usize,
+}
+
+impl<'a> RowHighlights<'a> {
+    fn new(row: &'a [ViewportSearchMatch], active: Option<SearchMatch>) -> Self {
+        Self {
+            remaining: row,
+            active,
+            end: 0,
+            active_end: 0,
+        }
+    }
+
+    fn at(&mut self, col: usize) -> Option<Color32> {
+        while let Some(hit) = self.remaining.first().filter(|hit| hit.col_start <= col) {
+            self.end = self.end.max(hit.col_end);
+            if self.active == Some(hit.source) {
+                self.active_end = hit.col_end;
+            }
+            self.remaining = &self.remaining[1..];
+        }
+        (col < self.end).then(|| {
+            let [r, g, b] = crate::preview_navigation::match_background(col < self.active_end);
+            Color32::from_rgb(r, g, b)
+        })
+    }
+}
+
+const FIND_INK: Color32 = Color32::from_rgb(35, 23, 8);
+
 fn search_match_in_projection(
     terminal: &TerminalState,
     viewport: &ProjectedViewport,
@@ -157,6 +194,13 @@ fn viewport_search_map(
                 col_start,
                 col_end,
             });
+        }
+    }
+    // The identity viewport already follows buffer order. A transformed
+    // viewport may project multiple sources onto one display row.
+    if viewport.is_transformed() {
+        for row in &mut map {
+            row.sort_unstable_by_key(|hit| hit.col_start);
         }
     }
     map
@@ -7216,7 +7260,6 @@ impl TerminalRenderer {
                     &self.theme,
                     default_bg,
                     block_row_backdrops,
-                    has_search,
                     glyph_offset_x_adjust,
                     glyph_offset_y_adjust,
                     ligatures,
@@ -7376,7 +7419,6 @@ impl TerminalRenderer {
         theme: &crate::theme::Theme,
         default_bg: Color32,
         block_row_backdrops: &[Option<Color32>],
-        has_search: bool,
         glyph_offset_x_adjust: f32,
         glyph_offset_y_adjust: f32,
         ligatures: bool,
@@ -7446,17 +7488,16 @@ impl TerminalRenderer {
             Vec::new()
         };
 
-        // Precompute the active match's identity once per row to avoid an O(matches)
-        // scan per highlighted cell. A match is uniquely identified by (line, col_start).
-        let active_match_pos = if has_search && !search_state.matches.is_empty() {
-            let idx = search_state.current_match_index % search_state.matches.len();
+        let mut highlights = RowHighlights::new(
+            search_map
+                .get(row_idx)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
             search_state
                 .matches
-                .get(idx)
-                .map(|m| (m.line_id, m.col_start))
-        } else {
-            None
-        };
+                .get(search_state.current_match_index)
+                .copied(),
+        );
 
         for (col_idx, cell) in grid[row_idx].iter().enumerate().take(cols) {
             if cell.flags.wide_continuation() {
@@ -7491,40 +7532,15 @@ impl TerminalRenderer {
                 )
             };
 
-            let mut is_search_match = false;
-            if has_search {
-                let row_matches = search_map.get(row_idx).map(Vec::as_slice).unwrap_or(&[]);
-                if !row_matches.is_empty() {
-                    for m in row_matches.iter() {
-                        if col_idx >= m.col_start && col_idx < m.col_end {
-                            is_search_match = true;
-                            bg_color = color::resolve_fg_with_palette(
-                                cell.foreground,
-                                theme,
-                                Some(terminal.colors.palette_overrides()),
-                                terminal.colors.foreground_override(),
-                                bold,
-                                dim,
-                            );
-                            if active_match_pos == Some((m.source.line_id, m.source.col_start)) {
-                                let [r, g, b, _a] = bg_color.to_srgba_unmultiplied();
-                                bg_color = Color32::from_rgba_unmultiplied(
-                                    (r as u16 * 180 / 255) as u8,
-                                    (g as u16 * 180 / 255) as u8,
-                                    (b as u16 * 180 / 255) as u8,
-                                    255,
-                                );
-                            }
-                            break;
-                        }
-                    }
-                }
+            let highlight = highlights.at(col_idx).filter(|_| !is_selected);
+            if let Some(color) = highlight {
+                bg_color = color;
             }
 
             let is_default_background = !is_selected
                 && !is_inverse
                 && cell.background == crate::terminal::Color::Default
-                && !is_search_match;
+                && highlight.is_none();
             if is_default_background {
                 bg_color = row_default_bg;
             }
@@ -7567,6 +7583,9 @@ impl TerminalRenderer {
                 }
                 found
             };
+            if highlight.is_some() {
+                fg_color = FIND_INK;
+            }
             let concealed = cell.flags.concealed();
             let is_wide = cell.flags.wide();
 
@@ -7724,14 +7743,19 @@ impl TerminalRenderer {
         } else {
             Vec::new()
         };
-        let active_match = if has_search {
-            let index = search_state.current_match_index % search_state.matches.len();
-            search_state.matches.get(index)
-        } else {
-            None
+        let active_match = search_state
+            .matches
+            .get(search_state.current_match_index)
+            .copied();
+        let row_highlights = |row: usize| {
+            RowHighlights::new(
+                search_map.get(row).map(Vec::as_slice).unwrap_or_default(),
+                active_match,
+            )
         };
 
         for (row_idx, row) in grid.iter().enumerate().take(rows) {
+            let mut highlights = row_highlights(row_idx);
             let painter = self.canvas_row_painter(painter, content_rect, row_idx);
             let row_offset = self.canvas_geometry.row_offset(row_idx, line_height);
             let sel_cols = terminal.row_selection_cols_projected(viewport, row_idx);
@@ -7781,38 +7805,11 @@ impl TerminalRenderer {
                     )
                 };
 
-                let mut is_search_match = false;
-                if has_search {
-                    let row_matches = search_map.get(row_idx).map(Vec::as_slice).unwrap_or(&[]);
-                    for m in row_matches {
-                        if col_idx >= m.col_start && col_idx < m.col_end {
-                            is_search_match = true;
-                            bg_color = color::resolve_fg_with_palette(
-                                cell.foreground,
-                                &self.theme,
-                                Some(terminal.colors.palette_overrides()),
-                                terminal.colors.foreground_override(),
-                                bold,
-                                dim,
-                            );
-                            if active_match == Some(&m.source) {
-                                let [r, g, b, _a] = bg_color.to_srgba_unmultiplied();
-                                bg_color = Color32::from_rgba_unmultiplied(
-                                    (r as u16 * 180 / 255) as u8,
-                                    (g as u16 * 180 / 255) as u8,
-                                    (b as u16 * 180 / 255) as u8,
-                                    255,
-                                );
-                            }
-                            break;
-                        }
-                    }
-                }
-
-                if !is_selected
+                if let Some(color) = highlights.at(col_idx).filter(|_| !is_selected) {
+                    bg_color = color;
+                } else if !is_selected
                     && !is_inverse
                     && cell.background == crate::terminal::Color::Default
-                    && !is_search_match
                 {
                     continue;
                 }
@@ -7847,6 +7844,7 @@ impl TerminalRenderer {
 
         // Phase 2: Render characters
         for (row_idx, row) in grid.iter().enumerate().take(rows) {
+            let mut highlights = row_highlights(row_idx);
             let painter = self.canvas_row_painter(painter, content_rect, row_idx);
             let row_offset = self.canvas_geometry.row_offset(row_idx, line_height);
             let sel_cols = terminal.row_selection_cols_projected(viewport, row_idx);
@@ -7926,6 +7924,9 @@ impl TerminalRenderer {
                     }
                     found
                 };
+                if !is_selected && highlights.at(col_idx).is_some() {
+                    fg_color = FIND_INK;
+                }
                 let underline = match cell.flags.underline() {
                     crate::terminal::UnderlineStyle::None if is_link => {
                         crate::terminal::UnderlineStyle::Single
@@ -8378,6 +8379,59 @@ impl TerminalRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_paint_preserves_active_overlaps_gaps_and_skipped_columns() {
+        let hit = |col_start, col_end| ViewportSearchMatch {
+            source: SearchMatch {
+                line_id: 7,
+                col_start,
+                col_end,
+            },
+            col_start,
+            col_end,
+        };
+        let hits = [hit(1, 5), hit(2, 4), hit(3, 6), hit(6, 6), hit(8, 10)];
+        let mut row = RowHighlights::new(&hits, Some(hits[1].source));
+        assert_eq!(row.at(0), None);
+        let normal = row.at(1).unwrap();
+        let active = row.at(3).unwrap();
+        assert_ne!(normal, active);
+        assert_ne!(normal, FIND_INK);
+        assert_ne!(active, FIND_INK);
+        assert_eq!(row.at(4), Some(normal));
+        assert_eq!(row.at(5), Some(normal));
+        assert_eq!(row.at(6), None);
+        assert_eq!(row.at(9), Some(normal));
+        assert_eq!(row.at(10), None);
+        assert!(row.remaining.is_empty());
+    }
+
+    #[test]
+    fn find_paint_dense_overlaps_match_the_full_scan() {
+        let hits = (0..512)
+            .map(|col| ViewportSearchMatch {
+                source: SearchMatch {
+                    line_id: 1,
+                    col_start: col,
+                    col_end: col + 12,
+                },
+                col_start: col,
+                col_end: col + 12,
+            })
+            .collect::<Vec<_>>();
+        let active = hits[301].source;
+        let mut row = RowHighlights::new(&hits, Some(active));
+        for col in 0..530 {
+            let covered = |hit: &ViewportSearchMatch| hit.col_start <= col && col < hit.col_end;
+            let expected = hits.iter().any(covered).then(|| {
+                let [r, g, b] = crate::preview_navigation::match_background(covered(&hits[301]));
+                Color32::from_rgb(r, g, b)
+            });
+            assert_eq!(row.at(col), expected);
+            assert_eq!(row.remaining.len(), hits.len().saturating_sub(col + 1));
+        }
+    }
 
     #[test]
     fn find_paint_skips_offscreen_matches_without_losing_visible_hits() {

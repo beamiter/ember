@@ -177,6 +177,33 @@ impl SearchState {
         }
     }
 
+    fn criteria_current(&self) -> bool {
+        self.results_criteria
+            .as_ref()
+            .is_some_and(|(query, regex, case)| {
+                query == &self.query && *regex == self.use_regex && *case == self.case_sensitive
+            })
+    }
+
+    /// Recheck an explicit action under the same terminal lock used to apply it.
+    /// Do not follow the index-zero fallback when the user's chosen hit is gone.
+    pub fn validated_match(
+        &mut self,
+        terminal: &crate::terminal::TerminalState,
+        session_idx: usize,
+        session_id: &str,
+        policy_revision: u64,
+    ) -> Option<SearchMatch> {
+        let stale = self.results_grid_version != Some(terminal.get_grid_version())
+            || self.results_session_idx != Some(session_idx)
+            || self.results_session_id.as_deref() != Some(session_id)
+            || !self.criteria_current();
+        if stale && !self.refresh_for_terminal(terminal, session_idx, session_id, policy_revision) {
+            return None;
+        }
+        self.matches.get(self.current_match_index).copied()
+    }
+
     pub fn refresh_for_terminal(
         &mut self,
         terminal: &crate::terminal::TerminalState,
@@ -184,24 +211,15 @@ impl SearchState {
         session_id: &str,
         policy_revision: u64,
     ) -> bool {
-        let previous_results_session_id = self.results_session_id.clone();
-        let previous_projection_message = self.projection_message.clone();
-        let previous_hidden_zone = self.hidden_projection_zone;
-        let previous_policy_revision = self.projection_policy_revision;
         let same_session = self.results_session_id.as_deref() == Some(session_id);
-        let criteria_changed = self
-            .results_criteria
-            .as_ref()
-            .is_none_or(|(query, regex, case)| {
-                query != &self.query || *regex != self.use_regex || *case != self.case_sensitive
-            });
+        let criteria_changed = !self.criteria_current();
         if criteria_changed {
             self.results_criteria = Some((self.query.clone(), self.use_regex, self.case_sensitive));
         }
         if criteria_changed || !same_session {
             self.navigation_pending = false;
         }
-        let selected_match = same_session
+        let selected_match = (same_session && !criteria_changed)
             .then(|| self.matches.get(self.current_match_index).copied())
             .flatten();
         let (matches, error, truncated) = SearchEngine::search(
@@ -215,39 +233,31 @@ impl SearchState {
         self.matches = matches;
         self.error_message = error;
         self.results_truncated = truncated;
-        self.current_match_index = selected_match
-            .and_then(|selected| {
-                self.matches
-                    .iter()
-                    .position(|candidate| *candidate == selected)
-            })
-            .unwrap_or(0);
-        let selected_survived = selected_match.is_some_and(|selected| {
+        let retained_index = selected_match.and_then(|selected| {
+            // SearchEngine restores buffer order even when the scan is capped.
             self.matches
-                .get(self.current_match_index)
-                .is_some_and(|current| *current == selected)
+                .binary_search_by_key(
+                    &(selected.line_id, selected.col_start, selected.col_end),
+                    |hit| (hit.line_id, hit.col_start, hit.col_end),
+                )
+                .ok()
         });
-        if !criteria_changed && selected_match.is_some() && !selected_survived {
+        self.current_match_index = retained_index.unwrap_or(0);
+        let selected_survived = retained_index.is_some();
+        if selected_match.is_some() && !selected_survived {
             // A background refresh can lose the selected hit without a key
             // press. Index zero is only a fallback, so the next key must
             // still enter the results at its own directional edge.
             self.navigation_pending = true;
         }
-        let diagnostic_context_survived = selected_survived
-            && previous_results_session_id.as_deref() == Some(session_id)
-            && previous_policy_revision == Some(policy_revision);
-        self.projection_message = diagnostic_context_survived
-            .then_some(previous_projection_message)
-            .flatten();
-        self.hidden_projection_zone = diagnostic_context_survived
-            .then_some(previous_hidden_zone)
-            .flatten();
-        self.projection_policy_revision = diagnostic_context_survived
-            .then_some(previous_policy_revision)
-            .flatten();
+        if !selected_survived || self.projection_policy_revision != Some(policy_revision) {
+            self.clear_projection_diagnostic();
+        }
         self.results_grid_version = Some(grid_version);
         self.results_session_idx = Some(session_idx);
-        self.results_session_id = Some(session_id.to_owned());
+        if !same_session {
+            self.results_session_id = Some(session_id.to_owned());
+        }
         self.results_refreshed_at = Some(std::time::Instant::now());
         selected_survived
     }
@@ -261,10 +271,10 @@ impl SearchState {
         policy_revision: u64,
         previous: bool,
     ) {
-        let stale = self.results_grid_version != Some(terminal.get_grid_version())
-            || self.results_session_idx != Some(session_idx)
-            || self.results_session_id.as_deref() != Some(session_id);
-        if stale && !self.refresh_for_terminal(terminal, session_idx, session_id, policy_revision) {
+        if self
+            .validated_match(terminal, session_idx, session_id, policy_revision)
+            .is_none()
+        {
             self.navigation_pending = true;
         }
         if self.matches.is_empty() {
@@ -949,6 +959,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn reveal_revalidates_the_chosen_match_without_following_a_replacement() {
+        let mut terminal = crate::terminal::TerminalState::new(24, 4);
+        terminal.process_batch(b"needle A\r\nneedle B");
+        let mut state = SearchState::new();
+        state.set_query("needle");
+        state.refresh_for_terminal(&terminal, 0, "one", 4);
+        let chosen = state.matches[0];
+        state.projection_message = Some("hidden".into());
+        state.hidden_projection_zone = Some(7);
+        state.projection_policy_revision = Some(4);
+        terminal.process_batch(b"\r\nneedle C");
+        assert_eq!(state.validated_match(&terminal, 0, "one", 4), Some(chosen));
+        assert_eq!(state.hidden_projection_zone, Some(7));
+        terminal.process_batch(b"\x1b[1;1H\x1b[2Kgone");
+        assert_eq!(state.validated_match(&terminal, 0, "one", 4), None);
+        assert_eq!(state.matches.len(), 2);
+        assert_eq!(state.hidden_projection_zone, None);
+        state.navigate_in_terminal(&terminal, 0, "one", 4, false);
+        assert_eq!(state.current_match_index, 0);
+    }
+
+    #[test]
+    fn navigation_rechecks_the_query_even_when_grid_and_coordinates_are_unchanged() {
+        let mut terminal = crate::terminal::TerminalState::new(24, 4);
+        terminal.process_batch(b"needle NEEDLE needle");
+        let mut state = SearchState::new();
+        state.set_query("needle");
+        state.refresh_for_terminal(&terminal, 0, "one", 4);
+        assert_eq!(state.matches.len(), 3);
+        state.case_sensitive = true;
+        state.navigate_in_terminal(&terminal, 0, "one", 4, false);
+        assert_eq!(state.matches.len(), 2);
+        assert_eq!(state.current_match_index, 0);
+        state.set_query("not present");
+        state.navigate_in_terminal(&terminal, 0, "one", 4, true);
+        assert!(state.matches.is_empty());
     }
 
     #[test]

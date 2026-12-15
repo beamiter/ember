@@ -3947,15 +3947,28 @@ impl TerminalApp {
                             self.refresh_search_matches();
                         }
 
+                        let f3 = super::input::FindF3::unbound(&self.keybindings);
                         if ui
                             .button("↑")
-                            .on_hover_text("Previous match (Shift+Enter)")
+                            .on_hover_text(if f3.previous {
+                                "Previous match (Shift+Enter or Shift+F3)"
+                            } else {
+                                "Previous match (Shift+Enter)"
+                            })
                             .clicked()
                         {
                             self.select_prev_search_match();
                             self.search_state.search_focused = true;
                         }
-                        if ui.button("↓").on_hover_text("Next match (Enter)").clicked() {
+                        if ui
+                            .button("↓")
+                            .on_hover_text(if f3.next {
+                                "Next match (Enter or F3)"
+                            } else {
+                                "Next match (Enter)"
+                            })
+                            .clicked()
+                        {
                             self.select_next_search_match();
                             self.search_state.search_focused = true;
                         }

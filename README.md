@@ -107,7 +107,11 @@ moving its text or covering Vim's separator/status rows.
   selection-aware replace, and a continuous-grid
   [semantic command timeline](docs/jsh-semantic-executions.md) (OSC 133)
 - Search navigation refreshes changed output before moving, without reusing
-  old row coordinates when a match disappears or the active session changes
+  old row coordinates when a match disappears or the active session changes.
+  **Reveal match** rechecks a hidden hit before expanding its block.
+- With the Find field focused, F3 advances and Shift+F3 goes back. Custom
+  bindings take precedence. Both renderers use the preview palette, with
+  orange for the active match even where literal hits overlap.
 - Closing Find stops the rest of that frame's search shortcuts, so a quick
   Escape/Enter sequence cannot keep navigating an invisible search.
 - The command palette confirms the current text after same-frame typing,

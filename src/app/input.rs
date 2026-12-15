@@ -479,6 +479,64 @@ pub(crate) fn should_block_terminal_input(
         || text_edit_focused
 }
 
+enum FindStep {
+    Current,
+    Next,
+    Previous,
+}
+
+/// These are local fallbacks, never global bindings. Leave even a command
+/// that cannot run in a modal alone if the user claimed its chord.
+#[derive(Clone, Copy)]
+pub(super) struct FindF3 {
+    pub next: bool,
+    pub previous: bool,
+}
+
+impl FindF3 {
+    pub(super) fn unbound(bindings: &keybindings::KeyBindings) -> Self {
+        Self {
+            next: !bindings.bindings.contains_key("f3"),
+            previous: !bindings.bindings.contains_key("shift+f3"),
+        }
+    }
+
+    fn accepts(self, modifiers: egui::Modifiers) -> bool {
+        (self.next && modifiers.is_none()) || (self.previous && modifiers == egui::Modifiers::SHIFT)
+    }
+}
+
+/// The terminal's frame_events deliberately omit IME when a text field owns
+/// input. Read the editor's events without consuming them. The commit batch
+/// still belongs to the IME because TextEdit applies it after this prepass.
+fn find_ime_owns_navigation(ctx: &egui::Context, id: egui::Id) -> bool {
+    let preedit = id.with("find_preedit");
+    let mut composing = ctx.memory(|m| m.had_focus_last_frame(id))
+        && ctx.data(|data| data.get_temp::<bool>(preedit).unwrap_or_default());
+    let mut busy = composing;
+    ctx.input(|input| {
+        for event in &input.events {
+            match event {
+                egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
+                    composing = !text.is_empty();
+                    busy |= composing;
+                }
+                egui::Event::Ime(egui::ImeEvent::Commit(_)) => {
+                    composing = false;
+                    busy = true;
+                }
+                #[allow(deprecated)]
+                egui::Event::Ime(egui::ImeEvent::Disabled) | egui::Event::WindowFocused(false) => {
+                    composing = false;
+                }
+                _ => {}
+            }
+        }
+    });
+    ctx.data_mut(|data| data.insert_temp(preedit, composing));
+    busy
+}
+
 /// Dispatch the search-owned prefix of one native event batch. Closing Find
 /// retires the remaining search actions, while the caller keeps the frame's
 /// existing terminal-input ownership until the next frame.
@@ -486,6 +544,7 @@ fn dispatch_search_panel_keys(
     events: &[egui::Event],
     open: bool,
     mut query_owns_navigation: bool,
+    f3: FindF3,
     mut dispatch: impl FnMut(egui::Key, egui::Modifiers),
 ) {
     if !open {
@@ -497,11 +556,12 @@ fn dispatch_search_panel_keys(
         query_owns_navigation &= !overlay_event_may_change_focus(event)
             && !matches!(
                 event,
-                egui::Event::PointerButton {
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    ..
-                }
+                egui::Event::WindowFocused(false)
+                    | egui::Event::PointerButton {
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        ..
+                    }
             );
         if let egui::Event::Key {
             key,
@@ -514,6 +574,9 @@ fn dispatch_search_panel_keys(
                 egui::Key::Escape => {
                     dispatch(*key, *modifiers);
                     break;
+                }
+                egui::Key::F3 if query_owns_navigation && f3.accepts(*modifiers) => {
+                    dispatch(*key, *modifiers);
                 }
                 egui::Key::Enter | egui::Key::ArrowUp | egui::Key::ArrowDown
                     if query_owns_navigation =>
@@ -2694,24 +2757,11 @@ impl TerminalApp {
     }
 
     pub(crate) fn reveal_current_search_match(&mut self) {
-        let active_session_id = self
-            .session_manager
-            .get_active_session_mut()
-            .metadata
-            .session_id
-            .clone();
-        if self.search_state.results_session_id.as_deref() != Some(active_session_id.as_str()) {
-            self.refresh_search_matches();
-        }
-        let Some(search_match) = self
-            .search_state
-            .matches
-            .get(self.search_state.current_match_index)
-            .copied()
-        else {
-            return;
-        };
-        self.search_state.clear_projection_diagnostic();
+        self.reveal_search_match(FindStep::Current);
+    }
+
+    fn reveal_search_match(&mut self, step: FindStep) {
+        let session_idx = self.session_manager.active_index();
         let panes = self.layout().panes();
         let renderer = if panes.len() > 1 {
             panes
@@ -2727,6 +2777,29 @@ impl TerminalApp {
             let terminal_arc = std::sync::Arc::clone(&session.terminal);
             let policy = &session.projection_policy;
             let mut terminal = terminal_arc.lock();
+            let session_id = &session.metadata.session_id;
+            let hit = if !matches!(step, FindStep::Current) {
+                self.search_state.navigate_in_terminal(
+                    &terminal,
+                    session_idx,
+                    session_id,
+                    policy.revision(),
+                    matches!(step, FindStep::Previous),
+                );
+                self.search_state
+                    .matches
+                    .get(self.search_state.current_match_index)
+                    .copied()
+            } else {
+                self.search_state.validated_match(
+                    &terminal,
+                    session_idx,
+                    session_id,
+                    policy.revision(),
+                )
+            };
+            self.search_state.clear_projection_diagnostic();
+            let Some(search_match) = hit else { return };
             (
                 renderer.reveal_find_match(
                     &mut terminal,
@@ -2758,43 +2831,36 @@ impl TerminalApp {
         let Some(zone_id) = self.search_state.hidden_projection_zone else {
             return;
         };
-        let Some(search_match) = self
-            .search_state
-            .matches
-            .get(self.search_state.current_match_index)
-            .copied()
-        else {
-            self.search_state.clear_projection_diagnostic();
-            return;
-        };
-        let (session_id, policy_revision) = {
-            let session = self.session_manager.get_active_session_mut();
-            (
-                session.metadata.session_id.clone(),
-                session.projection_policy.revision(),
-            )
-        };
-        if !self
-            .search_state
-            .projection_diagnostic_is_current(&session_id, policy_revision)
+        let session_idx = self.session_manager.active_index();
         {
-            self.search_state.clear_projection_diagnostic();
-            self.reveal_current_search_match();
-            return;
-        }
-        let still_hidden_by_same_zone = {
             let session = self.session_manager.get_active_session_mut();
-            let terminal_arc = std::sync::Arc::clone(&session.terminal);
-            let policy = &session.projection_policy;
+            let mut terminal = session.terminal.lock();
+            let policy = &mut session.projection_policy;
             let view_state = &mut session.projection_view_state;
-            let mut terminal = terminal_arc.lock();
+            let session_id = &session.metadata.session_id;
+            let Some(search_match) = self.search_state.validated_match(
+                &terminal,
+                session_idx,
+                session_id,
+                policy.revision(),
+            ) else {
+                self.search_state.clear_projection_diagnostic();
+                return;
+            };
+            if !self
+                .search_state
+                .projection_diagnostic_is_current(session_id, policy.revision())
+            {
+                self.search_state.clear_projection_diagnostic();
+                return;
+            }
             let viewport = terminal.projected_viewport_with_state(
                 crate::terminal::HistoryProjection::identity(),
                 self.config.command_cards_enabled(),
                 policy,
                 view_state,
             );
-            viewport.is_transformed()
+            let still_hidden_by_same_zone = viewport.is_transformed()
                 && matches!(
                     terminal.reveal_buffer_anchor_in_projection(
                         policy,
@@ -2804,27 +2870,12 @@ impl TerminalApp {
                     crate::terminal::ProjectedBufferAnchorLocation::Hidden {
                         zone_id: current_zone
                     } if current_zone == zone_id
-                )
-        };
-        if !still_hidden_by_same_zone {
-            self.search_state.clear_projection_diagnostic();
-            self.reveal_current_search_match();
-            return;
-        }
-        let changed = {
-            let session = self.session_manager.get_active_session_mut();
-            let changed = session.projection_policy.expand(zone_id);
-            if changed {
-                session.terminal.lock().clear_text_selection();
+                );
+            if still_hidden_by_same_zone && policy.expand(zone_id) {
+                terminal.clear_text_selection();
             }
-            changed
-        };
-        if changed {
-            self.search_state.clear_projection_diagnostic();
-            self.reveal_current_search_match();
-        } else {
-            self.search_state.clear_projection_diagnostic();
         }
+        self.reveal_current_search_match();
     }
 
     fn scroll_active_terminal(&mut self, lines: isize) {
@@ -2925,27 +2976,11 @@ impl TerminalApp {
     }
 
     pub(super) fn select_next_search_match(&mut self) {
-        self.navigate_search_match(false);
+        self.reveal_search_match(FindStep::Next);
     }
 
     pub(super) fn select_prev_search_match(&mut self) {
-        self.navigate_search_match(true);
-    }
-
-    fn navigate_search_match(&mut self, previous: bool) {
-        let session_idx = self.session_manager.active_index();
-        {
-            let session = self.session_manager.get_active_session_mut();
-            let terminal = session.terminal.lock();
-            self.search_state.navigate_in_terminal(
-                &terminal,
-                session_idx,
-                &session.metadata.session_id,
-                session.projection_policy.revision(),
-                previous,
-            );
-        }
-        self.reveal_current_search_match();
+        self.reveal_search_match(FindStep::Previous);
     }
 
     /// Next/Prev 走 tab,不走底层会话向量:分屏产生的会话属于某个 tab 内部,
@@ -3078,7 +3113,7 @@ impl TerminalApp {
         }
     }
 
-    /// 处理搜索面板打开时的键盘事件（Esc 关闭、Enter 跳转、上下键浏览历史）。
+    /// 处理搜索面板打开时的键盘事件（Esc 关闭、Enter/F3 跳转、上下键浏览历史）。
     pub fn handle_search_panel_input(&mut self, ctx: &egui::Context) {
         if !self.search_state.is_open {
             return;
@@ -3105,26 +3140,41 @@ impl TerminalApp {
                             && memory.had_focus_last_frame(id))
                 })
             });
-        dispatch_search_panel_keys(&events, true, query_owns_navigation, |key, modifiers| {
-            ctx.input_mut(|input| consume_bound_key_event(&mut input.events, key, modifiers));
-            match key {
-                egui::Key::Escape => {
-                    self.search_state.close();
-                    self.save_ui_history();
+        let query_owns_navigation = query_owns_navigation
+            && !self
+                .find_query_focus_id
+                .is_some_and(|id| find_ime_owns_navigation(ctx, id))
+            && ctx.input(|input| input.focused)
+            && !egui::Popup::is_any_open(ctx);
+        let f3 = FindF3::unbound(&self.keybindings);
+        dispatch_search_panel_keys(
+            &events,
+            true,
+            query_owns_navigation,
+            f3,
+            |key, modifiers| {
+                ctx.input_mut(|input| consume_bound_key_event(&mut input.events, key, modifiers));
+                match key {
+                    egui::Key::Escape => {
+                        self.search_state.close();
+                        self.save_ui_history();
+                    }
+                    egui::Key::Enter | egui::Key::F3 if modifiers.shift => {
+                        self.select_prev_search_match()
+                    }
+                    egui::Key::Enter | egui::Key::F3 => self.select_next_search_match(),
+                    egui::Key::ArrowUp => {
+                        self.search_state.history_prev();
+                        self.refresh_search_matches();
+                    }
+                    egui::Key::ArrowDown => {
+                        self.search_state.history_next();
+                        self.refresh_search_matches();
+                    }
+                    _ => {}
                 }
-                egui::Key::Enter if modifiers.shift => self.select_prev_search_match(),
-                egui::Key::Enter => self.select_next_search_match(),
-                egui::Key::ArrowUp => {
-                    self.search_state.history_prev();
-                    self.refresh_search_matches();
-                }
-                egui::Key::ArrowDown => {
-                    self.search_state.history_next();
-                    self.refresh_search_matches();
-                }
-                _ => {}
-            }
-        });
+            },
+        );
     }
 
     /// Handle palette-owned keys without ending the frame. PTY parsing,
@@ -4005,7 +4055,7 @@ impl TerminalApp {
         }
         for (key, modifiers) in dispatch.consumed {
             consume_bound_key_event(&mut self.frame_events, key, modifiers);
-            if find_open_at_start && key == egui::Key::Enter {
+            if find_open_at_start && matches!(key, egui::Key::Enter | egui::Key::F3) {
                 // A configured Find shortcut already handled this press.
                 ctx.input_mut(|input| consume_bound_key_event(&mut input.events, key, modifiers));
             }
@@ -6718,11 +6768,12 @@ mod tests {
                 let open_at_start = state.is_open;
                 // The exact production dispatcher owns ordering. These adapters
                 // use the real search model without creating a window or shell.
-                dispatch_search_panel_keys(&events, open_at_start, true, |key, modifiers| {
+                let f3 = FindF3::unbound(&keybindings::KeyBindings::default());
+                dispatch_search_panel_keys(&events, open_at_start, true, f3, |key, modifiers| {
                     actions.push(key);
                     match key {
                         egui::Key::Escape => state.close(),
-                        egui::Key::Enter => state.navigate_in_terminal(
+                        egui::Key::Enter | egui::Key::F3 => state.navigate_in_terminal(
                             terminal,
                             0,
                             "search-event-test",
@@ -6763,14 +6814,121 @@ mod tests {
     }
 
     #[test]
+    fn find_f3_navigates_both_ways_and_returns_to_the_terminal_after_close() {
+        use egui::{Key, Modifiers};
+        let ctx = egui::Context::default();
+        let (mut state, terminal) = search_event_model();
+        for (mods, index) in [(Modifiers::SHIFT, 2), (Modifiers::NONE, 0)] {
+            let keys = vec![key_press(Key::F3, mods), search_key(Key::F3, false)];
+            let (actions, routed) = search_event_frame(&ctx, keys, &mut state, &terminal);
+            assert_eq!(actions, [Key::F3]);
+            assert_eq!(state.current_match_index, index);
+            assert!(routed.is_empty());
+        }
+        let f3 = key_press(Key::F3, Modifiers::NONE);
+        let (actions, routed) = search_event_frame(
+            &ctx,
+            vec![
+                search_key(Key::Escape, true),
+                f3.clone(),
+                search_key(Key::F3, false),
+                search_key(Key::Escape, false),
+            ],
+            &mut state,
+            &terminal,
+        );
+        assert_eq!(actions, [Key::Escape]);
+        assert!(routed.is_empty());
+        let (actions, routed) = search_event_frame(&ctx, vec![f3.clone()], &mut state, &terminal);
+        assert!(actions.is_empty());
+        assert_eq!(routed, [f3]);
+    }
+
+    #[test]
+    fn find_f3_defers_to_configured_chords_and_requires_exact_modifiers() {
+        use egui::{Key, Modifiers};
+        let mut bindings = keybindings::KeyBindings::default();
+        let mut events = vec![
+            key_press(Key::F3, Modifiers::NONE),
+            key_press(Key::F3, Modifiers::SHIFT),
+        ];
+        for extra in [
+            Modifiers::CTRL,
+            Modifiers::ALT,
+            Modifiers::MAC_CMD,
+            Modifiers::COMMAND,
+        ] {
+            events.push(key_press(Key::F3, extra));
+            events.push(key_press(Key::F3, extra | Modifiers::SHIFT));
+        }
+        let route = |bindings: &keybindings::KeyBindings| {
+            let mut actions = Vec::new();
+            dispatch_search_panel_keys(
+                &events,
+                true,
+                true,
+                FindF3::unbound(bindings),
+                |_, mods| actions.push(mods),
+            );
+            actions
+        };
+        assert_eq!(route(&bindings), [Modifiers::NONE, Modifiers::SHIFT]);
+        bindings.bindings.insert("f3".into(), "search:prev".into());
+        assert_eq!(route(&bindings), [Modifiers::SHIFT]);
+        bindings
+            .bindings
+            .insert("shift+f3".into(), "session:new".into());
+        assert!(route(&bindings).is_empty());
+    }
+
+    #[test]
+    fn find_preedit_and_commit_frames_belong_to_the_editor() {
+        use egui::{Event, ImeEvent};
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("find-ime-test");
+        let mut query = String::new();
+        let mut frame = |events: Vec<Event>| {
+            let mut busy = false;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.memory_mut(|m| m.request_focus(id));
+                    busy = find_ime_owns_navigation(ui.ctx(), id);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut query)
+                            .id(id)
+                            .return_key(None),
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            busy
+        };
+        assert!(!frame(vec![]));
+        assert!(frame(vec![Event::Ime(ImeEvent::Preedit {
+            text: "ni".into(),
+            active_range_chars: None,
+        })]));
+        assert!(frame(vec![search_key(egui::Key::F3, true)]));
+        assert!(frame(vec![Event::Ime(ImeEvent::Commit("你".into()))]));
+        assert!(!frame(vec![search_key(egui::Key::F3, true)]));
+        assert_eq!(query, "你");
+    }
+
+    #[test]
     fn find_control_focus_retains_native_enter_and_escape_still_closes() {
         let events = [
             search_key(egui::Key::Enter, true),
+            search_key(egui::Key::F3, true),
             search_key(egui::Key::ArrowUp, true),
             search_key(egui::Key::Escape, true),
         ];
         let mut dispatched = Vec::new();
-        dispatch_search_panel_keys(&events, true, false, |key, _| dispatched.push(key));
+        let f3 = FindF3::unbound(&keybindings::KeyBindings::default());
+        dispatch_search_panel_keys(&events, true, false, f3, |key, _| dispatched.push(key));
         assert_eq!(dispatched, [egui::Key::Escape]);
     }
 
@@ -6780,17 +6938,19 @@ mod tests {
             search_key(egui::Key::Enter, true),
             search_key(egui::Key::Tab, true),
             search_key(egui::Key::Enter, true),
+            search_key(egui::Key::F3, true),
             search_key(egui::Key::ArrowDown, true),
             search_key(egui::Key::Escape, true),
         ];
         let mut widget_events = events.clone();
         let mut dispatched = Vec::new();
-        dispatch_search_panel_keys(&events, true, true, |key, modifiers| {
+        let f3 = FindF3::unbound(&keybindings::KeyBindings::default());
+        dispatch_search_panel_keys(&events, true, true, f3, |key, modifiers| {
             dispatched.push(key);
             consume_bound_key_event(&mut widget_events, key, modifiers);
         });
         assert_eq!(dispatched, [egui::Key::Enter, egui::Key::Escape]);
-        assert_eq!(widget_events, events[1..4]);
+        assert_eq!(widget_events, events[1..5]);
     }
 
     #[test]
