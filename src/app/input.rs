@@ -3756,8 +3756,9 @@ impl TerminalApp {
                 focused,
             );
             if route == companion_host::CancelKeyAction::Cancel {
-                preview.close();
-                preview_closed = true;
+                if preview.dismiss_escape() {
+                    preview_closed = true;
+                }
             }
             if preview_can_route
                 && preview_focused

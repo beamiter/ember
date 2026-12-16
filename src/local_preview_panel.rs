@@ -1,7 +1,9 @@
 //! Read-only source-bound previews, with one worker and one current inspector page.
-use crate::preview_navigation::{match_background, ImageZoom, SourceMatches};
+use crate::preview_navigation::{match_background_themed, ImageZoom, SourceMatches};
 use crate::preview_syntax::{
-    format_byte_size, parse_markdown_blocks, tokenize_single_line, Language, MdBlock,
+    extract_outline, format_byte_size, parse_markdown_blocks, parse_markdown_inlines,
+    precompute_line_states, tokenize_line_stateful, Language, LineLexState, MdBlock, MdInline,
+    OutlineItem,
 };
 use companion_host::{CancelKeyAction, CancelKeyLease};
 use jterm_core::link::SourceLocation;
@@ -113,13 +115,38 @@ struct LoadedPreview {
 struct PreviewText {
     source: String,
     starts: Vec<usize>,
+    line_states: Vec<LineLexState>,
+    markdown_blocks: Vec<MdBlock>,
+    outline: Vec<OutlineItem>,
 }
 
 impl PreviewText {
-    fn new(source: String) -> Self {
+    fn new(source: String, lang: Language) -> Self {
         let mut starts = vec![0];
         starts.extend(source.match_indices('\n').map(|(offset, _)| offset + 1));
-        Self { source, starts }
+        let line_states = if source.len() <= 300_000 {
+            let lines = (0..starts.len()).map(|idx| {
+                let start = starts[idx];
+                let end = starts.get(idx + 1).copied().unwrap_or(source.len());
+                source[start..end].trim_end_matches(['\r', '\n'])
+            });
+            precompute_line_states(lines, lang)
+        } else {
+            Vec::new()
+        };
+        let markdown_blocks = if lang.is_markdown() {
+            parse_markdown_blocks(&source)
+        } else {
+            Vec::new()
+        };
+        let outline = extract_outline(&source, lang);
+        Self {
+            source,
+            starts,
+            line_states,
+            markdown_blocks,
+            outline,
+        }
     }
 
     fn line(&self, index: usize) -> &str {
@@ -243,6 +270,7 @@ pub struct LocalPreviewPanel {
     wrapped_source_rows: Option<WrappedSourceRows>,
     texture: Option<egui::TextureHandle>,
     texture_nearest: Option<egui::TextureHandle>,
+    pending_nearest_image: Option<egui::ColorImage>,
     error: Option<String>,
     candidate: Option<ReadTarget>,
     last_request: Option<ReadTarget>,
@@ -254,10 +282,12 @@ pub struct LocalPreviewPanel {
     find_open: bool,
     find_query: String,
     ignore_case: bool,
+    whole_word: bool,
     matches: SourceMatches,
     zoom: ImageZoom,
     wrap_enabled: bool,
     markdown_rendered: bool,
+    outline_open: bool,
     checkerboard: bool,
     copied_feedback: Option<(&'static str, Instant)>,
     content_revision: u64,
@@ -277,6 +307,7 @@ impl Default for LocalPreviewPanel {
             wrapped_source_rows: None,
             texture: None,
             texture_nearest: None,
+            pending_nearest_image: None,
             error: None,
             candidate: None,
             last_request: None,
@@ -288,10 +319,12 @@ impl Default for LocalPreviewPanel {
             find_open: false,
             find_query: String::new(),
             ignore_case: false,
+            whole_word: false,
             matches: SourceMatches::default(),
             zoom: ImageZoom::Fit,
             wrap_enabled: false,
             markdown_rendered: false,
+            outline_open: false,
             checkerboard: true,
             copied_feedback: None,
             content_revision: 0,
@@ -521,6 +554,16 @@ impl LocalPreviewPanel {
             .is_some_and(|(revision, _)| *revision == self.content_revision)
     }
 
+    #[allow(dead_code, reason = "Two-step Escape dismissal for native Ember input")]
+    pub(crate) fn dismiss_escape(&mut self) -> bool {
+        if self.find_open {
+            self.find_open = false;
+            return false;
+        }
+        self.close();
+        true
+    }
+
     pub fn close(&mut self) {
         // Keep the receiver until completion so a blocked read still holds the worker slot.
         self.content_revision = self.content_revision.wrapping_add(1);
@@ -534,6 +577,7 @@ impl LocalPreviewPanel {
         self.wrapped_source_rows = None;
         self.texture = None;
         self.texture_nearest = None;
+        self.pending_nearest_image = None;
         self.error = None;
         self.location = None;
         self.seek_pending = false;
@@ -543,9 +587,11 @@ impl LocalPreviewPanel {
         self.find_open = false;
         self.find_query.clear();
         self.ignore_case = false;
+        self.whole_word = false;
         self.matches = SourceMatches::default();
         self.zoom = ImageZoom::Fit;
         self.markdown_rendered = false;
+        self.outline_open = false;
         self.copied_feedback = None;
     }
 
@@ -588,14 +634,20 @@ impl LocalPreviewPanel {
                         }
                         self.texture = None;
                         self.texture_nearest = None;
-                        self.matches
-                            .update(&text, &self.find_query, !self.ignore_case);
+                        self.pending_nearest_image = None;
+                        self.matches.update_with_options(
+                            &text,
+                            &self.find_query,
+                            !self.ignore_case,
+                            self.whole_word,
+                        );
                         if self
                             .text
                             .as_ref()
                             .is_none_or(|previous| previous.source != text)
                         {
-                            self.text = Some(PreviewText::new(text));
+                            let lang = Language::detect(&self.path);
+                            self.text = Some(PreviewText::new(text, lang));
                             self.wrapped_source_rows = None;
                         }
                     }
@@ -603,18 +655,15 @@ impl LocalPreviewPanel {
                         self.text = None;
                         self.wrapped_source_rows = None;
                         self.markdown_rendered = false;
+                        self.outline_open = false;
                         self.matches = SourceMatches::default();
-                        let nearest = ctx.load_texture(
-                            "local-file-preview-nearest",
-                            image.clone(),
-                            egui::TextureOptions::NEAREST,
-                        );
+                        self.texture_nearest = None;
+                        self.pending_nearest_image = Some(image.clone());
                         self.texture = Some(ctx.load_texture(
                             "local-file-preview",
                             image,
                             egui::TextureOptions::LINEAR,
                         ));
-                        self.texture_nearest = Some(nearest);
                     }
                 }
             }
@@ -644,6 +693,7 @@ impl LocalPreviewPanel {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) -> bool {
+        let pal = PreviewPalette::for_ui(ui);
         let remote = self
             .last_request
             .as_ref()
@@ -671,7 +721,7 @@ impl LocalPreviewPanel {
                         egui::RichText::new(&filename)
                             .strong()
                             .size(12.5)
-                            .color(egui::Color32::from_rgb(236, 242, 252)),
+                            .color(pal.heading),
                     )
                     .truncate(),
                 )
@@ -686,15 +736,15 @@ impl LocalPreviewPanel {
                     })
                     .unwrap_or_else(|| "Local".into());
                 egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(28, 45, 74))
-                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(56, 84, 130)))
+                    .fill(pal.chip_accent_bg)
+                    .stroke(egui::Stroke::new(1.0, pal.chip_accent_border))
                     .corner_radius(egui::CornerRadius::same(8))
                     .inner_margin(egui::Margin::symmetric(6, 1))
                     .show(ui, |ui| {
                         ui.label(
                             egui::RichText::new(pill_text)
                                 .size(9.5)
-                                .color(egui::Color32::from_rgb(168, 198, 255)),
+                                .color(pal.chip_accent_fg),
                         );
                     });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -715,7 +765,7 @@ impl LocalPreviewPanel {
                     egui::RichText::new(&path)
                         .monospace()
                         .size(9.5)
-                        .color(egui::Color32::from_rgb(142, 160, 188)),
+                        .color(pal.muted),
                 )
                 .truncate(),
             )
@@ -729,9 +779,9 @@ impl LocalPreviewPanel {
         if ready {
             ui.horizontal_wrapped(|ui| {
                 if let Some(text) = &self.text {
-                    draw_meta_chip(ui, lang.label(&self.path), true);
-                    draw_meta_chip(ui, &format_byte_size(text.source.len()), false);
-                    draw_meta_chip(ui, &format!("{} lines", text.starts.len()), false);
+                    draw_meta_chip(ui, &pal, lang.label(&self.path), true);
+                    draw_meta_chip(ui, &pal, &format_byte_size(text.source.len()), false);
+                    draw_meta_chip(ui, &pal, &format!("{} lines", text.starts.len()), false);
                 } else if let Some(texture) = &self.texture {
                     let ext = self
                         .path
@@ -740,8 +790,8 @@ impl LocalPreviewPanel {
                         .map(|s| s.to_ascii_uppercase())
                         .unwrap_or_else(|| "IMAGE".into());
                     let size = texture.size();
-                    draw_meta_chip(ui, &ext, true);
-                    draw_meta_chip(ui, &format!("{} × {} px", size[0], size[1]), false);
+                    draw_meta_chip(ui, &pal, &ext, true);
+                    draw_meta_chip(ui, &pal, &format!("{} × {} px", size[0], size[1]), false);
                 }
             });
         }
@@ -753,14 +803,14 @@ impl LocalPreviewPanel {
                 .id_salt(("local_preview_confirmation", self.content_revision))
                 .show(ui, |ui| {
                     egui::Frame::new()
-                        .fill(egui::Color32::from_rgb(28, 36, 52))
-                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(98, 82, 48)))
+                        .fill(pal.warn_bg)
+                        .stroke(egui::Stroke::new(1.0, pal.warn_border))
                         .corner_radius(egui::CornerRadius::same(8))
                         .inner_margin(egui::Margin::same(10))
                         .show(ui, |ui| {
                             ui.label("Confirm that the terminal reference belongs to this computer before reading.");
                             ui.add_space(4.0);
-                            ui.label(egui::RichText::new(&path).monospace().color(egui::Color32::from_rgb(220, 232, 248)));
+                            ui.label(egui::RichText::new(&path).monospace().color(pal.heading));
                             match &target.location {
                                 ReadLocation::Exact(location) => {
                                     ui.label(location_label(location));
@@ -834,6 +884,12 @@ impl LocalPreviewPanel {
                                     .on_hover_text("Toggle inert rendered Markdown view");
                                 crate::ui::remember_inspector_control(ui, &md_btn);
                             }
+                            if !text.outline.is_empty() {
+                                let out_btn = ui
+                                    .toggle_value(&mut self.outline_open, "Outline")
+                                    .on_hover_text("Toggle document outline / symbols");
+                                crate::ui::remember_inspector_control(ui, &out_btn);
+                            }
                             if !self.markdown_rendered {
                                 let wrap_btn = ui
                                     .toggle_value(&mut self.wrap_enabled, "Wrap")
@@ -845,13 +901,13 @@ impl LocalPreviewPanel {
                             }
                         }
                     }
-                    let copy_path = copy_action_button(ui, true, copied_path, "Copy path");
+                    let copy_path = copy_action_button(ui, &pal, true, copied_path, "Copy path");
                     crate::ui::remember_inspector_control(ui, &copy_path);
                     if copy_path.clicked() {
                         copy_clicked = Some(("path", path.clone()));
                     }
                     if let Some(text) = &self.text {
-                        let copy = copy_action_button(ui, true, copied_text, "Copy text");
+                        let copy = copy_action_button(ui, &pal, true, copied_text, "Copy text");
                         crate::ui::remember_inspector_control(ui, &copy);
                         if copy.clicked() {
                             copy_clicked = Some(("text", text.source.clone()));
@@ -860,7 +916,7 @@ impl LocalPreviewPanel {
                             !text.source.is_empty() && (1..=text.starts.len()).contains(&line)
                         });
                         let copy_line =
-                            copy_action_button(ui, line.is_some(), copied_line, "Copy line")
+                            copy_action_button(ui, &pal, line.is_some(), copied_line, "Copy line")
                                 .on_hover_text("Copy the highlighted line without its line number");
                         crate::ui::remember_inspector_control(ui, &copy_line);
                         if let Some(line) = line.filter(|_| copy_line.clicked()) {
@@ -886,20 +942,31 @@ impl LocalPreviewPanel {
         }
         if let Some(error) = &self.error {
             egui::Frame::new()
-                .fill(egui::Color32::from_rgb(46, 24, 34))
-                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(122, 54, 74)))
+                .fill(pal.error_bg)
+                .stroke(egui::Stroke::new(1.0, pal.error_border))
                 .corner_radius(egui::CornerRadius::same(6))
                 .inner_margin(egui::Margin::symmetric(8, 5))
                 .show(ui, |ui| {
-                    ui.colored_label(egui::Color32::from_rgb(255, 180, 196), error);
+                    ui.colored_label(pal.error_fg, error);
                 });
+        }
+        if self.outline_open {
+            if let Some(jump_line) = self.show_outline(ui, &pal) {
+                self.markdown_rendered = false;
+                self.selected_line = Some(jump_line);
+                self.line_input = jump_line.to_string();
+                self.location = None;
+                self.seek_pending = true;
+                self.line_error = None;
+            }
         }
         if self.text.is_some() {
             if self.markdown_rendered && lang.is_markdown() {
-                self.show_markdown(ui);
+                self.show_markdown(ui, &pal);
             } else {
                 self.show_source(
                     ui,
+                    &pal,
                     lang,
                     focus_find_shortcut,
                     focus_line_shortcut,
@@ -909,15 +976,27 @@ impl LocalPreviewPanel {
         }
         if let Some(texture) = self.texture.clone() {
             let size = texture.size();
+            let avail = ui.available_size().max(egui::Vec2::splat(1.0));
+            let native = texture.size_vec2() / ui.ctx().pixels_per_point();
+            let fit_pct = ((avail.x / native.x)
+                .min((avail.y - 36.0).max(40.0) / native.y)
+                .min(1.0)
+                * 100.0)
+                .round()
+                .max(1.0) as u32;
             ui.horizontal_wrapped(|ui| {
-                ui.label(format!("{} × {} pixels", size[0], size[1]));
                 let zoom_out = ui.button("−").on_hover_text("Zoom out");
                 crate::ui::remember_inspector_control(ui, &zoom_out);
                 if zoom_out.clicked() {
                     self.zoom = self.zoom.zoom_out();
                 }
+                let zoom_text = if self.zoom == ImageZoom::Fit {
+                    format!("Fit ({fit_pct}%)")
+                } else {
+                    self.zoom.to_string()
+                };
                 let zoom = egui::ComboBox::from_id_salt("local_preview_zoom")
-                    .selected_text(self.zoom.to_string())
+                    .selected_text(zoom_text)
                     .show_ui(ui, |ui| {
                         for option in ImageZoom::OPTIONS {
                             ui.selectable_value(&mut self.zoom, option, option.to_string());
@@ -925,7 +1004,9 @@ impl LocalPreviewPanel {
                     });
                 crate::ui::remember_inspector_control(
                     ui,
-                    &zoom.response.on_hover_text("Image zoom"),
+                    &zoom
+                        .response
+                        .on_hover_text("Image zoom (Ctrl+Scroll, double-click Fit/100%)"),
                 );
                 let zoom_in = ui.button("+").on_hover_text("Zoom in");
                 crate::ui::remember_inspector_control(ui, &zoom_in);
@@ -936,25 +1017,89 @@ impl LocalPreviewPanel {
                     .toggle_value(&mut self.checkerboard, "Grid")
                     .on_hover_text("Toggle transparency checkerboard");
                 crate::ui::remember_inspector_control(ui, &grid);
+                let mp = (size[0] as f64 * size[1] as f64) / 1_000_000.0;
+                if mp >= 0.1 {
+                    draw_meta_chip(ui, &pal, &format!("{:.1} MP", mp), false);
+                }
             });
-            let active_tex = if matches!(self.zoom, ImageZoom::Percent(p) if p >= 200) {
-                self.texture_nearest.as_ref().unwrap_or(&texture)
+            if self.zoom.is_pixelated() && self.texture_nearest.is_none() {
+                if let Some(image) = self.pending_nearest_image.take() {
+                    self.texture_nearest = Some(ui.ctx().load_texture(
+                        "local-file-preview-nearest",
+                        image,
+                        egui::TextureOptions::NEAREST,
+                    ));
+                }
+            }
+            let active_tex = if self.zoom.is_pixelated() {
+                self.texture_nearest.clone().unwrap_or(texture)
             } else {
-                &texture
+                texture
             };
-            self.show_image(ui, active_tex);
+            self.show_image(ui, &pal, &active_tex);
         }
         false
     }
 
-    fn show_markdown(&self, ui: &mut egui::Ui) {
+    fn show_outline(&self, ui: &mut egui::Ui, pal: &PreviewPalette) -> Option<usize> {
+        let text = self.text.as_ref()?;
+        if text.outline.is_empty() {
+            return None;
+        }
+        let mut clicked = None;
+        egui::Frame::new()
+            .fill(pal.surface)
+            .stroke(egui::Stroke::new(1.0, pal.border))
+            .corner_radius(egui::CornerRadius::same(7))
+            .inner_margin(egui::Margin::same(6))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(("local_preview_outline", self.content_revision))
+                    .max_height(144.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for item in &text.outline {
+                            ui.horizontal(|ui| {
+                                if item.level > 1 {
+                                    ui.add_space(
+                                        f32::from(item.level.saturating_sub(1).min(4)) * 10.0,
+                                    );
+                                }
+                                let resp = ui.add(
+                                    egui::Button::new(
+                                        egui::RichText::new(&item.label).size(10.5).color(pal.body),
+                                    )
+                                    .frame(false),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(":{}", item.line))
+                                                .monospace()
+                                                .size(9.5)
+                                                .color(pal.muted),
+                                        );
+                                    },
+                                );
+                                if resp.clicked() {
+                                    clicked = Some(item.line);
+                                }
+                            });
+                        }
+                    });
+            });
+        clicked
+    }
+
+    fn show_markdown(&mut self, ui: &mut egui::Ui, pal: &PreviewPalette) {
         let Some(text) = &self.text else {
             return;
         };
-        let blocks = parse_markdown_blocks(&text.source);
+        let mut copied_code: Option<String> = None;
         egui::Frame::new()
-            .fill(egui::Color32::from_rgb(11, 18, 30))
-            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(38, 54, 78)))
+            .fill(pal.surface)
+            .stroke(egui::Stroke::new(1.0, pal.border))
             .corner_radius(egui::CornerRadius::same(8))
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
@@ -962,7 +1107,7 @@ impl LocalPreviewPanel {
                     .id_salt(("local_preview_markdown", self.content_revision))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        for block in blocks {
+                        for (block_idx, block) in text.markdown_blocks.iter().enumerate() {
                             match block {
                                 MdBlock::Heading { level, text } => {
                                     let size = match level {
@@ -971,85 +1116,165 @@ impl LocalPreviewPanel {
                                         _ => 12.5,
                                     };
                                     ui.add_space(4.0);
-                                    ui.label(
-                                        egui::RichText::new(text)
-                                            .strong()
-                                            .size(size)
-                                            .color(egui::Color32::from_rgb(238, 244, 255)),
-                                    );
-                                    if level <= 2 {
+                                    ui.label(markdown_inline_job(
+                                        text,
+                                        size,
+                                        pal.heading,
+                                        true,
+                                        pal,
+                                    ));
+                                    if *level <= 2 {
                                         ui.separator();
                                     }
                                 }
                                 MdBlock::Paragraph(body) => {
-                                    ui.label(
-                                        egui::RichText::new(body)
-                                            .size(11.5)
-                                            .color(egui::Color32::from_rgb(204, 217, 236)),
-                                    );
+                                    ui.label(markdown_inline_job(body, 11.5, pal.body, false, pal));
                                     ui.add_space(4.0);
                                 }
                                 MdBlock::Bullet(item) => {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.add_space(8.0);
-                                        ui.label(
-                                            egui::RichText::new(format!("•  {item}"))
-                                                .size(11.5)
-                                                .color(egui::Color32::from_rgb(204, 217, 236)),
-                                        );
+                                        ui.label(markdown_inline_job(
+                                            &format!("•  {item}"),
+                                            11.5,
+                                            pal.body,
+                                            false,
+                                            pal,
+                                        ));
+                                    });
+                                }
+                                MdBlock::Task { checked, text } => {
+                                    let prefix = if *checked { "☑" } else { "☐" };
+                                    let color = if *checked { pal.muted } else { pal.body };
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add_space(8.0);
+                                        ui.label(markdown_inline_job(
+                                            &format!("{prefix}  {text}"),
+                                            11.5,
+                                            color,
+                                            false,
+                                            pal,
+                                        ));
                                     });
                                 }
                                 MdBlock::Ordered { marker, text } => {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.add_space(8.0);
-                                        ui.label(
-                                            egui::RichText::new(format!("{marker}  {text}"))
-                                                .size(11.5)
-                                                .color(egui::Color32::from_rgb(204, 217, 236)),
-                                        );
+                                        ui.label(markdown_inline_job(
+                                            &format!("{marker}  {text}"),
+                                            11.5,
+                                            pal.body,
+                                            false,
+                                            pal,
+                                        ));
                                     });
                                 }
                                 MdBlock::Quote(quote) => {
                                     egui::Frame::new()
-                                        .fill(egui::Color32::from_rgb(18, 30, 48))
-                                        .stroke(egui::Stroke::new(
-                                            1.0,
-                                            egui::Color32::from_rgb(76, 112, 186),
-                                        ))
+                                        .fill(pal.quote_bg)
+                                        .stroke(egui::Stroke::new(1.0, pal.quote_border))
                                         .corner_radius(egui::CornerRadius::same(4))
                                         .inner_margin(egui::Margin::symmetric(8, 5))
                                         .show(ui, |ui| {
-                                            ui.label(
-                                                egui::RichText::new(quote)
-                                                    .size(11.0)
-                                                    .color(egui::Color32::from_rgb(168, 188, 214)),
-                                            );
+                                            ui.label(markdown_inline_job(
+                                                quote,
+                                                11.0,
+                                                pal.quote_fg,
+                                                false,
+                                                pal,
+                                            ));
                                         });
                                     ui.add_space(4.0);
                                 }
                                 MdBlock::Code { lang, code } => {
                                     egui::Frame::new()
-                                        .fill(egui::Color32::from_rgb(8, 13, 22))
-                                        .stroke(egui::Stroke::new(
-                                            1.0,
-                                            egui::Color32::from_rgb(40, 56, 82),
-                                        ))
+                                        .fill(pal.code_bg)
+                                        .stroke(egui::Stroke::new(1.0, pal.border))
                                         .corner_radius(egui::CornerRadius::same(6))
                                         .inner_margin(egui::Margin::same(8))
                                         .show(ui, |ui| {
-                                            if !lang.is_empty() {
+                                            ui.horizontal(|ui| {
+                                                let tag = if lang.is_empty() {
+                                                    "code"
+                                                } else {
+                                                    lang.as_str()
+                                                };
                                                 ui.label(
-                                                    egui::RichText::new(&lang).size(9.5).color(
-                                                        egui::Color32::from_rgb(124, 148, 184),
-                                                    ),
+                                                    egui::RichText::new(tag)
+                                                        .size(9.5)
+                                                        .color(pal.muted),
                                                 );
-                                            }
-                                            ui.label(
-                                                egui::RichText::new(code)
-                                                    .monospace()
-                                                    .size(11.0)
-                                                    .color(egui::Color32::from_rgb(204, 222, 248)),
-                                            );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if ui.small_button("Copy").clicked() {
+                                                            copied_code = Some(code.clone());
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            egui::ScrollArea::horizontal()
+                                                .id_salt((
+                                                    "md_code",
+                                                    self.content_revision,
+                                                    block_idx,
+                                                ))
+                                                .show(ui, |ui| {
+                                                    let job = highlighted_code_job(code, lang, pal);
+                                                    ui.add(
+                                                        egui::Label::new(job)
+                                                            .selectable(true)
+                                                            .wrap_mode(egui::TextWrapMode::Extend),
+                                                    );
+                                                });
+                                        });
+                                    ui.add_space(4.0);
+                                }
+                                MdBlock::Table { headers, rows } => {
+                                    egui::Frame::new()
+                                        .fill(pal.code_bg)
+                                        .stroke(egui::Stroke::new(1.0, pal.border))
+                                        .corner_radius(egui::CornerRadius::same(6))
+                                        .inner_margin(egui::Margin::same(6))
+                                        .show(ui, |ui| {
+                                            egui::ScrollArea::horizontal()
+                                                .id_salt((
+                                                    "md_tbl",
+                                                    self.content_revision,
+                                                    block_idx,
+                                                ))
+                                                .show(ui, |ui| {
+                                                    egui::Grid::new((
+                                                        "md_grid",
+                                                        self.content_revision,
+                                                        block_idx,
+                                                    ))
+                                                    .striped(true)
+                                                    .spacing([10.0, 4.0])
+                                                    .show(ui, |ui| {
+                                                        for head in headers {
+                                                            ui.label(markdown_inline_job(
+                                                                head,
+                                                                10.5,
+                                                                pal.heading,
+                                                                true,
+                                                                pal,
+                                                            ));
+                                                        }
+                                                        ui.end_row();
+                                                        for row in rows {
+                                                            for cell in row {
+                                                                ui.label(markdown_inline_job(
+                                                                    cell, 10.5, pal.body, false,
+                                                                    pal,
+                                                                ));
+                                                            }
+                                                            ui.end_row();
+                                                        }
+                                                    });
+                                                });
                                         });
                                     ui.add_space(4.0);
                                 }
@@ -1060,11 +1285,15 @@ impl LocalPreviewPanel {
                         }
                     });
             });
+        if let Some(code) = copied_code {
+            ui.ctx().copy_text(code);
+        }
     }
 
     fn show_source(
         &mut self,
         ui: &mut egui::Ui,
+        pal: &PreviewPalette,
         lang: Language,
         focus_find_shortcut: bool,
         focus_line_shortcut: bool,
@@ -1128,12 +1357,20 @@ impl LocalPreviewPanel {
                     }
                     let mut match_case = !self.ignore_case;
                     let case = ui.checkbox(&mut match_case, "Match case");
+                    let word = ui
+                        .checkbox(&mut self.whole_word, "Word")
+                        .on_hover_text("Match whole word");
                     crate::ui::remember_inspector_control(ui, &case);
-                    if input.changed() || case.changed() {
+                    crate::ui::remember_inspector_control(ui, &word);
+                    if input.changed() || case.changed() || word.changed() {
                         self.ignore_case = !match_case;
                         self.matches.clear_active();
-                        self.matches
-                            .update(&text.source, &self.find_query, match_case);
+                        self.matches.update_with_options(
+                            &text.source,
+                            &self.find_query,
+                            match_case,
+                            self.whole_word,
+                        );
                     }
                     let available = !self.matches.is_empty();
                     let previous = ui
@@ -1227,13 +1464,11 @@ impl LocalPreviewPanel {
                 .vertical_scroll_offset((index as f32 * stride - context).max(0.0));
         }
         let mut clicked_row = None;
-        let gutter_color = egui::Color32::from_rgb(104, 122, 148);
-        let selected_bg = egui::Color32::from_rgba_unmultiplied(64, 98, 168, 72);
         let mut draw_row = |ui: &mut egui::Ui, index: usize| {
             let row = index + 1;
             let is_selected = target == Some(row);
             let background = if is_selected {
-                selected_bg
+                pal.selected_row_bg
             } else {
                 egui::Color32::TRANSPARENT
             };
@@ -1244,21 +1479,31 @@ impl LocalPreviewPanel {
             };
             let base = egui::TextFormat {
                 font_id: font.clone(),
-                color: ui.visuals().text_color(),
+                color: pal.code_fg,
                 background,
                 ..Default::default()
             };
             let gutter = egui::TextFormat {
                 color: if is_selected {
-                    egui::Color32::from_rgb(255, 209, 122)
+                    pal.gutter_active
                 } else {
-                    gutter_color
+                    pal.gutter
                 },
                 ..base.clone()
             };
             let mut job = egui::text::LayoutJob::default();
             job.append(&source_gutter(row, digits), 0.0, gutter);
-            append_highlighted_line(&mut job, text.line(index), lang, hits, active, &base);
+            let entry_state = text.line_states.get(index).copied().unwrap_or_default();
+            append_highlighted_line(
+                &mut job,
+                text.line(index),
+                lang,
+                entry_state,
+                pal.light,
+                hits,
+                active,
+                &base,
+            );
             let response = ui.add(
                 egui::Label::new(job)
                     .selectable(true)
@@ -1274,8 +1519,8 @@ impl LocalPreviewPanel {
             }
         };
         egui::Frame::new()
-            .fill(egui::Color32::from_rgb(10, 17, 29))
-            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(38, 54, 78)))
+            .fill(pal.code_bg)
+            .stroke(egui::Stroke::new(1.0, pal.border))
             .corner_radius(egui::CornerRadius::same(7))
             .inner_margin(egui::Margin::symmetric(6, 4))
             .show(ui, |ui| {
@@ -1361,7 +1606,12 @@ impl LocalPreviewPanel {
         }
     }
 
-    fn show_image(&self, ui: &mut egui::Ui, texture: &egui::TextureHandle) {
+    fn show_image(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &PreviewPalette,
+        texture: &egui::TextureHandle,
+    ) {
         let size = texture.size_vec2();
         let available = ui.available_size().max(egui::Vec2::splat(1.0));
         let native = size / ui.ctx().pixels_per_point();
@@ -1371,9 +1621,10 @@ impl LocalPreviewPanel {
                 .min(1.0)
         });
         let display = native * scale;
+        let mut next_zoom = self.zoom;
         egui::Frame::new()
-            .fill(egui::Color32::from_rgb(10, 16, 26))
-            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(38, 54, 78)))
+            .fill(pal.code_bg)
+            .stroke(egui::Stroke::new(1.0, pal.border))
             .corner_radius(egui::CornerRadius::same(7))
             .inner_margin(egui::Margin::same(4))
             .show(ui, |ui| {
@@ -1383,31 +1634,245 @@ impl LocalPreviewPanel {
                     .show(ui, |ui| {
                         let avail = ui.available_size();
                         let desired = egui::vec2(display.x.max(avail.x), display.y.max(avail.y));
-                        let (outer, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+                        let (outer, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
                         let offset = ((outer.size() - display) * 0.5).max(egui::Vec2::ZERO);
                         let img_rect = egui::Rect::from_min_size(outer.min + offset, display);
                         if self.checkerboard {
-                            paint_checkerboard(ui.painter(), img_rect);
+                            paint_checkerboard(ui.painter(), img_rect, ui.clip_rect(), pal);
                         }
                         ui.put(img_rect, egui::Image::new((texture.id(), display)));
+                        if resp.double_clicked() {
+                            next_zoom = next_zoom.toggle_fit_actual();
+                        }
+                        if resp.hovered() {
+                            let wheel = ui.input(|i| {
+                                if i.modifiers.ctrl || i.modifiers.command {
+                                    i.smooth_scroll_delta.y
+                                } else {
+                                    0.0
+                                }
+                            });
+                            if wheel > 0.0 {
+                                next_zoom = next_zoom.zoom_in();
+                            } else if wheel < 0.0 {
+                                next_zoom = next_zoom.zoom_out();
+                            }
+                        }
                     });
             });
+        self.zoom = next_zoom;
     }
 }
 
-fn draw_meta_chip(ui: &mut egui::Ui, text: &str, accent: bool) {
+struct PreviewPalette {
+    light: bool,
+    surface: egui::Color32,
+    code_bg: egui::Color32,
+    code_fg: egui::Color32,
+    border: egui::Color32,
+    heading: egui::Color32,
+    body: egui::Color32,
+    muted: egui::Color32,
+    gutter: egui::Color32,
+    gutter_active: egui::Color32,
+    selected_row_bg: egui::Color32,
+    chip_bg: egui::Color32,
+    chip_border: egui::Color32,
+    chip_fg: egui::Color32,
+    chip_accent_bg: egui::Color32,
+    chip_accent_border: egui::Color32,
+    chip_accent_fg: egui::Color32,
+    warn_bg: egui::Color32,
+    warn_border: egui::Color32,
+    error_bg: egui::Color32,
+    error_border: egui::Color32,
+    error_fg: egui::Color32,
+    copied_bg: egui::Color32,
+    copied_border: egui::Color32,
+    copied_fg: egui::Color32,
+    quote_bg: egui::Color32,
+    quote_border: egui::Color32,
+    quote_fg: egui::Color32,
+    inline_code_bg: egui::Color32,
+    inline_code_fg: egui::Color32,
+    checker_a: egui::Color32,
+    checker_b: egui::Color32,
+}
+
+impl PreviewPalette {
+    fn for_ui(ui: &egui::Ui) -> Self {
+        if !ui.visuals().dark_mode {
+            Self {
+                light: true,
+                surface: egui::Color32::from_rgb(248, 250, 252),
+                code_bg: egui::Color32::from_rgb(244, 246, 250),
+                code_fg: egui::Color32::from_rgb(30, 41, 59),
+                border: egui::Color32::from_rgb(203, 213, 225),
+                heading: egui::Color32::from_rgb(15, 23, 42),
+                body: egui::Color32::from_rgb(51, 65, 85),
+                muted: egui::Color32::from_rgb(100, 116, 139),
+                gutter: egui::Color32::from_rgb(148, 163, 184),
+                gutter_active: egui::Color32::from_rgb(180, 83, 9),
+                selected_row_bg: egui::Color32::from_rgba_unmultiplied(59, 130, 246, 36),
+                chip_bg: egui::Color32::from_rgb(226, 232, 240),
+                chip_border: egui::Color32::from_rgb(203, 213, 225),
+                chip_fg: egui::Color32::from_rgb(51, 65, 85),
+                chip_accent_bg: egui::Color32::from_rgb(219, 234, 254),
+                chip_accent_border: egui::Color32::from_rgb(147, 197, 253),
+                chip_accent_fg: egui::Color32::from_rgb(29, 78, 216),
+                warn_bg: egui::Color32::from_rgb(254, 243, 199),
+                warn_border: egui::Color32::from_rgb(217, 119, 6),
+                error_bg: egui::Color32::from_rgb(254, 226, 226),
+                error_border: egui::Color32::from_rgb(220, 38, 38),
+                error_fg: egui::Color32::from_rgb(153, 27, 27),
+                copied_bg: egui::Color32::from_rgb(220, 252, 231),
+                copied_border: egui::Color32::from_rgb(22, 163, 74),
+                copied_fg: egui::Color32::from_rgb(21, 128, 61),
+                quote_bg: egui::Color32::from_rgb(241, 245, 249),
+                quote_border: egui::Color32::from_rgb(59, 130, 246),
+                quote_fg: egui::Color32::from_rgb(71, 85, 105),
+                inline_code_bg: egui::Color32::from_rgb(226, 232, 240),
+                inline_code_fg: egui::Color32::from_rgb(15, 118, 110),
+                checker_a: egui::Color32::from_rgb(226, 232, 240),
+                checker_b: egui::Color32::from_rgb(241, 245, 249),
+            }
+        } else {
+            Self {
+                light: false,
+                surface: egui::Color32::from_rgb(11, 18, 30),
+                code_bg: egui::Color32::from_rgb(10, 17, 29),
+                code_fg: egui::Color32::from_rgb(215, 226, 242),
+                border: egui::Color32::from_rgb(38, 54, 78),
+                heading: egui::Color32::from_rgb(236, 242, 252),
+                body: egui::Color32::from_rgb(204, 217, 236),
+                muted: egui::Color32::from_rgb(142, 160, 188),
+                gutter: egui::Color32::from_rgb(104, 122, 148),
+                gutter_active: egui::Color32::from_rgb(255, 209, 122),
+                selected_row_bg: egui::Color32::from_rgba_unmultiplied(64, 98, 168, 72),
+                chip_bg: egui::Color32::from_rgb(23, 36, 56),
+                chip_border: egui::Color32::from_rgb(45, 62, 89),
+                chip_fg: egui::Color32::from_rgb(169, 187, 214),
+                chip_accent_bg: egui::Color32::from_rgb(28, 45, 74),
+                chip_accent_border: egui::Color32::from_rgb(68, 100, 156),
+                chip_accent_fg: egui::Color32::from_rgb(162, 198, 255),
+                warn_bg: egui::Color32::from_rgb(28, 36, 52),
+                warn_border: egui::Color32::from_rgb(98, 82, 48),
+                error_bg: egui::Color32::from_rgb(46, 24, 34),
+                error_border: egui::Color32::from_rgb(122, 54, 74),
+                error_fg: egui::Color32::from_rgb(255, 180, 196),
+                copied_bg: egui::Color32::from_rgb(24, 58, 46),
+                copied_border: egui::Color32::from_rgb(72, 178, 130),
+                copied_fg: egui::Color32::from_rgb(154, 242, 198),
+                quote_bg: egui::Color32::from_rgb(18, 30, 48),
+                quote_border: egui::Color32::from_rgb(76, 112, 186),
+                quote_fg: egui::Color32::from_rgb(168, 188, 214),
+                inline_code_bg: egui::Color32::from_rgb(22, 34, 54),
+                inline_code_fg: egui::Color32::from_rgb(125, 207, 255),
+                checker_a: egui::Color32::from_rgb(42, 54, 72),
+                checker_b: egui::Color32::from_rgb(26, 35, 48),
+            }
+        }
+    }
+}
+
+fn markdown_inline_job(
+    text: &str,
+    size: f32,
+    base_color: egui::Color32,
+    bold_base: bool,
+    pal: &PreviewPalette,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let prop = egui::FontId::proportional(size);
+    let mono = egui::FontId::monospace((size - 0.5).max(9.5));
+    for span in parse_markdown_inlines(text) {
+        match span {
+            MdInline::Plain(s) => job.append(
+                &s,
+                0.0,
+                egui::TextFormat {
+                    font_id: prop.clone(),
+                    color: base_color,
+                    ..Default::default()
+                },
+            ),
+            MdInline::Bold(s) => job.append(
+                &s,
+                0.0,
+                egui::TextFormat {
+                    font_id: prop.clone(),
+                    color: pal.heading,
+                    ..Default::default()
+                },
+            ),
+            MdInline::Italic(s) => job.append(
+                &s,
+                0.0,
+                egui::TextFormat {
+                    font_id: prop.clone(),
+                    color: base_color,
+                    italics: true,
+                    ..Default::default()
+                },
+            ),
+            MdInline::Code(s) => job.append(
+                &s,
+                0.0,
+                egui::TextFormat {
+                    font_id: mono.clone(),
+                    color: pal.inline_code_fg,
+                    background: pal.inline_code_bg,
+                    ..Default::default()
+                },
+            ),
+            MdInline::Strike(s) => job.append(
+                &s,
+                0.0,
+                egui::TextFormat {
+                    font_id: prop.clone(),
+                    color: pal.muted,
+                    strikethrough: egui::Stroke::new(1.0, pal.muted),
+                    ..Default::default()
+                },
+            ),
+        }
+    }
+    let _ = bold_base;
+    job
+}
+
+fn highlighted_code_job(code: &str, lang_tag: &str, pal: &PreviewPalette) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let font = egui::FontId::monospace(11.0);
+    let base = egui::TextFormat {
+        font_id: font,
+        color: pal.code_fg,
+        ..Default::default()
+    };
+    let Some(lang) = Language::from_fence_tag(lang_tag) else {
+        job.append(code, 0.0, base);
+        return job;
+    };
+    let mut state = LineLexState::default();
+    for (idx, line) in code.split('\n').enumerate() {
+        if idx > 0 {
+            job.append("\n", 0.0, base.clone());
+        }
+        append_highlighted_line(&mut job, line, lang, state, pal.light, &[], None, &base);
+        let _ = tokenize_line_stateful(line, lang, &mut state);
+    }
+    job
+}
+
+fn draw_meta_chip(ui: &mut egui::Ui, pal: &PreviewPalette, text: &str, accent: bool) {
     let (fill, stroke, fg) = if accent {
         (
-            egui::Color32::from_rgb(28, 45, 74),
-            egui::Color32::from_rgb(68, 100, 156),
-            egui::Color32::from_rgb(162, 198, 255),
+            pal.chip_accent_bg,
+            pal.chip_accent_border,
+            pal.chip_accent_fg,
         )
     } else {
-        (
-            egui::Color32::from_rgb(23, 36, 56),
-            egui::Color32::from_rgb(45, 62, 89),
-            egui::Color32::from_rgb(169, 187, 214),
-        )
+        (pal.chip_bg, pal.chip_border, pal.chip_fg)
     };
     egui::Frame::new()
         .fill(fill)
@@ -1421,6 +1886,7 @@ fn draw_meta_chip(ui: &mut egui::Ui, text: &str, accent: bool) {
 
 fn copy_action_button(
     ui: &mut egui::Ui,
+    pal: &PreviewPalette,
     enabled: bool,
     copied: bool,
     label: &str,
@@ -1428,14 +1894,9 @@ fn copy_action_button(
     if copied {
         ui.add_enabled(
             enabled,
-            egui::Button::new(
-                egui::RichText::new("Copied ✓").color(egui::Color32::from_rgb(154, 242, 198)),
-            )
-            .fill(egui::Color32::from_rgb(24, 58, 46))
-            .stroke(egui::Stroke::new(
-                1.0,
-                egui::Color32::from_rgb(72, 178, 130),
-            )),
+            egui::Button::new(egui::RichText::new("Copied ✓").color(pal.copied_fg))
+                .fill(pal.copied_bg)
+                .stroke(egui::Stroke::new(1.0, pal.copied_border)),
         )
     } else {
         ui.add_enabled(enabled, egui::Button::new(label))
@@ -1450,10 +1911,13 @@ fn clamp_char_boundary(s: &str, idx: usize) -> usize {
     i
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_highlighted_line(
     job: &mut egui::text::LayoutJob,
     line: &str,
     lang: Language,
+    mut entry_state: LineLexState,
+    light: bool,
     hits: &[crate::preview_navigation::Occurrence],
     active: Option<crate::preview_navigation::Occurrence>,
     base: &egui::TextFormat,
@@ -1461,7 +1925,7 @@ fn append_highlighted_line(
     if line.is_empty() {
         return;
     }
-    let tokens = tokenize_single_line(line, lang);
+    let tokens = tokenize_line_stateful(line, lang, &mut entry_state);
     let mut cursor = 0usize;
     let mut tok_idx = 0usize;
     let mut hit_idx = 0usize;
@@ -1504,7 +1968,7 @@ fn append_highlighted_line(
 
         let in_hit = active_hit.filter(|(hs, he, _)| cursor >= *hs && next <= *he);
         let fmt = if let Some((_, _, hit)) = in_hit {
-            let [red, green, blue] = match_background(active == Some(hit));
+            let [red, green, blue] = match_background_themed(active == Some(hit), light);
             egui::TextFormat {
                 background: egui::Color32::from_rgb(red, green, blue),
                 color: egui::Color32::from_rgb(35, 23, 8),
@@ -1512,7 +1976,7 @@ fn append_highlighted_line(
             }
         } else if let Some(tok) = cur_tok.filter(|t| cursor >= t.range.start && next <= t.range.end)
         {
-            let [r, g, b] = tok.kind.rgb();
+            let [r, g, b] = tok.kind.rgb_for_theme(light);
             egui::TextFormat {
                 color: egui::Color32::from_rgb(r, g, b),
                 ..base.clone()
@@ -1525,23 +1989,35 @@ fn append_highlighted_line(
     }
 }
 
-fn paint_checkerboard(painter: &egui::Painter, rect: egui::Rect) {
+fn paint_checkerboard(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    clip_rect: egui::Rect,
+    pal: &PreviewPalette,
+) {
+    let visible = rect.intersect(clip_rect);
+    if !visible.is_positive() {
+        return;
+    }
     let cell = 10.0;
-    let light = egui::Color32::from_rgb(42, 54, 72);
-    let dark = egui::Color32::from_rgb(26, 35, 48);
-    painter.rect_filled(rect, 0.0, dark);
-    let cols = ((rect.width() / cell).ceil() as usize).min(200);
-    let rows = ((rect.height() / cell).ceil() as usize).min(200);
-    for r in 0..rows {
-        for c in 0..cols {
+    painter.rect_filled(visible, 0.0, pal.checker_b);
+    let col_start = ((visible.min.x - rect.min.x) / cell).floor().max(0.0) as usize;
+    let col_end = ((visible.max.x - rect.min.x) / cell).ceil().max(0.0) as usize;
+    let row_start = ((visible.min.y - rect.min.y) / cell).floor().max(0.0) as usize;
+    let row_end = ((visible.max.y - rect.min.y) / cell).ceil().max(0.0) as usize;
+    for r in row_start..row_end {
+        for c in col_start..col_end {
             if (r + c) % 2 == 0 {
-                let min = rect.min + egui::vec2(c as f32 * cell, r as f32 * cell);
+                let min = egui::pos2(
+                    (rect.min.x + c as f32 * cell).max(visible.min.x),
+                    (rect.min.y + r as f32 * cell).max(visible.min.y),
+                );
                 let max = egui::pos2(
-                    (min.x + cell).min(rect.max.x),
-                    (min.y + cell).min(rect.max.y),
+                    (rect.min.x + (c + 1) as f32 * cell).min(visible.max.x),
+                    (rect.min.y + (r + 1) as f32 * cell).min(visible.max.y),
                 );
                 if max.x > min.x && max.y > min.y {
-                    painter.rect_filled(egui::Rect::from_min_max(min, max), 0.0, light);
+                    painter.rect_filled(egui::Rect::from_min_max(min, max), 0.0, pal.checker_a);
                 }
             }
         }
@@ -1668,7 +2144,7 @@ mod tests {
 
     #[test]
     fn indexed_lines_preserve_unicode_crlf_and_empty_tail() {
-        let text = PreviewText::new("α\r\n界\n".into());
+        let text = PreviewText::new("α\r\n界\n".into(), Language::Plain);
         assert_eq!(text.starts.len(), 3);
         assert_eq!(text.line(0), "α");
         assert_eq!(text.line(1), "界");
@@ -1729,7 +2205,10 @@ mod tests {
             path: PathBuf::from("/tmp/preview.txt"),
             find_open: true,
             find_query: "needle".into(),
-            text: Some(PreviewText::new(format!("{line}\r\nnext row\n"))),
+            text: Some(PreviewText::new(
+                format!("{line}\r\nnext row\n"),
+                Language::Plain,
+            )),
             ..Default::default()
         };
         panel.matches.update(&line, "needle", true);
@@ -1817,7 +2296,7 @@ mod tests {
             wrap_enabled: true,
             selected_line: Some(31),
             seek_pending: true,
-            text: Some(PreviewText::new(source)),
+            text: Some(PreviewText::new(source, Language::Plain)),
             ..Default::default()
         };
         let ctx = egui::Context::default();
@@ -1981,7 +2460,7 @@ mod tests {
             .unwrap();
         let (tx, rx) = mpsc::sync_channel(1);
         panel.pending = Some((panel.content_revision, rx));
-        panel.text = Some(PreviewText::new("old content".into()));
+        panel.text = Some(PreviewText::new("old content".into(), Language::Plain));
         panel.error = Some("old error".into());
         panel.close();
         assert!(panel.text.is_none() && panel.error.is_none() && panel.candidate.is_none());
