@@ -145,6 +145,7 @@ pub struct ConfigPanel {
     edit_block_mode: bool,
     edit_terminal_mode: Option<crate::config::TerminalMode>,
     edit_block_compact: bool,
+    edit_show_welcome_on_startup: bool,
     edit_ai_enabled: bool,
     edit_ai_provider: String,
     edit_ai_model: String,
@@ -228,6 +229,7 @@ impl ConfigPanel {
             edit_block_mode: true,
             edit_terminal_mode: None,
             edit_block_compact: false,
+            edit_show_welcome_on_startup: true,
             edit_ai_enabled: false,
             edit_ai_provider: "anthropic".to_string(),
             edit_ai_model: String::new(),
@@ -358,6 +360,7 @@ impl ConfigPanel {
         self.edit_block_mode = config.block_mode;
         self.edit_terminal_mode = config.terminal_mode;
         self.edit_block_compact = config.block_compact;
+        self.edit_show_welcome_on_startup = config.show_welcome_on_startup;
         self.edit_ai_enabled = config.ai_enabled;
         self.edit_ai_provider = config.ai_provider.clone();
         self.edit_ai_model = config.ai_model.clone();
@@ -431,6 +434,7 @@ impl ConfigPanel {
         config.block_mode = self.edit_block_mode;
         config.terminal_mode = self.edit_terminal_mode;
         config.block_compact = self.edit_block_compact;
+        config.show_welcome_on_startup = self.edit_show_welcome_on_startup;
         config.ai_enabled = self.edit_ai_enabled;
         config.ai_provider = self.edit_ai_provider.clone();
         config.ai_model = self.edit_ai_model.trim().to_string();
@@ -1793,6 +1797,16 @@ impl ConfigPanel {
                 mode.docked(),
                 egui::Checkbox::new(&mut self.edit_block_compact, "Compact spacing"),
             )
+            .changed()
+        {
+            self.has_changes = true;
+        }
+        if ui
+            .checkbox(
+                &mut self.edit_show_welcome_on_startup,
+                "Show welcome page on startup",
+            )
+            .on_hover_text("Show the startup welcome page once when opening Ember")
             .changed()
         {
             self.has_changes = true;

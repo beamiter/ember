@@ -289,6 +289,7 @@ pub struct Session {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum EntryPhase {
     Welcome,
     #[allow(dead_code)] // Only the desktop binary renders the compact hint.
@@ -549,7 +550,7 @@ impl Session {
             terminal,
             shell,
             purpose: SessionPurpose::Interactive,
-            entry: EntryPhase::Welcome,
+            entry: EntryPhase::Dismissed,
             tab_process_cwd: ParkingMutex::default(),
             block_foreground: ParkingMutex::default(),
             pending_input: Vec::new(),

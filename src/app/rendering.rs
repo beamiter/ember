@@ -3693,6 +3693,10 @@ impl TerminalApp {
                     if session.purpose == crate::session::SessionPurpose::Interactive
                         && session.entry != crate::session::EntryPhase::Dismissed
                     {
+                        let reduced_motion = ctx.data(|d| {
+                            d.get_temp::<bool>(egui::Id::new("organism_system_reduced_motion"))
+                                .unwrap_or(false)
+                        });
                         let action = crate::terminal_entry::show(
                             ui,
                             area,
@@ -3701,25 +3705,34 @@ impl TerminalApp {
                             &self.keybindings,
                             self.config.effective_ui_font_size() / crate::config::DEFAULT_FONT_SIZE,
                             terminal_interaction_enabled,
+                            self.config.show_welcome_on_startup,
+                            reduced_motion,
                         );
                         if let Some(action) = action {
                             drop(terminal_guard);
                             match action {
                                 crate::terminal_entry::Action::Focus => {
-                                    session.entry = crate::session::EntryPhase::Compact;
+                                    session.entry = crate::session::EntryPhase::Dismissed;
                                     self.return_focus_to_terminal(ctx);
                                 }
                                 crate::terminal_entry::Action::Remote => {
+                                    session.entry = crate::session::EntryPhase::Dismissed;
                                     self.dispatch_command(
                                         ctx,
                                         crate::keybindings::Command::RemotePicker,
                                     );
                                 }
                                 crate::terminal_entry::Action::New => {
+                                    session.entry = crate::session::EntryPhase::Dismissed;
                                     self.dispatch_command(
                                         ctx,
                                         crate::keybindings::Command::SessionNew,
                                     );
+                                }
+                                crate::terminal_entry::Action::ToggleWelcomeOnStartup(enabled) => {
+                                    self.config.show_welcome_on_startup = enabled;
+                                    self.config_panel.sync_from_config(&self.config);
+                                    let _ = self.save_config_now();
                                 }
                             }
                             ctx.request_repaint();

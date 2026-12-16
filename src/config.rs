@@ -423,6 +423,10 @@ pub struct Config {
     #[serde(default)]
     pub block_compact: bool,
 
+    /// Show the startup welcome screen once when opening Ember.
+    #[serde(default = "default_true")]
+    pub show_welcome_on_startup: bool,
+
     /// 把 OSC 133 上报的已完成命令追加到家族共享的 JSONL 历史索引（与
     /// anvil/forge/frost 同名配置键、同文件格式），供 Ctrl+Shift+H 选择器
     /// 跨重启召回。只记录命令行、cwd、exit code 与结束时间——绝不记录输出。
@@ -770,6 +774,7 @@ impl Default for Config {
             terminal_mode: None,
             active_tab_mode: None,
             block_compact: false,
+            show_welcome_on_startup: true,
             command_history_enabled: default_command_history_enabled(),
             command_history_path: None,
             command_history_max_entries: default_command_history_max_entries(),

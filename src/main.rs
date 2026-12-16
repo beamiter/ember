@@ -3455,6 +3455,8 @@ impl TerminalApp {
                 first_session_id,
                 vim9_ide::Workbench::new(editor, &cfg.vim9),
             );
+        } else if saved_snapshot.is_none() && cfg.show_welcome_on_startup {
+            session.entry = crate::session::EntryPhase::Welcome;
         }
         let mut session_manager = SessionManager::new(session, repaint_ctx, configured_shell);
 
