@@ -1765,18 +1765,18 @@ const LINK_ACTIVATION_DRAG_THRESHOLD: f32 = 4.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LinkPressIntent {
     Control,
-    LocalPreview,
 }
 
 impl LinkPressIntent {
-    fn accepts(self, kind: link::LinkType, app_pointer: bool, alternate_screen: bool) -> bool {
+    fn accepts(self, kind: link::LinkType, app_pointer: bool) -> bool {
         match self {
             Self::Control => link::host_activation_allowed(kind, app_pointer),
-            Self::LocalPreview => {
-                kind == link::LinkType::FilePath && !app_pointer && !alternate_screen
-            }
         }
     }
+}
+
+fn ctrl_only_modifiers(modifiers: egui::Modifiers) -> bool {
+    modifiers.matches_exact(egui::Modifiers::CTRL) && !modifiers.mac_cmd
 }
 
 // A hover popup must not cover the text currently being composed. Only its
@@ -1800,14 +1800,9 @@ fn link_activation_press(
             return None;
         };
         // Use the modifiers from the press rather than the end of the frame.
-        // On Linux/Windows, `command` aliases Ctrl.
-        let intent = if *modifiers == egui::Modifiers::NONE {
-            Some(LinkPressIntent::LocalPreview)
-        } else if modifiers.matches_exact(egui::Modifiers::CTRL) && !modifiers.mac_cmd {
-            Some(LinkPressIntent::Control)
-        } else {
-            None
-        };
+        // On Linux/Windows, `command` aliases Ctrl. Plain clicks never open
+        // links or the preview sidebar so terminal focus/selection stays clean.
+        let intent = ctrl_only_modifiers(*modifiers).then_some(LinkPressIntent::Control);
         Some((
             intent,
             input
@@ -8754,10 +8749,7 @@ impl eframe::App for TerminalApp {
                         let terminal_ptr = Arc::as_ptr(&session.terminal) as usize;
                         let terminal = session.terminal.lock();
                         let app_pointer = terminal.application_owns_pointer();
-                        let alternate_screen = terminal.is_alt_buffer_active();
-                        let preview_allowed =
-                            intent.accepts(link::LinkType::FilePath, app_pointer, alternate_screen);
-                        if (intent == LinkPressIntent::Control || preview_allowed)
+                        if intent == LinkPressIntent::Control
                             && renderer.pointer_link_eligible_projected(
                                 &terminal,
                                 &mouse_projection_viewport,
@@ -8796,9 +8788,7 @@ impl eframe::App for TerminalApp {
                                 origin,
                                 &mouse_projection_viewport,
                             )
-                            .filter(|link| {
-                                intent.accepts(link.link_type, app_pointer, alternate_screen)
-                            })
+                            .filter(|link| intent.accepts(link.link_type, app_pointer))
                         } else {
                             None
                         }
@@ -8818,22 +8808,18 @@ impl eframe::App for TerminalApp {
                                 .map(std::path::PathBuf::from)
                         })
                         .flatten();
-                        let plain_preview = intent == LinkPressIntent::LocalPreview;
-                        if !plain_preview || local_cwd.is_some() {
-                            self.pending_link_activation =
-                                Some(crate::app::state::PendingLinkActivation {
-                                    session_id: active_session_id.clone(),
-                                    local_cwd,
-                                    plain_preview,
-                                    hold_block_workspace_geometry: plain_preview
-                                        && session_before_pointer_focus != active_session_idx,
-                                    link,
-                                    origin,
-                                    cancelled: false,
-                                    released_at: None,
-                                });
-                            link_press_override = !plain_preview;
-                        }
+                        self.pending_link_activation =
+                            Some(crate::app::state::PendingLinkActivation {
+                                session_id: active_session_id.clone(),
+                                local_cwd,
+                                hold_block_workspace_geometry: session_before_pointer_focus
+                                    != active_session_idx,
+                                link,
+                                origin,
+                                cancelled: false,
+                                released_at: None,
+                            });
+                        link_press_override = true;
                     }
                 }
             }
@@ -9561,50 +9547,17 @@ impl eframe::App for TerminalApp {
                             )
                         })
                 };
-                self.hovered_link = self.hovered_link.take().filter(|link| {
-                    link::host_activation_allowed(
-                        link.link_type,
-                        terminal.application_owns_pointer(),
-                    )
-                });
-                let plain_preview_available = LinkPressIntent::LocalPreview.accepts(
-                    link::LinkType::FilePath,
-                    terminal.application_owns_pointer(),
-                    terminal.is_alt_buffer_active(),
-                );
-                let plain_release_target = self
-                    .pending_link_activation
-                    .as_ref()
-                    .filter(|pending| {
-                        pending.plain_preview
-                            && pending.released_at.is_none()
-                            && plain_preview_available
-                    })
-                    .and_then(|_| {
-                        let (position, modifiers) =
-                            ctx.input(|input| app_mouse_button_edge(&input.events, 0, false))?;
-                        let pane_renderer = active_pane_renderer_idx
-                            .and_then(|index| self.pane_renderers.get(index));
-                        let renderer = pane_renderer.unwrap_or(&self.renderer);
-                        if modifiers != egui::Modifiers::NONE
-                            || !renderer.pointer_link_eligible_projected(
-                                &terminal,
-                                &mouse_projection_viewport,
-                                position,
-                            )
-                        {
-                            return None;
-                        }
-                        let links = pane_renderer.map_or(self.cached_links.as_slice(), |pane| {
-                            pane.cached_links.as_slice()
-                        });
-                        link_at_renderer_pointer(
-                            links,
-                            renderer,
-                            position,
-                            &mouse_projection_viewport,
+                let ctrl_hover = ctx.input(|input| ctrl_only_modifiers(input.modifiers));
+                self.hovered_link = if ctrl_hover {
+                    self.hovered_link.take().filter(|link| {
+                        link::host_activation_allowed(
+                            link.link_type,
+                            terminal.application_owns_pointer(),
                         )
-                    });
+                    })
+                } else {
+                    None
+                };
                 let hovered_link_eligible = pointer.is_some_and(|pos| {
                     let renderer = active_pane_renderer_idx
                         .and_then(|index| self.pane_renderers.get(index))
@@ -9623,9 +9576,8 @@ impl eframe::App for TerminalApp {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
 
-                // 链接悬停提示:在指针右下方画一个浮层显示完整 URL 和 Ctrl+Click 操作提示。
-                // OSC8 等链接显示的"文本"可能与真实目标不同(例如 "click here"),
-                // 鼠标悬停透出真实跳转目标,避免用户被诱导点击未知链接。
+                // 链接悬停提示:仅按住 Ctrl 时在指针右下方显示完整路径/URL 与操作提示,
+                // 避免普通浏览终端时出现手型光标或误触预览侧边栏。
                 if let Some(link) = self
                     .hovered_link
                     .as_ref()
@@ -9640,10 +9592,8 @@ impl eframe::App for TerminalApp {
                                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                                     ui.set_max_width(520.0);
                                     ui.label(egui::RichText::new(&link.text).monospace());
-                                    let hint = if link.link_type == link::LinkType::FilePath
-                                        && plain_preview_available
-                                    {
-                                        "Click to preview local file"
+                                    let hint = if link.link_type == link::LinkType::FilePath {
+                                        "Ctrl+Click to preview local file"
                                     } else {
                                         "Ctrl+Click to open"
                                     };
@@ -9653,11 +9603,9 @@ impl eframe::App for TerminalApp {
                     }
                 }
 
-                // Retain the press target across modifier changes. A plain preview
-                // also requires a matching release while the host owns the pointer.
+                // Retain the press target across modifier changes.
                 if let Some(pending) = self.pending_link_activation.as_mut() {
                     if pending.session_id != active_session_id
-                        || (pending.plain_preview && !plain_preview_available)
                         || (pending.released_at.is_none()
                             && ctx.input(|input| {
                                 let start = input
@@ -9716,10 +9664,7 @@ impl eframe::App for TerminalApp {
                                 &active_session_id,
                                 pending.cancelled,
                                 link_release.1,
-                            ) && (!pending.plain_preview
-                                || plain_release_target
-                                    .as_ref()
-                                    .is_some_and(|target| pending.link.same_reference(target)))
+                            )
                         });
                     if releasable {
                         let released_at = ctx.input(|input| input.time);
@@ -12555,7 +12500,7 @@ mod tests {
     }
 
     #[test]
-    fn link_press_distinguishes_plain_preview_and_native_ctrl() {
+    fn link_press_requires_native_ctrl_and_ignores_plain_clicks() {
         let native_ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
         let origin = egui::pos2(10.0, 10.0);
         for (modifiers, expected) in [
@@ -12565,7 +12510,7 @@ mod tests {
             (native_ctrl | egui::Modifiers::ALT, None),
             (native_ctrl | egui::Modifiers::MAC_CMD, None),
             (egui::Modifiers::COMMAND | egui::Modifiers::MAC_CMD, None),
-            (egui::Modifiers::NONE, Some(LinkPressIntent::LocalPreview)),
+            (egui::Modifiers::NONE, None),
         ] {
             let ctx = egui::Context::default();
             let mut press = None;
@@ -12590,17 +12535,24 @@ mod tests {
     }
 
     #[test]
-    fn plain_click_can_preview_only_host_owned_primary_screen_file_paths() {
+    fn ctrl_click_activation_and_hover_require_ctrl_only_modifiers() {
         use crate::link::LinkType::{FilePath, IpAddress, Url};
 
-        let preview = LinkPressIntent::LocalPreview;
-        assert!(preview.accepts(FilePath, false, false));
-        assert!(!preview.accepts(FilePath, true, false));
-        assert!(!preview.accepts(FilePath, false, true));
-        assert!(!preview.accepts(Url, false, false));
-        assert!(!preview.accepts(IpAddress, false, false));
-        assert!(LinkPressIntent::Control.accepts(Url, true, true));
-        assert!(!LinkPressIntent::Control.accepts(FilePath, true, false));
+        assert!(super::ctrl_only_modifiers(egui::Modifiers::CTRL));
+        assert!(super::ctrl_only_modifiers(
+            egui::Modifiers::CTRL | egui::Modifiers::COMMAND
+        ));
+        assert!(!super::ctrl_only_modifiers(egui::Modifiers::NONE));
+        assert!(!super::ctrl_only_modifiers(
+            egui::Modifiers::CTRL | egui::Modifiers::SHIFT
+        ));
+        assert!(!super::ctrl_only_modifiers(
+            egui::Modifiers::CTRL | egui::Modifiers::ALT
+        ));
+        assert!(LinkPressIntent::Control.accepts(FilePath, false));
+        assert!(!LinkPressIntent::Control.accepts(FilePath, true));
+        assert!(LinkPressIntent::Control.accepts(Url, true));
+        assert!(LinkPressIntent::Control.accepts(IpAddress, false));
     }
 
     #[test]

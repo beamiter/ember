@@ -1,8 +1,8 @@
 # Local file preview
 
-In **Files**, right-click a single file in the local tree and choose **Preview file**. The inspector reads its exact filename. A primary single-click on a detected file path in host-owned primary-screen terminal output opens a candidate with the absolute local path and any source-location fallback. Choose **Preview local file** to start the read. The terminal also supports Ctrl + primary click on file paths, and web links use Ctrl + primary click. Alternate-screen applications and foreground applications that own the mouse keep their ordinary clicks.
+In **Files**, right-click a single file in the local tree and choose **Preview file**. The inspector reads its exact filename. Ctrl + primary click on a detected file path in host-owned terminal output opens a candidate with the absolute local path and any source-location fallback, matching web links (which also use Ctrl + primary click). Holding Ctrl over a detected path shows a pointer cursor, highlight, and preview tooltip; plain single-clicks remain ordinary terminal focus/selection gestures. Choose **Preview local file** to start the read. Foreground applications that own the mouse keep their ordinary clicks.
 
-The base directory comes from the originating local PTY foreground process at pointer press. Known SSH and non-interactive sessions cannot open candidates with a plain click. Plain preview requires the same reference at release and waits through the double-click interval to preserve text selection. Dragging or changing sessions cancels activation. A preview is shown only for its originating session. File reads and image decoding use one worker.
+The base directory comes from the originating local PTY foreground process at pointer press. Known SSH and non-interactive sessions cannot open local file previews. Dragging or changing sessions cancels activation. A preview is shown only for its originating session. File reads and image decoding use one worker.
 
 The preview uses the existing Inspector, including its compact drawer.
 **Go to line** highlights a one-based source line. **Copy text** copies the
