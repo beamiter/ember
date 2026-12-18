@@ -80,10 +80,21 @@ impl OutputPacing {
 pub(crate) struct OutputSchedule {
     pacing: Arc<OutputPacing>,
     last_pass: Option<Instant>,
+    last_input: Option<Instant>,
 }
 
 impl OutputSchedule {
-    pub fn begin_pass(&mut self, now: Instant, allow_batch: bool) {
+    pub fn begin_pass(&mut self, now: Instant, allow_batch: bool, input_sent: bool) {
+        // The foreground may paint unrelated output before the child replies.
+        // Keep those follow-up passes from rearming a 32 ms hold for the echo.
+        // Only actual input extends the window, never PTY publications.
+        if input_sent {
+            self.last_input = Some(now);
+        }
+        let awaiting_reply = self
+            .last_input
+            .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_millis(48));
+        let allow_batch = allow_batch && !awaiting_reply;
         self.pacing
             .begin_pass(now, self.last_pass.replace(now), allow_batch);
     }
@@ -120,6 +131,7 @@ pub(crate) fn shell_wake(context: Context) -> ShellWake {
         schedule: Some(OutputSchedule {
             pacing,
             last_pass: None,
+            last_input: None,
         }),
     }
 }
@@ -176,6 +188,29 @@ mod tests {
         assert_eq!(pacing.delay(key), Duration::ZERO);
         pacing.begin_pass(now, None, true);
         assert_eq!(pacing.delay(now), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_busy_session_keeps_echo_passes_immediate_then_resumes_batching() {
+        let mut schedule = shell_wake(Context::default()).schedule.unwrap();
+        let origin = schedule.pacing.origin;
+        for (ms, input, expected) in [
+            (0, false, 0),
+            (16, false, 32),
+            (32, true, 0),
+            (48, false, 0),
+            (64, true, 0),
+            (80, false, 0),
+            (96, false, 0),
+            (112, false, 32),
+        ] {
+            let now = origin + Duration::from_millis(ms);
+            for _ in 0..4 {
+                schedule.pacing.published();
+            }
+            schedule.begin_pass(now, true, input);
+            assert_eq!(schedule.pacing.delay(now), Duration::from_millis(expected));
+        }
     }
 
     #[test]

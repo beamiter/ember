@@ -11,6 +11,19 @@ pub(crate) struct OutputRedraw {
     waiting_for_output: bool,
 }
 
+/// The active pump must have finished its previous allowance. A new
+/// foreground publication is worth checking even if another tab is busy.
+/// Retain the X11 speculative probe only on an otherwise quiet pass.
+pub(crate) fn can_collect_echo(
+    foreground_backlogged: bool,
+    background_backlogged: bool,
+    processed_bytes: usize,
+    foreground_pending: bool,
+) -> bool {
+    !foreground_backlogged
+        && (foreground_pending || (processed_bytes == 0 && !background_backlogged))
+}
+
 /// If a key has been delivered but the terminal hasn't been updated yet,
 /// egui can do one more pass without presenting the pre-echo image. Native
 /// input is taken only on the first pass. Do not block or read the PTY here.
@@ -90,6 +103,21 @@ mod tests {
         output.textures_delta.clear();
         assert_eq!(keys, "x");
         passes
+    }
+
+    #[test]
+    fn foreground_reply_is_independent_of_unrelated_output() {
+        for background in [true, false] {
+            for processed in [0, 8192] {
+                assert!(can_collect_echo(false, background, processed, true));
+                assert!(!can_collect_echo(true, background, processed, true));
+                assert!(!can_collect_echo(true, background, processed, false));
+                assert_eq!(
+                    can_collect_echo(false, background, processed, false),
+                    !background && processed == 0,
+                );
+            }
+        }
     }
 
     #[test]

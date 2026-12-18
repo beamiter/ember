@@ -8171,9 +8171,11 @@ impl eframe::App for TerminalApp {
                 && !has_keyboard_input
                 && session.pending_input.is_empty()
                 && self.frame_events.is_empty();
-            session
-                .shell
-                .begin_output_pass(poll_at, primary && uninterrupted);
+            session.shell.begin_output_pass(
+                poll_at,
+                primary && uninterrupted,
+                accepted_terminal_input,
+            );
             let prior = self.backlogged_frame.take();
             let active_output_budget = app::rendering::burst_frame_budget(
                 self.adaptive_frame_budget,
@@ -9943,30 +9945,36 @@ impl eframe::App for TerminalApp {
                 }
             }
 
-            // channel 中还有未处理的数据时，立即请求下一帧继续处理
+            // Check the foreground again after painting. Earlier bytes may have
+            // been unrelated to the key, and a busy background tab does not
+            // imply the foreground still has a backlog. Only collect a fresh
+            // publication here, never drain a budget-limited foreground twice.
+            let session = self.session_manager.get_active_session_mut();
+            let live = session.purpose != crate::session::SessionPurpose::RetainedCommand;
+            let has_pending_data = live && session.shell.has_pending_output();
+            if live
+                && submitted_key
+                && app::output_redraw::can_collect_echo(
+                    has_more_data,
+                    background_has_more,
+                    processed_bytes,
+                    has_pending_data,
+                )
+                && session.metadata.session_id == active_session_id
+                && !output_followup_needed
+                && !has_cursor_move_input
+                && !has_mouse_input
+            {
+                app::output_redraw::request_echo_pass(
+                    ctx,
+                    has_pending_data,
+                    self.output_redraw.as_mut(),
+                );
+            }
+
             if has_more_data || background_has_more {
                 runtime_wake::repaint_output(ctx, Duration::ZERO);
             } else {
-                // Both pumps ran before rendering. Recheck for bytes that arrived
-                // during rendering, separate from output already drawn this pass.
-                let session = self.session_manager.get_active_session_mut();
-                let live = session.purpose != crate::session::SessionPurpose::RetainedCommand;
-                let has_pending_data = live && session.shell.has_pending_output();
-                if live
-                    && submitted_key
-                    && processed_bytes == 0
-                    && session.metadata.session_id == active_session_id
-                    && !output_followup_needed
-                    && !has_cursor_move_input
-                    && !has_mouse_input
-                {
-                    app::output_redraw::request_echo_pass(
-                        ctx,
-                        has_pending_data,
-                        self.output_redraw.as_mut(),
-                    );
-                }
-
                 // PTY publication already wakes us, including for a delayed
                 // reply. A silent program needs no stream of keyboard paints.
                 let should_repaint = output_followup_needed

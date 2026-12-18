@@ -167,9 +167,14 @@ impl ShellSession {
     }
 
     /// Foreground scheduling never changes the actor's admission or byte budget.
-    pub fn begin_output_pass(&mut self, now: std::time::Instant, allow_batch: bool) {
+    pub fn begin_output_pass(
+        &mut self,
+        now: std::time::Instant,
+        allow_batch: bool,
+        input_sent: bool,
+    ) {
         if let Some(output) = self.schedule.as_mut() {
-            output.begin_pass(now, allow_batch);
+            output.begin_pass(now, allow_batch, input_sent);
         }
     }
 
@@ -385,18 +390,18 @@ mod tests {
         wait_for_ready(&mut shell, deadline);
         // Silence after a non-echoing partial line must never fabricate input.
         shell.write(b"abc").unwrap();
-        shell.begin_output_pass(Instant::now(), false);
+        shell.begin_output_pass(Instant::now(), false, true);
         assert!(!shell.has_pending_output());
         shell.write(b"def\n").unwrap();
         while !shell.has_pending_output() {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(1));
         }
-        shell.begin_output_pass(Instant::now(), true);
+        shell.begin_output_pass(Instant::now(), true, false);
         assert!(shell.has_pending_output());
         let held = shell.poll_output(4096, || false, |_, _| panic!("admission was closed"));
         assert_eq!(held.bytes_applied, 0);
-        shell.begin_output_pass(Instant::now(), false);
+        shell.begin_output_pass(Instant::now(), false, true);
         assert_eq!(
             read_until_exit(&mut shell, deadline),
             (b"reply-abcdef".to_vec(), 0)
