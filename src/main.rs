@@ -2151,6 +2151,34 @@ fn bounded_line_wheel_accumulate(
         )
 }
 
+/// winit can put real pixel travel on the first Wayland finger event.
+/// egui only contributes Move events to smooth_scroll_delta. Native canvases
+/// consume the raw batch, so admit that first event even if smoothing is zero.
+/// Ordinary terminals retain their existing smoothed input and modifier rules.
+fn has_vertical_wheel_input(canvas: bool, smoothed: f32, events: &[egui::Event]) -> bool {
+    if !canvas {
+        return smoothed != 0.0;
+    }
+    events.iter().any(|event| match event {
+        egui::Event::MouseWheel {
+            unit,
+            delta,
+            phase,
+            modifiers,
+        } => {
+            delta.y.is_finite()
+                && delta.y != 0.0
+                && !modifiers.ctrl
+                && (smoothed != 0.0
+                    || (*unit == egui::MouseWheelUnit::Point
+                        && *phase == egui::TouchPhase::Start
+                        && !modifiers.shift
+                        && !modifiers.command))
+        }
+        _ => false,
+    })
+}
+
 fn bounded_point_wheel_accumulate(
     acc: &mut jterm_core::wheel::WheelAccumulator,
     current: isize,
@@ -8829,7 +8857,7 @@ impl eframe::App for TerminalApp {
             // frame; applying it now could invalidate this same pointer batch.
             if !terminal_pointer_input_blocked
                 && pointer_over_active_terminal
-                && scroll_delta != 0.0
+                && has_vertical_wheel_input(canvas_scroll, scroll_delta, &self.frame_events)
                 && !ctrl_scroll_this_frame
                 && (inline_cli_host_wheel
                     || !mouse_enabled
@@ -11682,6 +11710,51 @@ mod tests {
             7
         );
         assert_eq!(bounded_point_wheel_accumulate(&mut acc, 7, 4.0, 0.0), 7);
+    }
+
+    #[test]
+    fn touchpad_start_uses_its_real_travel_even_if_egui_only_changed_phase() {
+        use egui::{Event, Modifiers, MouseWheelUnit, TouchPhase};
+        let wheel = |dy: f32, phase, modifiers| Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, dy),
+            phase,
+            modifiers,
+        };
+        let start = wheel(3.0, TouchPhase::Start, Modifiers::NONE);
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.events.push(start.clone());
+        ctx.begin_pass(raw);
+        let smoothed = ctx.input(|i| i.smooth_scroll_delta.y);
+        ctx.end_pass().textures_delta.clear();
+        assert_eq!(smoothed, 0.0);
+        assert!(super::has_vertical_wheel_input(
+            true,
+            smoothed,
+            &[start.clone()]
+        ));
+        assert!(!super::has_vertical_wheel_input(false, smoothed, &[start]));
+        assert!(!super::has_vertical_wheel_input(true, 1.0, &[]));
+        for modifiers in [Modifiers::CTRL, Modifiers::SHIFT, Modifiers::COMMAND] {
+            assert!(!super::has_vertical_wheel_input(
+                true,
+                0.0,
+                &[wheel(3.0, TouchPhase::Start, modifiers)]
+            ));
+        }
+        for dy in [0.0, f32::NAN, f32::INFINITY] {
+            assert!(!super::has_vertical_wheel_input(
+                true,
+                0.0,
+                &[wheel(dy, TouchPhase::Start, Modifiers::NONE)]
+            ));
+        }
+        assert!(super::has_vertical_wheel_input(
+            true,
+            0.375,
+            &[wheel(0.375, TouchPhase::Move, Modifiers::NONE)]
+        ));
     }
 
     #[test]

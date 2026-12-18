@@ -140,3 +140,21 @@ The hover-only target uses the same clipped rectangle as painting, does not
 extend over Run, and does not claim keyboard focus, clicks, or drags. A fully
 clipped hint creates neither a paint command nor a hover target. Terminal input,
 composition, action eligibility and projected geometry are unchanged.
+
+## Selection beyond the visible history
+
+A captured text selection scrolls the transcript while its held pointer is
+above or below the visible history. Keeping the pointer stationary continues
+the scroll on display frames. Distance controls speed, with a bounded maximum
+and a 50 ms elapsed-time cap after a stalled frame. Releasing the pointer stops
+this motion. Chat uses the history boundary above its fixed composer. This
+uses the existing projected scrolling path and preserves terminal row origins.
+
+Focused synthetic-input tests cover stationary-pointer continuation and release.
+Physical desktop input and long-history performance remain separate checks.
+
+Chat reading exposes the current retained command and a Go live control in
+the existing workspace header. The controls appear only for a safely mapped
+command while reading history. They do not enable the Block action toolbar
+or allocate another transcript/composer row. Command navigation rechecks the
+owning session and retained command before changing the reading position.

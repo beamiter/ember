@@ -1227,7 +1227,7 @@ impl TerminalApp {
 
     /// Explicit "take me there": activate the owning pane and re-pin the block
     /// at the top of the viewport. This is the Commands-sidebar row gesture.
-    fn jump_to_sidebar_command(&mut self, target: &CommandTarget) {
+    pub(super) fn jump_to_sidebar_command(&mut self, target: &CommandTarget) {
         self.reveal_sidebar_command(target, BlockReveal::Force);
     }
 

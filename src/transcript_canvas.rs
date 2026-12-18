@@ -21,6 +21,7 @@ pub struct TranscriptCanvas {
     follows_live: bool,
     expected_follow: bool,
     last_time: Option<f64>,
+    wheel_started: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -55,6 +56,7 @@ impl TranscriptCanvas {
         // second hide and replay on a later activation.
         self.resume_input.clear();
         self.keyboard_pages.clear();
+        self.wheel_started = false;
         self.motion.cancel();
         self.last_time = None;
     }
@@ -64,6 +66,7 @@ impl TranscriptCanvas {
             self.resume_input.push(ResumeInput::Stop);
             return;
         }
+        self.wheel_started = false;
         self.motion.cancel();
     }
 
@@ -72,6 +75,7 @@ impl TranscriptCanvas {
             self.resume_input.push(ResumeInput::PauseFollow);
             return;
         }
+        self.wheel_started = false;
         self.motion.cancel();
         self.follows_live = false;
         self.expected_follow = false;
@@ -89,9 +93,14 @@ impl TranscriptCanvas {
             return;
         }
         if precision {
+            self.wheel_started = false;
             self.motion.jump_to(self.motion.position() + pixels);
         } else {
+            let idle = !self.motion.is_animating();
             self.motion.scroll_by(pixels);
+            if idle && self.motion.is_animating() {
+                self.wheel_started = true;
+            }
         }
         self.follows_live = self.motion.target() <= 0.0;
     }
@@ -106,6 +115,7 @@ impl TranscriptCanvas {
             self.resume_input.push(ResumeInput::Seek(pixels));
             return true;
         }
+        self.wheel_started = false;
         self.motion.jump_to(pixels);
         self.follows_live = self.motion.position() <= 0.0;
         true
@@ -250,6 +260,14 @@ impl TranscriptCanvas {
             .filter(|previous| time.is_finite() && time >= *previous)
             .map_or(0.0, |previous| time - previous);
         self.last_time = time.is_finite().then_some(time);
+        // On an idle pane the last paint can predate this input by minutes.
+        // Do not spend that time advancing the new gesture. Account for at
+        // most one initial 120 Hz step, then use actual elapsed frame times.
+        let dt = if std::mem::take(&mut self.wheel_started) {
+            dt.min(1.0 / 120.0)
+        } else {
+            dt
+        };
         let position = self.motion.advance(dt).clamp(0.0, max);
         let rows = position / height;
         let rounded = rows.ceil() as usize;
@@ -463,6 +481,39 @@ mod tests {
         let live = present(&mut canvas, 10, 200, false, 0.048);
         assert_eq!(live.offset_rows, 0);
         assert!(live.follows_live);
+    }
+
+    #[test]
+    fn first_wheel_after_idle_starts_at_the_painted_position() {
+        for gap in [0.016, 0.4, 300.0] {
+            let mut canvas = TranscriptCanvas::default();
+            present(&mut canvas, 10, 200, false, 0.0);
+            canvas.scroll(60.0, false);
+            let first = present(&mut canvas, 10, 200, false, gap);
+            let displacement = first.offset_rows as f32 * 20.0 - first.translation - 200.0;
+            assert!(first.animating && (1.0..3.0).contains(&displacement));
+            let second = present(&mut canvas, first.offset_rows, 200, false, gap + 0.016);
+            assert!(second.offset_rows as f32 * 20.0 - second.translation > 209.0);
+            let end = present(&mut canvas, second.offset_rows, 200, false, gap + 1.0);
+            assert!(!end.animating);
+            assert_eq!(end.offset_rows, 13);
+        }
+    }
+
+    #[test]
+    fn idle_wheel_does_not_delay_a_direct_seek_or_reduced_motion() {
+        let mut canvas = TranscriptCanvas::default();
+        present(&mut canvas, 5, 200, false, 0.0);
+        canvas.scroll(60.0, false);
+        canvas.seek_pixels(81.5);
+        let direct = present(&mut canvas, 5, 200, false, 10.0);
+        assert!(!direct.animating);
+        assert_eq!(direct.translation, 18.5);
+        canvas.scroll(40.0, false);
+        let reduced = canvas.present(5, 200, 1, 20, 80, false, 20.0, 50.0, true);
+        assert!(!reduced.animating);
+        assert_eq!(reduced.offset_rows, 7);
+        assert_eq!(reduced.translation, 18.5);
     }
 
     #[test]

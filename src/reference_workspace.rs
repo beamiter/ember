@@ -2471,6 +2471,8 @@ impl TerminalApp {
             [rect.left_bottom(), rect.right_bottom()],
             Stroke::new(1.0, rgb(color::LIGHT_BORDER)),
         );
+        let chat_context = self.chat_reading_context();
+        let mut chat_action = None;
         shell::bounded_ui_at(ui, rect.shrink2(egui::vec2(14.0, 8.0)), |ui| {
             ui.visuals_mut().override_text_color = Some(rgb(color::CANVAS_TEXT));
             let origin = ui.max_rect().min;
@@ -2506,18 +2508,43 @@ impl TerminalApp {
                     .max_rect(subtitle)
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
-            detail.add(
-                egui::Label::new(
-                    RichText::new(format!(
-                        "{} session · Local",
-                        self.config.effective_terminal_mode().label()
-                    ))
-                    .size(11.0 * scale)
-                    .color(rgb(color::CHROME_MUTED)),
-                )
-                .truncate()
-                .halign(egui::Align::Min),
-            );
+            if let Some(context) = &chat_context {
+                detail.set_clip_rect(subtitle.intersect(ui.clip_rect()));
+                detail.spacing_mut().button_padding = egui::vec2(3.0, 0.0);
+                detail.spacing_mut().interact_size.y = 13.0 * scale;
+                let live = detail
+                    .add(egui::Button::new(RichText::new("↓").size(11.0 * scale)).frame(false))
+                    .on_hover_text("Go live");
+                if live.clicked() {
+                    chat_action = Some(true);
+                }
+                if detail
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!("↑ {}", context.3)).size(11.0 * scale),
+                        )
+                        .frame(false)
+                        .truncate(),
+                    )
+                    .on_hover_text(format!("Jump to command start\n{}", context.3))
+                    .clicked()
+                {
+                    chat_action = Some(false);
+                }
+            } else {
+                detail.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "{} session · Local",
+                            self.config.effective_terminal_mode().label()
+                        ))
+                        .size(11.0 * scale)
+                        .color(rgb(color::CHROME_MUTED)),
+                    )
+                    .truncate()
+                    .halign(egui::Align::Min),
+                );
+            }
             ui.scope_builder(
                     egui::UiBuilder::new().max_rect(egui::Rect::from_min_max(
                         egui::pos2(
@@ -2624,6 +2651,9 @@ impl TerminalApp {
                     },
                 );
         });
+        if let (Some(context), Some(live)) = (&chat_context, chat_action) {
+            self.activate_chat_reading_context(ui.ctx(), context, live);
+        }
         // The header was already allocated at its shared fixed height. The
         // overlay's smaller controls must not pull the parent cursor back to
         // their measured minimum and change terminal rows/composer budgeting.

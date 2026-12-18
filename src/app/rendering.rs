@@ -1154,6 +1154,7 @@ struct BlockWorkspaceSnapshot {
     collapsed: bool,
     collapse_available: bool,
     in_history: bool,
+    pinned_command: Option<(String, u64, String)>,
     unseen_completed: usize,
     prompt_ready: bool,
     has_prompt_marks: bool,
@@ -1169,6 +1170,35 @@ enum BlockWorkspaceAction {
     Deselect,
     Live,
     Review,
+    JumpToPinned,
+}
+
+/// Resolve the top painted output through its stable raw row. A stale frame,
+/// trimmed command or gap between commands must never point at a nearby block.
+fn pinned_output_command(
+    terminal: &crate::terminal::TerminalState,
+    viewport: &crate::terminal::ProjectedViewport,
+) -> Option<(String, u64, String)> {
+    let row = viewport.top_padding();
+    let raw = viewport.first_raw_anchor_in_row(row)?;
+    let top = terminal.raw_cell_anchor_to_buffer_anchor(raw)?;
+    let record = terminal
+        .command_records()
+        .iter()
+        .rev()
+        .find(|record| record.prompt_start <= top)?;
+    if record.prompt_start.line_id >= top.line_id
+        || top < record.output_start?
+        || record.output_end.is_some_and(|end| top >= end)
+        || terminal
+            .buffer_anchor_to_absolute(record.prompt_start)
+            .is_none()
+    {
+        return None;
+    }
+    let label = crate::review_text::visible_bounded(record.command.as_deref()?.trim(), 160)
+        .replace(['\n', '\r', '\t'], " ");
+    (!label.is_empty()).then(|| (record.id.clone(), record.sequence, label))
 }
 
 /// Scope selection to the focused session; a selection left in another pane
@@ -1794,7 +1824,26 @@ fn draw_block_workspace(
     } else {
         "Live terminal".to_owned()
     };
-    if row.available_width() > 24.0 {
+    if let Some((_, sequence, command)) = snapshot
+        .pinned_command
+        .as_ref()
+        .filter(|_| !selected && !snapshot.alternate_screen && row.available_width() >= 88.0)
+    {
+        let tip = format!("Jump to command start\n{command}\n{status}");
+        let label = if snapshot.unseen_completed > 0 {
+            format!("{} new · ↑ {command}", snapshot.unseen_completed)
+        } else {
+            format!("↑ {command}")
+        };
+        if row
+            .push_id(("pinned-command", sequence), |row| {
+                block_workspace_control(row, focus, &label, true, &tip).clicked()
+            })
+            .inner
+        {
+            action = Some(BlockWorkspaceAction::JumpToPinned);
+        }
+    } else if row.available_width() > 24.0 {
         let color = if snapshot.failed && !snapshot.alternate_screen {
             row.visuals().error_fg_color
         } else if selected {
@@ -2796,6 +2845,85 @@ impl TerminalApp {
         }
     }
 
+    pub(crate) fn chat_reading_context(&self) -> Option<(String, String, u64, String)> {
+        if !self.config.chat_mode_enabled() {
+            return None;
+        }
+        let session = self
+            .session_manager
+            .sessions()
+            .get(self.session_manager.active_index())?;
+        let terminal = session.terminal.lock();
+        if terminal.is_alt_buffer_active()
+            || terminal.application_owns_pointer()
+            || session.projection_view_state.offset_from_bottom() == 0
+        {
+            return None;
+        }
+        let frame = session.terminal_presentation.last_frame.as_ref()?;
+        if !frame.viewport.is_available() {
+            return None;
+        }
+        let (execution, sequence, label) = pinned_output_command(&terminal, &frame.viewport)
+            .or_else(|| {
+                let raw = frame
+                    .viewport
+                    .first_raw_anchor_in_row(frame.viewport.top_padding())?;
+                let top = terminal.raw_cell_anchor_to_buffer_anchor(raw)?;
+                let record = terminal
+                    .command_records()
+                    .iter()
+                    .rev()
+                    .find(|record| record.prompt_start <= top)?;
+                if top >= record.output_start?
+                    || terminal
+                        .buffer_anchor_to_absolute(record.prompt_start)
+                        .is_none()
+                {
+                    return None;
+                }
+                let label =
+                    crate::review_text::visible_bounded(record.command.as_deref()?.trim(), 160)
+                        .replace(['\n', '\r', '\t'], " ");
+                (!label.is_empty()).then(|| (record.id.clone(), record.sequence, label))
+            })?;
+        Some((
+            session.metadata.session_id.clone(),
+            execution,
+            sequence,
+            label,
+        ))
+    }
+
+    pub(crate) fn activate_chat_reading_context(
+        &mut self,
+        ctx: &egui::Context,
+        context: &(String, String, u64, String),
+        live: bool,
+    ) {
+        if self.chat_reading_context().as_ref() != Some(context) || self.terminal_input_blocked(ctx)
+        {
+            return;
+        }
+        if live {
+            let session = self.session_manager.get_active_session_mut();
+            session.terminal.lock().scroll_to_bottom();
+            session.projection_view_state.scroll_to_bottom();
+            self.smooth_scroll_velocity = 0.0;
+            self.smooth_scroll_pixel_offset = 0.0;
+            self.renderer.scroll_pixel_offset = 0.0;
+            for renderer in &mut self.pane_renderers {
+                renderer.scroll_pixel_offset = 0.0;
+            }
+        } else {
+            self.jump_to_sidebar_command(&super::commands::CommandTarget {
+                session_id: context.0.clone(),
+                execution_id: context.1.clone(),
+            });
+        }
+        self.return_focus_to_terminal(ctx);
+    }
+
     fn render_block_workspace(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, enabled: bool) {
         self.reading_history.retain_sessions(
             self.session_manager
@@ -2930,11 +3058,13 @@ impl TerminalApp {
                 .is_some_and(|record| session.projection_policy.is_collapsed(record.sequence)),
             collapse_available: active
                 .is_some_and(|record| terminal.finished_output_range(record.sequence).is_some()),
-            in_history: if !session.projection_view_state.is_transformed() {
-                terminal.scroll_offset > 0
-            } else {
-                session.projection_view_state.offset_from_bottom() > 0
-            },
+            in_history,
+            pinned_command: session
+                .terminal_presentation
+                .last_frame
+                .as_ref()
+                .filter(|_| in_history && selected_count == 0 && !terminal.is_alt_buffer_active())
+                .and_then(|frame| pinned_output_command(&terminal, &frame.viewport)),
             prompt_ready: terminal.shell_is_prompt_ready(),
             has_prompt_marks: terminal.has_prompt_marks(),
             read_only: session.purpose == crate::session::SessionPurpose::RetainedCommand,
@@ -2989,6 +3119,24 @@ impl TerminalApp {
             return;
         };
         match action {
+            BlockWorkspaceAction::JumpToPinned => {
+                if let Some((execution_id, sequence, _)) = snapshot.pinned_command {
+                    let current = self.session_manager.get_active_session_mut();
+                    if current.metadata.session_id == snapshot.session_id
+                        && current
+                            .terminal
+                            .lock()
+                            .command_record(&execution_id)
+                            .is_some_and(|record| record.sequence == sequence)
+                    {
+                        self.jump_to_sidebar_command(&super::commands::CommandTarget {
+                            session_id: snapshot.session_id,
+                            execution_id,
+                        });
+                        self.return_focus_to_terminal(ctx);
+                    }
+                }
+            }
             BlockWorkspaceAction::Review => self.open_block_review(),
             BlockWorkspaceAction::Command(command) => {
                 self.dispatch_command(ctx, command);
@@ -8151,6 +8299,48 @@ mod tests {
     }
 
     #[test]
+    fn block_workspace_pins_only_the_owner_of_retained_output() {
+        use crate::terminal::{
+            HistoryProjection, ProjectionPolicy, ProjectionViewState, TerminalState,
+        };
+        let mut terminal = TerminalState::new(60, 7);
+        terminal
+            .process_input(b"\x1b]133;A\x07$ \x1b]133;C;id=abc;cmdline_url=cargo%20test\x07\r\n");
+        for i in 0..25 {
+            terminal.process_input(format!("output {i}\r\n").as_bytes());
+        }
+        terminal.process_input(b"\x1b]133;D;0;id=abc\x07\x1b]133;A\x07$ ");
+        let mut policy = ProjectionPolicy::default();
+        policy.set_block_chrome(true, 0);
+        let mut state = ProjectionViewState::default();
+        let viewport = terminal.projected_viewport_with_state(
+            HistoryProjection::identity(),
+            true,
+            &policy,
+            &mut state,
+        );
+        state.scroll(6, &viewport);
+        let viewport = terminal.projected_viewport_with_state(
+            HistoryProjection::identity(),
+            true,
+            &policy,
+            &mut state,
+        );
+        let (id, seq, label) = pinned_output_command(&terminal, &viewport).unwrap();
+        assert_eq!(id, "abc");
+        assert_eq!(seq, terminal.command_record("abc").unwrap().sequence);
+        assert_eq!(label, "cargo test");
+        state.scroll(100, &viewport);
+        let first = terminal.projected_viewport_with_state(
+            HistoryProjection::identity(),
+            true,
+            &policy,
+            &mut state,
+        );
+        assert!(pinned_output_command(&terminal, &first).is_none());
+    }
+
+    #[test]
     fn block_workspace_status_keeps_unknown_failed_and_running_distinct() {
         let mut terminal = crate::terminal::TerminalState::new(80, 24);
         terminal.process_input(
@@ -8196,6 +8386,12 @@ mod tests {
                         let ctx = egui::Context::default();
                         let snapshot = BlockWorkspaceSnapshot {
                             selected_count,
+                            in_history: true,
+                            pinned_command: Some((
+                                "record".to_owned(),
+                                1,
+                                "long command ".repeat(20),
+                            )),
                             active_record_id: (selected_count > 0)
                                 .then(|| "stable-record".to_owned()),
                             completed_count: 1024,

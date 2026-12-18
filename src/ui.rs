@@ -2551,8 +2551,19 @@ impl TerminalRenderer {
             ctx.input(|input| input.time),
             reduced,
         );
+        // The first projection has already resolved the source anchor, checked
+        // materialization limits and stamped native graphemes. A fractional
+        // translation alone changes none of those. Only re-project when the
+        // row window, overscan or follow ownership actually changed.
+        let same_window = frame.offset_rows == viewport.scroll_offset()
+            && frame.margin == (viewport.rows() > viewport.visible_rows())
+            && frame.follows_live == state.follows_bottom();
         state.set_canvas_offset(frame.offset_rows, frame.follows_live, frame.margin);
-        let viewport = self.projected_viewport_with_state(terminal, policy, state);
+        let viewport = if same_window {
+            viewport
+        } else {
+            self.projected_viewport_with_state(terminal, policy, state)
+        };
         self.canvas_geometry = crate::transcript_canvas::CanvasGeometry {
             translation: frame.translation,
             margin: frame.margin,
@@ -6509,6 +6520,51 @@ impl TerminalRenderer {
                         terminal.normalize_link_selection(&viewport, links);
                     }
                     ctx.request_repaint();
+                }
+            }
+        }
+        // A captured text gesture can extend beyond the visible transcript.
+        // Keep requesting frames while held so a stationary pointer continues
+        // to reveal history, using the same projected scroll route as the rail.
+        if local_selection_enabled
+            && selection_enabled
+            && response.dragged_by(egui::PointerButton::Primary)
+            && !pointer_left_window
+            && !primary_pressed
+            && viewport.is_transformed()
+            && !self.dragging_scrollbar
+            && !modifier_block_gesture_owns_drag
+        {
+            if let Some(pos) = pointer_latest {
+                let transcript_bottom = viewport
+                    .chat_composer_rows()
+                    .map_or(content_rect.bottom(), |composer| {
+                        self.shared_composer_rect(content_rect, composer).top()
+                    });
+                let outside = if pos.y < content_rect.top() {
+                    content_rect.top() - pos.y
+                } else if pos.y > transcript_bottom {
+                    pos.y - transcript_bottom
+                } else {
+                    0.0
+                };
+                if outside > 0.0 {
+                    let direction = if pos.y < content_rect.top() {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    let dt = ctx.input(|input| input.stable_dt).clamp(0.0, 0.05);
+                    let speed = (outside / line_height.max(1.0)).clamp(1.0, 12.0) * 12.0;
+                    let current = viewport.scroll_offset() as f32 * line_height
+                        - self.canvas_geometry.translation;
+                    let target = (current + direction * speed * line_height * dt)
+                        .clamp(0.0, projected_scroll_range as f32 * line_height);
+                    if (target - current).abs() > f32::EPSILON {
+                        self.projected_scroll_request =
+                            Some(ProjectedScrollRequest::SetPixelOffset(f64::from(target)));
+                        ctx.request_repaint();
+                    }
                 }
             }
         }
@@ -15030,6 +15086,100 @@ mod transcript_canvas_tests {
         );
         assert_eq!(renderer.canvas_geometry.translation, translation);
         assert!(!state.follows_bottom());
+    }
+
+    #[test]
+    fn captured_selection_requests_edge_scroll_until_release() {
+        let (mut renderer, _, policy) = fixture(false);
+        renderer.continuous_block = true;
+        let mut terminal = TerminalState::new(40, 8);
+        terminal.set_inline_cli_launch(true);
+        for index in 0..80 {
+            terminal.process_input(format!("selected_{index:03}\r\n").as_bytes());
+        }
+        let mut state = ProjectionViewState::new();
+        let mut canvas = TranscriptCanvas::default();
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 200.0));
+        let frame = |renderer: &mut TerminalRenderer,
+                     terminal: &mut TerminalState,
+                     state: &mut ProjectionViewState,
+                     canvas: &mut TranscriptCanvas,
+                     events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let viewport = renderer.canvas_viewport(terminal, &policy, state, canvas, &ctx);
+                    renderer.set_projection_frame(terminal, viewport, &policy);
+                    renderer.render_in_rect(
+                        ui,
+                        terminal,
+                        true,
+                        true,
+                        false,
+                        &Default::default(),
+                        &[],
+                        &None,
+                        rect,
+                    );
+                },
+            )
+            .textures_delta
+            .clear();
+        };
+        frame(
+            &mut renderer,
+            &mut terminal,
+            &mut state,
+            &mut canvas,
+            vec![],
+        );
+        let content = renderer.last_content_rect.unwrap();
+        let start = content.min + egui::vec2(20.0, 30.0);
+        let outside = egui::pos2(start.x, content.top() - 30.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(
+            &mut renderer,
+            &mut terminal,
+            &mut state,
+            &mut canvas,
+            vec![egui::Event::PointerMoved(start), button(start, true)],
+        );
+        frame(
+            &mut renderer,
+            &mut terminal,
+            &mut state,
+            &mut canvas,
+            vec![egui::Event::PointerMoved(outside)],
+        );
+        assert!(
+            matches!(renderer.take_projected_scroll_request(), Some(ProjectedScrollRequest::SetPixelOffset(pixels)) if pixels > 0.0)
+        );
+        frame(
+            &mut renderer,
+            &mut terminal,
+            &mut state,
+            &mut canvas,
+            vec![],
+        );
+        assert!(renderer.take_projected_scroll_request().is_some());
+        frame(
+            &mut renderer,
+            &mut terminal,
+            &mut state,
+            &mut canvas,
+            vec![button(outside, false)],
+        );
+        assert!(renderer.take_projected_scroll_request().is_none());
     }
 
     #[test]

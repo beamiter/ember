@@ -102,3 +102,36 @@ on their existing layout/render visibility handling and are not covered by
 this activation-only regression. It does not start Codex, exercise a
 native tab bar, prove the original reported full-history replay is eliminated,
 or replace full application compilation and native acceptance.
+
+### Reading context and long output
+
+Block shows the command for the top retained output in its toolbar. Chat uses
+the existing workspace subtitle. Activating the command reveals its prompt,
+and Go live returns to the running edge. These controls use retained row
+identity and leave the terminal grid, composer and selection coordinates alone.
+
+When testing a candidate that re-exports CanvasMotion from jterm_runtime, pass
+the implementation file to the standalone activation harness.
+
+```sh
+python3 scripts/test-canvas-tab-activation.py --core-canvas ../jterm_core/crates/jterm_runtime/src/transcript_canvas.rs
+```
+
+### Initial wheel movement
+
+A discrete gesture admitted after idle uses at most the first 8.333 ms of
+motion when presented. Later frames use elapsed time. A precise touchpad
+movement, direct seek or selection cancels pending wheel input. A dropped
+frame in an existing animation retains the usual suspension policy.
+
+The renderer keeps the first projected viewport when the painted row offset,
+extra edge row and live-follow state all agree with the canvas. A changed
+row window or follow transition still asks the terminal to resolve the new
+anchor, budget and provenance before rendering.
+
+### Touchpad gesture start
+
+Wayland can send a nonzero distance together with the start of a finger gesture.
+The projected terminal uses this raw movement even when egui has only updated
+its gesture phase and has not produced a smoothed delta. The existing modifier,
+focus, application mouse and alternate-screen routing checks still apply.
