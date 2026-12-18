@@ -3537,11 +3537,24 @@ impl TerminalApp {
                     renderer.companion_body_eligible = self.organism.eva.enabled()
                         && companion_interaction_enabled
                         && pane.focused;
+                    let codex = crate::codex_gui::prepare(
+                        ctx,
+                        &terminal_guard,
+                        &session.metadata.session_id,
+                        content_rect,
+                        renderer.line_height,
+                        session.shell.get_child_pid(),
+                    );
+                    let original_clip = ui.clip_rect();
+                    if let Some(view) = &codex {
+                        ui.set_clip_rect(original_clip.intersect(view.native_clip(content_rect)));
+                    }
                     // 在指定矩形内渲染（多窗格模式专用方法）
                     renderer.render_in_rect(
                         ui,
                         &mut terminal_guard,
-                        terminal_interaction_enabled,
+                        terminal_interaction_enabled
+                            && !codex.as_ref().is_some_and(|view| view.pointer_inside(ctx)),
                         terminal_interaction_enabled && pane.focused,
                         pane_cursor_visible,
                         pane_search,
@@ -3549,6 +3562,14 @@ impl TerminalApp {
                         pane_hovered_link,
                         content_rect,
                     );
+                    ui.set_clip_rect(original_clip);
+                    if let Some(view) = codex {
+                        if let Some((owner, target, cwd)) = view.show(ui) {
+                            let _ = self
+                                .local_preview_panel
+                                .open_reference(owner, &target, &cwd, None);
+                        }
+                    }
                     copy_retained_terminal_selection(
                         renderer,
                         &terminal_guard,
@@ -3829,10 +3850,25 @@ impl TerminalApp {
                 } else {
                     &inactive_search
                 };
+                let codex = crate::codex_gui::prepare(
+                    ctx,
+                    &terminal_guard,
+                    &session_id,
+                    single_presentation_rect,
+                    self.renderer.line_height,
+                    session.shell.get_child_pid(),
+                );
+                let original_clip = ui.clip_rect();
+                if let Some(view) = &codex {
+                    ui.set_clip_rect(
+                        original_clip.intersect(view.native_clip(single_presentation_rect)),
+                    );
+                }
                 self.renderer.render_in_rect(
                     ui,
                     &mut terminal_guard,
-                    terminal_interaction_enabled,
+                    terminal_interaction_enabled
+                        && !codex.as_ref().is_some_and(|view| view.pointer_inside(ctx)),
                     terminal_interaction_enabled,
                     self.cursor_visible,
                     pane_search,
@@ -3840,6 +3876,14 @@ impl TerminalApp {
                     &self.hovered_link,
                     single_presentation_rect,
                 );
+                ui.set_clip_rect(original_clip);
+                if let Some(view) = codex {
+                    if let Some((owner, target, cwd)) = view.show(ui) {
+                        let _ = self
+                            .local_preview_panel
+                            .open_reference(owner, &target, &cwd, None);
+                    }
+                }
                 if let Some(area) = self.renderer.entry_area {
                     if session.purpose == crate::session::SessionPurpose::Interactive
                         && session.entry != crate::session::EntryPhase::Dismissed

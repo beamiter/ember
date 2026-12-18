@@ -11,6 +11,10 @@ mod block_mode;
 mod block_search;
 mod bottom_bar;
 mod clipboard;
+use jterm_core::codex_conversation;
+mod codex_gui;
+#[cfg(unix)]
+mod codex_ide_panel;
 mod color;
 mod command_correction;
 mod command_palette;
@@ -3674,6 +3678,8 @@ impl TerminalApp {
             pending_link_activation: None,
             local_preview_panel: Default::default(),
             #[cfg(unix)]
+            codex_ide_panel: Default::default(),
+            #[cfg(unix)]
             notebook_panel: Default::default(),
             cached_links: Vec::new(),
             cached_links_projection_key: None,
@@ -6747,7 +6753,17 @@ impl TerminalApp {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
                     ui.set_clip_rect(content.intersect(ui.clip_rect()));
                     theme::configure_workspace_text(ui.style_mut(), self.config.font_size);
-                    if self.ai_chat_panel.is_open {
+                    if self.codex_ide_open() {
+                        #[cfg(unix)]
+                        if let Some((owner, target, root)) = self.codex_ide_panel.show(ui) {
+                            if let Err(error) = self
+                                .local_preview_panel
+                                .open_reference(owner, &target, &root, None)
+                            {
+                                self.status_message = error;
+                            }
+                        }
+                    } else if self.ai_chat_panel.is_open {
                         self.ai_chat_panel.show_in_workspace(ui, &self.config);
                     } else if self.agent_sessions.workspace_task.is_some()
                         || self.sidebar.view == sidebar::SidebarView::Tasks
@@ -7779,6 +7795,8 @@ impl eframe::App for TerminalApp {
                     rejected_mouse_prefix_allows_pointer,
                     semantic_paste_blocks_pointer,
                 );
+            terminal_pointer_input_blocked |=
+                crate::codex_gui::owns_pointer(ctx, &session.metadata.session_id);
             // An exited task terminal is read-only at the PTY boundary, but its
             // local buffer must remain selectable and scrollable for review.
             terminal_pointer_input_blocked = app::input::retained_terminal_pointer_input_blocked(

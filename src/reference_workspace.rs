@@ -1432,6 +1432,21 @@ impl TerminalApp {
             {
                 self.set_agent_workspace_enabled(ui.ctx(), !enabled);
             }
+            #[cfg(unix)]
+            if ui
+                .button("Codex IDE")
+                .on_hover_text("打开本地 Codex 原生工作区")
+                .clicked()
+            {
+                let session = self.session_manager.get_active_session_mut();
+                let root = session
+                    .terminal
+                    .lock()
+                    .current_working_dir
+                    .clone()
+                    .or_else(|| session.tab_process_cwd());
+                self.codex_ide_panel.open(root);
+            }
             let new_menu = ui.menu_button("New", |ui| {
                 if ui
                     .button(jterm_core::agent_workspace::WorkspaceAction::NewTerminal.label())

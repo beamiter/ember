@@ -1922,8 +1922,19 @@ impl TerminalApp {
         }
     }
 
+    pub(crate) fn codex_ide_open(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.codex_ide_panel.open
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     pub(crate) fn terminal_input_blocked(&self, ctx: &egui::Context) -> bool {
-        self.terminal_input_blocked_by_ui(ctx, false, false)
+        self.codex_ide_open() || self.terminal_input_blocked_by_ui(ctx, false, false)
     }
 
     /// The terminal's measured body region remains available beside an idle
