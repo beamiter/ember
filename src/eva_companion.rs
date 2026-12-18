@@ -175,6 +175,7 @@ pub(crate) struct EvaHost {
     card_focus_chat: bool,
     skin: atlas::Skin,
     motion: atlas::Motion,
+    mouse_follow: host::mouse_follow::MouseFollow,
     geometry: Option<host::Rect>,
     focus: Option<bool>,
     input: Option<(bool, bool)>,
@@ -311,6 +312,7 @@ impl Default for EvaHost {
             card_focus_chat: false,
             skin: atlas::Skin::Cat,
             motion: atlas::Motion::Calm,
+            mouse_follow: Default::default(),
             geometry: None,
             focus: None,
             input: None,
@@ -751,6 +753,10 @@ impl EvaHost {
         self.enabled
             .get_or_insert(enabled || host::shared_mode_requested());
     }
+    pub fn mouse_follow_enabled(&self) -> bool {
+        self.enabled() && self.mouse_follow.enabled() && self.expression.is_none()
+    }
+
     pub fn enabled(&self) -> bool {
         self.enabled.unwrap_or_else(host::shared_mode_requested)
     }
@@ -1615,6 +1621,10 @@ impl EvaHost {
                                         }
                                     }
                                 });
+                                let mut follow = self.mouse_follow.enabled();
+                                if ui.checkbox(&mut follow, "Follow mouse").changed() {
+                                    self.mouse_follow.set_enabled(follow);
+                                }
                                 self.owner_diagnostics_ui(ui);
                                 if self.card_settings {
                                     self.settings_ui(ui);
@@ -3707,6 +3717,7 @@ impl EvaHost {
     ) {
         let pass = ui.ctx().cumulative_pass_nr();
         if self.expression.is_some() {
+            self.mouse_follow.park();
             self.pose_key = None;
             self.visual_token = None;
             self.body.clear();
@@ -3749,7 +3760,7 @@ impl EvaHost {
         if safe.is_some() && self.metrics.refresh(ui) {
             self.cache = None;
         }
-        let grid = safe.and_then(|r| self.metrics.grid_for(r));
+        let mut grid = safe.and_then(|r| self.metrics.grid_for(r));
         let safe = safe.filter(|r| grid.is_some() || crate::eva_glyphs::label_fits(*r));
         let geometry = safe.map(|r| host::Rect {
             x: r.min.x as f64,
@@ -3757,6 +3768,17 @@ impl EvaHost {
             width: r.width() as f64,
             height: r.height() as f64,
         });
+        let pointer = ui.input(|i| i.pointer.hover_pos().filter(|_| i.focused));
+        self.mouse_follow
+            .observe(pointer.map(|p| (p.x as f64, p.y as f64)));
+        let walk = geometry.filter(|area| self.mouse_follow.inside(*area));
+        if walk.is_some() {
+            if grid == Some(host::expressions::BodyGrid::Full) {
+                grid = Some(host::expressions::BodyGrid::Compact);
+            }
+        } else {
+            self.mouse_follow.park();
+        }
         // Keep the last advertised rect until the new offer is sent. A lost
         // anchor must publish empty candidates to revoke its old eligibility.
         if anchor_changed || geometry != self.geometry {
@@ -3785,6 +3807,7 @@ impl EvaHost {
         };
         let runtime = self.runtime(ui.ctx());
         let Some(token) = runtime.gate.token().cloned() else {
+            self.mouse_follow.park();
             self.visual_token = None;
             self.pose_key = None;
             self.body.clear();
@@ -3877,16 +3900,44 @@ impl EvaHost {
             self.cache = Some((style, galley));
         }
         let galley = self.cache.as_ref().unwrap().1.clone();
-        let Some(rect) = crate::eva_glyphs::paint(ui, safe, galley) else {
-            return;
-        };
-        let label = host::expressions::display_label(frame);
-        let response = ui
-            .interact(rect, body_id, egui::Sense::click())
-            .on_hover_text(label);
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-        if response.clicked() {
-            self.card = true;
+        if let Some(area) = walk {
+            let motion = if self.reduced_motion {
+                atlas::Motion::Static
+            } else {
+                request.motion
+            };
+            let size = galley.size();
+            let Some(actor) =
+                self.mouse_follow
+                    .step(now, area, (size.x as f64, size.y as f64), motion)
+            else {
+                return;
+            };
+            // No interact() or tooltip here: terminal links and drag selection
+            // must work even if the pointer crosses Eva while she catches up.
+            let rect = egui::Rect::from_min_size(egui::pos2(actor.x as f32, actor.y as f32), size);
+            if crate::eva_glyphs::paint(ui, rect, galley).is_none() {
+                return;
+            }
+            if let Some(at) = self.mouse_follow.deadline() {
+                crate::session::request_publication_repaint(
+                    ui.ctx(),
+                    at.saturating_duration_since(now),
+                );
+            }
+        } else {
+            let Some(rect) = crate::eva_glyphs::paint(ui, safe, galley) else {
+                return;
+            };
+            let label = host::expressions::display_label(frame);
+            let response = ui
+                .interact(rect, body_id, egui::Sense::click())
+                .on_hover_text(label);
+            response
+                .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+            if response.clicked() {
+                self.card = true;
+            }
         }
         let index = frame.frame_index;
         let next = frame.next_frame_in_ms;

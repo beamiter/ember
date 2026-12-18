@@ -1927,6 +1927,7 @@ pub struct TerminalRenderer {
     pub companion_enabled: bool,
     /// Body geometry can remain available when an idle Eva side dock owns keys.
     pub companion_body_eligible: bool,
+    pub companion_mouse_follow: bool,
     pub opacity: f32,
     /// Whether to enable font ligatures (HarfRust shaping of ASCII runs)
     pub font_ligatures: bool,
@@ -2122,6 +2123,7 @@ impl TerminalRenderer {
             companion_surface: None,
             companion_enabled: false,
             companion_body_eligible: false,
+            companion_mouse_follow: false,
             last_ime_rect: None,
             opacity: 1.0,
             font_ligatures: true,
@@ -6906,44 +6908,67 @@ impl TerminalRenderer {
             && companion_facts.allows()
             && self.canvas_geometry.translation == 0.0
         {
-            self.companion_surface = block_chrome
-                .as_deref()
-                .and_then(|entries| entries.iter().find(|entry| entry.live))
-                .and_then(|entry| {
-                    // Structural canvas padding can fit the full shared
-                    // atlas even when the active raw card only fits Compact.
-                    canvas_padding_companion_region(
-                        &viewport,
-                        content_rect,
-                        line_height,
-                        viewport
-                            .chat_composer_rows()
-                            .map_or(content_rect.bottom(), |rows| {
-                                self.shared_composer_rect(content_rect, rows).top()
-                            }),
-                    )
-                    .or_else(|| {
-                        let cursor = Self::projected_buffer_point(
-                            terminal,
+            // Walking is opt-in and paint-only. Use the focused terminal's
+            // actual content bounds, including Normal mode, never the composer.
+            let walk = self
+                .companion_mouse_follow
+                .then(|| {
+                    let mut area = content_rect.intersect(painter.clip_rect());
+                    if let Some(rows) = viewport.chat_composer_rows() {
+                        area.max.y = area
+                            .max
+                            .y
+                            .min(self.shared_composer_rect(content_rect, rows).top());
+                    }
+                    area
+                })
+                .filter(|area| {
+                    ui.input(|i| {
+                        i.focused && i.pointer.hover_pos().is_some_and(|p| area.contains(p))
+                    })
+                });
+            self.companion_surface = if let Some(area) = walk {
+                Some(("terminal".to_owned(), viewport.key(), area))
+            } else {
+                block_chrome
+                    .as_deref()
+                    .and_then(|entries| entries.iter().find(|entry| entry.live))
+                    .and_then(|entry| {
+                        // Structural canvas padding can fit the full shared
+                        // atlas even when the active raw card only fits Compact.
+                        canvas_padding_companion_region(
                             &viewport,
-                            (
-                                terminal
-                                    .total_lines_scrolled
-                                    .saturating_add(terminal.get_cursor_pos().0 as u64),
-                                terminal.get_cursor_pos().1,
-                            ),
-                        )?;
-                        active_companion_region(
-                            &viewport,
-                            entry.span,
-                            cursor.row,
                             content_rect,
                             line_height,
-                            self.block_compact,
+                            viewport
+                                .chat_composer_rows()
+                                .map_or(content_rect.bottom(), |rows| {
+                                    self.shared_composer_rect(content_rect, rows).top()
+                                }),
                         )
+                        .or_else(|| {
+                            let cursor = Self::projected_buffer_point(
+                                terminal,
+                                &viewport,
+                                (
+                                    terminal
+                                        .total_lines_scrolled
+                                        .saturating_add(terminal.get_cursor_pos().0 as u64),
+                                    terminal.get_cursor_pos().1,
+                                ),
+                            )?;
+                            active_companion_region(
+                                &viewport,
+                                entry.span,
+                                cursor.row,
+                                content_rect,
+                                line_height,
+                                self.block_compact,
+                            )
+                        })
+                        .map(|region| (entry.id.clone(), viewport.key(), region))
                     })
-                    .map(|region| (entry.id.clone(), viewport.key(), region))
-                });
+            };
         }
 
         // Expose only the same final raw cells just submitted to the renderer.

@@ -3050,10 +3050,12 @@ impl TerminalApp {
         let workspace_drag_active = self.tab_drag_is_active(ctx) || self.pane_drag.is_some();
         let terminal_interaction_enabled = interaction_enabled && !workspace_drag_active;
         // Static is the same companion at rest, not a separate status mascot.
+        let mouse_follow = self.organism.eva.mouse_follow_enabled();
         let companion_enabled = (self.config.ascii_organism_enabled || self.organism.eva.enabled())
-            && self.config.command_cards_enabled()
+            && (self.config.command_cards_enabled() || mouse_follow)
             && !jterm_core::reference_conversation::fixture_enabled();
         self.renderer.companion_enabled = companion_enabled;
+        self.renderer.companion_mouse_follow = mouse_follow;
         let divider_enabled = terminal_interaction_enabled && ctx.input(|input| input.focused);
         if !divider_enabled || visible_sessions.len() < 2 {
             self.dragging_divider = None;
@@ -3383,6 +3385,7 @@ impl TerminalApp {
                     // Only the focused enabled owner needs a
                     // bounded safe-area scan; disabled/background panes do none.
                     renderer.companion_enabled = companion_enabled && pane.focused;
+                    renderer.companion_mouse_follow = mouse_follow && pane.focused;
                     renderer.companion_body_eligible = self.organism.eva.enabled()
                         && companion_interaction_enabled
                         && pane.focused;
