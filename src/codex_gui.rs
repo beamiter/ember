@@ -24,14 +24,49 @@ pub(crate) fn owns_pointer(ctx: &egui::Context, session: &str) -> bool {
         })
 }
 fn is_codex(command: &str) -> bool {
-    let mut words = command.split_whitespace();
-    let Some(first) = words.next() else {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let mut idx = 0;
+    while idx < words.len() {
+        let w = words[idx];
+        if w == "env" || w.contains('=') {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+    let Some(&first) = words.get(idx) else {
         return false;
     };
     let base = first.rsplit('/').next().unwrap_or(first);
-    base == "codex"
-        || matches!(base, "npx" | "pnpm" | "bun")
-            && words.any(|s| s == "codex" || s == "@openai/codex")
+    let rest = &words[idx + 1..];
+    let matched_idx = if base == "codex" {
+        Some(0usize)
+    } else if matches!(base, "npx" | "pnpm" | "bun") {
+        rest.iter()
+            .position(|s| *s == "codex" || *s == "@openai/codex")
+            .map(|p| p + 1)
+    } else {
+        None
+    };
+    let Some(arg_start) = matched_idx else {
+        return false;
+    };
+    let args = &rest[arg_start..];
+    !args.iter().any(|arg| {
+        matches!(
+            *arg,
+            "exec"
+                | "app-server"
+                | "mcp"
+                | "login"
+                | "logout"
+                | "completion"
+                | "--help"
+                | "-h"
+                | "--version"
+                | "-V"
+        )
+    })
 }
 pub(crate) fn prepare(
     ctx: &egui::Context,
@@ -61,13 +96,20 @@ pub(crate) fn prepare(
             });
         value
     };
-    if terminal.is_alt_buffer_active() || !detected {
+    if terminal.is_alt_buffer_active() || terminal.scroll_offset > 0 || !detected {
         return None;
     }
     let rows = terminal.vt.screen.grid.rows();
-    // Leave input, status and permission prompts in the original terminal.
+    // Leave input, status and permission prompts in the original terminal, and
+    // never cover the active cursor row on short sessions.
     let keep = 8usize.min(rows.saturating_sub(1));
-    let end = terminal.total_lines_scrolled + rows.saturating_sub(keep + 1) as u64;
+    let cursor_row = terminal.vt.screen.cursor_row;
+    let max_overlay_rows = rows.saturating_sub(keep);
+    let overlay_rows = max_overlay_rows.min(cursor_row.saturating_sub(1));
+    if overlay_rows < 4 {
+        return None;
+    }
+    let end = terminal.total_lines_scrolled + overlay_rows.saturating_sub(1) as u64;
     let retained = terminal
         .total_lines_scrolled
         .saturating_sub(terminal.scrollback.len() as u64);
@@ -99,7 +141,7 @@ pub(crate) fn prepare(
     }
     let rect = Rect::from_min_max(
         area.min,
-        egui::pos2(area.right(), area.bottom() - keep as f32 * line_height),
+        egui::pos2(area.right(), area.top() + overlay_rows as f32 * line_height),
     );
     let raw = ctx
         .data(|data| data.get_temp::<bool>(raw_key(session)))
@@ -234,8 +276,16 @@ mod tests {
         ] {
             assert!(is_codex(command));
         }
-        for command in ["echo codex", "claude", "vim codex.rs", "mycodex"] {
-            assert!(!is_codex(command));
+        for command in [
+            "echo codex",
+            "claude",
+            "vim codex.rs",
+            "mycodex",
+            "codex exec --json",
+            "codex app-server --listen stdio://",
+            "codex --help",
+        ] {
+            assert!(!is_codex(command), "{command}");
         }
     }
     fn fixture(approval: bool) -> TerminalState {

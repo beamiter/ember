@@ -387,6 +387,10 @@ impl TerminalApp {
     }
 
     pub(crate) fn active_file_preview_is_open(&self) -> bool {
+        #[cfg(unix)]
+        if let Some(owner) = self.codex_ide_panel.preview_owner() {
+            return self.local_preview_panel.is_visible_for(&owner);
+        }
         self.session_manager
             .sessions()
             .get(self.session_manager.active_index())
@@ -1434,24 +1438,27 @@ impl TerminalApp {
             }
             #[cfg(unix)]
             if ui
-                .button("Codex IDE")
-                .on_hover_text("打开本地 Codex 原生工作区")
+                .selectable_label(self.codex_ide_panel.open, "Codex IDE")
+                .on_hover_text("打开或关闭本地 Codex 原生工作区")
                 .clicked()
             {
-                let session = self.session_manager.get_active_session_mut();
-                let root = session
-                    .terminal
-                    .lock()
-                    .current_working_dir
-                    .clone()
-                    .or_else(|| session.tab_process_cwd());
-                self.codex_ide_panel.open(root);
+                if self.codex_ide_panel.open {
+                    self.codex_ide_panel.close_panel();
+                } else {
+                    let session = self.session_manager.get_active_session_mut();
+                    let root = verified_session_directory(session)
+                        .map(|path| path.display().to_string());
+                    self.codex_ide_panel.open(root);
+                    self.reference_navigation_entered_canvas(ui.ctx());
+                }
             }
             let new_menu = ui.menu_button("New", |ui| {
                 if ui
                     .button(jterm_core::agent_workspace::WorkspaceAction::NewTerminal.label())
                     .clicked()
                 {
+                    #[cfg(unix)]
+                    self.codex_ide_panel.close_panel();
                     self.ai_chat_panel.close();
                     self.agent_sessions.workspace_task = None;
                     if self.new_tab().is_some() {
@@ -1464,6 +1471,8 @@ impl TerminalApp {
                         .button(jterm_core::agent_workspace::WorkspaceAction::NewApiChat.label())
                         .clicked()
                 {
+                    #[cfg(unix)]
+                    self.codex_ide_panel.close_panel();
                     self.agent_sessions.workspace_task = None;
                     self.ai_chat_panel.open_workspace_chat(None, &self.config);
                     self.reference_navigation_entered_canvas(ui.ctx());

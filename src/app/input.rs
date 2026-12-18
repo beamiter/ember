@@ -1952,6 +1952,9 @@ impl TerminalApp {
         ignore_eva_card: bool,
         ignore_focused_find_query: bool,
     ) -> bool {
+        if self.codex_ide_open() {
+            return true;
+        }
         #[cfg(unix)]
         if self.notebook_panel.is_open() {
             return true;
