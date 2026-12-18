@@ -4,7 +4,9 @@
 //! ring, starlight sparkles, frosted hero card, and a live-persisted
 //! "Show welcome page on startup" toggle.
 use crate::{keybindings::KeyBindings, session::EntryPhase};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, StrokeKind};
+use eframe::egui::{
+    self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, StrokeKind,
+};
 use std::time::Duration;
 
 const TEXT: Color32 = Color32::from_rgb(241, 245, 255);
@@ -196,7 +198,13 @@ fn paint_gemini_aura(painter: &egui::Painter, area: Rect, phase: f32, scale: f32
 
     // 6. Delicate twinkling 4-point starlight sparkles
     let sparkles = [
-        (-242.0_f32, -124.0_f32, 6.0_f32, 0.0_f32, (168u8, 199u8, 250u8)),
+        (
+            -242.0_f32,
+            -124.0_f32,
+            6.0_f32,
+            0.0_f32,
+            (168u8, 199u8, 250u8),
+        ),
         (246.0, -108.0, 6.8, 1.7, (196, 181, 253)),
         (-258.0, 88.0, 4.8, 3.1, (125, 211, 252)),
         (252.0, 96.0, 5.4, 4.5, (245, 184, 194)),
@@ -207,7 +215,12 @@ fn paint_gemini_aura(painter: &egui::Painter, area: Rect, phase: f32, scale: f32
         let pos = center + vec2(dx, dy) * span;
         let sr = size * span * (0.78 + 0.34 * twinkle);
         let alpha = ((0.22 + 0.62 * twinkle) * 255.0) as u8;
-        paint_sparkle(painter, pos, sr, Color32::from_rgba_unmultiplied(r, g, b, alpha));
+        paint_sparkle(
+            painter,
+            pos,
+            sr,
+            Color32::from_rgba_unmultiplied(r, g, b, alpha),
+        );
     }
 }
 
@@ -300,12 +313,7 @@ pub(crate) fn show(
         Color32::TRANSPARENT,
         Stroke::new(
             1.5 * scale,
-            Color32::from_rgba_unmultiplied(
-                138,
-                180,
-                248,
-                ((0.12 + 0.14 * breath) * 255.0) as u8,
-            ),
+            Color32::from_rgba_unmultiplied(138, 180, 248, ((0.12 + 0.14 * breath) * 255.0) as u8),
         ),
         StrokeKind::Outside,
     );
@@ -315,12 +323,7 @@ pub(crate) fn show(
         Color32::from_rgba_unmultiplied(16, 24, 41, 224),
         Stroke::new(
             1.0,
-            Color32::from_rgba_unmultiplied(
-                155,
-                114,
-                203,
-                ((0.28 + 0.14 * breath) * 255.0) as u8,
-            ),
+            Color32::from_rgba_unmultiplied(155, 114, 203, ((0.28 + 0.14 * breath) * 255.0) as u8),
         ),
         StrokeKind::Inside,
     );
@@ -341,12 +344,7 @@ pub(crate) fn show(
         Color32::from_rgb(31, 46, 82),
         Stroke::new(
             1.2,
-            Color32::from_rgba_unmultiplied(
-                168,
-                199,
-                250,
-                ((0.45 + 0.25 * breath) * 255.0) as u8,
-            ),
+            Color32::from_rgba_unmultiplied(168, 199, 250, ((0.45 + 0.25 * breath) * 255.0) as u8),
         ),
         StrokeKind::Inside,
     );
@@ -390,7 +388,10 @@ pub(crate) fn show(
         TEXT,
     );
     for (dy, line) in [
-        (-13.0, "Type below to use the current shell, open a new one,"),
+        (
+            -13.0,
+            "Type below to use the current shell, open a new one,",
+        ),
         (6.0, "or connect to an SSH host."),
     ] {
         painter.text(
