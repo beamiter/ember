@@ -1771,7 +1771,9 @@ The shared scanner enforces the [bounded control-string policy](docs/BOUNDED_PAR
   spelling has to be the directory it names.
 - Custom-theme names are restricted to one safe filename component; theme
   saves replace symlinks rather than following them outside the theme directory.
-- Link targets are shown before opening and require `Ctrl+Click`.
+- Hold Ctrl over a path or link to underline it and see its target. Click
+  while holding Ctrl to open it. Releasing Ctrl or moving away clears the
+  hint and preserves any underlines printed by the terminal program.
 - The two helpers command correction may run automatically (`bash`,
   `apt-cache`) are resolved through `jterm_core::helper`'s trust predicate,
   which refuses a group/world-writable file, a file owned by a third user, and

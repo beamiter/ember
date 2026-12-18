@@ -63,6 +63,40 @@ fn hovered_link_color() -> Color32 {
     Color32::from_rgb(100, 200, 255)
 }
 
+// One physical span per row of the Ctrl-hovered reference, including wraps.
+// The full detection list stays available for hit testing and selection only.
+fn link_hint_rows(
+    links: &[crate::link::Link],
+    hovered: Option<&crate::link::Link>,
+    rows: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let Some(target) = hovered else {
+        return Vec::new();
+    };
+    let mut hints = vec![0..0; rows];
+    for link in links.iter().filter(|link| target.same_reference(link)) {
+        if let Some(span) = hints.get_mut(link.line) {
+            *span = link.col_start..link.col_end;
+        }
+    }
+    hints
+}
+
+fn mark_link_hint_changes(
+    dirty: &mut [bool],
+    previous: &[std::ops::Range<usize>],
+    current: &[std::ops::Range<usize>],
+) {
+    // The old reference may no longer occur in the current link list.
+    if previous.is_empty() && current.is_empty() {
+        return;
+    }
+    for (row, changed) in dirty.iter_mut().enumerate() {
+        *changed |= previous.get(row).filter(|span| !span.is_empty())
+            != current.get(row).filter(|span| !span.is_empty());
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ViewportSearchMatch {
     source: crate::search::SearchMatch,
@@ -2005,7 +2039,7 @@ pub struct TerminalRenderer {
     last_rendered_selection_revision: u64,
     last_rendered_search_hash: Option<u64>,
     last_search_match_lines: Vec<usize>,
-    last_rendered_hovered_link: Option<crate::link::Link>,
+    last_link_hints: Vec<std::ops::Range<usize>>,
     last_rendered_cols: usize,
     last_rendered_rows: usize,
     last_rendered_terminal_ptr: usize,
@@ -2151,7 +2185,7 @@ impl TerminalRenderer {
             last_rendered_selection_revision: 0,
             last_rendered_search_hash: None,
             last_search_match_lines: Vec::new(),
-            last_rendered_hovered_link: None,
+            last_link_hints: Vec::new(),
             last_rendered_cols: 0,
             last_rendered_rows: 0,
             last_rendered_terminal_ptr: 0,
@@ -6512,14 +6546,14 @@ impl TerminalRenderer {
         // GPU-accelerated grid rendering via wgpu instanced draw
         // The native buffer uses egui's GPU text pipeline. Only Vim's command
         // line / compatible margins use terminal-cell rendering in this mode.
+        let hints = link_hint_rows(links, hovered_link.as_ref(), rows);
         let gpu_rendered = if self.gpu_rendering && self.native_vim9_font_size.is_none() {
             self.render_grid_gpu(
                 ui,
                 terminal,
                 &viewport,
                 search_state,
-                links,
-                hovered_link,
+                &hints,
                 &grid,
                 rows,
                 cols,
@@ -6534,17 +6568,6 @@ impl TerminalRenderer {
         };
 
         if !gpu_rendered {
-            let link_map: Vec<Vec<&crate::link::Link>> = if links.is_empty() {
-                Vec::new()
-            } else {
-                let mut m = vec![Vec::new(); rows];
-                for link in links {
-                    if link.line < rows {
-                        m[link.line].push(link);
-                    }
-                }
-                m
-            };
             // Fallback: CPU rendering via egui painter
             self.render_grid_cpu(
                 ui,
@@ -6552,8 +6575,7 @@ impl TerminalRenderer {
                 terminal,
                 &viewport,
                 search_state,
-                &link_map,
-                hovered_link,
+                &hints,
                 &grid,
                 rows,
                 cols,
@@ -7028,8 +7050,7 @@ impl TerminalRenderer {
         terminal: &TerminalState,
         viewport: &ProjectedViewport,
         search_state: &crate::search::SearchState,
-        links: &[crate::link::Link],
-        hovered_link: &Option<crate::link::Link>,
+        hints: &[std::ops::Range<usize>],
         grid: &[Vec<crate::terminal::TerminalCell>],
         rows: usize,
         cols: usize,
@@ -7173,21 +7194,7 @@ impl TerminalRenderer {
                 }
             }
 
-            if self.last_rendered_hovered_link != *hovered_link {
-                for link in links {
-                    if link.line < rows
-                        && [
-                            self.last_rendered_hovered_link.as_ref(),
-                            hovered_link.as_ref(),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .any(|hover| hover.same_reference(link))
-                    {
-                        dirty_rows[link.line] = true;
-                    }
-                }
-            }
+            mark_link_hint_changes(dirty_rows, &self.last_link_hints, hints);
 
             // Default-background cells are transparent over the pre-grid card
             // painter, but their RGB still drives glyph edge correction in the
@@ -7224,18 +7231,6 @@ impl TerminalRenderer {
                 .max(0.0)
                 .round();
 
-            let link_map: Vec<Vec<&crate::link::Link>> = if links.is_empty() {
-                Vec::new()
-            } else {
-                let mut map = vec![Vec::new(); rows];
-                for link in links {
-                    if link.line < rows {
-                        map[link.line].push(link);
-                    }
-                }
-                map
-            };
-
             let search_map = if has_search {
                 search_map
                     .get_or_insert_with(|| {
@@ -7254,9 +7249,8 @@ impl TerminalRenderer {
                     terminal,
                     viewport,
                     search_state,
-                    &link_map,
+                    hints.get(row_idx),
                     search_map,
-                    hovered_link,
                     &self.theme,
                     default_bg,
                     block_row_backdrops,
@@ -7307,9 +7301,8 @@ impl TerminalRenderer {
         } else if !has_search {
             self.last_search_match_lines.clear();
         }
-        // 绝大多数帧 hovered_link 不变,先比较再 clone 以省去 String 堆分配。
-        if self.last_rendered_hovered_link != *hovered_link {
-            self.last_rendered_hovered_link = hovered_link.clone();
+        if self.last_link_hints != hints {
+            hints.clone_into(&mut self.last_link_hints);
         }
         self.last_rendered_cols = cols;
         self.last_rendered_rows = rows;
@@ -7413,9 +7406,8 @@ impl TerminalRenderer {
         terminal: &TerminalState,
         viewport: &ProjectedViewport,
         search_state: &crate::search::SearchState,
-        link_map: &[Vec<&crate::link::Link>],
+        hint: Option<&std::ops::Range<usize>>,
         search_map: &[Vec<ViewportSearchMatch>],
-        hovered_link: &Option<crate::link::Link>,
         theme: &crate::theme::Theme,
         default_bg: Color32,
         block_row_backdrops: &[Option<Color32>],
@@ -7565,24 +7557,10 @@ impl TerminalRenderer {
                 )
             };
 
-            let is_link = {
-                let row_links = link_map.get(row_idx).map(Vec::as_slice).unwrap_or(&[]);
-                let mut found = false;
-                for link in row_links {
-                    if col_idx >= link.col_start && col_idx < link.col_end {
-                        let is_hovered_link = hovered_link
-                            .as_ref()
-                            .map(|l| l.same_reference(link))
-                            .unwrap_or(false);
-                        if is_hovered_link {
-                            fg_color = hovered_link_color();
-                        }
-                        found = true;
-                        break;
-                    }
-                }
-                found
-            };
+            let hinted = hint.is_some_and(|span| span.contains(&col_idx));
+            if hinted {
+                fg_color = hovered_link_color();
+            }
             if highlight.is_some() {
                 fg_color = FIND_INK;
             }
@@ -7600,7 +7578,7 @@ impl TerminalRenderer {
             // Encode underline style in bits 2-4
             let underline_style = if concealed {
                 crate::terminal::UnderlineStyle::None
-            } else if is_link && cell.flags.underline() == crate::terminal::UnderlineStyle::None {
+            } else if hinted && cell.flags.underline() == crate::terminal::UnderlineStyle::None {
                 crate::terminal::UnderlineStyle::Single
             } else {
                 cell.flags.underline()
@@ -7714,8 +7692,7 @@ impl TerminalRenderer {
         terminal: &TerminalState,
         viewport: &ProjectedViewport,
         search_state: &crate::search::SearchState,
-        link_map: &[Vec<&crate::link::Link>],
-        hovered_link: &Option<crate::link::Link>,
+        hints: &[std::ops::Range<usize>],
         grid: &[Vec<crate::terminal::TerminalCell>],
         rows: usize,
         cols: usize,
@@ -7844,6 +7821,7 @@ impl TerminalRenderer {
 
         // Phase 2: Render characters
         for (row_idx, row) in grid.iter().enumerate().take(rows) {
+            let hint = hints.get(row_idx);
             let mut highlights = row_highlights(row_idx);
             let painter = self.canvas_row_painter(painter, content_rect, row_idx);
             let row_offset = self.canvas_geometry.row_offset(row_idx, line_height);
@@ -7873,9 +7851,14 @@ impl TerminalRenderer {
                 } else {
                     None
                 };
+                let hinted = hint.is_some_and(|span| span.contains(&col_idx));
                 if cell.flags.wide_continuation()
                     || cell.flags.concealed()
-                    || (cell.character == ' ' && !cell.flags.overline() && rich_text.is_none())
+                    || (cell.character == ' '
+                        && !hinted
+                        && cell.flags.underline() == crate::terminal::UnderlineStyle::None
+                        && !cell.flags.overline()
+                        && rich_text.is_none())
                 {
                     col_idx += 1;
                     continue;
@@ -7906,29 +7889,14 @@ impl TerminalRenderer {
                     )
                 };
 
-                let is_link = {
-                    let row_links = link_map.get(row_idx).map(Vec::as_slice).unwrap_or(&[]);
-                    let mut found = false;
-                    for link in row_links {
-                        if col_idx >= link.col_start && col_idx < link.col_end {
-                            let is_hovered_link = hovered_link
-                                .as_ref()
-                                .map(|l| l.same_reference(link))
-                                .unwrap_or(false);
-                            if is_hovered_link {
-                                fg_color = hovered_link_color();
-                            }
-                            found = true;
-                            break;
-                        }
-                    }
-                    found
-                };
+                if hinted {
+                    fg_color = hovered_link_color();
+                }
                 if !is_selected && highlights.at(col_idx).is_some() {
                     fg_color = FIND_INK;
                 }
                 let underline = match cell.flags.underline() {
-                    crate::terminal::UnderlineStyle::None if is_link => {
+                    crate::terminal::UnderlineStyle::None if hinted => {
                         crate::terminal::UnderlineStyle::Single
                     }
                     style => style,
@@ -8379,6 +8347,35 @@ impl TerminalRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_hint_paints_only_one_reference_and_clears_every_old_gpu_row() {
+        let part = |line, col_start, col_end, group| crate::link::Link {
+            group,
+            location: None,
+            line,
+            col_start,
+            col_end,
+            link_type: crate::link::LinkType::FilePath,
+            text: "/snap/sample/10".into(),
+        };
+        let links = [
+            part(0, 0, 15, None),
+            part(1, 11, 20, Some((1, 11))),
+            part(2, 0, 6, Some((1, 11))),
+        ];
+        let plain = link_hint_rows(&links, None, 4);
+        assert!(plain.is_empty());
+        let wrapped = link_hint_rows(&links, Some(&links[2]), 4);
+        assert_eq!(wrapped, [0..0, 11..20, 0..6, 0..0]);
+        let single = link_hint_rows(&links, Some(&links[0]), 4);
+        let mut dirty = [false; 4];
+        mark_link_hint_changes(&mut dirty, &wrapped, &single);
+        assert_eq!(dirty, [true, true, true, false]);
+        let mut dirty = [false, false, false, true];
+        mark_link_hint_changes(&mut dirty, &wrapped, &plain);
+        assert_eq!(dirty, [false, true, true, true]);
+    }
 
     #[test]
     fn find_paint_preserves_active_overlaps_gaps_and_skipped_columns() {
@@ -15576,7 +15573,6 @@ mod native_rich_render_gate {
                         &viewport,
                         &crate::search::SearchState::new(),
                         &[],
-                        &None,
                         viewport.cells(),
                         4,
                         32,

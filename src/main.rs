@@ -9572,7 +9572,10 @@ impl eframe::App for TerminalApp {
                 // change, rather than reusing the frame-start keyboard owner.
                 let link_has_preedit = !terminal.preedit_text.is_empty();
                 drop(terminal);
-                if self.hovered_link.is_some() && hovered_link_eligible {
+                if !hovered_link_eligible {
+                    self.hovered_link = None;
+                }
+                if self.hovered_link.is_some() {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
 
