@@ -3766,10 +3766,8 @@ impl TerminalApp {
                 preview_rect.is_some() && !preview_closed && !ui_input_blocked,
                 focused,
             );
-            if route == companion_host::CancelKeyAction::Cancel {
-                if preview.dismiss_escape() {
-                    preview_closed = true;
-                }
+            if route == companion_host::CancelKeyAction::Cancel && preview.dismiss_escape() {
+                preview_closed = true;
             }
             if preview_can_route
                 && preview_focused

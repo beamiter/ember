@@ -11758,7 +11758,7 @@ mod tests {
         assert!(super::has_vertical_wheel_input(
             true,
             smoothed,
-            &[start.clone()]
+            std::slice::from_ref(&start)
         ));
         assert!(!super::has_vertical_wheel_input(false, smoothed, &[start]));
         assert!(!super::has_vertical_wheel_input(true, 1.0, &[]));
