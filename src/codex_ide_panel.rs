@@ -1,4 +1,8 @@
 //! Native local-project Codex app-server workspace.
+use crate::preview_syntax::{
+    parse_markdown_blocks, parse_markdown_inlines, tokenize_line_stateful, Language, LineLexState,
+    MdBlock, MdInline,
+};
 use eframe::egui;
 use jterm_core::codex_ide::{Approval, Client};
 use std::path::{Component, Path, PathBuf};
@@ -8,6 +12,9 @@ pub(crate) struct Panel {
     pub(crate) open: bool,
     root: String,
     input: String,
+    thread_filter: String,
+    image_draft: String,
+    attached_images: Vec<String>,
     client: Option<Client>,
     error: Option<String>,
 }
@@ -88,6 +95,7 @@ impl Panel {
             } else if ui.button("断开").clicked() {
                 self.client = None;
                 self.error = None;
+                self.attached_images.clear();
             }
         });
         if trigger_launch {
@@ -127,6 +135,15 @@ impl Panel {
             if ui.add_enabled(idle, egui::Button::new("新对话")).clicked() {
                 request = Some(client.new_thread());
             }
+            if let Some(active_id) = state.thread_id.as_deref() {
+                if ui
+                    .add_enabled(idle, egui::Button::new("归档"))
+                    .on_hover_text("归档当前历史对话")
+                    .clicked()
+                {
+                    request = Some(client.archive_thread(active_id));
+                }
+            }
             if ui
                 .add_enabled(state.running, egui::Button::new("中断"))
                 .on_hover_text("中断当前回合（Esc）")
@@ -150,6 +167,13 @@ impl Panel {
             request = Some(client.interrupt());
         }
 
+        if let Some(summary) = &state.reasoning_summary {
+            ui.label(
+                egui::RichText::new(format!("思考中 · {summary}"))
+                    .italics()
+                    .weak(),
+            );
+        }
         if let Some(error) = state.error.as_ref().or(self.error.as_ref()) {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
@@ -161,34 +185,98 @@ impl Panel {
         }
 
         ui.add_enabled_ui(idle, |ui| {
-            let selected = state
-                .threads
-                .iter()
-                .find(|thread| state.thread_id.as_deref() == Some(thread.id.as_str()))
-                .map_or("新对话 / 最近对话", |thread| thread.title.as_str());
-            egui::ComboBox::from_id_salt("codex-native-thread-list")
-                .selected_text(selected)
-                .width(320.0)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(state.thread_id.is_none(), "新对话")
-                        .clicked()
-                    {
-                        request = Some(client.new_thread());
-                    }
-                    for thread in &state.threads {
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.thread_filter)
+                        .desired_width(140.0)
+                        .hint_text("筛选历史…"),
+                );
+                let query = self.thread_filter.trim().to_ascii_lowercase();
+                let selected = state
+                    .threads
+                    .iter()
+                    .find(|thread| state.thread_id.as_deref() == Some(thread.id.as_str()))
+                    .map_or("新对话 / 最近对话", |thread| thread.title.as_str());
+                egui::ComboBox::from_id_salt("codex-native-thread-list")
+                    .selected_text(selected)
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
                         if ui
-                            .selectable_label(
-                                state.thread_id.as_deref() == Some(thread.id.as_str()),
-                                &thread.title,
-                            )
-                            .on_hover_text(&thread.id)
+                            .selectable_label(state.thread_id.is_none(), "新对话")
                             .clicked()
                         {
-                            request = Some(client.resume(&thread.id));
+                            request = Some(client.new_thread());
                         }
+                        for thread in &state.threads {
+                            if !query.is_empty()
+                                && !thread.title.to_ascii_lowercase().contains(&query)
+                                && !thread.id.to_ascii_lowercase().contains(&query)
+                            {
+                                continue;
+                            }
+                            if ui
+                                .selectable_label(
+                                    state.thread_id.as_deref() == Some(thread.id.as_str()),
+                                    &thread.title,
+                                )
+                                .on_hover_text(&thread.id)
+                                .clicked()
+                            {
+                                request = Some(client.resume(&thread.id));
+                            }
+                        }
+                    });
+
+                if !state.models.is_empty() {
+                    let active_model = state
+                        .selected_model
+                        .as_deref()
+                        .and_then(|id| state.models.iter().find(|m| m.id == id))
+                        .unwrap_or(&state.models[0]);
+                    egui::ComboBox::from_id_salt("codex-native-model")
+                        .selected_text(&active_model.label)
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for model in &state.models {
+                                if ui
+                                    .selectable_label(model.id == active_model.id, &model.label)
+                                    .clicked()
+                                {
+                                    let effort = model
+                                        .default_effort
+                                        .clone()
+                                        .or_else(|| state.selected_effort.clone());
+                                    request =
+                                        Some(client.set_model(Some(model.id.clone()), effort));
+                                }
+                            }
+                        });
+                    if !active_model.efforts.is_empty() {
+                        let active_effort = state
+                            .selected_effort
+                            .as_deref()
+                            .filter(|e| active_model.efforts.iter().any(|c| c == e))
+                            .or(active_model.default_effort.as_deref())
+                            .unwrap_or(&active_model.efforts[0]);
+                        egui::ComboBox::from_id_salt("codex-native-effort")
+                            .selected_text(format!("推理：{active_effort}"))
+                            .width(110.0)
+                            .show_ui(ui, |ui| {
+                                for effort in &active_model.efforts {
+                                    if ui
+                                        .selectable_label(effort == active_effort, effort)
+                                        .clicked()
+                                    {
+                                        request = Some(client.set_model(
+                                            Some(active_model.id.clone()),
+                                            Some(effort.clone()),
+                                        ));
+                                    }
+                                }
+                            });
                     }
-                });
+                }
+            });
         });
         ui.separator();
 
@@ -201,15 +289,58 @@ impl Panel {
         // remaining vertical height to the scrollable conversation with zero clipping.
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             let mut trigger_send = false;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(can_submit, egui::Button::new("发送"))
                     .clicked()
                 {
                     trigger_send = true;
                 }
+                ui.add_enabled(
+                    idle,
+                    egui::TextEdit::singleline(&mut self.image_draft)
+                        .desired_width(180.0)
+                        .hint_text("附图相对路径 (如 ui.png)"),
+                );
+                if ui
+                    .add_enabled(
+                        idle && !self.image_draft.trim().is_empty()
+                            && self.attached_images.len() < 8,
+                        egui::Button::new("附加图片"),
+                    )
+                    .clicked()
+                {
+                    if let Some(safe) = confine_workspace_target(&root_path, &self.image_draft) {
+                        if is_image_path(&safe) {
+                            let full = root_path.join(&safe).to_string_lossy().into_owned();
+                            if !self.attached_images.contains(&full) {
+                                self.attached_images.push(full);
+                            }
+                            self.image_draft.clear();
+                            self.error = None;
+                        } else {
+                            self.error = Some("仅支持附加 PNG/JPEG/WebP/GIF 图片".into());
+                        }
+                    } else {
+                        self.error = Some("图片路径必须位于当前项目目录内".into());
+                    }
+                }
                 ui.weak("Ctrl+Enter 发送 · Esc 中断");
             });
+            if !self.attached_images.is_empty() {
+                let mut remove_idx = None;
+                ui.horizontal_wrapped(|ui| {
+                    for (idx, path) in self.attached_images.iter().enumerate() {
+                        let name = path.rsplit('/').next().unwrap_or(path);
+                        if ui.small_button(format!("▧ {name} ×")).clicked() {
+                            remove_idx = Some(idx);
+                        }
+                    }
+                });
+                if let Some(idx) = remove_idx {
+                    self.attached_images.remove(idx);
+                }
+            }
             let editor = ui.add(
                 egui::TextEdit::multiline(&mut self.input)
                     .desired_rows(3)
@@ -223,9 +354,10 @@ impl Panel {
                 trigger_send = true;
             }
             if trigger_send {
-                let result = client.send(&self.input);
+                let result = client.send_with_images(&self.input, self.attached_images.clone());
                 if result.is_ok() {
                     self.input.clear();
+                    self.attached_images.clear();
                 }
                 request = Some(result);
             }
@@ -317,9 +449,15 @@ impl Panel {
                                                 ui.ctx().copy_text(entry.text.clone());
                                             }
                                         });
-                                        ui.add(
-                                            egui::Label::new(&entry.text).selectable(true).wrap(),
-                                        );
+                                        if entry.kind == "assistant" {
+                                            render_markdown(ui, &entry.text);
+                                        } else {
+                                            ui.add(
+                                                egui::Label::new(&entry.text)
+                                                    .selectable(true)
+                                                    .wrap(),
+                                            );
+                                        }
                                         file_buttons(
                                             ui,
                                             &root_path,
@@ -344,6 +482,215 @@ impl Panel {
             self.launch();
         }
         preview.map(|target| (owner, target, root_path))
+    }
+}
+
+fn inline_layout_job(ui: &egui::Ui, text: &str, prefix: Option<&str>) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let body_font = egui::TextStyle::Body.resolve(ui.style());
+    let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
+    let base_color = ui.visuals().text_color();
+    let strong_color = ui.visuals().strong_text_color();
+    let light = !ui.visuals().dark_mode;
+    let code_bg = if light {
+        egui::Color32::from_rgb(226, 232, 240)
+    } else {
+        egui::Color32::from_rgb(30, 41, 59)
+    };
+    let code_fg = if light {
+        egui::Color32::from_rgb(15, 118, 110)
+    } else {
+        egui::Color32::from_rgb(125, 207, 255)
+    };
+    if let Some(p) = prefix {
+        job.append(
+            p,
+            0.0,
+            egui::TextFormat::simple(body_font.clone(), strong_color),
+        );
+    }
+    for span in parse_markdown_inlines(text) {
+        match span {
+            MdInline::Plain(s) => {
+                job.append(
+                    &s,
+                    0.0,
+                    egui::TextFormat::simple(body_font.clone(), base_color),
+                );
+            }
+            MdInline::Bold(s) => {
+                job.append(
+                    &s,
+                    0.0,
+                    egui::TextFormat::simple(body_font.clone(), strong_color),
+                );
+            }
+            MdInline::Italic(s) => {
+                let mut fmt = egui::TextFormat::simple(body_font.clone(), base_color);
+                fmt.italics = true;
+                job.append(&s, 0.0, fmt);
+            }
+            MdInline::Code(s) => {
+                let mut fmt = egui::TextFormat::simple(mono_font.clone(), code_fg);
+                fmt.background = code_bg;
+                job.append(&format!(" {s} "), 0.0, fmt);
+            }
+            MdInline::Strike(s) => {
+                let mut fmt =
+                    egui::TextFormat::simple(body_font.clone(), ui.visuals().weak_text_color());
+                fmt.strikethrough = egui::Stroke::new(1.0, ui.visuals().weak_text_color());
+                job.append(&s, 0.0, fmt);
+            }
+        }
+    }
+    job
+}
+
+fn highlight_code_job(ui: &egui::Ui, code: &str, lang: Language) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
+    let base_color = ui.visuals().text_color();
+    let light = !ui.visuals().dark_mode;
+    if lang == Language::Plain || code.len() > 64 * 1024 {
+        job.append(code, 0.0, egui::TextFormat::simple(mono_font, base_color));
+        return job;
+    }
+    let mut state = LineLexState::default();
+    for (idx, line) in code.lines().enumerate() {
+        if idx > 0 {
+            job.append(
+                "\n",
+                0.0,
+                egui::TextFormat::simple(mono_font.clone(), base_color),
+            );
+        }
+        let spans = tokenize_line_stateful(line, lang, &mut state);
+        let mut cursor = 0usize;
+        for span in spans {
+            if span.range.start > cursor {
+                job.append(
+                    &line[cursor..span.range.start],
+                    0.0,
+                    egui::TextFormat::simple(mono_font.clone(), base_color),
+                );
+            }
+            let [r, g, b] = span.kind.rgb_for_theme(light);
+            job.append(
+                &line[span.range.clone()],
+                0.0,
+                egui::TextFormat::simple(mono_font.clone(), egui::Color32::from_rgb(r, g, b)),
+            );
+            cursor = span.range.end;
+        }
+        if cursor < line.len() {
+            job.append(
+                &line[cursor..],
+                0.0,
+                egui::TextFormat::simple(mono_font.clone(), base_color),
+            );
+        }
+    }
+    job
+}
+
+fn render_markdown(ui: &mut egui::Ui, source: &str) {
+    let blocks = parse_markdown_blocks(source);
+    if blocks.is_empty() {
+        ui.add(egui::Label::new(source).selectable(true).wrap());
+        return;
+    }
+    for block in blocks {
+        match block {
+            MdBlock::Heading { level, text } => {
+                let size = match level {
+                    1 => 18.0,
+                    2 => 16.0,
+                    _ => 14.5,
+                };
+                ui.add(
+                    egui::Label::new(egui::RichText::new(text).strong().size(size))
+                        .selectable(true)
+                        .wrap(),
+                );
+            }
+            MdBlock::Paragraph(text) => {
+                ui.add(
+                    egui::Label::new(inline_layout_job(ui, &text, None))
+                        .selectable(true)
+                        .wrap(),
+                );
+            }
+            MdBlock::Bullet(text) => {
+                ui.add(
+                    egui::Label::new(inline_layout_job(ui, &text, Some("• ")))
+                        .selectable(true)
+                        .wrap(),
+                );
+            }
+            MdBlock::Task { checked, text } => {
+                let prefix = if checked { "☑ " } else { "☐ " };
+                ui.add(
+                    egui::Label::new(inline_layout_job(ui, &text, Some(prefix)))
+                        .selectable(true)
+                        .wrap(),
+                );
+            }
+            MdBlock::Ordered { marker, text } => {
+                let prefix = format!("{marker} ");
+                ui.add(
+                    egui::Label::new(inline_layout_job(ui, &text, Some(&prefix)))
+                        .selectable(true)
+                        .wrap(),
+                );
+            }
+            MdBlock::Quote(text) => {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(inline_layout_job(ui, &text, None))
+                            .selectable(true)
+                            .wrap(),
+                    );
+                });
+            }
+            MdBlock::Code { lang, code } => {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.weak(if lang.is_empty() { "code" } else { &lang });
+                        if ui.small_button("复制代码").clicked() {
+                            ui.ctx().copy_text(code.clone());
+                        }
+                    });
+                    let detected = Language::from_fence_tag(&lang).unwrap_or(Language::Plain);
+                    ui.add(
+                        egui::Label::new(highlight_code_job(ui, &code, detected))
+                            .selectable(true)
+                            .wrap(),
+                    );
+                });
+            }
+            MdBlock::Table { headers, rows } => {
+                let mut lines = Vec::with_capacity(rows.len() + 2);
+                lines.push(headers.join(" | "));
+                lines.push(
+                    headers
+                        .iter()
+                        .map(|_| "---")
+                        .collect::<Vec<_>>()
+                        .join(" | "),
+                );
+                for row in rows {
+                    lines.push(row.join(" | "));
+                }
+                ui.add(
+                    egui::Label::new(egui::RichText::new(lines.join("\n")).monospace())
+                        .selectable(true)
+                        .wrap(),
+                );
+            }
+            MdBlock::Rule => {
+                ui.separator();
+            }
+        }
     }
 }
 
