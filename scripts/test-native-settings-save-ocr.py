@@ -29,7 +29,10 @@ class SaveTests(unittest.TestCase):
                     x=1 if stale and len([c for c in calls if c[:2]==('xdotool','getwindowgeometry')])==3 else 0
                     return SimpleNamespace(stdout=f'WINDOW=5\nX={x}\nY=0\nWIDTH=1280\nHEIGHT=900\nSCREEN=0\n')
                 if args[0]=='identify':return SimpleNamespace(stdout=dimensions if '-gray-inverted.png' in args[-1] else '1280 900')
-                if args[0]=='tesseract':return SimpleNamespace(stdout=tsv or 'text\tleft\ttop\twidth\theight\nSave\t1768\t1332\t56\t20\n')
+                if args[0]=='tesseract':
+                    if isinstance(tsv, dict):
+                        return SimpleNamespace(stdout=tsv[int(args[4])])
+                    return SimpleNamespace(stdout=tsv or 'text\tleft\ttop\twidth\theight\nSave\t1768\t1332\t56\t20\n')
                 return SimpleNamespace(stdout='')
         smoke=Smoke();smoke.backend=backend
         return smoke,calls
@@ -62,6 +65,32 @@ class SaveTests(unittest.TestCase):
             self.assertEqual(len([x for x in calls if x[0]=='convert']),1)
             self.assertEqual(len([x for x in calls if x[0]=='click']),1)
             self.assertTrue((Path(d)/'normal-mode-save-transform.json').exists())
+
+    def test_transformed_block_pass_reuses_pixels_and_preserves_exact_coordinates(self):
+        header = 'text\tleft\ttop\twidth\theight\n'
+        result = {11: header, 6: header + 'Save\t1765\t1331\t76\t26\n'}
+        with tempfile.TemporaryDirectory() as d:
+            smoke, calls = self.fixture(d, {11: [], 6: []}, result)
+            save.click_save(smoke, 'block-mode-save')
+            ocr = [c for c in calls if c[0] == 'tesseract']
+            self.assertEqual([c[4] for c in ocr], ['11', '6'])
+            self.assertEqual(ocr[0][1], ocr[1][1])
+            self.assertEqual(len([c for c in calls if c[0] == 'convert']), 1)
+            self.assertEqual([c for c in calls if c[0] == 'click'], [('click', 901, 672)])
+            evidence = json.loads((Path(d) / 'block-mode-save-transform.json').read_text())
+            for item in evidence['observations']:
+                self.assertEqual((Path(d) / item['tsv']).read_text(), result[item['psm']])
+
+    def test_transformed_block_pass_rejects_ambiguity_stale_geometry_and_wrong_case(self):
+        header = 'text\tleft\ttop\twidth\theight\n'
+        token = 'Save\t1765\t1331\t76\t26\n'
+        for candidate, stale in [(token * 2, False), (token.lower(), False),
+                                  (token.replace('1765', '2530'), False), (token, True)]:
+            with tempfile.TemporaryDirectory() as d:
+                smoke, calls = self.fixture(d, {11: [], 6: []}, {11: header, 6: header + candidate}, stale=stale)
+                with self.assertRaises(RuntimeError):
+                    save.click_save(smoke, 'block-mode-save')
+                self.assertFalse(any(c[0] == 'click' for c in calls))
 
     def test_ambiguous_original_or_transformed_token_fails_without_click(self):
         for passes,tsv in [({11:[ROW,ROW],6:[]},None),({11:[],6:[ROW,ROW]},None),

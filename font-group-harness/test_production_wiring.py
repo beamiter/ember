@@ -78,9 +78,9 @@ class WorkspaceFontWiring(unittest.TestCase):
         with self.assertRaises(AssertionError):
             verify_workspace_font_group_wiring(source)
 
-    def test_actual_three_mode_workspace(self):
+    def test_actual_four_mode_workspace(self):
         actual = verify_workspace_font_group_wiring(MAIN)
-        self.assertEqual(actual['routes'], ('api', 'task', 'terminal'))
+        self.assertEqual(actual['routes'], ('codex_ide', 'api', 'task', 'terminal'))
         self.assertEqual(actual['font_group'], 'Main')
         self.assertTrue(actual['exclusive'])
 
@@ -96,6 +96,19 @@ class WorkspaceFontWiring(unittest.TestCase):
     def test_unclipped_content_rejected(self):
         self.rejected(MAIN.replace('ui.set_clip_rect(content.intersect(ui.clip_rect()));',
                                    'ui.set_clip_rect(ui.clip_rect());'))
+
+    def test_codex_ide_keeps_its_unix_guard_and_clipped_surface(self):
+        call = 'if let Some((owner, target, root)) = self.codex_ide_panel.show(ui)'
+        self.rejected(MAIN.replace('#[cfg(unix)]\n                        ' + call, call))
+        self.rejected(MAIN.replace(call, call.replace('show(ui)', 'show(root_ui)')))
+
+    def test_codex_preview_preserves_project_and_owner(self):
+        self.rejected(MAIN.replace('.open_reference(owner, &target, &root, None)',
+                                   '.open_reference(owner, &target, &self.root, None)'))
+
+    def test_codex_ide_and_chat_cannot_render_together(self):
+        self.rejected(MAIN.replace('} else if self.ai_chat_panel.is_open {',
+                                   '} if self.ai_chat_panel.is_open {'))
 
     def test_wrong_api_surface_rejected(self):
         self.rejected(MAIN.replace('self.ai_chat_panel.show_in_workspace(ui, &self.config);',
@@ -155,12 +168,12 @@ class OverlayFontZoomOrder(unittest.TestCase):
         self.assertEqual(verify_overlay_font_zoom_order(MAIN),
                          ('render_floating_panels', 'notebook_panel.show', 'render_vim9_dialog',
                           'render_workspace_cli_delete_confirmation',
-                          'render_terminal_close_confirmation', 'handle_font_zoom'))
+                          'render_terminal_close_confirmation', 'handle_font_zoom', 'sync_window_title'))
 
     def test_comments_and_whitespace_are_not_layout_dependencies(self):
         source = MAIN.replace('self.render_terminal_close_confirmation(ctx);',
                               '/* dialog */ self . render_terminal_close_confirmation ( ctx ) ;')
-        self.assertEqual(verify_overlay_font_zoom_order(source)[-1], 'handle_font_zoom')
+        self.assertEqual(verify_overlay_font_zoom_order(source)[-2:], ('handle_font_zoom', 'sync_window_title'))
 
     def test_missing_or_duplicate_overlay_or_zoom_rejected(self):
         for method in verify_overlay_font_zoom_order(MAIN):
@@ -170,10 +183,9 @@ class OverlayFontZoomOrder(unittest.TestCase):
                 self.rejected(MAIN.replace(call, call + call, 1))
 
     def test_zoom_before_terminal_confirmation_rejected(self):
-        self.rejected(MAIN.replace('self.render_terminal_close_confirmation(ctx);',
-                                   'self.handle_font_zoom(ctx);', 1).replace(
-                                       'self.handle_font_zoom(ctx);\n    }',
-                                       'self.render_terminal_close_confirmation(ctx);\n    }', 1))
+        confirm = 'self.render_terminal_close_confirmation(ctx);'
+        zoom = 'self.handle_font_zoom(ctx);'
+        self.rejected(MAIN.replace(confirm, '', 1).replace(zoom, zoom + confirm, 1))
 
     def test_comment_string_and_dead_block_cannot_supply_confirmation(self):
         call = 'self.render_terminal_close_confirmation(ctx);'

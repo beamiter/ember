@@ -99,23 +99,38 @@ def raw_hit(tree, expected, phase):
     progress = None
     if phase == 'partial':
         control=action_button(tree,expected,'Continue this output')
-        pattern=(r'Retained blocks #(\d+)–#(\d+) · Partial output: operation time limit; '
+        pattern=(r'Retained blocks #(\d+)–#(\d+) · Partial output: operation (?P<limit>time|cell) limit; '
                  r'([1-9][0-9]*) windows, ([1-9][0-9]*) row decodes, '
                  r'([1-9][0-9]*) charged cells, ([0-9]+\.[0-9])s; Continue this output')
         statuses=[n for n in tree['nodes'] if n['parent']==picker['path'] and n['role']==29
                   and public.TEXT in n['interfaces'] and n.get('text')==n['name']
                   and re.fullmatch(pattern,n['name'])]
-        if len(statuses)!=1:raise RuntimeError('Missing/ambiguous exact operation-time-limit status')
+        if len(statuses)!=1:raise RuntimeError('Missing/ambiguous exact operation limit status')
         status=statuses[0]
         if (not all(public.state(status,b) for b in (25,30))
                 or not public.inside(status.get('screen_extents',[]),picker['screen_extents'])):
             raise RuntimeError('Partial status not visibly bounded')
         match_progress=re.fullmatch(pattern,status['name'])
         progress=dict(retained_range=[int(match_progress[1]),int(match_progress[2])],
-                      windows=int(match_progress[3]),rows=int(match_progress[4]),
-                      cells=int(match_progress[5]),seconds=float(match_progress[6]))
+                      limit=match_progress['limit'],windows=int(match_progress[4]),
+                      rows=int(match_progress[5]),cells=int(match_progress[6]),seconds=float(match_progress[7]))
         if progress['retained_range'][0]>progress['retained_range'][1]:
             raise RuntimeError('Invalid retained range')
+        # RawSearchOperation::allowance reserves a complete SearchWorkerLimits
+        # window before continuing. It checks windows, then time, then cells.
+        # The UI rounds elapsed seconds to tenths, including the 9.5s boundary.
+        windows,rows=progress['windows'],progress['rows']
+        seconds,cells=progress['seconds'],progress['cells']
+        cell_budget,window_cells=16*1024*1024,524288
+        # Each window decodes up to 128 eight-row chunks. search_chunk.rs
+        # charges the width of each decoded row, capped at MAX_TERMINAL_COLS.
+        if (windows>=128 or rows>windows*128*8
+                or cells>min(cell_budget,windows*window_cells,rows*1024)):
+            raise RuntimeError('Impossible raw search work counters')
+        if progress['limit']=='time':
+            if seconds<9.5:raise RuntimeError('Premature operation time limit')
+        elif seconds>9.5 or cells+window_cells<=cell_budget:
+            raise RuntimeError('Inconsistent operation cell limit')
     elif phase in ('active','stopped'):
         control=action_button(tree,expected,'Stop search' if phase=='active' else 'Restart this output')
     elif phase=='complete':

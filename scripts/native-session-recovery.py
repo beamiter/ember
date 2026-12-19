@@ -94,13 +94,13 @@ def recovery_profile_metadata(profile):
     if profile == 'legacy-reference':
         return dict(profile=profile, body_rgb=[29, 29, 29], header_rgb=[45, 45, 45])
     if profile == 'glass-v1':
-        # Exact current pixels, not token RGB: Color32 opaque conversion and
-        # the selected-title alpha composite introduce rounding differences.
-        return dict(profile=profile, body_rgb=[16, 24, 37], header_rgb=[37, 56, 101],
-                    calibration=dict(commit='b600737d37202643f6d74a1bbecafb7ed8622041',
-                                     run=41952783970, artifact=13382509711,
-                                     image='recovery-wayland-corrupt-layout/failure.png',
-                                     sha256='706a98cc8914476f3c2e2488b41ce71c953ca8ae306f3f11211e50d31cb752fc',
+        # All six X11/Wayland warning captures share this exact composited
+        # header. The normal startup frames have no recovery card.
+        return dict(profile=profile, body_rgb=[16, 24, 37], header_rgb=[45, 63, 94],
+                    calibration=dict(commit='0e4528487e7cde6997cedb04a72a43faa29de939',
+                                     run=50464201942, artifact=17302202833,
+                                     image='recovery-wayland-corrupt-layout/startup.png',
+                                     sha256='c2e6afe5d7b6735b64ec9f5a5d80770b6c2fc5ee8596ed83b729b61f6f948172',
                                      scope='Exact owned recovery surfaces; warning text is independently checked by OCR'))
     raise RuntimeError('Unknown recovery observation profile')
 

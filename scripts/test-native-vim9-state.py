@@ -11,6 +11,19 @@ spec.loader.exec_module(smoke)
 
 
 class NativeVimStateTests(unittest.TestCase):
+    def test_resize_requires_three_native_views_at_the_new_geometry(self):
+        before = (83, 28)
+        render = dict(supported=True, columns=58, rows=23, views=[{}, {}, {}])
+        frame = dict(screen_columns=58, screen_rows=23, windows=3, mode="n",
+                     column=1, leftcol=0, render=render)
+        self.assertEqual(smoke.split_geometry(frame, before), (58, 23))
+        self.assertIsNone(smoke.split_geometry(frame, (58, 23)))
+        self.assertIsNone(smoke.split_geometry(dict(frame, column=20, leftcol=11), before))
+        for changes in (dict(columns=83, rows=28), dict(supported=False), dict(views=[{}, {}])):
+            with self.subTest(changes=changes):
+                stale = dict(frame, render=dict(render, **changes))
+                self.assertIsNone(smoke.split_geometry(stale, before))
+
     def test_vim_remove_then_rename_gap_returns_the_new_complete_receipt(self):
         path = mock.Mock()
         receipt = dict(line=3, column=1, modified=0)

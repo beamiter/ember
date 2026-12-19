@@ -33,6 +33,15 @@ screenshot bracketing), since its long progress label can wrap across OCR lines.
 Its exact grammar includes the current operation progress suffix; the old
 adapter only matched the prefix and could never recognize production completion.
 This never replaces the independent final navigation pixel proof.
+
+When a raw scan pauses, the driver checks that the reported work explains the
+pause before pressing Continue. The next search window needs 500 ms and
+524,288 cells in reserve. With the 10-second and 16,777,216-cell budgets,
+the time limit can first appear at 9.5 seconds on the rounded clock. A faster
+runner can hit the cell limit first after charging more than 16,252,928
+cells. Both paths must preserve the selected row and finish with the exact
+completion status.
+
 Snapshot result identity omits only blank trailing terminal cells, while the
 emitter manifest continues to hash every emitted padding byte.
 

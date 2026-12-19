@@ -48,7 +48,7 @@ class RecoveryPhraseTests(unittest.TestCase):
         from PIL import Image, ImageDraw
         owned = dict(x=90, y=50, width=1100, height=800)
         for profile, body, header in [
-            ('glass-v1', (16, 24, 37), (37, 56, 101)),
+            ('glass-v1', (16, 24, 37), (45, 63, 94)),
             ('legacy-reference', (29, 29, 29), (45, 45, 45)),
         ]:
             image = Image.new('RGB', (1280, 900), (15, 24, 38))
@@ -59,6 +59,11 @@ class RecoveryPhraseTests(unittest.TestCase):
             other = 'legacy-reference' if profile == 'glass-v1' else 'glass-v1'
             with self.assertRaises(recovery.MissingRecoveryCard):
                 recovery.recovery_rectangle(image, owned, other)
+            if profile == 'glass-v1':
+                for stale in [(37, 56, 101), (45, 63, 95)]:
+                    draw.rectangle((107, 67, 554, 95), fill=stale)
+                    with self.assertRaisesRegex(RuntimeError, 'attached native header'):
+                        recovery.recovery_rectangle(image, owned, profile)
             # A headerless or duplicated current card must never become valid
             # merely because its body has the registered palette.
             draw.rectangle((107, 67, 554, 95), fill=(15, 24, 38))

@@ -94,7 +94,7 @@ def verify_overlay_font_zoom_order(main):
     render = _function(main, 'render_ui')
     methods = ('render_floating_panels', 'notebook_panel.show', 'render_vim9_dialog',
                'render_workspace_cli_delete_confirmation',
-               'render_terminal_close_confirmation', 'handle_font_zoom')
+               'render_terminal_close_confirmation', 'handle_font_zoom', 'sync_window_title')
     calls = [_code(f'self.{method}(ctx);') for method in methods]
     for method, call in zip(methods, calls):
         matches = list(re.finditer(re.escape(call), render))
@@ -103,12 +103,12 @@ def verify_overlay_font_zoom_order(main):
     # The Notebook panel is built only on Unix.
     tail = ' '.join([calls[0], _code('#[cfg(unix)]'), *calls[1:]])
     assert render.strip().endswith(tail), \
-        'render_ui must finish overlays and dialogs before draining font zoom'
+        'render_ui must finish overlays and dialogs before draining font zoom and syncing the title'
     return methods
 
 
 def verify_workspace_font_group_wiring(main):
-    """All three center modes share the measured, clipped main-font surface."""
+    """All four center modes share the measured, clipped main-font surface."""
     render = _function(main, 'render_ui')
     scopes = list(re.finditer(
         r'ui \. scope_builder \( egui :: UiBuilder :: new \( \) '
@@ -125,7 +125,16 @@ def verify_workspace_font_group_wiring(main):
     expected = _code('''
         ui.set_clip_rect(content.intersect(ui.clip_rect()));
         theme::configure_workspace_text(ui.style_mut(), self.config.font_size);
-        if self.ai_chat_panel.is_open {
+        if self.codex_ide_open() {
+            #[cfg(unix)]
+            if let Some((owner, target, root)) = self.codex_ide_panel.show(ui) {
+                if let Err(error) = self.local_preview_panel
+                    .open_reference(owner, &target, &root, None)
+                {
+                    self.status_message = error;
+                }
+            }
+        } else if self.ai_chat_panel.is_open {
             self.ai_chat_panel.show_in_workspace(ui, &self.config);
         } else if self.agent_sessions.workspace_task.is_some()
             || self.sidebar.view == sidebar::SidebarView::Tasks {
@@ -146,12 +155,12 @@ def verify_workspace_font_group_wiring(main):
     # The final comma changes layout only. Normalize this exact call suffix,
     # not surrounding tokens or any of the three input gates.
     body = body.replace('frame_companion_input_blocked , ) ;', 'frame_companion_input_blocked ) ;')
-    assert body == expected, 'API, Task and terminal must exclusively render inside the clipped main-font scope'
+    assert body == expected, 'Codex IDE, API, Task and terminal must exclusively render inside the clipped main-font scope'
     assert render[end:].startswith(' ) ; content } ) ;'), 'Center must return its measured content rectangle'
     registration = _code('''self.font_zoom.register_workspace(
         workspace_rect, main_panel.inner, root_ui.layer_id());''')
     assert render.count(registration) == 1 and render.index(registration) > end, 'Register the already-rendered workspace with its measured center'
-    return {'routes': ('api', 'task', 'terminal'), 'font_group': 'Main',
+    return {'routes': ('codex_ide', 'api', 'task', 'terminal'), 'font_group': 'Main',
             'rectangle': 'content', 'exclusive': True}
 
 

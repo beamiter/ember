@@ -1446,8 +1446,8 @@ impl TerminalApp {
                     self.codex_ide_panel.close_panel();
                 } else {
                     let session = self.session_manager.get_active_session_mut();
-                    let root = verified_session_directory(session)
-                        .map(|path| path.display().to_string());
+                    let root =
+                        verified_session_directory(session).map(|path| path.display().to_string());
                     self.codex_ide_panel.open(root);
                     self.reference_navigation_entered_canvas(ui.ctx());
                 }

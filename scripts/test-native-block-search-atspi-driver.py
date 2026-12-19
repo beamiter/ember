@@ -307,6 +307,19 @@ class ContinueTests(unittest.TestCase):
    else:
     extra=copy.deepcopy(button);extra['path']+='-mixed';extra['name']='Stop search' if case=='stop' else 'Complete for this retained output only';bad['nodes'].append(extra)
    with self.subTest(case=case),self.assertRaises(RuntimeError):p.raw_hit(bad,'E03DISCOVERY','partial')
+ def test_partial_validates_the_reserve_for_the_reported_limit(self):
+  def partial(reason='cell',seconds=6.8,cells=16416768,rows=98304,windows=96):
+   tree=self.partial_tree();status=tree['nodes'][-1]
+   status['name']=status['text']=(f'Retained blocks #1–#7 · Partial output: operation {reason} limit; '
+    f'{windows} windows, {rows} row decodes, {cells} charged cells, {seconds:.1f}s; Continue this output')
+   return p.raw_hit(tree,'E03DISCOVERY','partial')['progress']
+  self.assertEqual(partial()['limit'],'cell')
+  self.assertEqual(partial(cells=16252929)['cells'],16252929)
+  self.assertEqual(partial(reason='time',seconds=9.5)['limit'],'time')
+  for bad in [dict(cells=16252928),dict(cells=16777217),dict(seconds=9.6),
+              dict(reason='time',seconds=9.4),dict(reason='source-byte'),
+              dict(windows=128),dict(rows=98305),dict(rows=1),dict(windows=31,rows=31000)]:
+   with self.subTest(bad=bad),self.assertRaises(RuntimeError):partial(**bad)
  def test_continue_is_single_real_action_and_final_complete_preserves_hit(self):
   with tempfile.TemporaryDirectory() as directory:
    driver=self.driver(directory);clock=[0];calls=[];partial=self.partial_tree();active=self.raw_tree();complete=self.complete_tree()

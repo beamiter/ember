@@ -55,6 +55,19 @@ def read_vim_state(path, timeout=0.25):
             time.sleep(min(0.005, remaining))
 
 
+def split_geometry(receipt, previous=None):
+    """Require the same native three-pane frame as the Vim resize receipt."""
+    render = receipt.get("render", {})
+    geometry = (receipt.get("screen_columns"), receipt.get("screen_rows"))
+    if (receipt.get("windows") == 3 and receipt.get("mode") == "n"
+            and receipt.get("column") == 1 and receipt.get("leftcol") == 0
+            and render.get("supported") and len(render.get("views", [])) == 3
+            and None not in geometry and geometry != previous
+            and geometry == (render.get("columns"), render.get("rows"))):
+        return geometry
+    return None
+
+
 class CompletionProbe:
     """Retain bounded transition evidence without retrying or changing acceptance."""
     def __init__(self, read_state, report):
@@ -829,17 +842,19 @@ def main():
         xdo("key", "ctrl+s")
         wait_for(lambda: source.read_text(encoding="utf-8") == original, "save split undo", app)
         report["split_edit_save_undo"] = "passed"
-        before_resize = (state()["screen_columns"], state()["screen_rows"])
+        # Undo leaves the cursor on column 20. Narrowing the right split
+        # from 41 to 16 cells can then scroll it to leftcol=11, bisecting a
+        # CJK glyph on line 3. Exercise that fallback separately below.
+        command("normal! 0")
+        before_resize = wait_for(lambda: split_geometry(state()),
+                                 "native splits at the left edge before resize", app)
         xdo("windowsize", window, 1100, 820)
-        resized = wait_for(lambda: state() if (state().get("screen_columns"), state().get("screen_rows")) != before_resize else None,
-                           "Vim acknowledged resized PTY geometry", app)
-        report["window_resize"] = {"before": list(before_resize),
-                                   "after": [resized["screen_columns"], resized["screen_rows"]]}
+        resized = wait_for(lambda: split_geometry(state(), before_resize),
+                           "native Vim splits acknowledged resized PTY geometry", app)
+        report["window_resize"] = {"before": list(before_resize), "after": list(resized)}
         report["resized_split_rgb"] = wait_for(
             lambda: native_splits("resized-splits", 2, 2), "native splits after window resize", app)
-        # Balance through real Vim before checking zoom. Keeping the old
-        # left pane width can leave a narrow right pane horizontally scrolled
-        # through half a CJK character, which intentionally uses fallback.
+        # Only balance after verifying native RGB in the unbalanced layout.
         command("wincmd =")
         command("normal! 0")
         report["balanced_split_rgb"] = wait_for(

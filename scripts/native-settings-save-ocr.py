@@ -78,19 +78,35 @@ def click_save(smoke, label):
                  '-colorspace','Gray','-negate','-resize','200%',str(transformed)]
         smoke.run(command)
         dimensions(transformed,scale=2)
-        reply=smoke.run(['tesseract',str(transformed),'stdout','--psm','11','tsv'],capture_output=True,text=True)
-        (smoke.out/(label+'-gray-inverted.tsv')).write_text(reply.stdout)
-        rows=[]
-        for word in csv.DictReader(io.StringIO(reply.stdout),delimiter='\t',quoting=csv.QUOTE_NONE):
-            if not word['text'].strip():continue
-            x,y,w,h=(int(word[k]) for k in ('left','top','width','height'))
-            if min(x,y)<0 or min(w,h)<=0 or x+w>size[0]*2 or y+h>size[1]*2:
-                raise RuntimeError('Scaled Settings Save OCR outside observation')
-            left,top=x//2,y//2
-            rows.append(dict(word,left=str(left),top=str(top),
-                             width=str((x+w+1)//2-left),height=str((y+h+1)//2-top)))
-        (smoke.out/(label+'-transform.json')).write_text(json.dumps({'algorithm':'Fixed glass-v1 blue chroma suppression, grayscale inversion, fixed 2x observation','blue_minus_red_threshold':60,'blue_minus_green_threshold':40,'neutral_channel':0.08,'ocr_scale':2,'command':command,'dimensions':size,'owned':owned},indent=2))
-        row=exact_save(rows,owned,size)
+        # Sparse-text segmentation can merge the button with a terminal
+        # line behind the dialog. Reuse the same 2x pixels and page modes
+        # as the original observation. Only zero matches allow another pass.
+        observations = []
+        for mode, suffix in [(11, ''), (6, '-psm6')]:
+            reply = smoke.run(['tesseract', str(transformed), 'stdout', '--psm', str(mode), 'tsv'],
+                              capture_output=True, text=True)
+            tsv = smoke.out / (label + '-gray-inverted' + suffix + '.tsv')
+            tsv.write_text(reply.stdout)
+            observations.append({'psm': mode, 'tsv': tsv.name})
+            rows = []
+            for word in csv.DictReader(io.StringIO(reply.stdout), delimiter='\t', quoting=csv.QUOTE_NONE):
+                if not word['text'].strip():
+                    continue
+                x, y, w, h = (int(word[k]) for k in ('left', 'top', 'width', 'height'))
+                if min(x, y) < 0 or min(w, h) <= 0 or x+w > size[0]*2 or y+h > size[1]*2:
+                    raise RuntimeError('Scaled Settings Save OCR outside observation')
+                left, top = x//2, y//2
+                rows.append(dict(word, left=str(left), top=str(top),
+                                 width=str((x+w+1)//2-left), height=str((y+h+1)//2-top)))
+            (smoke.out / (label + '-transform.json')).write_text(json.dumps({
+                'algorithm': 'Fixed glass-v1 blue chroma suppression, grayscale inversion, fixed 2x observation',
+                'blue_minus_red_threshold': 60, 'blue_minus_green_threshold': 40, 'neutral_channel': 0.08,
+                'ocr_scale': 2, 'command': command, 'dimensions': size, 'owned': owned,
+                'observations': observations,
+            }, indent=2))
+            row = exact_save(rows, owned, size)
+            if row is not None:
+                break
     if row is None:raise RuntimeError('Absent exact Settings Save')
     if geometry('-preclick')!=owned:raise RuntimeError('Settings geometry changed before click')
     smoke.click(int(row['left'])+int(row['width'])//2,int(row['top'])+int(row['height'])//2)
