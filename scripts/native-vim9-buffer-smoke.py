@@ -889,12 +889,22 @@ def main():
         report["clipped_cjk_recovery_rgb"] = wait_for(
             lambda: native_splits("clipped-cjk-recovered", 2, 2), "native RGB restored after CJK boundary scroll", app)
         assert state()["leftcol"] == 0
-        # A supported split layout must still fail closed for unsupported
-        # decorations in any participating window and recover afterwards.
-        command("setlocal list")
+        # Ordinary listchars are native. Show an unsupported edge marker
+        # in one split. Two cells keep the CJK glyph boundary intact.
+        def unsupported_listchars():
+            receipt = state()
+            render = receipt.get("render", {})
+            if (receipt.get("leftcol") == 2 and render.get("supported") is False
+                    and "listchars horizontal-edge marker" in render.get("reason", "")):
+                return render
+            return None
+
+        command("setlocal list listchars=precedes:- | normal! gg02zl")
+        report["listchars_fallback"] = wait_for(
+            unsupported_listchars, "explicit listchars edge marker fallback in a split", app)
         wait_for(lambda: color_count("compatible") == 0, "unsupported list view removed native RGB", app)
         report["fallback_rgb_pixels"] = 0
-        command("setlocal nolist")
+        command("setlocal nolist listchars< | normal! 0")
         report["restored_split_rgb"] = wait_for(
             lambda: native_splits("restored-splits", 2, 2), "native splits restored after fallback", app)
         command("only")

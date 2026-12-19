@@ -44,6 +44,23 @@ class RecoveryPhraseTests(unittest.TestCase):
                 if case == 'foreign': owned = dict(x=600, y=50, width=600, height=800)
                 with self.assertRaises(RuntimeError): recovery.recovery_rectangle(image, owned)
 
+    def test_glass_header_must_be_painted_and_attached_to_its_body(self):
+        from PIL import Image, ImageDraw
+        owned = dict(x=90, y=50, width=1100, height=800)
+        image = Image.new('RGB', (1280, 900), (15, 24, 38))
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((107, 96, 554, 484), fill=(16, 24, 37))
+        draw.rectangle((107, 67, 554, 95), fill=(37, 56, 101))
+        draw.point([(107, 67), (554, 95)], fill=(45, 63, 94))
+        with self.assertRaisesRegex(RuntimeError, 'attached native header'):
+            recovery.recovery_rectangle(image, owned, 'glass-v1')
+        draw.rectangle((107, 67, 554, 95), fill=(15, 24, 38))
+        draw.rectangle((107, 60, 554, 90), fill=(45, 63, 94))
+        with self.assertRaisesRegex(RuntimeError, 'attached native header'):
+            recovery.recovery_rectangle(image, owned, 'glass-v1')
+        draw.rectangle((107, 91, 554, 94), fill=(45, 63, 94))
+        self.assertEqual(recovery.recovery_rectangle(image, owned, 'glass-v1'), (107, 60, 555, 485))
+
     def test_glass_card_uses_exact_current_surfaces_without_legacy_fallback(self):
         from PIL import Image, ImageDraw
         owned = dict(x=90, y=50, width=1100, height=800)

@@ -142,9 +142,14 @@ def recovery_rectangle(image, owned, profile='legacy-reference'):
         raise RuntimeError('Native recovery card ambiguous')
     left, top, right, bottom = candidates[0]
     header_top = max(0, top - 42)
-    header = palette_mask(client.crop((left, header_top, right, top)), tuple(palette['header_rgb'])).getbbox()
+    header_mask = palette_mask(client.crop((left, header_top, right, top)), tuple(palette['header_rgb']))
+    header = header_mask.getbbox()
+    # Match the body's minimum coverage rule. Two isolated corner pixels
+    # can span the whole title without painting a header. The observed
+    # glass card has a one-pixel divider between its title and body.
     if (header is None or header[2] - header[0] < (right-left) * 0.8 or
-            header[3] - header[1] < 18):
+            header[3] - header[1] < 18 or header_top + header[3] < top - 1 or
+            header_mask.histogram()[255] < (right-left) * (header[3]-header[1]) * 0.5):
         raise RuntimeError('Recovery card lacks its attached native header')
     return (left + x, header_top + header[1] + y, right + x, bottom + y)
 
