@@ -4,25 +4,392 @@ use crate::preview_syntax::{
     MdBlock, MdInline,
 };
 use eframe::egui;
-use jterm_core::codex_ide::{Approval, Client};
+use jterm_core::codex_ide::{Approval, Client, Entry, Snapshot};
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Draft {
+    input: String,
+    image_draft: String,
+    attached_images: Vec<String>,
+    pending: Option<Submission>,
+    stashed: Vec<Message>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Message {
+    text: String,
+    images: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Submission {
+    revision: u64,
+    last_user_id: u64,
+    message: Message,
+}
+
+impl Draft {
+    fn is_empty(&self) -> bool {
+        self.input.is_empty()
+            && self.image_draft.is_empty()
+            && self.attached_images.is_empty()
+            && self.pending.is_none()
+            && self.stashed.is_empty()
+    }
+
+    fn swap_stashed(&mut self) {
+        if let Some(mut message) = self.stashed.pop() {
+            std::mem::swap(&mut self.input, &mut message.text);
+            std::mem::swap(&mut self.attached_images, &mut message.images);
+            if !message.text.is_empty() || !message.images.is_empty() {
+                self.stashed.insert(0, message);
+            }
+        }
+    }
+
+    // Entry 0 is an optimistic echo. Older user messages can contain the
+    // identical prompt, so use the server client's monotonically assigned ids.
+    fn observe_send(&mut self, state: &Snapshot) {
+        let Some(pending) = &self.pending else { return };
+        if pending.revision == state.revision {
+            return;
+        }
+        if state
+            .entries
+            .iter()
+            .any(|entry| entry.kind == "user" && entry.id > pending.last_user_id)
+        {
+            self.pending = None;
+        } else if !state.running {
+            // Interrupting thread/start returns to an empty slot without
+            // an error or a turn. No message could have been sent.
+            if let Some(pending) = self
+                .pending
+                .take()
+                .filter(|_| state.error.is_some() || state.thread_id.is_none())
+            {
+                let untouched = self.is_empty();
+                self.stashed.push(pending.message);
+                if untouched {
+                    self.swap_stashed();
+                }
+            }
+        }
+    }
+
+    fn submit(
+        &mut self,
+        shown: &Snapshot,
+        latest: &Snapshot,
+        send: impl FnOnce(&str, Vec<String>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.pending.is_some()
+            || shown.root != latest.root
+            || shown.thread_id != latest.thread_id
+            || shown.revision != latest.revision
+            || !idle(latest)
+        {
+            return Err("对话状态已变化，请核对后重新发送。".into());
+        }
+        let root = Path::new(&latest.root);
+        let images = self
+            .attached_images
+            .iter()
+            .map(|path| workspace_image(root, path))
+            .collect::<Result<_, _>>()?;
+        send(&self.input, images)?;
+        self.pending = Some(Submission {
+            revision: shown.revision,
+            last_user_id: shown
+                .entries
+                .iter()
+                .filter(|entry| entry.kind == "user")
+                .map(|entry| entry.id)
+                .max()
+                .unwrap_or(0),
+            message: Message {
+                text: std::mem::take(&mut self.input),
+                images: std::mem::take(&mut self.attached_images),
+            },
+        });
+        Ok(())
+    }
+}
+
+fn ime_owns_keys(composing: &mut bool, events: &[egui::Event]) -> bool {
+    let mut busy = *composing;
+    for event in events {
+        match event {
+            egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
+                *composing = !text.is_empty();
+                busy = true;
+            }
+            egui::Event::Ime(egui::ImeEvent::Commit(_)) => {
+                *composing = false;
+                busy = true;
+            }
+            #[allow(deprecated)]
+            egui::Event::Ime(egui::ImeEvent::Disabled) | egui::Event::WindowFocused(false) => {
+                *composing = false;
+            }
+            _ => {}
+        }
+    }
+    busy
+}
+
+fn take_command(events: &mut Vec<egui::Event>, target: egui::Key) -> bool {
+    let mut pressed = false;
+    events.retain(|event| {
+        if let egui::Event::Key {
+            key,
+            pressed: true,
+            repeat,
+            modifiers,
+            ..
+        } = event
+        {
+            if *key == target
+                && (modifiers.command || modifiers.ctrl)
+                && !modifiers.alt
+                && !modifiers.shift
+            {
+                pressed |= !repeat;
+                return false;
+            }
+        }
+        true
+    });
+    pressed
+}
+
+fn panel_command(
+    ctx: &egui::Context,
+    editor: egui::Id,
+    find: egui::Id,
+    ime_busy: bool,
+) -> Option<egui::Key> {
+    if ime_busy || egui::Popup::is_any_open(ctx) || !ctx.input(|i| i.focused) {
+        return None;
+    }
+    if ctx.input_mut(|i| take_command(&mut i.events, egui::Key::F)) {
+        ctx.memory_mut(|m| m.request_focus(find));
+        return Some(egui::Key::F);
+    }
+    if ctx.memory(|m| m.has_focus(editor) && m.had_focus_last_frame(editor))
+        && ctx.input_mut(|i| take_command(&mut i.events, egui::Key::Enter))
+    {
+        return Some(egui::Key::Enter);
+    }
+    ctx.input(|i| {
+        i.events.iter().any(|event| {
+            matches!(event, egui::Event::Key {
+                key: egui::Key::Escape, pressed: true, repeat: false, modifiers, ..
+            } if modifiers.is_none())
+        })
+    })
+    .then_some(egui::Key::Escape)
+}
+
+fn idle(state: &Snapshot) -> bool {
+    state.ready && !state.running && state.approval.is_none() && state.approvals_pending == 0
+}
+
+#[derive(Debug)]
+struct SearchHit {
+    index: usize,
+    id: u64,
+    // Bounded context also exposes matches inside collapsed tools and long output.
+    before: String,
+    found: String,
+    after: String,
+}
+
+impl SearchHit {
+    fn find(index: usize, entry: &Entry, pattern: &regex::Regex) -> Option<Self> {
+        let (source, found) = [&entry.text, &entry.details]
+            .into_iter()
+            .chain(&entry.paths)
+            .find_map(|text| pattern.find(text).map(|found| (text, found)))?;
+        let start = source[..found.start()]
+            .char_indices()
+            .rev()
+            .nth(39)
+            .map_or(0, |(index, _)| index);
+        let end = source[found.end()..]
+            .char_indices()
+            .nth(56)
+            .map_or(source.len(), |(index, _)| found.end() + index);
+        // Keep snippets on the matching line, without adjacent code fences.
+        let before = source[start..found.start()]
+            .rsplit(['\n', '\r'])
+            .next()
+            .unwrap_or_default();
+        let after = source[found.end()..end]
+            .split(['\n', '\r'])
+            .next()
+            .unwrap_or_default();
+        let inline = |s: &str| s.replace(['\n', '\r', '\t'], " ");
+        Some(Self {
+            index,
+            id: entry.id,
+            before: inline(before),
+            found: inline(found.as_str()),
+            after: inline(after),
+        })
+    }
+
+    fn show(&self, ui: &mut egui::Ui, current: bool) -> egui::Response {
+        let mut job = egui::text::LayoutJob::default();
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let normal = egui::TextFormat::simple(font, ui.visuals().text_color());
+        if current {
+            job.append("▶ ", 0.0, normal.clone());
+        }
+        job.append(&self.before, 0.0, normal.clone());
+        let mut mark = normal.clone();
+        mark.background = ui.visuals().selection.bg_fill;
+        mark.color = ui.visuals().selection.stroke.color;
+        job.append(&self.found, 0.0, mark);
+        job.append(&self.after, 0.0, normal);
+        ui.add(egui::Label::new(job).selectable(true).wrap())
+    }
+}
+
+#[derive(Debug, Default)]
+struct ConversationSearch {
+    query: String,
+    indexed_query: String,
+    pattern: Option<regex::Regex>,
+    revision: Option<u64>,
+    hits: Vec<SearchHit>,
+    current: usize,
+    reveal: bool,
+}
+
+impl ConversationSearch {
+    fn refresh(&mut self, state: &Snapshot) {
+        let query = self.query.trim();
+        if query.is_empty() {
+            if self.pattern.is_some() {
+                self.indexed_query.clear();
+                self.pattern = None;
+                self.hits.clear();
+                self.current = 0;
+                self.reveal = false;
+            }
+            return;
+        }
+        let changed = self.indexed_query != query;
+        if !changed && self.revision == Some(state.revision) {
+            return;
+        }
+        if changed {
+            self.indexed_query = query.to_owned();
+            self.pattern = regex::RegexBuilder::new(&regex::escape(query))
+                .case_insensitive(true)
+                .build()
+                .ok();
+        }
+        self.revision = Some(state.revision);
+        let previous = self.hits.get(self.current).map(|hit| hit.id);
+        self.hits.clear();
+        if let Some(pattern) = &self.pattern {
+            self.hits.extend(
+                state
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, entry)| SearchHit::find(index, entry, pattern)),
+            );
+        }
+        // Prepending older turns changes positions. Live deltas can add or
+        // remove a hit without changing the identity of the selected message.
+        let next = if changed {
+            0
+        } else {
+            self.hits
+                .iter()
+                .position(|hit| Some(hit.id) == previous)
+                .unwrap_or_else(|| self.current.min(self.hits.len().saturating_sub(1)))
+        };
+        self.reveal |=
+            changed || next != self.current || self.hits.get(next).map(|hit| hit.id) != previous;
+        self.current = next;
+    }
+
+    fn step(&mut self, backwards: bool) {
+        let len = self.hits.len();
+        if len != 0 {
+            self.current = (self.current + if backwards { len - 1 } else { 1 }) % len;
+            self.reveal = true;
+        }
+    }
+
+    fn controls(&mut self, ui: &mut egui::Ui, state: &Snapshot, id: egui::Id, ime_busy: bool) {
+        ui.horizontal_wrapped(|ui| {
+            let editor = ui.add(
+                egui::TextEdit::singleline(&mut self.query)
+                    .id(id)
+                    .return_key(None)
+                    .char_limit(512)
+                    .desired_width(220.0)
+                    .hint_text("搜索当前对话内容 (Ctrl+F)"),
+            ).on_hover_text("在已加载的消息、操作详情和路径中查找。Enter 下一条，Shift+Enter 上一条。");
+            self.refresh(state);
+            let active = !self.query.trim().is_empty();
+            let any = !self.hits.is_empty();
+            if active {
+                let keyboard = editor.has_focus() && !ime_busy && !egui::Popup::is_any_open(ui.ctx());
+                let key = |shift| keyboard && ui.input(|input| input.events.iter().any(|event| {
+                    matches!(event, egui::Event::Key {
+                        key: egui::Key::Enter, pressed: true, modifiers, ..
+                    } if modifiers.shift == shift && !modifiers.ctrl && !modifiers.alt && !modifiers.command)
+                }));
+                let prev = key(true);
+                let next = key(false);
+                if ui.add_enabled(any, egui::Button::new("上一条")).clicked() || prev {
+                    self.step(true);
+                }
+                if ui.add_enabled(any, egui::Button::new("下一条")).clicked() || next {
+                    self.step(false);
+                }
+                let ordinal = if any { self.current + 1 } else { 0 };
+                ui.label(format!("{ordinal} / {} 条消息", self.hits.len()));
+                if ui.button("清空").clicked() {
+                    *self = Self::default();
+                }
+            }
+        });
+    }
+}
+
+// The app-server publishes a canonical project root. None is the project's
+// unsent new-thread slot, never a fallback for a missing historical thread.
+type Conversation = (String, Option<String>);
 
 #[derive(Debug, Default)]
 pub(crate) struct Panel {
     pub(crate) open: bool,
     root: String,
-    input: String,
     thread_filter: String,
-    image_draft: String,
-    attached_images: Vec<String>,
+    owner: Option<Conversation>,
+    draft: Draft,
+    parked: HashMap<Conversation, Draft>,
+    search: ConversationSearch,
+    editor_epoch: u64,
+    composing: bool,
+    pending_revision: Option<u64>,
     client: Option<Client>,
     error: Option<String>,
 }
 
 impl Panel {
     pub(crate) fn open(&mut self, root: Option<String>) {
-        if self.root.is_empty() {
-            self.root = root.unwrap_or_default();
+        if let Some(root) = root {
+            self.root = root;
         }
         self.open = true;
     }
@@ -41,8 +408,63 @@ impl Panel {
     }
 
     fn close(&mut self) {
-        self.client = None;
+        self.disconnect();
         self.open = false;
+    }
+
+    fn disconnect(&mut self) {
+        self.client = None;
+        self.pending_revision = None;
+        self.switch_owner(None);
+        self.thread_filter.clear();
+        self.error = None;
+    }
+
+    fn switch_owner(&mut self, next: Option<Conversation>) {
+        if let Some(previous) = self.owner.take() {
+            // A disconnect before confirmation leaves delivery uncertain.
+            // Make recovery explicit and never retry the request automatically.
+            if let Some(pending) = self.draft.pending.take() {
+                self.draft.stashed.push(pending.message);
+            }
+            if !self.draft.is_empty() {
+                self.parked
+                    .insert(previous, std::mem::take(&mut self.draft));
+            }
+        }
+        self.draft = next
+            .as_ref()
+            .and_then(|key| self.parked.remove(key))
+            .unwrap_or_default();
+        self.owner = next;
+        self.search = ConversationSearch::default();
+        self.error = None;
+        self.composing = false;
+        // TextEdit caches focus, undo and cursor state independently of its buffer.
+        self.editor_epoch = self.editor_epoch.wrapping_add(1);
+    }
+
+    /// Switch only on an observed app-server identity, never on the click
+    /// that requested it. A refused resume leaves the old draft in place.
+    fn sync_snapshot(&mut self, state: &Snapshot) -> bool {
+        if self.pending_revision != Some(state.revision) {
+            self.pending_revision = None;
+        }
+        let changed = !self
+            .owner
+            .as_ref()
+            .is_some_and(|(root, id)| root == &state.root && id == &state.thread_id);
+        if changed {
+            // thread/start assigns a real id before turn/start can fail.
+            let created = self.owner.as_ref().is_some_and(|(root, id)| {
+                root == &state.root && id.is_none() && state.thread_id.is_some()
+            });
+            let pending = created.then(|| self.draft.pending.take()).flatten();
+            self.switch_owner(Some((state.root.clone(), state.thread_id.clone())));
+            self.draft.pending = pending;
+        }
+        self.draft.observe_send(state);
+        changed
     }
 
     fn accept(&mut self, result: Result<(), String>) {
@@ -54,6 +476,7 @@ impl Panel {
         self.root = trimmed;
         match Client::launch(Path::new(&self.root)) {
             Ok(client) => {
+                self.root = client.snapshot().root.clone();
                 self.client = Some(client);
                 self.error = None;
             }
@@ -93,22 +516,21 @@ impl Panel {
                     trigger_launch = true;
                 }
             } else if ui.button("断开").clicked() {
-                self.client = None;
-                self.error = None;
-                self.attached_images.clear();
+                self.disconnect();
             }
         });
         if trigger_launch {
             self.launch();
         }
-        let Some(client) = self.client.as_ref() else {
+        let Some(state) = self.client.as_ref().map(Client::snapshot) else {
             ui.label("选择本地项目目录并启动 Codex。项目会话使用独立 app-server。");
             if let Some(error) = &self.error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
             return None;
         };
-        let state = client.snapshot();
+        let changed_owner = self.sync_snapshot(&state);
+        let client = self.client.as_ref().expect("snapshot from this client");
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(if state.running {
                 80
@@ -117,7 +539,7 @@ impl Panel {
             }));
 
         let mut request = None;
-        let idle = state.ready && !state.running && state.approval.is_none();
+        let idle = idle(&state) && self.pending_revision.is_none() && !changed_owner;
         let disconnected = !state.ready && !state.running && state.error.is_some();
 
         ui.horizontal_wrapped(|ui| {
@@ -137,8 +559,11 @@ impl Panel {
             }
             if let Some(active_id) = state.thread_id.as_deref() {
                 if ui
-                    .add_enabled(idle, egui::Button::new("归档"))
+                    .add_enabled(idle && self.draft.is_empty(), egui::Button::new("归档"))
                     .on_hover_text("归档当前历史对话")
+                    .on_disabled_hover_text(
+                        "请等待操作结束，并先处理此对话的草稿、暂存消息和附件。",
+                    )
                     .clicked()
                 {
                     request = Some(client.archive_thread(active_id));
@@ -163,8 +588,16 @@ impl Panel {
             }
         });
 
-        if state.running && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            request = Some(client.interrupt());
+        let find_id = ui.make_persistent_id(("codex-native-find", self.editor_epoch));
+        let ime_busy = ui.input(|input| ime_owns_keys(&mut self.composing, &input.events));
+        let editor_id = ui.make_persistent_id(("codex-native-compose", self.editor_epoch));
+        let command = panel_command(ui.ctx(), editor_id, find_id, ime_busy);
+        if command == Some(egui::Key::Escape) {
+            if !self.search.query.is_empty() || ui.memory(|m| m.had_focus_last_frame(find_id)) {
+                self.search = ConversationSearch::default();
+            } else if state.running {
+                request = Some(client.interrupt());
+            }
         }
 
         if let Some(summary) = &state.reasoning_summary {
@@ -191,7 +624,7 @@ impl Panel {
                         .desired_width(140.0)
                         .hint_text("筛选历史…"),
                 );
-                let query = self.thread_filter.trim().to_ascii_lowercase();
+                let query = self.thread_filter.trim().to_lowercase();
                 let selected = state
                     .threads
                     .iter()
@@ -209,8 +642,8 @@ impl Panel {
                         }
                         for thread in &state.threads {
                             if !query.is_empty()
-                                && !thread.title.to_ascii_lowercase().contains(&query)
-                                && !thread.id.to_ascii_lowercase().contains(&query)
+                                && !thread.title.to_lowercase().contains(&query)
+                                && !thread.id.to_lowercase().contains(&query)
                             {
                                 continue;
                             }
@@ -283,12 +716,24 @@ impl Panel {
         let mut preview = None;
         let root_path = PathBuf::from(&state.root);
         let owner = format!("codex-ide:{}", state.root);
-        let can_submit = idle && !self.input.trim().is_empty();
+        self.search.controls(ui, &state, find_id, ime_busy);
+        // On a first send the app-server assigns the thread asynchronously.
+        // Do not let early keystrokes land in the project's empty draft slot.
+        let editable = !changed_owner
+            && self.pending_revision.is_none()
+            && request.is_none()
+            && state.ready
+            && (state.thread_id.is_some() || !state.running);
+        let can_submit = editable
+            && idle
+            && !self.draft.input.trim().is_empty()
+            && !ime_busy
+            && command != Some(egui::Key::F);
 
         // Bottom-up layout reserves exact space for composer & approval card, giving all
         // remaining vertical height to the scrollable conversation with zero clipping.
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            let mut trigger_send = false;
+            let mut trigger_send = can_submit && command == Some(egui::Key::Enter);
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(can_submit, egui::Button::new("发送"))
@@ -296,69 +741,88 @@ impl Panel {
                 {
                     trigger_send = true;
                 }
+                if !self.draft.stashed.is_empty()
+                    && ui
+                        .add_enabled(editable && !trigger_send, egui::Button::new("切换暂存草稿"))
+                        .on_hover_text(
+                            "上次发送失败或尚未确认。切换会保留当前文本和附件，不会自动发送。",
+                        )
+                        .clicked()
+                {
+                    self.draft.swap_stashed();
+                }
                 ui.add_enabled(
-                    idle,
-                    egui::TextEdit::singleline(&mut self.image_draft)
+                    editable,
+                    egui::TextEdit::singleline(&mut self.draft.image_draft)
+                        .id_salt(("codex-native-image", self.editor_epoch))
                         .desired_width(180.0)
                         .hint_text("附图相对路径 (如 ui.png)"),
                 );
                 if ui
                     .add_enabled(
-                        idle && !self.image_draft.trim().is_empty()
-                            && self.attached_images.len() < 8,
+                        editable
+                            && !self.draft.image_draft.trim().is_empty()
+                            && self.draft.attached_images.len() < 8,
                         egui::Button::new("附加图片"),
                     )
                     .clicked()
                 {
-                    if let Some(safe) = confine_workspace_target(&root_path, &self.image_draft) {
-                        if is_image_path(&safe) {
-                            let full = root_path.join(&safe).to_string_lossy().into_owned();
-                            if !self.attached_images.contains(&full) {
-                                self.attached_images.push(full);
+                    match workspace_image(&root_path, &self.draft.image_draft) {
+                        Ok(full) => {
+                            if !self.draft.attached_images.contains(&full) {
+                                self.draft.attached_images.push(full);
                             }
-                            self.image_draft.clear();
+                            self.draft.image_draft.clear();
                             self.error = None;
-                        } else {
-                            self.error = Some("仅支持附加 PNG/JPEG/WebP/GIF 图片".into());
                         }
-                    } else {
-                        self.error = Some("图片路径必须位于当前项目目录内".into());
+                        Err(error) => self.error = Some(error),
                     }
                 }
                 ui.weak("Ctrl+Enter 发送 · Esc 中断");
             });
-            if !self.attached_images.is_empty() {
+            if !self.draft.attached_images.is_empty() {
                 let mut remove_idx = None;
                 ui.horizontal_wrapped(|ui| {
-                    for (idx, path) in self.attached_images.iter().enumerate() {
+                    for (idx, path) in self.draft.attached_images.iter().enumerate() {
                         let name = path.rsplit('/').next().unwrap_or(path);
-                        if ui.small_button(format!("▧ {name} ×")).clicked() {
+                        if ui
+                            .add_enabled(editable, egui::Button::new(format!("▧ {name} ×")).small())
+                            .on_hover_text(path)
+                            .clicked()
+                        {
                             remove_idx = Some(idx);
                         }
                     }
                 });
                 if let Some(idx) = remove_idx {
-                    self.attached_images.remove(idx);
+                    self.draft.attached_images.remove(idx);
                 }
             }
-            let editor = ui.add(
-                egui::TextEdit::multiline(&mut self.input)
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("向 Codex 发送任务，支持中文和多行（Ctrl+Enter 发送）"),
+            // A long follow-up must leave room for the approval card.
+            let rows = self.draft.input.lines().take(5).count().max(3);
+            let height = (ui.text_style_height(&egui::TextStyle::Body) * rows as f32 + 10.0)
+                .clamp(64.0, 110.0);
+            bottom_scroll(
+                ui,
+                ("codex-native-compose-scroll", self.editor_epoch),
+                height,
+                |ui| {
+                    ui.add_enabled(
+                        editable,
+                        egui::TextEdit::multiline(&mut self.draft.input)
+                            .id(editor_id)
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("向 Codex 发送任务，支持中文和多行（Ctrl+Enter 发送）"),
+                    );
+                },
             );
-            if editor.has_focus()
-                && can_submit
-                && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter))
-            {
-                trigger_send = true;
-            }
             if trigger_send {
-                let result = client.send_with_images(&self.input, self.attached_images.clone());
-                if result.is_ok() {
-                    self.input.clear();
-                    self.attached_images.clear();
-                }
+                let result = self
+                    .draft
+                    .submit(&state, &client.snapshot(), |text, images| {
+                        client.send_with_images(text, images)
+                    });
                 request = Some(result);
             }
             ui.separator();
@@ -371,33 +835,40 @@ impl Panel {
                     ))
                     .show(ui, |ui| {
                         let pending = state.approvals_pending.max(1);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .button(
-                                    egui::RichText::new("仅允许这一次")
-                                        .strong()
-                                        .color(egui::Color32::from_rgb(74, 222, 128)),
-                                )
-                                .clicked()
-                            {
-                                request = Some(client.decide(approval.token, true));
-                            }
-                            if ui
-                                .button(
-                                    egui::RichText::new("拒绝")
-                                        .color(egui::Color32::from_rgb(248, 113, 113)),
-                                )
-                                .clicked()
-                            {
-                                request = Some(client.decide(approval.token, false));
-                            }
+                        // A pointer press on a previous approval cannot carry
+                        // over to the next token when a stream updates the card.
+                        ui.push_id(("codex-native-decision", approval.token), |ui| {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button(
+                                        egui::RichText::new("仅允许这一次")
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(74, 222, 128)),
+                                    )
+                                    .clicked()
+                                {
+                                    request = Some(client.decide(approval.token, true));
+                                }
+                                if ui
+                                    .button(
+                                        egui::RichText::new("拒绝")
+                                            .color(egui::Color32::from_rgb(248, 113, 113)),
+                                    )
+                                    .clicked()
+                                {
+                                    request = Some(client.decide(approval.token, false));
+                                }
+                            })
                         });
-                        egui::ScrollArea::vertical()
-                            .id_salt(("codex-native-approval", approval.token))
-                            .max_height(130.0)
-                            .show(ui, |ui| {
+                        let height = (ui.available_height() * 0.45).clamp(36.0, 130.0);
+                        bottom_scroll(
+                            ui,
+                            ("codex-native-approval", approval.token),
+                            height,
+                            |ui| {
                                 render_diff_or_mono(ui, &format_approval(approval));
-                            });
+                            },
+                        );
                         ui.strong(if pending > 1 {
                             format!("需要批准 · {} (1 / {pending})", approval.kind)
                         } else {
@@ -412,17 +883,38 @@ impl Panel {
                     .max_rect(available)
                     .layout(egui::Layout::top_down(egui::Align::Min)),
                 |ui| {
+                    let filtering = !self.search.query.trim().is_empty();
+                    let reveal = std::mem::take(&mut self.search.reveal);
+                    // The full transcript keeps its own scroll position and
+                    // disclosure state while filtered results are visible.
                     egui::ScrollArea::vertical()
-                        .id_salt("codex-native-messages")
+                        .id_salt(("codex-native-messages", self.editor_epoch, filtering))
                         .auto_shrink([false, false])
-                        .stick_to_bottom(true)
+                        .stick_to_bottom(!filtering)
                         .show(ui, |ui| {
-                            for entry in &state.entries {
-                                ui.push_id(entry.id, |ui| {
+                            let count = if filtering {
+                                self.search.hits.len()
+                            } else {
+                                state.entries.len()
+                            };
+                            if filtering && count == 0 {
+                                ui.weak("已加载的消息中没有匹配内容。");
+                            }
+                            for row in 0..count {
+                                let hit = self.search.hits.get(row);
+                                let entry = &state.entries[hit.map_or(row, |h| h.index)];
+                                ui.push_id((self.editor_epoch, filtering, entry.id), |ui| {
+                                    if let Some(hit) = hit {
+                                        let current = self.search.current == row;
+                                        let label = hit.show(ui, current);
+                                        if current && reveal {
+                                            label.scroll_to_me(Some(egui::Align::Min));
+                                        }
+                                    }
                                     if entry.kind == "activity" {
                                         egui::CollapsingHeader::new(&entry.text)
                                             .id_salt(entry.id)
-                                            .default_open(false)
+                                            .default_open(filtering)
                                             .show(ui, |ui| {
                                                 render_diff_or_mono(ui, &entry.details);
                                                 file_buttons(
@@ -475,14 +967,39 @@ impl Panel {
         });
 
         if let Some(result) = request {
+            if result.is_ok() {
+                self.pending_revision = Some(state.revision);
+                ui.ctx().request_repaint();
+            }
             self.accept(result);
         }
         if reconnect {
-            self.client = None;
+            self.disconnect();
             self.launch();
         }
         preview.map(|target| (owner, target, root_path))
     }
+}
+
+/// ScrollArea starts at the top-left of its parent even in a bottom-up
+/// layout. Reserve a strip at the bottom before laying out scrollable content.
+fn bottom_scroll(
+    ui: &mut egui::Ui,
+    id: impl egui::AsIdSalt,
+    height: f32,
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    let size = egui::vec2(
+        ui.available_width(),
+        height.min(ui.available_height()).max(0.0),
+    );
+    ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt(id)
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, false])
+            .show(ui, body);
+    });
 }
 
 fn inline_layout_job(ui: &egui::Ui, text: &str, prefix: Option<&str>) -> egui::text::LayoutJob {
@@ -789,6 +1306,37 @@ fn confine_workspace_target(root: &Path, raw: &str) -> Option<String> {
     Some(out)
 }
 
+// Resolve again on submission. A parked image can disappear or be
+// replaced by a symlink while another thread or project is active.
+fn workspace_image(root: &Path, raw: &str) -> Result<String, String> {
+    let outside = || "图片必须位于当前项目目录内。".to_string();
+    // The protocol trims attachment paths. Refuse ambiguous input instead
+    // of silently attaching a different file with the trimmed name.
+    if raw.trim() != raw {
+        return Err("图片路径首尾不能包含空白字符。".into());
+    }
+    let relative = confine_workspace_target(root, raw).ok_or_else(outside)?;
+    let file = root
+        .join(relative)
+        .canonicalize()
+        .map_err(|_| "无法读取图片，请检查路径。")?;
+    let path = file.to_str().ok_or_else(outside)?;
+    if !file.is_file() || confine_workspace_target(root, path).is_none() {
+        return Err(outside());
+    }
+    let ext = file
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default();
+    if !matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif"
+    ) {
+        return Err("仅支持附加 PNG/JPEG/WebP/GIF 图片。".into());
+    }
+    Ok(path.to_owned())
+}
+
 fn is_image_path(path: &str) -> bool {
     let (clean, _, _) = crate::codex_conversation::strip_line_col(path);
     clean
@@ -847,6 +1395,421 @@ fn file_buttons(
 mod tests {
     use super::*;
 
+    fn snapshot(root: &str, thread: Option<&str>) -> Snapshot {
+        Snapshot {
+            root: root.into(),
+            thread_id: thread.map(str::to_owned),
+            ready: true,
+            ..Snapshot::default()
+        }
+    }
+
+    fn message(id: u64, text: &str) -> Entry {
+        Entry {
+            id,
+            kind: "assistant".into(),
+            item_type: "agentMessage".into(),
+            text: text.into(),
+            details: String::new(),
+            status: String::new(),
+            paths: vec![],
+        }
+    }
+
+    #[test]
+    fn content_search_counts_messages_not_occurrences_or_approvals() {
+        let mut state = snapshot("/project", Some("one"));
+        let mut tool = message(9, "操作");
+        tool.kind = "activity".into();
+        tool.details = "运行 中文.Ä 并检查结果".into();
+        tool.paths.push("中文.ä.txt".into());
+        state.entries = vec![
+            message(4, "中文.ä 中文.Ä"),
+            message(5, "中文xä"),
+            tool,
+            Entry {
+                paths: vec!["src/中文.Ä.txt".into()],
+                ..message(12, "路径")
+            },
+        ];
+        state.status = "中文.Ä".into();
+        state.approval = Some(Approval {
+            token: 5,
+            kind: "command".into(),
+            text: "中文.Ä".into(),
+            summary: String::new(),
+            cwd: state.root.clone(),
+            command: String::new(),
+            diff: String::new(),
+            paths: vec![],
+        });
+        let mut search = ConversationSearch {
+            query: " 中文.ä ".into(),
+            ..Default::default()
+        };
+        search.refresh(&state);
+        assert_eq!(
+            search.hits.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+            [4, 9, 12]
+        );
+        assert_eq!(search.hits[1].found, "中文.Ä");
+        assert_eq!(search.hits[2].before, "src/");
+        assert!(!idle(&state));
+        search.step(true);
+        assert_eq!(search.current, 2);
+        search.step(false);
+        assert_eq!(search.current, 0);
+        search.query = "missing".into();
+        search.refresh(&state);
+        search.step(true);
+        assert!(search.hits.is_empty());
+        search.query.clear();
+        search.refresh(&state);
+        assert!(search.pattern.is_none());
+        assert_eq!(state.entries.len(), 4);
+        assert_eq!(state.approval.unwrap().token, 5);
+    }
+
+    #[test]
+    fn compose_and_approval_scrollers_reserve_room_above_the_bottom_toolbar() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(620.0, 520.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    ui.label("发送");
+                    for height in [64.0, 130.0] {
+                        let bottom = ui.available_rect_before_wrap().bottom();
+                        bottom_scroll(ui, height as u32, height, |ui| {
+                            let viewport = ui.max_rect();
+                            assert!((viewport.top() - (bottom - height)).abs() < 2.0);
+                            ui.label("Long text\n".repeat(60));
+                        });
+                        assert!(ui.available_rect_before_wrap().bottom() <= bottom - height + 1.0);
+                    }
+                    assert!(ui.available_height() > 200.0);
+                });
+            },
+        );
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn code_snippet_stays_on_the_matching_line() {
+        let entry = message(1, "```rust\r\nfn cache_key() {}\r\n```");
+        let pattern = regex::Regex::new("cache_key").unwrap();
+        let hit = SearchHit::find(0, &entry, &pattern).unwrap();
+        assert_eq!(hit.before, "fn ");
+        assert_eq!(hit.after, "() {}");
+    }
+
+    #[test]
+    fn content_search_follows_the_same_message_during_streaming_and_pagination() {
+        let mut state = snapshot("/project", Some("one"));
+        state.entries = vec![message(1, "tag a"), message(2, "tag b")];
+        let mut search = ConversationSearch {
+            query: "TAG".into(),
+            ..Default::default()
+        };
+        search.refresh(&state);
+        search.step(false);
+        state.entries.insert(0, message(3, "older tag"));
+        state.revision += 1;
+        search.refresh(&state);
+        assert_eq!(search.current, 2);
+        assert_eq!(search.hits[search.current].id, 2);
+        search.reveal = false;
+        state.running = true;
+        state.entries.push(message(4, "tag c"));
+        state.revision += 1;
+        search.refresh(&state);
+        assert!(!search.reveal, "no forced scroll on a new matching message");
+        assert_eq!(search.hits[search.current].id, 2);
+        state.entries[2].text = "replaced".into();
+        state.revision += 1;
+        search.refresh(&state);
+        assert_eq!(search.hits[search.current].id, 4);
+        assert!(search.reveal);
+    }
+
+    #[test]
+    fn changing_thread_or_root_restores_only_its_own_draft_and_attachments() {
+        let mut panel = Panel::default();
+        let mut first = snapshot("/alpha", Some("same-id"));
+        panel.sync_snapshot(&first);
+        panel.draft.input = "draft alpha".into();
+        panel.draft.image_draft = "next.png".into();
+        panel.draft.attached_images.push("/alpha/a.png".into());
+        panel.search.query = "private search".into();
+        let epoch = panel.editor_epoch;
+        panel.pending_revision = Some(first.revision);
+        assert!(!panel.sync_snapshot(&first));
+        assert!(panel.pending_revision.is_some());
+        first.revision += 1;
+        first.error = Some("resume failed".into());
+        assert!(!panel.sync_snapshot(&first));
+        assert!(panel.pending_revision.is_none());
+        assert_eq!(panel.editor_epoch, epoch);
+        assert_eq!(panel.search.query, "private search");
+        let other = snapshot("/alpha", Some("other"));
+        let new = snapshot("/alpha", None);
+        let beta = snapshot("/beta", Some("same-id"));
+        for (state, text) in [(&other, "other"), (&new, "new"), (&beta, "beta")] {
+            assert!(panel.sync_snapshot(state));
+            assert!(panel.draft.is_empty());
+            assert!(panel.search.query.is_empty());
+            panel.draft.input = text.into();
+        }
+        panel.disconnect();
+        assert!(panel.draft.is_empty());
+        panel.sync_snapshot(&first);
+        assert_ne!(panel.editor_epoch, epoch);
+        assert_eq!(panel.draft.input, "draft alpha");
+        assert_eq!(panel.draft.image_draft, "next.png");
+        assert_eq!(panel.draft.attached_images, ["/alpha/a.png"]);
+        for (state, text) in [(&other, "other"), (&new, "new"), (&beta, "beta")] {
+            panel.sync_snapshot(state);
+            assert_eq!(panel.draft.input, text);
+            assert!(panel.draft.attached_images.is_empty());
+        }
+    }
+
+    #[test]
+    fn failed_or_stale_submission_keeps_the_text_and_cannot_send_to_another_owner() {
+        let shown = snapshot("/alpha", Some("one"));
+        let mut draft = Draft {
+            input: "hello".into(),
+            ..Default::default()
+        };
+        for latest in [
+            snapshot("/alpha", Some("two")),
+            snapshot("/beta", Some("one")),
+            Snapshot {
+                running: true,
+                ..shown.clone()
+            },
+            Snapshot {
+                approvals_pending: 1,
+                ..shown.clone()
+            },
+            Snapshot {
+                revision: 3,
+                ..shown.clone()
+            },
+        ] {
+            assert!(draft
+                .submit(&shown, &latest, |_, _| panic!("stale send"))
+                .is_err());
+            assert_eq!(draft.input, "hello");
+        }
+        assert!(draft
+            .submit(&shown, &shown, |_, _| Err("busy".into()))
+            .is_err());
+        assert_eq!(draft.input, "hello");
+        draft
+            .submit(&shown, &shown, |text, images| {
+                assert_eq!(text, "hello");
+                assert!(images.is_empty());
+                Ok(())
+            })
+            .unwrap();
+        assert!(draft.input.is_empty());
+        assert!(
+            !draft.is_empty(),
+            "unconfirmed submissions prevent archiving"
+        );
+    }
+
+    #[test]
+    fn cancelled_thread_start_restores_the_unsent_draft_without_an_error() {
+        let mut state = snapshot("/project", None);
+        let mut draft = Draft {
+            input: "未发出的首条消息".into(),
+            ..Default::default()
+        };
+        draft.submit(&state, &state, |_, _| Ok(())).unwrap();
+        state.running = true;
+        state.revision += 1;
+        draft.observe_send(&state);
+        assert!(draft.input.is_empty());
+        state.running = false;
+        state.revision += 1;
+        draft.observe_send(&state);
+        assert_eq!(draft.input, "未发出的首条消息");
+        assert!(draft.pending.is_none());
+    }
+
+    #[test]
+    fn ime_and_find_focus_take_priority_over_submit() {
+        use egui::{Event, ImeEvent, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let editor = egui::Id::new("editor");
+        let find = egui::Id::new("find");
+        let ctrl = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL,
+        };
+        let mut composing = false;
+        let mut search = ConversationSearch::default();
+        let state = snapshot("/project", Some("one"));
+        let mut draft = String::new();
+        let mut frame = |mut events: Vec<Event>, focus| {
+            for key in [Key::Enter, Key::F] {
+                events.push(Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: Modifiers::CTRL,
+                });
+            }
+            let mut command = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    if let Some(id) = focus {
+                        ui.memory_mut(|m| m.request_focus(id));
+                    }
+                    let busy = ui.input(|i| ime_owns_keys(&mut composing, &i.events));
+                    command = panel_command(ui.ctx(), editor, find, busy);
+                    search.controls(ui, &state, find, busy);
+                    ui.add(egui::TextEdit::multiline(&mut draft).id(editor));
+                },
+            );
+            output.textures_delta.clear();
+            command
+        };
+        assert_eq!(frame(vec![ctrl(Key::Enter)], Some(editor)), None);
+        assert_eq!(frame(vec![ctrl(Key::Enter)], None), Some(Key::Enter));
+        let preedit = ImeEvent::Preedit {
+            text: "ni".into(),
+            active_range_chars: None,
+        };
+        assert_eq!(frame(vec![Event::Ime(preedit), ctrl(Key::F)], None), None);
+        assert_eq!(frame(vec![ctrl(Key::Enter)], None), None);
+        assert_eq!(
+            frame(
+                vec![Event::Ime(ImeEvent::Commit("你".into())), ctrl(Key::Enter)],
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            frame(vec![ctrl(Key::Enter), ctrl(Key::F)], None),
+            Some(Key::F)
+        );
+        assert_eq!(frame(vec![ctrl(Key::Enter)], None), None);
+    }
+
+    #[test]
+    fn rejected_first_turn_restores_original_message_after_thread_assignment() {
+        let mut panel = Panel::default();
+        let mut state = snapshot("/project", None);
+        panel.sync_snapshot(&state);
+        panel.draft.pending = Some(Submission {
+            revision: state.revision,
+            last_user_id: 0,
+            message: Message {
+                text: "original".into(),
+                images: vec!["/project/sample.png".into()],
+            },
+        });
+        state.thread_id = Some("assigned".into());
+        state.running = true;
+        state.revision += 1;
+        state.entries.push(Entry {
+            kind: "user".into(),
+            ..message(0, "original")
+        });
+        panel.sync_snapshot(&state);
+        assert!(panel.draft.pending.is_some());
+        state.running = false;
+        state.revision += 1;
+        state.error = Some("turn/start rejected".into());
+        state.entries.clear();
+        panel.sync_snapshot(&state);
+        assert_eq!(panel.draft.input, "original");
+        assert_eq!(panel.draft.attached_images, ["/project/sample.png"]);
+        panel.sync_snapshot(&snapshot("/project", None));
+        assert!(panel.draft.is_empty());
+        panel.sync_snapshot(&state);
+        assert_eq!(panel.draft.input, "original");
+    }
+
+    #[test]
+    fn late_rejection_never_overwrites_a_followup_or_replays_an_accepted_message() {
+        let mut state = snapshot("/project", Some("one"));
+        let user = |id| Entry {
+            kind: "user".into(),
+            ..message(id, "repeated prompt")
+        };
+        state.entries.push(user(4));
+        let mut draft = Draft {
+            input: "repeated prompt".into(),
+            ..Default::default()
+        };
+        draft.submit(&state, &state, |_, _| Ok(())).unwrap();
+        draft.input = "new draft".into();
+        draft.attached_images.push("/project/new.png".into());
+        state.revision += 1;
+        state.error = Some("rejected".into());
+        draft.observe_send(&state);
+        assert_eq!(draft.input, "new draft");
+        draft.swap_stashed();
+        assert_eq!(draft.input, "repeated prompt");
+        assert!(draft.attached_images.is_empty());
+        draft.submit(&state, &state, |_, _| Ok(())).unwrap();
+        state.revision += 1;
+        state.entries.push(user(5));
+        draft.observe_send(&state);
+        assert!(draft.pending.is_none());
+        draft.swap_stashed();
+        assert_eq!(draft.input, "new draft");
+        assert_eq!(draft.attached_images, ["/project/new.png"]);
+        assert!(draft.stashed.is_empty());
+    }
+
+    #[test]
+    fn restored_image_is_rechecked_if_it_becomes_an_external_symlink() {
+        use std::fs;
+        let base = std::env::temp_dir().join(format!("ember-ide-{}", uuid::Uuid::new_v4()));
+        let root = base.join("project");
+        fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let image = root.join("image.png");
+        fs::write(&image, b"test").unwrap();
+        for ambiguous in ["image.png ", " image.png", "image.png\u{3000}"] {
+            assert!(workspace_image(&root, ambiguous).is_err());
+        }
+        let mut draft = Draft {
+            input: "task".into(),
+            attached_images: vec![workspace_image(&root, "image.png").unwrap()],
+            ..Default::default()
+        };
+        fs::remove_file(&image).unwrap();
+        let external = base.join("other.png");
+        fs::write(&external, b"other").unwrap();
+        std::os::unix::fs::symlink(&external, &image).unwrap();
+        let state = snapshot(root.to_str().unwrap(), None);
+        let result = draft.submit(&state, &state, |_, _| panic!("external image sent"));
+        fs::remove_dir_all(base).unwrap();
+        assert!(result.is_err());
+        assert_eq!(draft.input, "task");
+        assert_eq!(draft.attached_images.len(), 1);
+    }
+
     #[test]
     fn opening_a_project_requires_an_explicit_launch_and_close_retains_the_draft() {
         let mut panel = Panel::default();
@@ -854,13 +1817,18 @@ mod tests {
         assert!(panel.open);
         assert!(panel.client.is_none());
         assert_eq!(panel.root, "/tmp/project");
-        panel.input = "中文任务\n保留第二行".into();
+        let a = snapshot("/tmp/project", None);
+        panel.sync_snapshot(&a);
+        panel.draft.input = "中文任务\n保留第二行".into();
         panel.close();
         assert!(!panel.open);
         assert!(panel.client.is_none());
         panel.open(Some("/tmp/other".into()));
-        assert_eq!(panel.root, "/tmp/project");
-        assert_eq!(panel.input, "中文任务\n保留第二行");
+        assert_eq!(panel.root, "/tmp/other");
+        panel.sync_snapshot(&snapshot("/tmp/other", None));
+        assert!(panel.draft.is_empty());
+        panel.sync_snapshot(&a);
+        assert_eq!(panel.draft.input, "中文任务\n保留第二行");
     }
 
     #[test]

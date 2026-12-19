@@ -13,3 +13,20 @@ The adapter tests cover a real decoded terminal history, the raw switch, the nat
 The sidebar's “Codex IDE” button opens a dedicated local-project workspace. The user chooses a project directory and explicitly starts Codex. The launch screen describes workspace write access and on-request approval. A separate app-server client owns its thread list and conversation. This surface provides multiline input, send, interrupt, new/resume thread and one-request approval controls. Closing or disconnecting drops the client.
 
 Files and images are opened through the same local read-only preview panel after a click. This workspace owns keyboard input while open and does not send messages through the underlying terminal or the restricted Agent Task driver.
+
+**搜索当前对话内容** (Ctrl+F) searches the loaded messages, tool details and file paths
+as literal text, ignoring case. Each matching message counts once. Use
+**上一条** / **下一条** or Shift+Enter / Enter in the search field to move
+between matches. **清空** or Esc restores the conversation. Load earlier
+turns to include more history. Approvals remain separate and visible.
+
+Unsent text, image paths and attachments stay in this window, keyed by the
+project directory and thread. Each project has a separate new-thread draft.
+Returning to a thread restores its draft, including after disconnecting.
+Resolve drafts and attachments before archiving a thread.
+Ember checks that attached images still belong to the project before sending.
+Ember restores text and attachments if Codex rejects a submission or you
+interrupt the creation of a new thread.
+If you already started typing a follow-up, **切换暂存草稿** switches between
+the two drafts without sending either one. It also lets you review messages
+whose delivery was unconfirmed at disconnect.
