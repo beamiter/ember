@@ -7,6 +7,7 @@ use eframe::egui;
 use jterm_core::codex_ide::{Approval, Client, Entry, Snapshot};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Draft {
@@ -328,7 +329,14 @@ impl ConversationSearch {
         }
     }
 
-    fn controls(&mut self, ui: &mut egui::Ui, state: &Snapshot, id: egui::Id, ime_busy: bool) {
+    fn controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &Snapshot,
+        id: egui::Id,
+        ime_busy: bool,
+        reading: &mut ConversationReading,
+    ) {
         ui.horizontal_wrapped(|ui| {
             let editor = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
@@ -361,8 +369,192 @@ impl ConversationSearch {
                 if ui.button("清空").clicked() {
                     *self = Self::default();
                 }
+            } else {
+                let (prev, next) = reading.neighbors();
+                for (label, target) in [("上一问", prev), ("下一问", next)] {
+                    if ui.add_enabled(target.is_some(), egui::Button::new(label))
+                        .on_hover_text("在已加载的提问之间跳转")
+                        .clicked()
+                    {
+                        reading.jump(target);
+                    }
+                }
+            }
+            if !active || reading.unseen {
+                let latest = if reading.unseen {
+                    egui::Button::new("有新内容 ↓").selected(true)
+                } else {
+                    egui::Button::new("回到最新")
+                };
+                if ui.add_enabled(reading.paused() || reading.unseen, latest)
+                    .on_hover_text("回到最新消息并自动跟随输出")
+                    .clicked()
+                {
+                    *self = Self::default();
+                    reading.jump(None);
+                }
             }
         });
+    }
+}
+
+#[derive(Debug, Default)]
+struct ConversationReading {
+    // Share the published snapshot so equal-length edits can be detected
+    // without copying the entire streaming response on each revision.
+    last: Option<Arc<Snapshot>>,
+    unseen: bool,
+    away: bool,
+    offset: f32,
+    selected: Option<u64>,
+    reveal: bool,
+    // Positions in the unfiltered transcript, measured during normal layout.
+    questions: Vec<(u64, f32)>,
+    first: Option<u64>,
+    anchor: Option<(u64, f32)>,
+}
+
+impl ConversationReading {
+    fn paused(&self) -> bool {
+        self.away || self.selected.is_some()
+    }
+
+    fn observe(&mut self, state: &Arc<Snapshot>, filtering: bool) {
+        // The optimistic echo (id 0) can disappear on a rejected submission.
+        fn confirmed_tail(snapshot: &Snapshot) -> Option<&Entry> {
+            snapshot.entries.iter().rfind(|entry| entry.id != 0)
+        }
+        if let Some(old) = &self.last {
+            if old.revision == state.revision {
+                return;
+            }
+            if (filtering || self.paused())
+                && confirmed_tail(state).is_some_and(|tail| {
+                    confirmed_tail(old).is_none_or(|prev| {
+                        prev.id != tail.id
+                            || prev.text != tail.text
+                            || prev.details != tail.details
+                            || prev.paths != tail.paths
+                    })
+                })
+            {
+                self.unseen = true;
+            }
+        }
+        self.last = Some(Arc::clone(state));
+    }
+
+    fn neighbors(&self) -> (Option<u64>, Option<u64>) {
+        let questions = &self.questions;
+        if let Some(i) = self
+            .selected
+            .and_then(|selected| questions.iter().position(|q| q.0 == selected))
+        {
+            return (
+                i.checked_sub(1).map(|j| questions[j].0),
+                questions.get(i + 1).map(|q| q.0),
+            );
+        }
+        if !self.away {
+            return (questions.last().map(|q| q.0), None);
+        }
+        // A wheel scroll leaves the cursor between questions. Allow a pixel
+        // for fractional font metrics when the header is exactly at the top.
+        let prev = questions.iter().rfind(|q| q.1 < self.offset - 1.0);
+        let next = questions.iter().find(|q| q.1 > self.offset + 1.0);
+        (prev.map(|q| q.0), next.map(|q| q.0))
+    }
+
+    fn jump(&mut self, question: Option<u64>) {
+        self.selected = question;
+        self.reveal = true;
+    }
+
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        epoch: u64,
+        entries: &[Entry],
+        search: &mut ConversationSearch,
+        mut draw: impl FnMut(&mut egui::Ui, &Entry, bool, bool),
+    ) {
+        let filtering = !search.query.trim().is_empty();
+        let reveal_hit = std::mem::take(&mut search.reveal);
+        let jump = !filtering && std::mem::take(&mut self.reveal);
+        let first = entries.first().map(|entry| entry.id);
+        let restore = !filtering && !jump && self.paused() && first != self.first;
+        let mut anchor = None;
+        if !filtering {
+            self.questions.clear();
+        }
+        // Search has its own scroll position and disclosure state. Disable
+        // animation for transcript jumps so streaming cannot chase the target.
+        let output = egui::ScrollArea::vertical()
+            .id_salt(("codex-native-messages", epoch, filtering))
+            .auto_shrink([false, false])
+            .stick_to_bottom(!filtering && !self.paused())
+            .animated(filtering)
+            .show_viewport(ui, |ui, viewport| {
+                if filtering && search.hits.is_empty() {
+                    ui.weak("已加载的消息中没有匹配内容。");
+                }
+                let count = if filtering {
+                    search.hits.len()
+                } else {
+                    entries.len()
+                };
+                for row in 0..count {
+                    let hit = search.hits.get(row);
+                    let entry = &entries[hit.map_or(row, |h| h.index)];
+                    let selected = !filtering && self.selected == Some(entry.id);
+                    if !filtering {
+                        let y = ui.next_widget_position().y - ui.max_rect().top();
+                        if entry.kind == "user" && entry.id != 0 {
+                            self.questions.push((entry.id, y));
+                        }
+                        if y <= viewport.top() {
+                            anchor = Some((entry.id, y));
+                        }
+                        if jump && selected {
+                            ui.scroll_with_delta(egui::vec2(0.0, viewport.top() - y));
+                        } else if restore {
+                            if let Some((_, before)) = self.anchor.filter(|a| a.0 == entry.id) {
+                                ui.scroll_with_delta(egui::vec2(0.0, before - y));
+                            }
+                        }
+                    }
+                    ui.push_id((epoch, filtering, entry.id), |ui| {
+                        if let Some(hit) = hit {
+                            let current = search.current == row;
+                            let label = hit.show(ui, current);
+                            if current && reveal_hit {
+                                label.scroll_to_me(Some(egui::Align::Min));
+                            }
+                        }
+                        draw(ui, entry, selected, filtering);
+                    });
+                }
+                if jump && self.selected.is_none() {
+                    ui.scroll_to_cursor(Some(egui::Align::Max));
+                }
+            });
+        if !filtering {
+            let offset = output.state.offset.y;
+            if (!jump && !restore && (offset - self.offset).abs() > 0.5)
+                || self
+                    .selected
+                    .is_some_and(|id| !self.questions.iter().any(|q| q.0 == id))
+            {
+                self.selected = None;
+            }
+            self.first = first;
+            self.anchor = anchor;
+            self.offset = offset;
+            self.away = offset < output.content_size.y - output.inner_rect.height();
+            if !self.paused() {
+                self.unseen = false;
+            }
+        }
     }
 }
 
@@ -379,6 +571,7 @@ pub(crate) struct Panel {
     draft: Draft,
     parked: HashMap<Conversation, Draft>,
     search: ConversationSearch,
+    reading: ConversationReading,
     editor_epoch: u64,
     composing: bool,
     pending_revision: Option<u64>,
@@ -438,6 +631,7 @@ impl Panel {
             .unwrap_or_default();
         self.owner = next;
         self.search = ConversationSearch::default();
+        self.reading = ConversationReading::default();
         self.error = None;
         self.composing = false;
         // TextEdit caches focus, undo and cursor state independently of its buffer.
@@ -716,7 +910,10 @@ impl Panel {
         let mut preview = None;
         let root_path = PathBuf::from(&state.root);
         let owner = format!("codex-ide:{}", state.root);
-        self.search.controls(ui, &state, find_id, ime_busy);
+        self.reading
+            .observe(&state, !self.search.query.trim().is_empty());
+        self.search
+            .controls(ui, &state, find_id, ime_busy, &mut self.reading);
         // On a first send the app-server assigns the thread asynchronously.
         // Do not let early keystrokes land in the project's empty draft slot.
         let editable = !changed_owner
@@ -883,85 +1080,57 @@ impl Panel {
                     .max_rect(available)
                     .layout(egui::Layout::top_down(egui::Align::Min)),
                 |ui| {
-                    let filtering = !self.search.query.trim().is_empty();
-                    let reveal = std::mem::take(&mut self.search.reveal);
-                    // The full transcript keeps its own scroll position and
-                    // disclosure state while filtered results are visible.
-                    egui::ScrollArea::vertical()
-                        .id_salt(("codex-native-messages", self.editor_epoch, filtering))
-                        .auto_shrink([false, false])
-                        .stick_to_bottom(!filtering)
-                        .show(ui, |ui| {
-                            let count = if filtering {
-                                self.search.hits.len()
-                            } else {
-                                state.entries.len()
-                            };
-                            if filtering && count == 0 {
-                                ui.weak("已加载的消息中没有匹配内容。");
-                            }
-                            for row in 0..count {
-                                let hit = self.search.hits.get(row);
-                                let entry = &state.entries[hit.map_or(row, |h| h.index)];
-                                ui.push_id((self.editor_epoch, filtering, entry.id), |ui| {
-                                    if let Some(hit) = hit {
-                                        let current = self.search.current == row;
-                                        let label = hit.show(ui, current);
-                                        if current && reveal {
-                                            label.scroll_to_me(Some(egui::Align::Min));
-                                        }
-                                    }
-                                    if entry.kind == "activity" {
-                                        egui::CollapsingHeader::new(&entry.text)
-                                            .id_salt(entry.id)
-                                            .default_open(filtering)
-                                            .show(ui, |ui| {
-                                                render_diff_or_mono(ui, &entry.details);
-                                                file_buttons(
-                                                    ui,
-                                                    &root_path,
-                                                    &entry.paths,
-                                                    &entry.details,
-                                                    &mut preview,
-                                                );
-                                            });
-                                    } else {
-                                        ui.horizontal(|ui| {
-                                            ui.strong(match entry.kind.as_str() {
-                                                "user" => "你",
-                                                "assistant" if entry.item_type == "plan" => {
-                                                    "Codex · 计划"
-                                                }
-                                                "assistant" => "Codex",
-                                                _ => "状态",
-                                            });
-                                            if entry.kind == "assistant"
-                                                && ui.small_button("复制").clicked()
-                                            {
-                                                ui.ctx().copy_text(entry.text.clone());
-                                            }
-                                        });
-                                        if entry.kind == "assistant" {
-                                            render_markdown(ui, &entry.text);
-                                        } else {
-                                            ui.add(
-                                                egui::Label::new(&entry.text)
-                                                    .selectable(true)
-                                                    .wrap(),
-                                            );
-                                        }
+                    self.reading.show(
+                        ui,
+                        self.editor_epoch,
+                        &state.entries,
+                        &mut self.search,
+                        |ui, entry, selected, filtering| {
+                            if entry.kind == "activity" {
+                                egui::CollapsingHeader::new(&entry.text)
+                                    .id_salt(entry.id)
+                                    .default_open(filtering)
+                                    .show(ui, |ui| {
+                                        render_diff_or_mono(ui, &entry.details);
                                         file_buttons(
                                             ui,
                                             &root_path,
                                             &entry.paths,
-                                            &entry.text,
+                                            &entry.details,
                                             &mut preview,
                                         );
-                                        ui.add_space(10.0);
+                                    });
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.strong(match entry.kind.as_str() {
+                                        "user" if selected => "▶ 你",
+                                        "user" => "你",
+                                        "assistant" if entry.item_type == "plan" => "Codex · 计划",
+                                        "assistant" => "Codex",
+                                        _ => "状态",
+                                    });
+                                    if entry.kind == "assistant"
+                                        && ui.small_button("复制").clicked()
+                                    {
+                                        ui.ctx().copy_text(entry.text.clone());
                                     }
                                 });
+                                if entry.kind == "assistant" {
+                                    render_markdown(ui, &entry.text);
+                                } else {
+                                    ui.add(egui::Label::new(&entry.text).selectable(true).wrap());
+                                }
+                                file_buttons(
+                                    ui,
+                                    &root_path,
+                                    &entry.paths,
+                                    &entry.text,
+                                    &mut preview,
+                                );
+                                ui.add_space(10.0);
                             }
-                        });
+                        },
+                    );
                 },
             );
         });
@@ -1539,6 +1708,132 @@ mod tests {
     }
 
     #[test]
+    fn reading_history_tracks_questions_and_restores_the_live_tail() {
+        let mut panel = Panel::default();
+        let mut state = Arc::new(snapshot("/project", Some("one")));
+        let question = |id| Entry {
+            kind: "user".into(),
+            ..message(id, "question")
+        };
+        Arc::make_mut(&mut state).entries = vec![
+            question(11),
+            message(12, "first"),
+            question(2),
+            message(3, "second"),
+            question(4),
+            message(5, "third"),
+        ];
+        let ctx = egui::Context::default();
+        let frame = |panel: &mut Panel, state: &Arc<Snapshot>, wheel: f32| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 170.0),
+                )),
+                ..Default::default()
+            };
+            if wheel != 0.0 {
+                input
+                    .events
+                    .push(egui::Event::PointerMoved(egui::pos2(30.0, 30.0)));
+                input.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, wheel),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            ctx.run_ui(input, |ui| {
+                panel.search.refresh(state);
+                panel.reading.observe(state, !panel.search.query.is_empty());
+                panel
+                    .reading
+                    .show(ui, 0, &state.entries, &mut panel.search, |ui, _, _, _| {
+                        ui.allocate_space(egui::vec2(90.0, 64.0));
+                    });
+            })
+            .textures_delta
+            .clear();
+        };
+        frame(&mut panel, &state, 0.0);
+        let latest = panel.reading.offset;
+        assert!(latest > 0.0 && !panel.reading.paused());
+        assert_eq!(panel.reading.neighbors(), (Some(4), None));
+        // Even the last question can be selected when it already fits onscreen.
+        panel.reading.jump(Some(4));
+        frame(&mut panel, &state, 0.0);
+        assert_eq!(panel.reading.neighbors(), (Some(2), None));
+        panel.reading.jump(Some(2));
+        frame(&mut panel, &state, 0.0);
+        frame(&mut panel, &state, 0.0);
+        let middle = panel.reading.offset;
+        assert!(middle > 0.0 && middle < latest);
+        assert_eq!(panel.reading.neighbors(), (Some(11), Some(4)));
+
+        panel.search.query = "first".into();
+        let page = Arc::make_mut(&mut state);
+        page.entries.insert(0, question(15));
+        page.revision += 1;
+        frame(&mut panel, &state, 0.0);
+        assert!(!panel.reading.unseen);
+        panel.search.query.clear();
+        frame(&mut panel, &state, 0.0);
+        let restored = panel.reading.offset;
+        assert!(restored > middle);
+        assert_eq!(restored, panel.reading.questions[2].1);
+        assert_eq!(panel.reading.neighbors(), (Some(11), Some(4)));
+
+        let stream = Arc::make_mut(&mut state);
+        stream.entries.last_mut().unwrap().text = "delta".into();
+        stream.revision += 1;
+        frame(&mut panel, &state, 0.0);
+        assert!(panel.reading.unseen);
+        assert_eq!(panel.reading.offset, restored);
+        panel.reading.jump(None);
+        frame(&mut panel, &state, 0.0);
+        assert!(!panel.reading.paused() && !panel.reading.unseen);
+        frame(&mut panel, &state, 4.0);
+        assert!(panel.reading.away);
+        let before = panel.reading.offset;
+        let stream = Arc::make_mut(&mut state);
+        stream.entries.push(message(6, "more"));
+        stream.revision += 1;
+        frame(&mut panel, &state, 0.0);
+        assert_eq!(panel.reading.offset, before);
+        assert!(panel.reading.unseen);
+        panel.reading.jump(None);
+        frame(&mut panel, &state, 0.0);
+        assert!(!panel.reading.paused() && !panel.reading.unseen);
+        assert!(panel.reading.offset > latest);
+
+        // Pending echoes cannot be jumped to or announce new output.
+        let pending = Arc::make_mut(&mut state);
+        pending.entries.push(question(0));
+        pending.revision += 1;
+        frame(&mut panel, &state, 0.0);
+        assert_eq!(panel.reading.neighbors(), (Some(4), None));
+        let before_search = panel.reading.offset;
+        panel.search.query = "first".into();
+        frame(&mut panel, &state, 0.0);
+        let reject = Arc::make_mut(&mut state);
+        reject.entries.pop();
+        reject.revision += 1;
+        frame(&mut panel, &state, 0.0);
+        assert!(!panel.reading.unseen);
+        let reply = Arc::make_mut(&mut state);
+        reply.entries.extend([question(7), message(8, "answer")]);
+        reply.revision += 1;
+        frame(&mut panel, &state, 0.0);
+        assert!(panel.reading.unseen);
+        assert_eq!(panel.reading.offset, before_search);
+        panel.search.query.clear();
+        frame(&mut panel, &state, 0.0);
+        assert!(!panel.reading.paused() && !panel.reading.unseen);
+        assert!(panel.reading.offset > before_search);
+        assert_eq!(panel.reading.neighbors(), (Some(7), None));
+    }
+
+    #[test]
     fn changing_thread_or_root_restores_only_its_own_draft_and_attachments() {
         let mut panel = Panel::default();
         let mut first = snapshot("/alpha", Some("same-id"));
@@ -1547,6 +1842,8 @@ mod tests {
         panel.draft.image_draft = "next.png".into();
         panel.draft.attached_images.push("/alpha/a.png".into());
         panel.search.query = "private search".into();
+        panel.reading.jump(Some(42));
+        panel.reading.unseen = true;
         let epoch = panel.editor_epoch;
         panel.pending_revision = Some(first.revision);
         assert!(!panel.sync_snapshot(&first));
@@ -1557,6 +1854,7 @@ mod tests {
         assert!(panel.pending_revision.is_none());
         assert_eq!(panel.editor_epoch, epoch);
         assert_eq!(panel.search.query, "private search");
+        assert_eq!(panel.reading.selected, Some(42));
         let other = snapshot("/alpha", Some("other"));
         let new = snapshot("/alpha", None);
         let beta = snapshot("/beta", Some("same-id"));
@@ -1564,6 +1862,7 @@ mod tests {
             assert!(panel.sync_snapshot(state));
             assert!(panel.draft.is_empty());
             assert!(panel.search.query.is_empty());
+            assert!(!panel.reading.paused() && !panel.reading.unseen);
             panel.draft.input = text.into();
         }
         panel.disconnect();
@@ -1684,7 +1983,7 @@ mod tests {
                     }
                     let busy = ui.input(|i| ime_owns_keys(&mut composing, &i.events));
                     command = panel_command(ui.ctx(), editor, find, busy);
-                    search.controls(ui, &state, find, busy);
+                    search.controls(ui, &state, find, busy, &mut ConversationReading::default());
                     ui.add(egui::TextEdit::multiline(&mut draft).id(editor));
                 },
             );

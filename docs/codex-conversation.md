@@ -14,11 +14,18 @@ The sidebar's “Codex IDE” button opens a dedicated local-project workspace. 
 
 Files and images are opened through the same local read-only preview panel after a click. This workspace owns keyboard input while open and does not send messages through the underlying terminal or the restricted Agent Task driver.
 
+Use **上一问** and **下一问** to move between loaded questions. At the end
+of the conversation, **上一问** selects the most recent question. Scrolling
+up or selecting a question pauses automatic scrolling. New replies and
+streaming updates light up **有新内容 ↓**. Click it or **回到最新** to
+resume following the conversation. Loading earlier turns keeps your place.
+
 **搜索当前对话内容** (Ctrl+F) searches the loaded messages, tool details and file paths
 as literal text, ignoring case. Each matching message counts once. Use
 **上一条** / **下一条** or Shift+Enter / Enter in the search field to move
 between matches. **清空** or Esc restores the conversation. Load earlier
-turns to include more history. Approvals remain separate and visible.
+turns to include more history. Clicking **有新内容 ↓** during a search
+clears the filter and returns to live output. Approvals remain separate and visible.
 
 Unsent text, image paths and attachments stay in this window, keyed by the
 project directory and thread. Each project has a separate new-thread draft.
