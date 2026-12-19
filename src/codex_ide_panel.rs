@@ -64,16 +64,18 @@ impl Draft {
         {
             self.pending = None;
         } else if !state.running {
-            // Interrupting thread/start returns to an empty slot without
-            // an error or a turn. No message could have been sent.
-            if let Some(pending) = self
-                .pending
-                .take()
-                .filter(|_| state.error.is_some() || state.thread_id.is_none())
-            {
-                let untouched = self.is_empty();
+            if let Some(pending) = self.pending.take() {
+                // The core reports interrupted turns as Stopped. Delivery is
+                // uncertain, so keep the message out of the composer until
+                // review. A successful turn can also omit the user item.
+                let interrupted = state.status == "Stopped" && state.thread_id.is_some();
+                if !interrupted && state.error.is_none() && state.thread_id.is_some() {
+                    return;
+                }
+                // A cancelled thread/start has no thread and was never sent.
+                let restore = !interrupted && self.is_empty();
                 self.stashed.push(pending.message);
-                if untouched {
+                if restore {
                     self.swap_stashed();
                 }
             }
@@ -942,7 +944,7 @@ impl Panel {
                     && ui
                         .add_enabled(editable && !trigger_send, egui::Button::new("切换暂存草稿"))
                         .on_hover_text(
-                            "上次发送失败或尚未确认。切换会保留当前文本和附件，不会自动发送。",
+                            "切换会保留当前文本和附件，不会自动发送。未确认的消息可能已送达，重发前请核对对话。",
                         )
                         .clicked()
                 {
@@ -1942,6 +1944,94 @@ mod tests {
         draft.observe_send(&state);
         assert_eq!(draft.input, "未发出的首条消息");
         assert!(draft.pending.is_none());
+    }
+
+    #[test]
+    fn interrupted_turn_without_confirmation_keeps_text_and_images_for_manual_review() {
+        for followup in [false, true] {
+            let mut state = snapshot("/project", Some("one"));
+            let mut draft = Draft {
+                pending: Some(Submission {
+                    revision: state.revision,
+                    last_user_id: 4,
+                    message: Message {
+                        text: "original".into(),
+                        images: vec!["/project/original.png".into()],
+                    },
+                }),
+                ..Default::default()
+            };
+            state.running = true;
+            state.revision += 1;
+            for id in [4, 0] {
+                state.entries.push(Entry {
+                    kind: "user".into(),
+                    ..message(id, "original")
+                });
+            }
+            draft.observe_send(&state);
+            assert!(draft.pending.is_some());
+            if followup {
+                draft.input = "new draft".into();
+                draft.attached_images.push("/project/new.png".into());
+            }
+            state.running = false;
+            state.status = "Stopped".into();
+            state.entries.pop();
+            state.revision += 1;
+            draft.observe_send(&state);
+            draft.observe_send(&state);
+            assert!(draft.pending.is_none());
+            assert_eq!(draft.stashed.len(), 1);
+            assert!(!draft.is_empty(), "unconfirmed messages block archiving");
+            if followup {
+                assert_eq!(draft.input, "new draft");
+                assert_eq!(draft.attached_images, ["/project/new.png"]);
+            } else {
+                assert!(draft.input.is_empty() && draft.attached_images.is_empty());
+            }
+            draft.swap_stashed();
+            assert_eq!(draft.input, "original");
+            assert_eq!(draft.attached_images, ["/project/original.png"]);
+            if followup {
+                draft.swap_stashed();
+                assert_eq!(draft.input, "new draft");
+                assert_eq!(draft.attached_images, ["/project/new.png"]);
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_turn_with_confirmed_user_never_offers_a_duplicate() {
+        let mut state = snapshot("/project", Some("one"));
+        let mut draft = Draft {
+            input: "sent".into(),
+            ..Default::default()
+        };
+        draft.submit(&state, &state, |_, _| Ok(())).unwrap();
+        state.revision += 1;
+        state.status = "Stopped".into();
+        state.entries.push(Entry {
+            kind: "user".into(),
+            ..message(5, "sent")
+        });
+        draft.observe_send(&state);
+        assert!(draft.is_empty());
+    }
+
+    #[test]
+    fn successful_turn_without_user_echo_does_not_create_a_recovery_draft() {
+        let mut state = snapshot("/project", Some("one"));
+        let mut draft = Draft {
+            input: "sent".into(),
+            ..Default::default()
+        };
+        draft.submit(&state, &state, |_, _| Ok(())).unwrap();
+        state.revision += 1;
+        state.status = "Ready".into();
+        state.entries.push(message(5, "reply"));
+        draft.observe_send(&state);
+        assert!(draft.is_empty());
     }
 
     #[test]
