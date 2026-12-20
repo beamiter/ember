@@ -1994,6 +1994,15 @@ Agent and Tasks surfaces remain available.
 滚动范围受终端的 scrollback 容量限制。
 新会话、任务终端和恢复的会话采用相同设置，不改写 CLI 配置文件。
 
+在 Codex CLI 的全屏备用屏幕中，单击回复里由 Codex 标出的图片链接即可在其右侧栏预览。
+在 Codex CLI 0.172.0-alpha.2 中，按 `Ctrl+X` 再按 `t` 打开 **Open in sidebar**，选中代码、Markdown 或图片文件并回车。
+打开预览后，按 `Ctrl+X` 再按 `s` 聚焦侧栏，按 `Ctrl+X` 再按 `z` 可放大或还原预览。
+按 `Ctrl+X` 再按 `c` 回到主输入框。
+打开多张图片后，侧栏有焦点时用 `←` / `→` 切换，按 `Esc` 关闭当前图片。
+调整窗口大小后，Ember 按 Codex 的新布局显示图片，长图会适配显卡纹理上限。
+这一路径只显示 Codex 通过 Kitty 图形协议发送的像素，不会让 Ember 另行读取链接文件。
+使用 `--no-alt-screen` 时，可通过主屏对话里的「查看图片」确认预览本地文件。
+
 运行中的阅读范围从当前 CLI 的启动边界开始，滑轨顶部不会跨回此前的 shell 命令。
 Codex 的完整主屏回放可统一设为全局偏好：在 `~/.codex/config.toml` 的 `[tui]` 中设置
 `alternate_screen = "never"` 和 `terminal_resize_reflow_max_rows = 0`，恢复时无需额外回放参数。

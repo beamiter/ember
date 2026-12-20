@@ -1,5 +1,6 @@
 mod body_accessibility;
 pub(crate) mod chat;
+mod kitty_textures;
 use crate::color;
 use crate::gpu;
 use crate::search::SearchMatch;
@@ -14,10 +15,8 @@ use jterm_engine::input::{
     KittyEventType, KittyKeyReport, Modifiers as WireModifiers, KITTY_DISAMBIGUATE,
     KITTY_REPORT_ALL_KEYS, KITTY_REPORT_ALTERNATE_KEYS, KITTY_REPORT_EVENT_TYPES,
 };
-use lru::LruCache;
 use smallvec::SmallVec;
 use std::borrow::Cow;
-use std::num::NonZeroUsize;
 
 /// Kitty reserves the lower half of the i32 z-index range for images that
 /// must sit beneath non-default cell backgrounds. Other negative values sit
@@ -1899,8 +1898,7 @@ pub struct TerminalRenderer {
     ime_enabled: bool,
     last_ime_rect: Option<egui::Rect>,
     // Kitty graphics texture cache with count and byte-budget eviction.
-    texture_cache: LruCache<u32, (egui::TextureHandle, u32, u32, u64)>,
-    texture_cache_bytes: usize,
+    texture_cache: kitty_textures::Cache,
     /// Shared across all three Kitty z-layers in one transformed frame. This
     /// bounds P1's all-or-nothing raw/projected rectangle validation while
     /// retaining the legacy identity rendering path without a new cap.
@@ -2061,12 +2059,6 @@ impl TerminalRenderer {
     const MIN_SPLIT_COLS: f32 = 8.0;
     const MIN_SPLIT_ROWS: f32 = 3.0;
     const SCROLLBAR_HIT_EXPAND: f32 = 8.0;
-    /// This is per renderer (split panes have independent caches), so keep it
-    /// tight enough that several panes cannot multiply into a multi-GiB VRAM
-    /// allocation under adversarial terminal output.
-    const MAX_KITTY_TEXTURE_CACHE_BYTES: usize = 64 * 1024 * 1024;
-    const MAX_KITTY_TEXTURE_CACHE_ENTRIES: usize = 100;
-
     pub fn set_native_rich_font_family(&mut self, family: &str) {
         #[cfg(all(target_os = "linux", feature = "native-rich-pango"))]
         {
@@ -2163,8 +2155,7 @@ impl TerminalRenderer {
             summary_primary_press: None,
             projected_scroll_request: None,
             gpu_rendering: true,
-            texture_cache: LruCache::new(NonZeroUsize::new(100).unwrap()),
-            texture_cache_bytes: 0,
+            texture_cache: kitty_textures::Cache::default(),
             projected_kitty_rows_remaining: None,
             wgpu_render_state: None,
             gpu_surface_id: gpu::callback::GridSurfaceId::allocate(),
@@ -3035,93 +3026,7 @@ impl TerminalRenderer {
     /// and any resources still held by an already submitted graphics frame.
     #[allow(dead_code, reason = "Native renderer memory telemetry")]
     pub(crate) fn texture_cache_bytes(&self) -> usize {
-        self.texture_cache_bytes
-    }
-
-    /// 获取或创建图像纹理
-    fn get_image_texture(
-        &mut self,
-        ctx: &egui::Context,
-        image_id: u32,
-        image: &crate::kitty_graphics::KittyImage,
-    ) -> Option<egui::TextureHandle> {
-        // Check cache first (get_mut to update LRU order)
-        if let Some((handle, _w, _h, revision)) = self.texture_cache.get(&image_id) {
-            if *revision == image.revision {
-                return Some(handle.clone());
-            }
-        }
-        if let Some((_handle, width, height, _revision)) = self.texture_cache.pop(&image_id) {
-            self.texture_cache_bytes = self
-                .texture_cache_bytes
-                .saturating_sub(Self::texture_bytes(width, height));
-        }
-
-        // Create new texture from image data.
-        // 防御性校验：image.data 应为 width*height*4 字节的 RGBA。
-        // from_rgba_unmultiplied 内部 assert，不匹配会 panic 整个进程，故先校验。
-        let expected = (image.width as usize)
-            .checked_mul(image.height as usize)
-            .and_then(|px| px.checked_mul(4));
-        match expected {
-            Some(n) if n == image.data.len() => {}
-            _ => {
-                log::warn!(
-                    "[KITTY_GRAPHICS] Skip texture for image {}: {}x{} expects {:?} bytes, got {}",
-                    image_id,
-                    image.width,
-                    image.height,
-                    expected,
-                    image.data.len()
-                );
-                return None;
-            }
-        }
-        let texture_bytes = expected.expect("texture dimensions were validated above");
-        if texture_bytes > Self::MAX_KITTY_TEXTURE_CACHE_BYTES {
-            log::warn!(
-                "[KITTY_GRAPHICS] Skip texture for image {}: {} bytes exceeds GPU cache limit",
-                image_id,
-                texture_bytes
-            );
-            return None;
-        }
-        while self.texture_cache_bytes.saturating_add(texture_bytes)
-            > Self::MAX_KITTY_TEXTURE_CACHE_BYTES
-            || self.texture_cache.len() >= Self::MAX_KITTY_TEXTURE_CACHE_ENTRIES
-        {
-            let Some((_id, (_handle, width, height, _revision))) = self.texture_cache.pop_lru()
-            else {
-                break;
-            };
-            self.texture_cache_bytes = self
-                .texture_cache_bytes
-                .saturating_sub(Self::texture_bytes(width, height));
-        }
-        let color_image = egui::ColorImage::from_rgba_unmultiplied(
-            [image.width as usize, image.height as usize],
-            &image.data,
-        );
-        let handle = ctx.load_texture(
-            format!("kitty_{}_{}", image_id, image.revision),
-            color_image,
-            Default::default(),
-        );
-
-        // Cache it (LRU will auto-evict oldest if at capacity)
-        let result = handle.clone();
-        self.texture_cache.put(
-            image_id,
-            (handle, image.width, image.height, image.revision),
-        );
-        self.texture_cache_bytes = self.texture_cache_bytes.saturating_add(texture_bytes);
-        Some(result)
-    }
-
-    fn texture_bytes(width: u32, height: u32) -> usize {
-        (width as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(4)
+        self.texture_cache.bytes()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3230,7 +3135,15 @@ impl TerminalRenderer {
                 ),
                 Vec2::new(display_width, display_height),
             );
-            let Some(texture) = self.get_image_texture(ctx, image.id, image) else {
+            // A crop magnifies only part of the source. Base the sampling
+            // level on that crop before scrolling/viewport clipping.
+            let scale = (display_width / placement.source_width as f32)
+                .max(full_display_height / placement.source_height as f32)
+                * pixels_per_point;
+            let Some(texture) =
+                self.texture_cache
+                    .get(ctx, image, image_rect, painter.clip_rect(), scale)
+            else {
                 continue;
             };
             let u0 = placement.source_x as f32 / image.width as f32;
@@ -5569,6 +5482,7 @@ impl TerminalRenderer {
         if !retained {
             self.retained_graphics = None;
         }
+        self.texture_cache.prune();
         if !retained && (terminal.projection_unavailable().is_some() || !viewport.is_available()) {
             // No raw/native fallback: it could reveal content outside the scope
             // that requested this projection. Drop all previously armed geometry.
@@ -11366,6 +11280,48 @@ mod tests {
             &events,
         );
         assert_eq!(encoded, b"x");
+    }
+
+    #[test]
+    fn kitty_thumbnail_samples_the_requested_crop_and_preserves_its_uvs() {
+        use base64::Engine as _;
+        let mut terminal = TerminalState::new(80, 24);
+        let mut renderer = TerminalRenderer::new(
+            14.0,
+            0.0,
+            1.0,
+            crate::config::ScrollbarVisibility::Always,
+            crate::theme::Theme::default(),
+        );
+        let pixels = base64::engine::general_purpose::STANDARD.encode([255; 8 * 4 * 4]);
+        terminal
+            .kitty_graphics
+            .parse_graphics_payload(&format!(
+                "Ga=T,f=32,s=8,v=4,i=17,x=2,y=1,w=4,h=2,c=1,r=1;{pixels}"
+            ))
+            .unwrap();
+        let viewport = terminal.projected_viewport(HistoryProjection::identity(), false);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            renderer.paint_kitty_image_layer(
+                &ctx,
+                ui.painter(),
+                &terminal,
+                &viewport,
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(160., 24.)),
+                2.,
+                1.,
+                KittyImageLayer::AboveText,
+            );
+        });
+        // The 4x2 crop fills a 2x1 cell. Sampling the whole 8x4 source as
+        // though it filled that cell would lose half the detail on each axis.
+        assert_eq!(renderer.texture_cache.bytes(), 4 * 2 * 4);
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Mesh(mesh) if mesh.vertices[0].uv == egui::pos2(0.25, 0.25)
+                && mesh.vertices[2].uv == egui::pos2(0.75, 0.75)
+                && mesh.vertices[2].pos - mesh.vertices[0].pos == egui::vec2(2., 1.))));
+        output.textures_delta.clear();
     }
 
     #[test]
