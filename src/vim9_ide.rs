@@ -5,6 +5,7 @@
 mod dialog_focus;
 
 use crate::app::state::TerminalApp;
+use crate::codex_preview::VimStart;
 use eframe::egui;
 use jterm_core::vim9::{
     parse_vim9_location as parse_location, vim9_palette_matches, vim9_palette_query, Vim9Command,
@@ -1594,17 +1595,33 @@ impl TerminalApp {
             if let Some(index) = self.session_manager.index_of(&origin) {
                 self.activate_session(index);
             }
-            self.open_vim9_ide(invocation.request);
-            let editor = self
-                .session_manager
-                .get_active_session_mut()
-                .metadata
-                .session_id
-                .clone();
-            if editor != origin && self.vim9_editors.contains_key(&editor) {
-                self.vim9_shell_tabs
-                    .insert(editor, (origin, invocation.completion));
-            }
+            self.open_vim9_from_terminal(invocation.request, Some(invocation.completion), None);
+        }
+    }
+
+    /// Sidebar opens share the shell editor's return tab, without blocking
+    /// Codex or manufacturing a shell completion.
+    pub(crate) fn open_vim9_from_terminal(
+        &mut self,
+        request: Vim9EntryRequest,
+        completion: Option<jterm_core::vim9::Vim9ShellCompletion>,
+        start: Option<VimStart>,
+    ) {
+        let origin = self
+            .session_manager
+            .get_active_session_mut()
+            .metadata
+            .session_id
+            .clone();
+        self.open_vim9_ide_at(request, start);
+        let editor = &self
+            .session_manager
+            .get_active_session_mut()
+            .metadata
+            .session_id;
+        if *editor != origin && self.vim9_editors.contains_key(editor) {
+            self.vim9_shell_tabs
+                .insert(editor.clone(), (origin, completion));
         }
     }
 
@@ -1618,7 +1635,18 @@ impl TerminalApp {
         ctx: &egui::Context,
     ) -> bool {
         if let Some((origin, completion)) = self.vim9_shell_tabs.remove(id) {
-            completion.finish(shell_exit_status(code));
+            // A background editor must not steal focus. If its originating
+            // Codex tab is gone, use normal exit handling (including the last
+            // tab/window case).
+            if completion.is_none()
+                && (self.session_manager.index_of(id) != Some(self.session_manager.active_index())
+                    || self.session_manager.index_of(&origin).is_none())
+            {
+                return false;
+            }
+            if let Some(completion) = completion {
+                completion.finish(shell_exit_status(code));
+            }
             if let Some(index) = self.session_manager.index_of(id) {
                 self.close_session_or_owning_tab(index);
             }
@@ -2162,6 +2190,10 @@ impl TerminalApp {
     }
 
     pub(crate) fn open_vim9_ide(&mut self, request: Vim9EntryRequest) {
+        self.open_vim9_ide_at(request, None);
+    }
+
+    fn open_vim9_ide_at(&mut self, request: Vim9EntryRequest, start: Option<VimStart>) {
         let session = match Vim9Session::start(request) {
             Ok(session) => session,
             Err(error) => {
@@ -2179,9 +2211,13 @@ impl TerminalApp {
                 .and_then(|s| s.to_str())
                 .unwrap_or("project")
         );
+        // Apply the preview action before the user can change buffers.
+        // Ordinary IDE and shell launches keep the controller's original argv.
+        let mut argv = session.launch_argv();
+        crate::codex_preview::position_vim(&mut argv, start);
         let created = match self.session_manager.new_command_session_in_cwd(
             name,
-            session.launch_argv(),
+            argv,
             &root,
             self.cols,
             self.rows,

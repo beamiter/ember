@@ -216,7 +216,8 @@ pub struct TerminalApp {
     pub(crate) tab_close_confirmation: Option<super::tabs::TabCloseRequest>,
     pub(crate) vim9_pending_tab_closes: Vec<Vec<String>>,
     pub(crate) vim9_shell_tabs:
-        std::collections::HashMap<String, (String, jterm_core::vim9::Vim9ShellCompletion)>,
+        std::collections::HashMap<String, (String, Option<jterm_core::vim9::Vim9ShellCompletion>)>,
+    pub(crate) codex_file: super::codex_file::State,
     pub(crate) vim9_shell_entry_session: Option<String>,
     pub renderer: TerminalRenderer,
     pub(crate) terminal_font_pixels_per_point: f32,
@@ -564,6 +565,7 @@ pub struct TerminalApp {
 
 impl TerminalApp {
     pub(crate) fn bump_active_session_epoch(&mut self) {
+        self.codex_file = Default::default();
         self.cancel_terminal_ime();
         self.backlogged_frame = None;
         if let Some(redraw) = &mut self.output_redraw {

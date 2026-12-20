@@ -2,6 +2,7 @@
 
 pub(crate) mod agent_sessions;
 pub(crate) mod block_review;
+pub(crate) mod codex_file;
 pub mod commands;
 pub mod events;
 pub(crate) mod hosted_repair;

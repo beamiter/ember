@@ -15,6 +15,7 @@ use jterm_core::codex_conversation;
 mod codex_gui;
 #[cfg(unix)]
 mod codex_ide_panel;
+mod codex_preview;
 mod color;
 mod command_correction;
 mod command_palette;
@@ -3641,6 +3642,7 @@ impl TerminalApp {
             vim9_pending_tab_closes: Vec::new(),
             vim9_shell_entry_session,
             vim9_shell_tabs: Default::default(),
+            codex_file: Default::default(),
             renderer,
             terminal_font_pixels_per_point,
             clipboard,
@@ -7100,6 +7102,7 @@ impl eframe::App for TerminalApp {
         #[cfg(target_os = "linux")]
         self.organism.eva.clear_wayland_owner();
         self.kitty_keyboard.clear();
+        self.codex_file = Default::default();
         // No UI pass runs: never replay the last frame's keyboard/IME events,
         // resize the PTY, publish a fake presentation, or touch observer input.
         if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
@@ -7818,10 +7821,11 @@ impl eframe::App for TerminalApp {
             let semantic_paste_blocks_pointer = deferred_pastes.session_id.is_some()
                 || accepted_paste_input
                 || (!paste_confirmation_was_open && self.pending_paste_confirm.is_some());
-            let terminal_keyboard_events = app::input::terminal_events_before_semantic_paste_claim(
-                &events_copy,
-                semantic_paste_claims_rest,
-            );
+            let mut terminal_keyboard_events =
+                app::input::terminal_events_before_semantic_paste_claim(
+                    &events_copy,
+                    semantic_paste_claims_rest,
+                );
             if semantic_paste_claims_rest {
                 terminal_input_blocked = true;
                 app::input::clear_terminal_preedit_for_ui_owner(&mut session.terminal.lock(), true);
@@ -7854,6 +7858,40 @@ impl eframe::App for TerminalApp {
                     .native_control_owns_pointer(ctx, &active_session_id);
             terminal_pointer_input_blocked |= organism_pointer_claimed;
             let frame_selection_input_blocked = terminal_pointer_input_blocked;
+
+            // Claim just the focused sidebar action. Keep its reversible path
+            // request outside both the keyboard retry queue and mouse reports.
+            let codex_gesture = if active_terminal_focus_allowed
+                && !terminal_input_blocked
+                && !has_preedit
+                && !accepted_ime_input
+                && !has_cursor_move_input
+                && !saw_semantic_paste
+                && deferred_pastes.session_id.is_none()
+                && (self.terminal_mouse_capture.is_none() || self.codex_file.tracking())
+                && mouse_input_barrier_session_id.is_none()
+            {
+                let renderer = active_pane_renderer_idx
+                    .and_then(|index| self.pane_renderers.get(index))
+                    .unwrap_or(&self.renderer);
+                app::codex_file::route(
+                    &mut self.codex_file,
+                    &terminal_keyboard_events,
+                    (!terminal_pointer_input_blocked).then_some(renderer),
+                    session,
+                    &self.osc_paste_input_barriers,
+                    &active_protocol_responses,
+                )
+            } else {
+                self.codex_file = Default::default();
+                None
+            };
+            if matches!(codex_gesture, Some(app::codex_file::Gesture::Key(_))) {
+                // This was an isolated key. Leave unrelated held Kitty keys
+                // intact while withholding both its native and text events.
+                frame_keyboard = Default::default();
+                terminal_keyboard_events.clear();
+            }
 
             // Step 4: 处理普通键盘输入
             // 当搜索面板或配置面板打开时，不处理普通键盘输入（面板会处理输入）
@@ -8819,7 +8857,8 @@ impl eframe::App for TerminalApp {
             // gesture. Plain local previews leave selection and click counting
             // on their normal host route until a completed single click.
             let link_press = ctx.input(link_activation_press);
-            let mut link_press_override = false;
+            let mut link_press_override =
+                matches!(codex_gesture, Some(app::codex_file::Gesture::Click(_)));
             if let Some((intent, multiple_click, origin)) = link_press {
                 self.pending_link_activation = None;
                 if let Some(intent) =
@@ -10134,6 +10173,7 @@ impl eframe::App for TerminalApp {
             self.render_read_only_observers(ctx);
             self.retire_terminal_view_focus(ctx);
             self.finish_terminal_ime_reset(ctx);
+            self.poll_codex_file(ctx);
         })();
         self.sync_terminal_focus(
             ctx,
