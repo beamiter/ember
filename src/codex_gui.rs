@@ -45,11 +45,20 @@ fn slash_prompt(row: &str) -> bool {
 }
 
 fn native_control(row: &str) -> bool {
+    const INSERT_HINT: &str = "enter/tab insert · esc close";
     let row = row.trim();
     row.starts_with("reverse-i-search:")
         || row.starts_with("forward-i-search:")
         || row == "enter select · esc back"
         || row.ends_with("· enter select · esc back")
+        // Esc leaves the @ query in the composer. Only the open picker
+        // has this footer. A soft wrap can join the composer to its ellipsis.
+        || row.starts_with(INSERT_HINT)
+        || row.split_once('…').is_some_and(|(prefix, suffix)| {
+            prefix.starts_with("enter/tab")
+                && INSERT_HINT.starts_with(prefix)
+                && (suffix.is_empty() || suffix.starts_with(['›', '❯']))
+        })
 }
 
 pub(crate) fn prepare(
@@ -121,6 +130,17 @@ pub(crate) fn prepare(
     )?;
     if visible.truncated {
         return None;
+    }
+    // A redraw can also join the last completion to the start of the
+    // footer. Inspect its physical row just above the composer in that case.
+    if visible.text.contains("enter/tab") {
+        let cursor = live_start + cursor_row as u64;
+        for row in cursor.saturating_sub(2).max(live_start)..cursor {
+            let line = terminal.extract_text_by_line_ids(row, row, 4096)?;
+            if line.truncated || native_control(&line.text) {
+                return None;
+            }
+        }
     }
     // A long slash menu starts above the native input area. Its highlighted
     // option and the live composer both have prompt markers. Esc dismisses
@@ -421,6 +441,46 @@ mod tests {
             terminal.process_input("\x1b[20;1H\x1b[J› ".as_bytes());
             assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0).is_some());
         }
+    }
+
+    #[test]
+    fn mention_picker_yields_at_narrow_widths_and_restores_with_the_query_intact() {
+        let ctx = egui::Context::default();
+        for (cols, hint, draft) in [
+            (
+                112,
+                "enter/tab insert · esc close · ↑/↓ select · ←/→ filter",
+                "@",
+            ),
+            (30, "enter/tab insert · esc cl…", "@exam"),
+            (20, "enter/tab inser…", "@"),
+            (17, "enter/tab in…", "@exam"),
+        ] {
+            let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(cols as f32 * 9., 600.));
+            let mut terminal = start_cli(cols, 30);
+            terminal.process_input(
+                format!("\x1b[14;1H› example.rs\x1b[27;1H  {hint}\r\n› {draft}").as_bytes(),
+            );
+            assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0).is_none());
+            terminal.process_input(format!("\x1b[14;1H\x1b[J› {draft}").as_bytes());
+            assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0).is_some());
+        }
+        assert!(native_control("  enter/tab in…› @exam  gpt-5.4 default"));
+        assert!(native_control("  enter/tab inser…❯ @"));
+        assert!(!native_control("enter/tab in… 是窄窗显示的内容"));
+        assert!(!native_control("• enter/tab insert · esc close"));
+        assert!(!native_control("enter/tab other…"));
+    }
+
+    #[test]
+    fn mention_footer_survives_a_wrapped_result_above_it() {
+        let ctx = egui::Context::default();
+        let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(153., 600.));
+        let mut terminal = start_cli(17, 30);
+        terminal.process_input("\x1b[24;1H12345678901234567  enter/tab in…\r\n› @exam".as_bytes());
+        let rows = terminal.extract_text_by_line_ids(23, 25, 1024).unwrap();
+        assert!(rows.text.contains("12345678901234567  enter/tab in…"));
+        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0).is_none());
     }
 
     #[test]
