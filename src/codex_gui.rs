@@ -1,5 +1,6 @@
 //! A read-only conversation surface above the native CLI composer.
 use crate::codex_conversation::{Conversation, Item};
+use crate::immersive_command::{codex_argv, codex_command};
 use crate::terminal::TerminalState;
 use eframe::egui::{self, Rect};
 
@@ -23,51 +24,34 @@ pub(crate) fn owns_pointer(ctx: &egui::Context, session: &str) -> bool {
                 .is_some_and(|rect| rect.contains(pos))
         })
 }
-fn is_codex(command: &str) -> bool {
-    let words: Vec<&str> = command.split_whitespace().collect();
-    let mut idx = 0;
-    while idx < words.len() {
-        let w = words[idx];
-        if w == "env" || w.contains('=') {
-            idx += 1;
-            continue;
-        }
-        break;
+// A directly resumed Codex can itself lead the foreground process group.
+// The pane header deliberately omits that case when looking for shell children.
+fn foreground_codex(shell_pid: i32) -> bool {
+    use jterm_core::process::{foreground_pgid_via_stat, process_comm, read_proc_cmdline};
+
+    let Some(pid) = foreground_pgid_via_stat(shell_pid).filter(|pid| *pid > 1) else {
+        return false;
+    };
+    match read_proc_cmdline(pid) {
+        Some(argv) => codex_argv(&argv),
+        None => process_comm(pid).as_deref().is_some_and(codex_command),
     }
-    let Some(&first) = words.get(idx) else {
-        return false;
-    };
-    let base = first.rsplit('/').next().unwrap_or(first);
-    let rest = &words[idx + 1..];
-    let matched_idx = if base == "codex" {
-        Some(0usize)
-    } else if matches!(base, "npx" | "pnpm" | "bun") {
-        rest.iter()
-            .position(|s| *s == "codex" || *s == "@openai/codex")
-            .map(|p| p + 1)
-    } else {
-        None
-    };
-    let Some(arg_start) = matched_idx else {
-        return false;
-    };
-    let args = &rest[arg_start..];
-    !args.iter().any(|arg| {
-        matches!(
-            *arg,
-            "exec"
-                | "app-server"
-                | "mcp"
-                | "login"
-                | "logout"
-                | "completion"
-                | "--help"
-                | "-h"
-                | "--version"
-                | "-V"
-        )
-    })
 }
+
+fn slash_prompt(row: &str) -> bool {
+    row.trim_start()
+        .strip_prefix(['›', '❯'])
+        .is_some_and(|input| input.trim_start().starts_with('/'))
+}
+
+fn native_control(row: &str) -> bool {
+    let row = row.trim();
+    row.starts_with("reverse-i-search:")
+        || row.starts_with("forward-i-search:")
+        || row == "enter select · esc back"
+        || row.ends_with("· enter select · esc back")
+}
+
 pub(crate) fn prepare(
     ctx: &egui::Context,
     terminal: &TerminalState,
@@ -79,22 +63,19 @@ pub(crate) fn prepare(
     ctx.data_mut(|data| data.remove::<Rect>(rect_key(session)));
     let floor = terminal.inline_cli_scope_floor()?;
     let detected = if let Some(command) = terminal.running_command() {
-        is_codex(command)
+        codex_command(command)
     } else {
         let key = egui::Id::new(("codex-foreground", session, shell_pid));
         let now = std::time::Instant::now();
         let prior = ctx.data(|data| data.get_temp::<(std::time::Instant, bool)>(key));
-        let value = prior
+        prior
             .filter(|(at, _)| now.saturating_duration_since(*at).as_millis() < 500)
             .map(|(_, value)| value)
             .unwrap_or_else(|| {
-                let found = crate::session_manager::get_foreground_command(shell_pid)
-                    .as_deref()
-                    .is_some_and(is_codex);
+                let found = foreground_codex(shell_pid);
                 ctx.data_mut(|data| data.insert_temp(key, (now, found)));
                 found
-            });
-        value
+            })
     };
     if terminal.is_alt_buffer_active() || terminal.scroll_offset > 0 || !detected {
         return None;
@@ -106,7 +87,7 @@ pub(crate) fn prepare(
     let cursor_row = terminal.vt.screen.cursor_row;
     let max_overlay_rows = rows.saturating_sub(keep);
     let overlay_rows = max_overlay_rows.min(cursor_row.saturating_sub(1));
-    if overlay_rows < 4 {
+    if overlay_rows < 4 || area.height() + 0.5 < (overlay_rows + keep) as f32 * line_height {
         return None;
     }
     let end = terminal.total_lines_scrolled + overlay_rows.saturating_sub(1) as u64;
@@ -115,27 +96,53 @@ pub(crate) fn prepare(
         .saturating_sub(terminal.scrollback.len() as u64);
     let start = floor.max(retained).max(end.saturating_sub(255));
     let extracted = terminal.extract_text_by_line_ids(start, end, 96 * 1024)?;
+    if extracted.truncated {
+        return None;
+    }
     let lines: Vec<String> = extracted.text.lines().map(str::to_owned).collect();
     let conversation = crate::codex_conversation::project(&lines);
-    // Scan the whole visible grid as well, so an approval at the native
-    // bottom cannot be obscured by an older projected activity group.
+    if conversation.blocked
+        || (conversation.groups == 0
+            && !lines
+                .iter()
+                .any(|line| !crate::codex_conversation::links(line).is_empty()))
+    {
+        return None;
+    }
+    // project() checks only its last 18 logical lines for modals. Check
+    // every visible line, including the start of a long command or diff.
+    // The extractor keeps a head and tail at its cap, so a truncated scan
+    // cannot establish that the middle is safe to cover.
     let live_start = terminal.total_lines_scrolled;
-    if let Some(text) = terminal.extract_text_by_line_ids(
+    let visible = terminal.extract_text_by_line_ids(
         live_start,
         live_start + rows.saturating_sub(1) as u64,
         32 * 1024,
-    ) {
-        let visible: Vec<_> = text.text.lines().map(str::to_owned).collect();
-        if crate::codex_conversation::project(&visible).blocked {
+    )?;
+    if visible.truncated {
+        return None;
+    }
+    // A long slash menu starts above the native input area. Its highlighted
+    // option and the live composer both have prompt markers. Esc dismisses
+    // the options but keeps the slash in the draft, so require both.
+    if visible
+        .text
+        .lines()
+        .filter(|line| slash_prompt(line))
+        .nth(1)
+        .is_some()
+    {
+        let cursor = live_start + cursor_row as u64;
+        let input = terminal.extract_text_by_line_ids(cursor, cursor, 4096)?;
+        if input.truncated || slash_prompt(&input.text) {
             return None;
         }
     }
-    let file_links = lines
-        .iter()
-        .any(|line| !crate::codex_conversation::links(line).is_empty());
-    if conversation.blocked
-        || (conversation.groups == 0 && !file_links)
-        || area.height() < line_height * 12.0
+    let screen: Vec<_> = visible.text.lines().map(str::to_owned).collect();
+    if screen.iter().any(|row| native_control(row))
+        || screen
+            .chunks(18)
+            .any(|chunk| crate::codex_conversation::project(chunk).blocked)
     {
         return None;
     }
@@ -273,8 +280,12 @@ mod tests {
             "/usr/bin/codex",
             "npx @openai/codex",
             "pnpm dlx codex",
+            "npm exec -- @openai/codex@latest resume abc",
+            "npx -y @openai/codex@0.121.0 resume abc",
+            "'/opt/my apps/codex' resume abc",
+            "codex '解释 exec 命令'",
         ] {
-            assert!(is_codex(command));
+            assert!(codex_command(command));
         }
         for command in [
             "echo codex",
@@ -284,12 +295,16 @@ mod tests {
             "codex exec --json",
             "codex app-server --listen stdio://",
             "codex --help",
+            "codex review",
+            "npm exec -- @openai/codex exec task",
+            "npx @other/codex",
+            "codex --version",
         ] {
-            assert!(!is_codex(command), "{command}");
+            assert!(!codex_command(command), "{command}");
         }
     }
-    fn fixture(approval: bool) -> TerminalState {
-        let mut terminal = TerminalState::new(90, 30);
+    fn start_cli(cols: usize, rows: usize) -> TerminalState {
+        let mut terminal = TerminalState::new(cols, rows);
         terminal.process_input(
             b"\x1b]133;A\x07$ \x1b]133;B\x07codex\r\n\x1b]133;C;cmdline_url=codex\x07",
         );
@@ -301,6 +316,11 @@ mod tests {
         ] {
             terminal.process_input(format!("{line}\r\n").as_bytes());
         }
+        terminal
+    }
+
+    fn fixture(approval: bool) -> TerminalState {
+        let mut terminal = start_cli(90, 30);
         for _ in 0..32 {
             terminal.process_input(b"\r\n");
         }
@@ -338,6 +358,87 @@ mod tests {
         assert!(prepare(&ctx, &fixture(true), "owner", area, 20.0, 0).is_none());
         let mut terminal = fixture(false);
         terminal.process_input(b"\x1b[?1049h");
+        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0).is_none());
+    }
+
+    #[test]
+    fn approval_above_a_long_command_releases_the_entire_screen_and_pointer() {
+        let ctx = egui::Context::default();
+        let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 800.0));
+        let mut terminal = start_cli(90, 40);
+        terminal.process_input("• 如果需要，请问是否允许继续重构？\r\n".as_bytes());
+        for _ in 0..32 {
+            terminal.process_input("  命令详情\r\n".as_bytes());
+        }
+        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0).is_some());
+        // Replace a prose line with a live approval above both 18-line tails.
+        terminal.process_input("\x1b7\x1b[6;1H\x1b[2K是否允许执行以下命令？\x1b8".as_bytes());
+        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0).is_none());
+        assert!(ctx
+            .data(|data| data.get_temp::<Rect>(rect_key("owner")))
+            .is_none());
+    }
+
+    #[test]
+    fn slash_completions_release_the_grid_until_escape_leaves_only_the_draft() {
+        let ctx = egui::Context::default();
+        let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut terminal = fixture(false);
+        for line in [
+            "› /model         选择模型",
+            "  /presets       预设",
+            "  /ide           添加上下文",
+            "  /permissions   设置权限",
+            "  /keymap        自定义按键",
+            "  /vim           切换 Vim",
+            "  /experimental  实验功能",
+            "  /approve       批准重试",
+        ] {
+            terminal.process_input(format!("{line}\r\n").as_bytes());
+        }
+        terminal.process_input("› /".as_bytes());
+        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0).is_none());
+        terminal.process_input("\x1b[8A\r\x1b[J› /".as_bytes());
+        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0).is_some());
+    }
+
+    #[test]
+    fn model_picker_and_history_search_keep_native_focus_until_closed() {
+        let ctx = egui::Context::default();
+        let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut terminal = fixture(false);
+        terminal.process_input(
+            "• 按键说明中有 reverse-i-search: 和 enter select · esc back。".as_bytes(),
+        );
+        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0).is_some());
+        for control in [
+            "  Select Model and Effort\r\n› 1. Model\r\n  2. Other\r\n\r\n\r\n\r\n\r\n\r\n  enter select · esc back",
+            "  reverse-i-search:",
+            "  forward-i-search: 修复",
+        ] {
+            terminal.process_input(format!("\x1b[20;1H\x1b[J{control}").as_bytes());
+            assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0).is_none());
+            terminal.process_input("\x1b[20;1H\x1b[J› ".as_bytes());
+            assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0).is_some());
+        }
+    }
+
+    #[test]
+    fn incomplete_approval_scan_and_resize_never_cover_native_rows() {
+        let ctx = egui::Context::default();
+        let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let short = Rect::from_min_size(area.min, egui::vec2(800.0, 300.0));
+        assert!(prepare(&ctx, &fixture(false), "owner", short, 20.0, 0).is_none());
+        let mut terminal = start_cli(1024, 30);
+        for _ in 0..23 {
+            terminal.process_input(format!("{}\r\n", "界".repeat(500)).as_bytes());
+        }
+        assert!(
+            terminal
+                .extract_text_by_line_ids(0, 29, 32 * 1024)
+                .unwrap()
+                .truncated
+        );
         assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0).is_none());
     }
 }

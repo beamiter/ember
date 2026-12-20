@@ -1,37 +1,56 @@
 //! Conservative command-line classification for the space-saving Blocks bar.
-//! Keep in sync between Ember and Frost. No subprocesses or shell evaluation.
+//! No subprocesses or shell evaluation. Keep paging and the reader in sync.
 
-/// Whether a command owns an immersive terminal surface instead of a Blocks bar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Surface {
+    Immersive,
+    Codex,
+    Claude,
+}
+
 pub fn immersive_block_command(command: &str) -> bool {
-    classify(command, false)
+    classify_command(command).is_some()
 }
 
 pub(crate) fn reading_agent_command(command: &str) -> bool {
-    classify(command, true)
+    matches!(
+        classify_command(command),
+        Some(Surface::Codex | Surface::Claude)
+    )
 }
 
-/// Preserve exact argument boundaries when a task launches a CLI directly.
-/// No shell evaluation occurs; quoting only adapts argv to our bounded parser.
 pub(crate) fn reading_agent_argv(argv: &[String]) -> bool {
-    let command = argv
-        .iter()
-        .map(|arg| format!("'{}'", arg.replace('\'', "'\\''")))
-        .collect::<Vec<_>>()
-        .join(" ");
-    reading_agent_command(&command)
+    matches!(classify(argv), Some(Surface::Codex | Surface::Claude))
 }
 
-fn classify(command: &str, reading_agent_only: bool) -> bool {
-    let Some(words) = shell_words(command) else {
-        return false;
-    };
+#[allow(dead_code)] // Only the binary renders the Codex conversation.
+pub(crate) fn codex_command(command: &str) -> bool {
+    classify_command(command) == Some(Surface::Codex)
+}
+
+#[allow(dead_code)] // Only the binary renders the Codex conversation.
+pub(crate) fn codex_argv(argv: &[String]) -> bool {
+    classify(argv) == Some(Surface::Codex)
+}
+
+fn classify_command(command: &str) -> Option<Surface> {
+    classify(&shell_words(command)?)
+}
+
+const MAX_COMMAND_BYTES: usize = 16 * 1024;
+
+fn classify(words: &[String]) -> Option<Surface> {
+    // Direct launches already carry exact argument boundaries. Keep the same
+    // bound as shell input without quoting and re-parsing user prompts.
+    let mut remaining = MAX_COMMAND_BYTES;
+    for word in words {
+        remaining = remaining.checked_sub(word.len().max(1))?;
+    }
     let mut args = words.iter().map(String::as_str).peekable();
     let mut package_launcher = false;
-    let mut pre_command_separator = false;
+    let mut npm_separator = false;
     let name = loop {
-        let Some(word) = args.next() else {
-            return false;
-        };
+        let word = args.next()?;
         if assignment(word) {
             continue;
         }
@@ -39,7 +58,7 @@ fn classify(command: &str, reading_agent_only: bool) -> bool {
             "@anthropic-ai/claude-code" => "claude",
             "@google/gemini-cli" => "gemini",
             value if package_launcher && codex_npm_package(value) => "codex",
-            value if package_launcher && value.starts_with('@') => return false,
+            value if value.starts_with('@') => return None,
             _ => match word.rsplit('/').next().unwrap_or(word) {
                 "codex.js" => "codex",
                 basename => basename,
@@ -90,56 +109,52 @@ fn classify(command: &str, reading_agent_only: bool) -> bool {
                     }
                 }
             }
-            "npx" | "bunx" => {
+            "node" | "nodejs" => {
+                // Match the npm wrapper only in script position, never an
+                // unrelated Node program with "codex" in its arguments.
+                if args.next()?.rsplit('/').next() != Some("codex.js") {
+                    return None;
+                }
+                break "codex";
+            }
+            "npx" | "bunx" | "npm" | "pnpm" | "bun" => {
+                match name {
+                    "npm" if !matches!(args.next()?, "exec" | "x") => return None,
+                    "pnpm" if !matches!(args.next()?, "dlx" | "exec") => return None,
+                    "bun" if args.next()? != "x" => return None,
+                    _ => {}
+                }
                 package_launcher = true;
                 if matches!(args.peek(), Some(&"--yes" | &"-y" | &"--no-install")) {
                     args.next();
                 }
+                // npm exec consumes its first -- even after the package.
+                // npx forwards all arguments after the package verbatim.
+                npm_separator = name == "npm" && args.peek() != Some(&"--");
                 if args.peek() == Some(&"--") {
                     args.next();
-                    pre_command_separator = true;
-                }
-            }
-            "npm" | "pnpm" => {
-                if !matches!(
-                    (name, args.next()),
-                    ("npm", Some("exec" | "x")) | ("pnpm", Some("dlx" | "exec"))
-                ) {
-                    return false;
-                }
-                package_launcher = true;
-                if name == "npm" && matches!(args.peek(), Some(&"--yes" | &"-y")) {
-                    args.next();
-                }
-                if args.peek() == Some(&"--") {
-                    args.next();
-                    pre_command_separator = true;
                 }
             }
             _ => {
-                // npm exec accepts the separator after the package spec. It
-                // is not Codex's own positional sentinel in that form.
-                if package_launcher
-                    && !pre_command_separator
-                    && codex_npm_package(word)
-                    && args.peek() == Some(&"--")
-                {
+                if npm_separator && args.peek() == Some(&"--") {
                     args.next();
                 }
                 break name;
             }
         }
     };
-    let agent = matches!(name, "codex" | "claude" | "gemini" | "opencode" | "aider");
+    if name == "codex" {
+        return codex_surface(args);
+    }
+    let agent = matches!(name, "claude" | "gemini" | "opencode" | "aider");
     let mut positional = false;
     while let Some(arg) = args.next() {
         if arg == "--" {
             break;
         }
         if matches!(arg, "-h" | "--help" | "--version") {
-            return false;
+            return None;
         }
-        // Flags belong to individual CLIs: Codex -p is a profile, not print.
         if matches!(
             (name, arg),
             ("claude", "-p" | "--print")
@@ -148,21 +163,9 @@ fn classify(command: &str, reading_agent_only: bool) -> bool {
         ) || (name == "gemini" && arg.starts_with("--prompt="))
             || (name == "aider" && arg.starts_with("--message="))
         {
-            return false;
+            return None;
         }
-        if matches!(arg, "--model" | "-m" | "--config" | "-c")
-            || (name == "codex"
-                && matches!(
-                    arg,
-                    "-p" | "--profile"
-                        | "-C"
-                        | "--cd"
-                        | "-s"
-                        | "--sandbox"
-                        | "-a"
-                        | "--ask-for-approval"
-                ))
-        {
+        if matches!(arg, "--model" | "-m" | "--config" | "-c") {
             args.next();
             continue;
         }
@@ -170,30 +173,18 @@ fn classify(command: &str, reading_agent_only: bool) -> bool {
             positional = true;
             if matches!(
                 (name, arg),
-                (
-                    "codex",
-                    "exec"
-                        | "e"
-                        | "review"
-                        | "login"
-                        | "logout"
-                        | "completion"
-                        | "mcp"
-                        | "mcp-server"
-                        | "app-server"
-                        | "apply"
-                ) | ("claude", "auth" | "mcp" | "update" | "doctor" | "install")
+                ("claude", "auth" | "mcp" | "update" | "doctor" | "install")
                     | ("gemini", "mcp" | "extensions")
                     | ("opencode", "run" | "serve" | "auth" | "models" | "mcp")
             ) {
-                return false;
+                return None;
             }
         }
     }
-    if reading_agent_only {
-        return matches!(name, "codex" | "claude");
+    if name == "claude" {
+        return Some(Surface::Claude);
     }
-    matches!(
+    (matches!(
         name,
         "vi" | "vim"
             | "nvim"
@@ -218,7 +209,59 @@ fn classify(command: &str, reading_agent_only: bool) -> bool {
             | "lazygit"
             | "lazydocker"
             | "k9s"
-    ) || agent
+    ) || agent)
+        .then_some(Surface::Immersive)
+}
+
+// Only the root subcommand selects batch mode. A profile, session name,
+// or a prompt following -- may itself be called "exec" or "review".
+fn codex_surface<'a>(
+    mut args: std::iter::Peekable<impl Iterator<Item = &'a str>>,
+) -> Option<Surface> {
+    let mut positional = false;
+    let mut surface = Surface::Codex;
+    while let Some(arg) = args.next() {
+        match arg {
+            "--" => break,
+            "-h" | "--help" | "-V" | "--version" => return None,
+            "-m"
+            | "--model"
+            | "-c"
+            | "--config"
+            | "-p"
+            | "--profile"
+            | "-C"
+            | "--cd"
+            | "-s"
+            | "--sandbox"
+            | "-a"
+            | "--ask-for-approval"
+            | "--enable"
+            | "--disable"
+            | "--remote"
+            | "--remote-auth-token-env"
+            | "--local-provider"
+            | "--add-dir" => {
+                args.next_if(|value| !value.starts_with('-') || *value == "-")?;
+            }
+            // -i accepts multiple paths up to the next option. An attached
+            // value (--image=...) is self-contained like other long options.
+            "-i" | "--image" => {
+                args.next_if(|value| !value.starts_with('-'))?;
+                while args.next_if(|value| !value.starts_with('-')).is_some() {}
+            }
+            _ if arg.starts_with('-') => {}
+            _ if surface == Surface::Immersive => return None, // cloud subcommands
+            _ if positional => {}
+            "cloud" => surface = Surface::Immersive,
+            "exec" | "e" | "review" | "login" | "logout" | "completion" | "mcp" | "mcp-server"
+            | "app-server" | "apply" | "a" | "plugin" | "remote-control" | "update" | "doctor"
+            | "sandbox" | "debug" | "queue" | "archive" | "delete" | "migrate-rollouts"
+            | "migrate-nfs-db" | "unarchive" | "exec-server" | "features" | "help" => return None,
+            _ => positional = true,
+        }
+    }
+    Some(surface)
 }
 
 fn assignment(word: &str) -> bool {
@@ -231,8 +274,6 @@ fn assignment(word: &str) -> bool {
     })
 }
 
-// Parse only simple argv, preserving quoted option values. Compound commands
-// are ambiguous; alternate-screen detection remains authoritative for them.
 fn codex_npm_package(word: &str) -> bool {
     word == "@openai/codex"
         || word.strip_prefix("@openai/codex@").is_some_and(|version| {
@@ -247,8 +288,10 @@ fn codex_npm_package(word: &str) -> bool {
         })
 }
 
+// Parse only simple argv, preserving quoted option values. Compound commands
+// are ambiguous; alternate-screen detection remains authoritative for them.
 fn shell_words(command: &str) -> Option<Vec<String>> {
-    if command.len() > 16 * 1024 {
+    if command.len() > MAX_COMMAND_BYTES {
         return None;
     }
     let mut words = Vec::new();
@@ -419,5 +462,89 @@ mod reading_tests {
         ] {
             assert!(!reads(command), "{command}");
         }
+    }
+
+    #[test]
+    fn codex_options_and_launchers_preserve_prompt_boundaries() {
+        for command in [
+            "codex resume review",
+            "codex -m exec fork --last",
+            "codex --profile login --add-dir 'my dir' agents",
+            "codex --image snapshot.png review",
+            "codex -- exec",
+            "codex -- --version",
+            "npx -y @openai/codex@latest -- exec",
+            "npm exec -- codex -- exec",
+            "npm x --yes @openai/codex@0.172.0 -- resume --last",
+            "pnpm dlx @openai/codex@latest fork --last",
+            "bun x @openai/codex",
+            "env A=1 node '/my tools/codex.js' resume --last",
+        ] {
+            assert!(reads(command), "{command}");
+            assert!(super::immersive_block_command(command), "{command}");
+            assert!(super::reading_agent_argv(
+                &super::shell_words(command).unwrap()
+            ));
+        }
+    }
+
+    #[test]
+    fn utilities_and_services_do_not_take_over_paging() {
+        for command in [
+            "codex -V",
+            "codex -m --help",
+            "codex -p",
+            "codex help resume",
+            "codex --enable example doctor",
+            "codex --remote ws://localhost:1234 exec --json",
+            "codex --add-dir 'my dir' queue --thread x --message hello",
+            "codex --local-provider ollama features list",
+            "codex --image=a.png e task",
+            "codex -i a.png b.png --search review",
+            "codex --model=exec a",
+            "codex cloud list",
+            "codex archive test",
+            "codex exec-server",
+            "codex resume --help",
+            "npm exec codex -- exec task",
+            "npm exec -- @openai/codex@latest app-server",
+            "npx @other/codex",
+            "node script.js codex.js",
+            "node codex.js plugin list",
+        ] {
+            assert!(!reads(command), "{command}");
+            assert!(!super::immersive_block_command(command), "{command}");
+            assert!(!super::reading_agent_argv(
+                &super::shell_words(command).unwrap()
+            ));
+        }
+        assert!(super::immersive_block_command("codex cloud"));
+        assert!(!reads("codex cloud"));
+    }
+
+    #[test]
+    fn codex_only_reader_matches_direct_launch_and_shell() {
+        for (command, argv, expected) in [
+            ("codex resume 'a;b'", vec!["codex", "resume", "a;b"], true),
+            (
+                "node codex.js -- exec",
+                vec!["node", "codex.js", "--", "exec"],
+                true,
+            ),
+            (
+                "codex --enable test e",
+                vec!["codex", "--enable", "test", "e"],
+                false,
+            ),
+            ("claude", vec!["claude"], false),
+        ] {
+            let argv: Vec<_> = argv.into_iter().map(String::from).collect();
+            assert_eq!(super::codex_argv(&argv), expected);
+            assert_eq!(super::codex_command(command), expected);
+        }
+        assert!(!super::codex_argv(&[
+            "codex".into(),
+            "x".repeat(super::MAX_COMMAND_BYTES)
+        ]));
     }
 }
