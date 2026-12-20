@@ -60,11 +60,83 @@ pub(super) fn targets(root: &Path, paths: &[String], text: &str) -> Vec<(String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Reference {
+struct Mention {
     target: String,
-    path: String,
     id: u64,
+}
+
+#[derive(Debug)]
+struct Reference {
+    path: String,
+    mentions: Vec<Mention>,
+    // None follows the latest mention. A manual choice, even the last one,
+    // stays on the same message when the next snapshot arrives.
+    selection: Option<usize>,
     change: bool,
+}
+
+impl Reference {
+    fn position(&self) -> usize {
+        self.selection.unwrap_or(self.mentions.len() - 1)
+    }
+
+    fn current(&self) -> &Mention {
+        &self.mentions[self.position()]
+    }
+
+    fn matches_snapshot(&self, fresh: &Self) -> bool {
+        self.path == fresh.path
+            && self.change == fresh.change
+            && if self.selection.is_some() {
+                fresh.mentions.contains(self.current())
+            } else {
+                fresh.current() == self.current()
+            }
+    }
+
+    fn navigation(&self, ui: &mut egui::Ui) -> Option<usize> {
+        let total = self.mentions.len();
+        if total < 2 {
+            return self.selection;
+        }
+        let i = self.position();
+        let mut selection = self.selection;
+        let label = format!("{} / {total}", i + 1);
+        let width = ui
+            .painter()
+            .layout_no_wrap(
+                label.clone(),
+                egui::TextStyle::Small.resolve(ui.style()),
+                ui.visuals().text_color(),
+            )
+            .size()
+            .x;
+        // Keep the arrows and count together if the action row wraps.
+        ui.allocate_ui_with_layout(
+            egui::vec2(width + 64.0, ui.spacing().interact_size.y),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if ui
+                    .add_enabled(i > 0, egui::Button::new("←").small())
+                    .on_hover_text("上一处提及（较早的消息）")
+                    .clicked()
+                {
+                    selection = i.checked_sub(1);
+                }
+                ui.small(label)
+                    .on_hover_text("按消息时间排序，1 为最早的提及");
+                if ui
+                    .add_enabled(i + 1 < total, egui::Button::new("→").small())
+                    .on_hover_text("下一处提及（较新的消息）")
+                    .clicked()
+                {
+                    selection = Some(i + 1);
+                }
+            },
+        );
+        selection
+    }
 }
 
 #[derive(Debug, Default)]
@@ -87,7 +159,11 @@ impl Index {
             return;
         }
         self.revision = Some(state.revision);
-        self.files.clear();
+        let selected: HashMap<_, _> = self
+            .files
+            .drain(..)
+            .filter_map(|file| file.selection.map(|i| (file.path, file.mentions[i].id)))
+            .collect();
         self.truncated = false;
         let mut positions = HashMap::<String, usize>::new();
         let root = Path::new(&state.root);
@@ -104,22 +180,39 @@ impl Index {
                 if let Some(&i) = positions.get(path) {
                     let file = &mut self.files[i];
                     file.change |= change;
-                    // Keep the latest mention as the jump destination, but
-                    // retain the latest supplied coordinates for preview.
-                    if file.target == file.path && target != path {
-                        file.target = target;
+                    // Multiple links and structured paths in one message share
+                    // a destination. Prefer its last explicit line and column.
+                    if let Some(last) = file.mentions.last_mut().filter(|m| m.id == entry.id) {
+                        if last.target == file.path {
+                            last.target = target;
+                        }
+                    } else {
+                        file.mentions.push(Mention {
+                            id: entry.id,
+                            target,
+                        });
                     }
                 } else if self.files.len() < CAPACITY {
                     positions.insert(path.to_owned(), self.files.len());
                     self.files.push(Reference {
                         path: path.to_owned(),
-                        target,
-                        id: entry.id,
+                        mentions: vec![Mention {
+                            id: entry.id,
+                            target,
+                        }],
+                        selection: None,
                         change,
                     });
                 } else {
                     self.truncated = true;
                 }
+            }
+        }
+        for file in &mut self.files {
+            // History pages are prepended and can have larger IDs than newer turns.
+            file.mentions.reverse();
+            if let Some(id) = selected.get(&file.path) {
+                file.selection = file.mentions.iter().position(|m| m.id == *id);
             }
         }
     }
@@ -159,35 +252,39 @@ impl Index {
                     scroll = scroll.vertical_scroll_offset(0.0);
                 }
                 scroll.show(ui, |ui| {
-                    for file in &self.files {
+                    for (index, file) in self.files.iter_mut().enumerate() {
                         if !query.is_empty() && !file.path.to_lowercase().contains(&query) {
                             continue;
                         }
                         count += 1;
-                        ui.push_id((file.id, &file.target), |ui| {
+                        let mention = file.current();
+                        let mut selection = file.selection;
+                        ui.push_id((mention.id, &mention.target), |ui| {
                             ui.add(
-                                egui::Label::new(egui::RichText::new(&file.target).monospace())
+                                egui::Label::new(egui::RichText::new(&mention.target).monospace())
                                     .truncate(),
                             )
-                            .on_hover_text(&file.target);
+                            .on_hover_text(&mention.target);
                             ui.horizontal_wrapped(|ui| {
                                 if ui.small_button("预览").clicked() {
-                                    selected = Some((file, Action::Preview(file.target.clone())));
+                                    selected =
+                                        Some((index, Action::Preview(mention.target.clone())));
                                 }
                                 if ui
                                     .add_enabled(editable, egui::Button::new("插入路径").small())
                                     .on_hover_text("仅追加相对路径文字，不附加或发送文件")
                                     .clicked()
                                 {
-                                    selected = Some((file, Action::Insert(file.path.clone())));
+                                    selected = Some((index, Action::Insert(file.path.clone())));
                                 }
                                 if ui
                                     .small_button("定位原文")
-                                    .on_hover_text("跳到最近提及此路径的消息")
+                                    .on_hover_text("跳到当前选中的提及")
                                     .clicked()
                                 {
-                                    selected = Some((file, Action::Locate(file.id)));
+                                    selected = Some((index, Action::Locate(mention.id)));
                                 }
+                                selection = file.navigation(ui);
                                 if file.change {
                                     ui.weak("变更记录").on_hover_text(
                                         "Codex 的文件变更操作提及此路径，未核实磁盘状态",
@@ -196,6 +293,7 @@ impl Index {
                             });
                             ui.separator();
                         });
+                        file.selection = selection;
                     }
                     if count == 0 {
                         ui.weak(if self.files.is_empty() {
@@ -215,9 +313,10 @@ impl Index {
                     ui.close();
                 }
             });
-        let Some((file, action)) = selected else {
+        let Some((index, action)) = selected else {
             return Ok(None);
         };
+        let file = &self.files[index];
         let latest = latest();
         let changed = "对话或文件引用已变化，请重新选择。";
         if state.root != latest.root || state.thread_id != latest.thread_id {
@@ -226,7 +325,7 @@ impl Index {
         if state.revision != latest.revision {
             let mut fresh = Self::default();
             fresh.refresh(&latest);
-            if !fresh.files.contains(file) {
+            if !fresh.files.iter().any(|new| file.matches_snapshot(new)) {
                 return Err(changed.into());
             }
         }
@@ -279,20 +378,179 @@ mod tests {
         assert_eq!(index.files.len(), 2);
         let first = &index.files[0];
         assert_eq!(first.path, "src/demo.rs");
-        assert_eq!(first.target, "src/demo.rs:7:2");
-        assert_eq!(first.id, 2);
+        assert_eq!(first.current().target, "src/demo.rs:7:2");
+        assert_eq!(first.current().id, 2);
         assert!(first.change);
         assert!(!index.files[1].change);
         state.entries[2].text = "[Demo](src/demo.rs)".into();
         state.revision += 1;
         index.refresh(&state);
-        assert_eq!(index.files[0].target, "src/demo.rs:10");
-        assert_eq!(index.files[0].id, 2);
+        assert_eq!(index.files[0].current().target, "src/demo.rs");
+        assert_eq!(index.files[0].current().id, 2);
         state.entries[2].text = "[Doc](docs/说明.md)".into();
         state.revision += 1;
         index.refresh(&state);
         assert_eq!(index.files[0].path, "docs/说明.md");
-        assert_eq!(index.files[2].id, 98);
+        assert_eq!(index.files[2].current().id, 98);
+    }
+
+    #[test]
+    fn mentions_use_message_order_and_keep_an_explicit_choice_until_evicted() {
+        let mut state = Snapshot {
+            root: "/work".into(),
+            entries: vec![
+                Entry {
+                    details: "[a](src/demo.rs:2:1) [b](src/demo.rs:9:3)".into(),
+                    ..reference(98, "/work/src/demo.rs")
+                },
+                reference(7, "./src/demo.rs"),
+                reference(0, "src/demo.rs:50"),
+            ],
+            ..Default::default()
+        };
+        let mut index = Index::default();
+        index.refresh(&state);
+        let file = &index.files[0];
+        assert_eq!(file.mentions.len(), 2);
+        assert_eq!(file.mentions[0].target, "src/demo.rs:9:3");
+        assert_eq!(file.current().target, "src/demo.rs");
+        assert_eq!(file.current().id, 7);
+
+        // Follow by default, then pin the middle mention while filtered out.
+        state.entries.push(reference(9, "src/demo.rs:3"));
+        state.revision += 1;
+        index.refresh(&state);
+        assert_eq!(index.files[0].current().id, 9);
+        index.files[0].selection = Some(1);
+        index.filter = "other".into();
+        state.entries.insert(0, reference(104, "src/demo.rs:1"));
+        state.entries.push(reference(10, "src/demo.rs:6"));
+        state.entries.push(reference(11, "other.rs"));
+        state.revision += 1;
+        index.refresh(&state);
+        index.filter.clear();
+        let file = &index.files[1];
+        assert_eq!(file.position(), 2);
+        assert_eq!(file.current().id, 7);
+        assert_eq!(file.current().target, "src/demo.rs");
+        state.entries.retain(|e| e.id != 7);
+        state.revision += 1;
+        index.refresh(&state);
+        assert_eq!(index.files[1].current().id, 10);
+        assert_eq!(index.files[1].selection, None);
+    }
+
+    #[test]
+    fn stale_click_requires_the_same_message_and_preview_location() {
+        let mut state = Snapshot {
+            root: "/work".into(),
+            entries: vec![reference(4, "demo.rs:2"), reference(5, "demo.rs:3")],
+            ..Default::default()
+        };
+        let mut visible = Index::default();
+        visible.refresh(&state);
+        let file = &mut visible.files[0];
+        let mut fresh = Index::default();
+        state.entries.push(reference(6, "demo.rs:4"));
+        state.revision += 1;
+        fresh.refresh(&state);
+        assert!(!file.matches_snapshot(&fresh.files[0]));
+        file.selection = Some(0);
+        assert!(file.matches_snapshot(&fresh.files[0]));
+        state.entries[0] = reference(4, "demo.rs:5");
+        state.revision += 1;
+        fresh.refresh(&state);
+        assert!(!file.matches_snapshot(&fresh.files[0]));
+    }
+
+    #[test]
+    fn narrow_popup_navigates_without_closing_and_routes_the_selected_message() {
+        let state = Snapshot {
+            root: "/work".into(),
+            entries: vec![
+                reference(41, "/work/src/demo.rs:18:4"),
+                reference(2, "./src/demo.rs:6"),
+            ],
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("files-test");
+        let mut index = Index::default();
+        let mut frame = |events| {
+            let mut action = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(260.0, 480.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let button = ui.button("会话文件");
+                    action = index
+                        .show(&button, id, &state, true, || state.clone().into())
+                        .unwrap();
+                },
+            );
+            output.textures_delta.clear();
+            (action, output)
+        };
+        let mut click = |label, count| {
+            if !egui::Popup::is_id_open(&ctx, id) {
+                egui::Popup::open_id(&ctx, id);
+                frame(vec![]);
+            }
+            let (_, out) = frame(vec![]);
+            let position = |name| {
+                out.shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == name => {
+                            let center = t.pos + t.galley.size() * 0.5;
+                            assert!(s.clip_rect.contains(center) && center.x <= 260.0);
+                            Some(center)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {name}"))
+            };
+            position(count);
+            let pos = position(label);
+            let event = |pressed| {
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            };
+            frame(event(true));
+            frame(event(false)).0
+        };
+        assert!(click("→", "2 / 2").is_none());
+        assert!(click("←", "2 / 2").is_none());
+        assert!(egui::Popup::is_id_open(&ctx, id));
+        assert!(click("←", "1 / 2").is_none());
+        assert!(matches!(
+            click("定位原文", "1 / 2"),
+            Some(Action::Locate(41))
+        ));
+        assert!(
+            matches!(click("预览", "1 / 2"), Some(Action::Preview(target)) if target == "src/demo.rs:18:4")
+        );
+        assert!(
+            matches!(click("插入路径", "1 / 2"), Some(Action::Insert(path)) if path == "src/demo.rs")
+        );
+        assert!(click("→", "1 / 2").is_none());
+        assert!(matches!(
+            click("定位原文", "2 / 2"),
+            Some(Action::Locate(2))
+        ));
     }
 
     #[test]
@@ -344,6 +602,6 @@ mod tests {
         index.refresh(&state);
         assert_eq!(index.files.len(), CAPACITY);
         assert!(index.truncated);
-        assert_eq!(index.files.first().unwrap().id, 140);
+        assert_eq!(index.files.first().unwrap().current().id, 140);
     }
 }

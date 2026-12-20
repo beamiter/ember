@@ -103,8 +103,9 @@ class WorkspaceFontWiring(unittest.TestCase):
         self.rejected(MAIN.replace(call, call.replace('show(ui)', 'show(root_ui)')))
 
     def test_codex_preview_preserves_project_and_owner(self):
-        self.rejected(MAIN.replace('.open_reference(owner, &target, &root, None)',
-                                   '.open_reference(owner, &target, &self.root, None)'))
+        call = '.open_project_reference(owner, &target, &root)'
+        self.rejected(MAIN.replace(call, '.open_project_reference(owner, &target, &self.root)'))
+        self.rejected(MAIN.replace(call, '.open_reference(owner, &target, &root, None)'))
 
     def test_codex_ide_and_chat_cannot_render_together(self):
         self.rejected(MAIN.replace('} else if self.ai_chat_panel.is_open {',

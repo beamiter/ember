@@ -44,10 +44,16 @@ per message as the inline buttons. Filter by relative path. **变更记录**
 identifies an explicit file-change record when available. It makes no claim
 about the current file on disk. Building the list never scans the project.
 
-Choose **预览** and confirm to read a file, keeping its source location
-when available. Project previews reject symbolic links and paths outside
-the project. **定位原文** jumps to the latest mention. **插入路径** appends
-only the relative path to the draft, without a line number or attachment.
+For files mentioned in several messages, **←** and **→** select an earlier
+or later message. The count starts at 1 for the oldest loaded mention and
+counts each message once. The selection follows new mentions until you use
+an arrow. It then stays on that message across filtering and updates. If the
+message leaves the loaded history, the selection returns to the latest mention.
+
+**定位原文** jumps to the selected message. Choose **预览** and confirm to
+read the file at that message's line and column when available. Project
+previews reject symbolic links and paths outside the project. **插入路径**
+appends only the relative path to the draft, without a line number or attachment.
 
 Choose **复用** on a question to reuse its text or **引用** on a reply to
 append a Markdown quote. **引用代码** inserts only the selected code block

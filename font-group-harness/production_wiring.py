@@ -129,7 +129,7 @@ def verify_workspace_font_group_wiring(main):
             #[cfg(unix)]
             if let Some((owner, target, root)) = self.codex_ide_panel.show(ui) {
                 if let Err(error) = self.local_preview_panel
-                    .open_reference(owner, &target, &root, None)
+                    .open_project_reference(owner, &target, &root)
                 {
                     self.status_message = error;
                 }
