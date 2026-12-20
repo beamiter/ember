@@ -37,6 +37,30 @@ def wait_for(probe, label, process, timeout=25):
     raise RuntimeError("Timed out: " + label)
 
 
+def capture_window(window, image, env, process):
+    # ImageMagick can time out after opening an empty PNG. Retry only the
+    # observation, never the preceding key or any failed pixel assertion.
+    command = ["import", "-window", str(window), str(image)]
+    try:
+        subprocess.run(command, env=env, check=True, timeout=5)
+    except subprocess.TimeoutExpired:
+        image.unlink(missing_ok=True)
+        if process.poll() is not None:
+            raise
+        subprocess.run(command, env=env, check=True, timeout=5)
+    with Image.open(image) as frame:
+        return frame.convert("RGB")
+
+
+def painted_wide_cursor(receipt, block, measure):
+    # Vim can publish its new cell width before the compositor presents it.
+    # Both cells use the same color, so a nonempty region alone is ambiguous.
+    if receipt.get("render", {}).get("cursor", {}).get("width") != 2:
+        return None
+    region = measure()
+    return region if region and region["width"] >= block["width"] * 1.8 else None
+
+
 def read_vim_state(path, timeout=0.25):
     """Read a complete receipt, tolerating only a bounded publication gap.
 
@@ -298,9 +322,7 @@ def main():
     def state():
         return read_vim_state(state_file)
     def capture(name):
-        image = out / f"{name}.png"
-        subprocess.run(["import", "-window", str(window), str(image)], env=env, check=True, timeout=5)
-        return Image.open(image).convert("RGB")
+        return capture_window(window, out / f"{name}.png", env, app)
     def color_count(name, rgb=(0x19, 0xc3, 0xa7)):
         image = capture(name)
         counts = image.getcolors(image.width * image.height) or []
@@ -667,8 +689,9 @@ def main():
         report["cursor_foreground_pixels"] = color_count("cursor-readable-ink", (0x10, 0x20, 0x30))
         assert report["cursor_foreground_pixels"] > 0, "solid block must repaint its glyph in the cursor foreground"
         xdo("key", "Right")
-        wide = wait_for(lambda: state().get("render", {}).get("cursor", {}).get("width") == 2
-                        and cursor_region("cursor-wide", block_rgb), "wide native cursor", app)
+        wide = wait_for(lambda: painted_wide_cursor(
+            state(), block_cursor, lambda: cursor_region("cursor-wide", block_rgb)),
+            "wide native cursor", app)
         assert wide["width"] >= block_cursor["width"] * 1.8, (block_cursor, wide)
         xdo("key", "Left", "i")
         insert_cursor = wait_for(lambda: cursor_shape("vertical") and cursor_region("cursor-insert", insert_rgb), "native insertion bar RGB", app)

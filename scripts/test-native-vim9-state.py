@@ -11,6 +11,33 @@ spec.loader.exec_module(smoke)
 
 
 class NativeVimStateTests(unittest.TestCase):
+    def test_wide_receipt_and_painted_pixels_must_agree(self):
+        measure = mock.Mock(side_effect=[None, {"width": 12}, {"width": 21}, {"width": 24}])
+        before = {"width": 12}
+        self.assertIsNone(smoke.painted_wide_cursor({}, before, measure))
+        measure.assert_not_called()
+        receipt = {"render": {"cursor": {"width": 2}}}
+        for _ in range(3):
+            self.assertIsNone(smoke.painted_wide_cursor(receipt, before, measure))
+        self.assertEqual(smoke.painted_wide_cursor(receipt, before, measure), {"width": 24})
+
+    def test_capture_timeout_retries_same_window_once_and_discards_partial_file(self):
+        image = mock.Mock()
+        timeout = smoke.subprocess.TimeoutExpired("import", 5)
+        with mock.patch.object(smoke.subprocess, "run", side_effect=timeout) as run:
+            with self.assertRaises(smoke.subprocess.TimeoutExpired):
+                smoke.capture_window(42, image, {}, mock.Mock(**{"poll.return_value": None}))
+        image.unlink.assert_called_once_with(missing_ok=True)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args_list[0], run.call_args_list[1])
+
+    def test_capture_nonzero_exit_is_not_retried(self):
+        failure = smoke.subprocess.CalledProcessError(1, "import")
+        with mock.patch.object(smoke.subprocess, "run", side_effect=failure) as run:
+            with self.assertRaises(smoke.subprocess.CalledProcessError):
+                smoke.capture_window(42, mock.Mock(), {}, mock.Mock())
+        run.assert_called_once()
+
     def test_resize_requires_three_native_views_at_the_new_geometry(self):
         before = (83, 28)
         render = dict(supported=True, columns=58, rows=23, views=[{}, {}, {}])
