@@ -103,6 +103,77 @@ impl ReadTarget {
             (Err(_), _) => Err("Cannot inspect local file".into()),
         }
     }
+
+    fn read_local(mut self, project: Option<&Path>) -> PreviewResult {
+        let display = self.path.clone();
+        #[cfg(target_os = "linux")]
+        let directory;
+        if let Some(root) = project {
+            use std::path::Component;
+            let invalid = "Preview requires a file inside the selected project";
+            let relative = self.path.strip_prefix(root).map_err(|_| invalid)?;
+            if !root.is_absolute()
+                || relative.as_os_str().is_empty()
+                || !relative
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(name) if name != ".git"))
+            {
+                return Err(invalid.into());
+            }
+            let parent = self.path.parent().ok_or(invalid)?;
+            if let ReadLocation::Fallback(path, _) = &self.location {
+                if path.parent() != Some(parent)
+                    || path.file_name().is_none_or(|name| name == ".git")
+                {
+                    return Err(invalid.into());
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                use std::os::unix::fs::OpenOptionsExt;
+                // Pin each directory without following symlinks. Keep the last
+                // descriptor alive for both the exact and line-suffix lookups.
+                let mut options = std::fs::OpenOptions::new();
+                options.read(true).custom_flags(
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                );
+                let mut dir = options.open("/").map_err(|_| invalid)?;
+                let held = |file: &std::fs::File| {
+                    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+                };
+                for component in parent.components().skip(1) {
+                    let Component::Normal(name) = component else {
+                        return Err(invalid.into());
+                    };
+                    dir = options.open(held(&dir).join(name)).map_err(|_| invalid)?;
+                }
+                directory = dir;
+                self.path = held(&directory).join(self.path.file_name().ok_or(invalid)?);
+                if let ReadLocation::Fallback(path, _) = &mut self.location {
+                    *path = held(&directory).join(path.file_name().ok_or(invalid)?);
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            for ancestor in parent.ancestors() {
+                if !std::fs::symlink_metadata(ancestor).is_ok_and(|m| m.is_dir()) {
+                    return Err(invalid.into());
+                }
+            }
+        }
+        let (path, location) = self.resolve()?;
+        let content = crate::local_preview::load(&path)?;
+        Ok(LoadedPreview {
+            path: if project.is_some() {
+                display.with_file_name(path.file_name().ok_or("Missing preview filename")?)
+            } else {
+                path
+            },
+            location,
+            content,
+            remote: None,
+        })
+    }
 }
 
 struct LoadedPreview {
@@ -259,6 +330,7 @@ enum PreviewShortcut {
 
 pub struct LocalPreviewPanel {
     session_id: String,
+    project_root: Option<PathBuf>,
     path: PathBuf,
     visible: bool,
     owns_escape: bool,
@@ -297,6 +369,7 @@ impl Default for LocalPreviewPanel {
     fn default() -> Self {
         Self {
             session_id: String::new(),
+            project_root: None,
             path: PathBuf::new(),
             visible: false,
             owns_escape: false,
@@ -351,6 +424,21 @@ impl LocalPreviewPanel {
         let target = ReadTarget::reference(target, cwd, location)?;
         self.present(session_id, &target.path);
         self.candidate = Some(target);
+        Ok(())
+    }
+
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "Native Codex IDE preview entry point")
+    )]
+    pub(crate) fn open_project_reference(
+        &mut self,
+        session_id: String,
+        target: &str,
+        root: &Path,
+    ) -> Result<(), String> {
+        self.open_reference(session_id, target, root, None)?;
+        self.project_root = Some(root.to_owned());
         Ok(())
     }
 
@@ -426,6 +514,7 @@ impl LocalPreviewPanel {
         };
         let (tx, rx) = mpsc::sync_channel(1);
         let worker_target = target.clone();
+        let project_root = self.project_root.clone();
         if std::thread::Builder::new()
             .name("local-file-preview".into())
             .spawn(move || {
@@ -445,14 +534,7 @@ impl LocalPreviewPanel {
                         remote: Some(remote),
                     })
                 } else {
-                    worker_target.resolve().and_then(|(path, location)| {
-                        crate::local_preview::load(&path).map(|content| LoadedPreview {
-                            path,
-                            location,
-                            content,
-                            remote: None,
-                        })
-                    })
+                    worker_target.read_local(project_root.as_deref())
                 };
                 let _ = tx.send(result);
             })
@@ -571,6 +653,7 @@ impl LocalPreviewPanel {
         self.owns_escape = false;
         self.pending_shortcut = None;
         self.path.clear();
+        self.project_root = None;
         self.candidate = None;
         self.last_request = None;
         self.text = None;
@@ -2060,6 +2143,48 @@ mod tests {
         assert!(panel.candidate.is_some());
         assert!(panel.text.is_none());
     }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn codex_project_preview_checks_parent_directories_at_confirmation_and_reload() {
+        let base = std::env::temp_dir().join(format!("ember-preview-{}", uuid::Uuid::new_v4()));
+        let root = base.join("project");
+        let source = root.join("src");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("demo.rs"), "test").unwrap();
+        let mut panel = LocalPreviewPanel::default();
+        panel
+            .open_project_reference("demo".into(), "src/demo.rs:10:2", &root)
+            .unwrap();
+        assert!(panel.pending.is_none());
+        let requested = panel.candidate.as_ref().unwrap().clone();
+        let loaded = requested
+            .clone()
+            .read_local(panel.project_root.as_deref())
+            .unwrap();
+        assert_eq!(loaded.location.unwrap().line, 10);
+        assert_eq!(loaded.path, source.join("demo.rs"));
+        let outside = base.join("outside");
+        std::fs::rename(&source, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &source).unwrap();
+        assert!(requested.read_local(panel.project_root.as_deref()).is_err());
+        assert!(ReadTarget::exact(loaded.path)
+            .read_local(Some(&root))
+            .is_err());
+        assert!(ReadTarget::exact(outside.join("demo.rs"))
+            .read_local(Some(&root))
+            .is_err());
+        std::fs::remove_file(&source).unwrap();
+        std::fs::rename(&outside, &source).unwrap();
+        std::fs::rename(&root, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &root).unwrap();
+        assert!(ReadTarget::exact(source.join("demo.rs"))
+            .read_local(Some(&root))
+            .is_err());
+        panel.close();
+        assert!(panel.project_root.is_none());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn source_location_keeps_exact_colon_filename_first() {
         let dir =

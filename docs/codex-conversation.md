@@ -14,26 +14,75 @@ The sidebar's “Codex IDE” button opens a dedicated local-project workspace. 
 
 Files and images are opened through the same local read-only preview panel after a click. This workspace owns keyboard input while open and does not send messages through the underlying terminal or the restricted Agent Task driver.
 
+Open **提问目录** to see a numbered list of confirmed questions in the
+loaded conversation. Pick a preview to jump directly to that question.
+Clear any active search to show the directory and navigation buttons.
 Use **上一问** and **下一问** to move between loaded questions. At the end
 of the conversation, **上一问** selects the most recent question. Scrolling
 up or selecting a question pauses automatic scrolling. New replies and
 streaming updates light up **有新内容 ↓**. Click it or **回到最新** to
 resume following the conversation. Loading earlier turns keeps your place.
 
-**搜索当前对话内容** (Ctrl+F) searches the loaded messages, tool details and file paths
-as literal text, ignoring case. Each matching message counts once. Use
-**上一条** / **下一条** or Shift+Enter / Enter in the search field to move
-between matches. **清空** or Esc restores the conversation. Load earlier
-turns to include more history. Clicking **有新内容 ↓** during a search
-clears the filter and returns to live output. Approvals remain separate and visible.
+**搜索当前对话内容** (Ctrl+F) searches loaded messages, tool details and
+file paths as literal text, ignoring case. Each matching message counts
+once. After typing, choose **全部** (all), **提问** (confirmed prompts),
+**回复** (replies and plans) or **操作** (activities). Changing scope keeps
+the current match when possible, otherwise it selects the first result.
+Use **上一条** / **下一条** or Shift+Enter / Enter to move between matches.
+Load earlier turns to include more history.
+
+Choose **定位原文** or press Alt+Enter in the search field to read the
+selected message in context with automatic scrolling paused. This opens a
+matched activity and leaves other activities as you had them. A pending
+message cannot be located until it is confirmed. **清空** or Esc returns
+to your previous reading position instead. Closing search resets the scope
+to **全部**. **有新内容 ↓** returns to live output. Approvals stay visible.
+
+**会话文件** lists up to 128 distinct project paths from loaded messages
+and tool activity, most recent first. It considers the same 16 references
+per message as the inline buttons. Filter by relative path. **变更记录**
+identifies an explicit file-change record when available. It makes no claim
+about the current file on disk. Building the list never scans the project.
+
+Choose **预览** and confirm to read a file, keeping its source location
+when available. Project previews reject symbolic links and paths outside
+the project. **定位原文** jumps to the latest mention. **插入路径** appends
+only the relative path to the draft, without a line number or attachment.
+
+Choose **复用** on a question to reuse its text or **引用** on a reply to
+append a Markdown quote. **引用代码** inserts only the selected code block
+with a Markdown fence and leaves a blank line for your question. These
+actions reuse a trailing blank line when you append more text. They keep
+your existing draft and images, leave out the original message's attachments,
+and place the cursor at the end for editing. Nothing is sent until you
+send it. If the combined text
+would exceed 128 KiB in UTF-8, the draft stays unchanged.
+
+You can start writing the next message immediately after sending, even
+while the conversation is being created, a reply is streaming, or approval
+is pending. **引用** captures the reply so far. The new draft and its images
+stay separate from the message in flight. Once the turn ends, press
+**发送** or Ctrl+Enter to send the next message. Nothing is queued.
 
 Unsent text, image paths and attachments stay in this window, keyed by the
 project directory and thread. Each project has a separate new-thread draft.
 Returning to a thread restores its draft, including after disconnecting.
+The history menu marks other conversations with unsent or recoverable
+messages as **[草稿]**, without displaying the draft text.
 Resolve drafts and attachments before archiving a thread.
 Ember checks that attached images still belong to the project before sending.
 Ember restores text and attachments if Codex rejects a submission or you
 interrupt the creation of a new thread.
-If you already started typing a follow-up, **切换暂存草稿** switches between
-the two drafts without sending either one. It also lets you review messages
+If you already started typing a follow-up, **切换暂存草稿** cycles through
+recoverable drafts without sending them. It also lets you review messages
 whose delivery was unconfirmed at disconnect.
+
+The one-line **计划** / **思考摘要** control opens a scrollable view of
+the plan and summary supplied by Codex. Click it again or press Esc to
+close it. The conversation keeps its place.
+
+Each approval starts at the top of **完整原文**, the frozen request in
+JSON. Scroll through the command, working directory or file changes
+before deciding. **查看摘要** switches to a shorter view that can be
+truncated. Use **查看完整原文** to return. **仅允许这一次** and **拒绝**
+apply to this request alone.
