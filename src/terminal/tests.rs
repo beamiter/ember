@@ -4160,6 +4160,26 @@ fn bracketed_paste_mode_is_tracked() {
 }
 
 #[test]
+fn codex_image_paste_requires_a_live_fullscreen_hint() {
+    let mut terminal = TerminalState::new(8, 2);
+    terminal.process_input(b"\x1b]7501;state=idle:app=codex\x07");
+    assert_eq!(terminal.codex_image_paste_flags(), None);
+    terminal.process_input(b"\x1b]133;A\x07\x1b[?1049h\x1b[>7u");
+    terminal.process_input(b"\x1b]7501;state=done:app=codex-notes\x07");
+    assert_eq!(terminal.codex_image_paste_flags(), None);
+    terminal.process_input(b"\x1b]7501;state=working:app=co");
+    assert_eq!(terminal.codex_image_paste_flags(), None);
+    terminal.process_input(b"dex\x1b\\");
+    assert_eq!(terminal.codex_image_paste_flags(), Some(7));
+    terminal.process_input(b"\x1b]7501;state=done:app=codex\x07\x1b]7501;state=idle:app=codex\x07");
+    assert_eq!(terminal.codex_image_paste_flags(), Some(7));
+    terminal.process_input(b"\x1b[?1049l\x1b[?1049h");
+    assert_eq!(terminal.codex_image_paste_flags(), None);
+    terminal.process_input(b"\x1b]7501;state=idle:app=codex\x07\x1bc\x1b[?1049h");
+    assert_eq!(terminal.codex_image_paste_flags(), None);
+}
+
+#[test]
 fn kitty_keyboard_flags_can_be_set_queried_and_popped() {
     let mut terminal = TerminalState::new(8, 2);
 

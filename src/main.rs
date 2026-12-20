@@ -134,7 +134,7 @@ use app::events::{
 };
 use app::mouse::{MouseMotion, MouseReportSpace};
 use base64::Engine;
-use clipboard::{ClipboardContent, ClipboardManager};
+use clipboard::{ClipboardContent, ClipboardManager, TerminalPaste};
 use eframe::egui;
 pub(crate) use jterm_core::char_width;
 use jterm_engine::mouse::MousePosition;
@@ -975,6 +975,7 @@ enum PasteOrigin {
 enum PasteRequestError {
     Unsafe(crate::review_text::ReviewTextError),
     Write(PasteWriteError),
+    ImageTargetChanged,
 }
 
 #[derive(Debug)]
@@ -1015,6 +1016,7 @@ impl std::fmt::Display for PasteRequestError {
         match self {
             Self::Unsafe(error) => write!(formatter, "unsafe prompt text: {error}"),
             Self::Write(error) => error.fmt(formatter),
+            Self::ImageTargetChanged => formatter.write_str("Codex image paste target changed"),
         }
     }
 }
@@ -1164,17 +1166,52 @@ fn write_paste_to_session(
     Ok(true)
 }
 
-fn clipboard_text(clipboard: Option<&ClipboardManager>) -> Result<String, String> {
-    match clipboard
+fn clipboard_paste(
+    clipboard: Option<&ClipboardManager>,
+    session: &Session,
+) -> Result<TerminalPaste, String> {
+    let image_shortcut = session.terminal.lock().codex_image_paste_flags().is_some();
+    clipboard
         .ok_or("Clipboard is unavailable")?
-        .paste_contents()
-        .map_err(|error| format!("Paste failed: {error}"))?
-    {
-        ClipboardContent::Text(text) => Ok(text),
-        ClipboardContent::Binary(_) => {
-            Err("Image paste requires an OSC 5522-aware application".into())
-        }
+        .terminal_paste(image_shortcut)
+        .map_err(|error| format!("Paste failed: {error}"))
+}
+
+fn paste_clipboard_into_session(
+    session: &mut Session,
+    paste: TerminalPaste,
+    paste_confirm: bool,
+    direct_input_blocked: bool,
+    pending: &mut Option<crate::app::state::PendingPasteConfirm>,
+) -> Result<bool, PasteRequestError> {
+    if let TerminalPaste::Text(text) = paste {
+        return paste_text_into_session(
+            session,
+            text,
+            paste_confirm,
+            PasteOrigin::Clipboard,
+            false,
+            direct_input_blocked,
+            pending,
+        );
     }
+    // Keep the entire synthetic chord behind older input. It is an application
+    // key, never bracketed text, binary data or an OSC read capability.
+    ensure_direct_paste_route_available(direct_input_blocked, !session.pending_input.is_empty())
+        .map_err(PasteRequestError::Write)?;
+    let flags = session
+        .terminal
+        .lock()
+        .codex_image_paste_flags()
+        .ok_or(PasteRequestError::ImageTargetChanged)?;
+    let key = jterm_engine::input::codex_image_paste(flags);
+    session
+        .shell
+        .write(&key)
+        .map_err(|e| PasteRequestError::Write(PasteWriteError::Write(e)))?;
+    session.terminal.lock().note_user_input(&key);
+    session.scroll_after_input();
+    Ok(true)
 }
 
 fn paste_text_into_session(
@@ -8041,13 +8078,11 @@ impl eframe::App for TerminalApp {
                 {
                     break;
                 }
-                let result = paste.clipboard.and_then(|text| {
-                    paste_text_into_session(
+                let result = paste.clipboard.and_then(|content| {
+                    paste_clipboard_into_session(
                         session,
-                        text,
+                        content,
                         self.config.paste_confirm,
-                        PasteOrigin::Clipboard,
-                        false,
                         user_input_flush_blocked,
                         &mut self.pending_paste_confirm,
                     )

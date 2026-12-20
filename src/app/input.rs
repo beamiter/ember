@@ -2,7 +2,7 @@
 
 use super::events::build_keybinding_string;
 use super::state::TerminalApp;
-use crate::{config, keybindings, layout};
+use crate::{clipboard::TerminalPaste, config, keybindings, layout};
 use eframe::egui;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1266,7 +1266,7 @@ fn copy_selection_route(has_terminal_text: bool, has_command_blocks: bool) -> Co
 #[derive(Default)]
 pub(crate) struct DeferredPastes {
     pub(crate) session_id: Option<String>,
-    presses: std::collections::VecDeque<(usize, Result<String, String>)>,
+    presses: std::collections::VecDeque<(usize, Result<TerminalPaste, String>)>,
     position: usize,
     pub(crate) boundaries: Vec<PasteBoundary>,
     pub(crate) editor_action: Option<(keybindings::Command, Vec<egui::Event>)>,
@@ -1276,7 +1276,7 @@ pub(crate) struct DeferredPastes {
 pub(crate) struct PasteBoundary {
     pub(crate) event: usize,
     pub(crate) offset: usize,
-    pub(crate) clipboard: Result<String, String>,
+    pub(crate) clipboard: Result<TerminalPaste, String>,
     pub(crate) held: crate::ui::HeldKittyKeys,
 }
 
@@ -1289,7 +1289,7 @@ impl DeferredPastes {
         &mut self,
         session_id: &str,
         position: usize,
-        read: impl FnOnce() -> Result<String, String>,
+        read: impl FnOnce() -> Result<TerminalPaste, String>,
     ) {
         // Snapshot before a later Copy in the same frame can replace the text.
         // Bound both the number of reads and all retained clipboard text.
@@ -1298,12 +1298,14 @@ impl DeferredPastes {
         let result = if self.presses.len() >= 8 || self.bytes >= LIMIT {
             Err("Too much pending clipboard input".into())
         } else {
-            read().and_then(|text| {
-                if text.len() > LIMIT - self.bytes {
-                    return Err("Too much pending clipboard input".into());
+            read().and_then(|paste| {
+                if let TerminalPaste::Text(text) = &paste {
+                    if text.len() > LIMIT - self.bytes {
+                        return Err("Too much pending clipboard input".into());
+                    }
+                    self.bytes += text.len();
                 }
-                self.bytes += text.len();
-                Ok(text)
+                Ok(paste)
             })
         };
         self.presses.push_back((position, result));
@@ -2080,8 +2082,9 @@ impl TerminalApp {
             self.set_status("Exited Agent terminals are read-only");
             return false;
         }
-        let text = match crate::clipboard_text(self.clipboard.as_ref()) {
-            Ok(text) => text,
+        let session = self.session_manager.get_active_session_mut();
+        let paste = match crate::clipboard_paste(self.clipboard.as_ref(), session) {
+            Ok(paste) => paste,
             Err(error) => {
                 self.set_status_for(error, std::time::Duration::from_secs(4));
                 return false;
@@ -2096,12 +2099,10 @@ impl TerminalApp {
             .as_deref()
             .is_none_or(|session_id| self.direct_input_is_blocked_for_session(session_id));
         let session = self.session_manager.get_active_session_mut();
-        match crate::paste_text_into_session(
+        match crate::paste_clipboard_into_session(
             session,
-            text,
+            paste,
             self.config.paste_confirm,
-            crate::PasteOrigin::Clipboard,
-            false,
             direct_input_blocked,
             &mut self.pending_paste_confirm,
         ) {
@@ -4001,7 +4002,7 @@ impl TerminalApp {
                     }
                     let session = self.session_manager.get_active_session_mut();
                     deferred_pastes.record(&session.metadata.session_id, position, || {
-                        crate::clipboard_text(self.clipboard.as_ref())
+                        crate::clipboard_paste(self.clipboard.as_ref(), session)
                     });
                     terminal_input_seen = true;
                     selection_postdates_terminal_input = false;
@@ -6084,14 +6085,16 @@ mod tests {
         let mut batch = DeferredPastes::default();
         let held = Default::default();
         let mut clipboard = "中文".to_owned();
-        batch.record("left", 1, || Ok(clipboard.clone()));
+        batch.record("left", 1, || Ok(TerminalPaste::Text(clipboard.clone())));
         clipboard = "new selection".to_owned();
-        batch.record("left", 2, || Ok(clipboard));
+        batch.record("left", 2, || Ok(TerminalPaste::ImageShortcut));
+        batch.record("left", 3, || Ok(TerminalPaste::Text(clipboard)));
         assert_eq!(batch.session_id.as_deref(), Some("left"));
         assert!(!batch.mark(0, 0, &held));
         assert!(batch.mark(1, 3, &held));
         assert!(batch.mark(2, 3, &held));
-        assert!(!batch.mark(3, 6, &held));
+        assert!(batch.mark(3, 6, &held));
+        assert!(!batch.mark(4, 6, &held));
         let positions: Vec<_> = batch
             .boundaries
             .into_iter()
@@ -6099,7 +6102,11 @@ mod tests {
             .collect();
         assert_eq!(
             positions,
-            [(3, Ok("中文".into())), (3, Ok("new selection".into()))]
+            [
+                (3, Ok(TerminalPaste::Text("中文".into()))),
+                (3, Ok(TerminalPaste::ImageShortcut)),
+                (6, Ok(TerminalPaste::Text("new selection".into())))
+            ]
         );
     }
 
@@ -6108,7 +6115,7 @@ mod tests {
         let mut batch = DeferredPastes::default();
         let held = Default::default();
         for i in 0..8 {
-            batch.record("left", i, || Ok("x".into()));
+            batch.record("left", i, || Ok(TerminalPaste::Text("x".into())));
         }
         batch.record("left", 8, || panic!("too many reads"));
         for i in 0..9 {

@@ -28,6 +28,82 @@ enum KittyImageLayer {
     AboveText,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImageAction {
+    Open,
+    Copy,
+}
+
+impl ImageAction {
+    fn for_pointer(modifiers: egui::Modifiers, link: bool) -> Option<Self> {
+        if modifiers.is_none() {
+            Some(Self::Open)
+        } else if !link && modifiers.matches_exact(egui::Modifiers::CTRL) && !modifiers.mac_cmd {
+            Some(Self::Copy)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ImagePress {
+    revision: u64,
+    origin: egui::Pos2,
+    action: ImageAction,
+}
+
+// Use event-time modifiers on both edges. A fast Ctrl-click may release
+// Ctrl before this frame is painted, or drag away and back in one frame.
+fn image_gesture(
+    pending: &mut Option<ImagePress>,
+    events: &[egui::Event],
+    revision: u64,
+    visible: egui::Rect,
+    link_at: impl Fn(egui::Pos2) -> bool,
+) -> Option<ImageAction> {
+    let mut clicked = None;
+    for event in events {
+        match *event {
+            egui::Event::PointerButton {
+                button: egui::PointerButton::Primary,
+                pressed,
+                pos,
+                modifiers,
+            } => {
+                let action = ImageAction::for_pointer(modifiers, modifiers.ctrl && link_at(pos))
+                    .filter(|_| visible.contains(pos));
+                if pressed {
+                    *pending = action.map(|action| ImagePress {
+                        revision,
+                        origin: pos,
+                        action,
+                    });
+                } else if let Some(press) = pending.take() {
+                    if press.revision == revision
+                        && press.origin.distance(pos) <= 4.0
+                        && Some(press.action) == action
+                    {
+                        clicked = action;
+                    }
+                }
+            }
+            egui::Event::PointerMoved(pos)
+                if pending.is_some_and(|p| p.origin.distance(pos) > 4.0) =>
+            {
+                *pending = None;
+            }
+            egui::Event::WindowFocused(false)
+            | egui::Event::PointerGone
+            | egui::Event::MouseWheel { .. } => {
+                *pending = None;
+            }
+            _ => {}
+        }
+    }
+    clicked
+}
+
 impl KittyImageLayer {
     const BACKGROUND_CUTOFF: i32 = i32::MIN / 2;
 
@@ -1899,6 +1975,8 @@ pub struct TerminalRenderer {
     last_ime_rect: Option<egui::Rect>,
     // Kitty graphics texture cache with count and byte-budget eviction.
     texture_cache: kitty_textures::Cache,
+    // Globally unique content revision, not the reusable wire image ID.
+    image_press: Option<ImagePress>,
     /// Shared across all three Kitty z-layers in one transformed frame. This
     /// bounds P1's all-or-nothing raw/projected rectangle validation while
     /// retaining the legacy identity rendering path without a new cap.
@@ -2156,6 +2234,7 @@ impl TerminalRenderer {
             projected_scroll_request: None,
             gpu_rendering: true,
             texture_cache: kitty_textures::Cache::default(),
+            image_press: None,
             projected_kitty_rows_remaining: None,
             wgpu_render_state: None,
             gpu_surface_id: gpu::callback::GridSurfaceId::allocate(),
@@ -3040,9 +3119,9 @@ impl TerminalRenderer {
         char_width: f32,
         line_height: f32,
         layer: KittyImageLayer,
-    ) {
+    ) -> Option<(crate::kitty_graphics::KittyImage, egui::Rect)> {
         if !viewport.is_available() && self.retained_graphics.is_none() {
-            return;
+            return None;
         }
         let viewport_rows = i64::try_from(viewport.rows()).unwrap_or(i64::MAX);
         let graphics = self.retained_graphics.clone();
@@ -3092,6 +3171,10 @@ impl TerminalRenderer {
 
         let painter = painter.with_clip_rect(content_rect);
         let pixels_per_point = ctx.pixels_per_point().max(0.1);
+        let pointer = (!placements.is_empty() && matches!(layer, KittyImageLayer::AboveText))
+            .then(|| ctx.input(|i| i.pointer.interact_pos()))
+            .flatten();
+        let mut hit = None;
         for (placement, viewport_row, viewport_col) in placements {
             let Some(image) = graphics.as_ref().map_or_else(
                 || terminal.kitty_graphics.get_image(placement.image_id),
@@ -3181,7 +3264,17 @@ impl TerminalRenderer {
                 texture_id: texture.id(),
             };
             painter.add(egui::Shape::mesh(mesh));
+            // Only a successfully painted foreground placement can be clicked.
+            // Later placements cover earlier ones. Clone the source Arc, never
+            // the scaled texture uploaded to the GPU.
+            if let Some(point) = pointer {
+                let visible = image_rect.intersect(painter.clip_rect());
+                if visible.is_positive() && visible.contains(point) {
+                    hit = Some((image.clone(), visible));
+                }
+            }
         }
+        hit
     }
 
     fn projected_kitty_anchor(
@@ -5492,6 +5585,7 @@ impl TerminalRenderer {
             self.foreground_footer_rect = None;
             self.dragging_scrollbar = false;
             self.local_selection_terminal = None;
+            self.image_press = None;
             self.projected_scroll_request = None;
             self.block_click = None;
             self.block_menu_action = None;
@@ -6630,7 +6724,7 @@ impl TerminalRenderer {
         // Zero/positive z-index images are above terminal text and UI chrome;
         // a terminal graphic must not be washed by a later translucent card
         // fill. Keep the cursor as the final UI affordance so it stays visible.
-        self.paint_kitty_image_layer(
+        let image_hit = self.paint_kitty_image_layer(
             ui.ctx(),
             &painter,
             terminal,
@@ -6640,6 +6734,57 @@ impl TerminalRenderer {
             line_height,
             KittyImageLayer::AboveText,
         );
+        let image_hit = image_hit.filter(|_| {
+            interaction_enabled
+                && native_buffer.is_none()
+                && !scrolled
+                && !pointer_left_window
+                && !self.dragging_scrollbar
+                && !block_press_claimed
+                && !response.dragged()
+                && (response.hovered() || response.is_pointer_button_down_on())
+        });
+        if let Some((image, visible)) = image_hit {
+            if ImageAction::for_pointer(modifiers, hovered_link.is_some()).is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let action = ui.input(|input| {
+                image_gesture(
+                    &mut self.image_press,
+                    &input.events,
+                    image.revision,
+                    visible,
+                    |pos| {
+                        let (row, col) = selection_point(pos);
+                        links.iter().any(|link| {
+                            link.line == row
+                                && (link.col_start..link.col_end).contains(&col)
+                                && crate::link::host_activation_allowed(
+                                    link.link_type,
+                                    mouse_enabled,
+                                )
+                        })
+                    },
+                )
+            });
+            if let Some(action) = action.filter(|_| {
+                response.clicked_by(egui::PointerButton::Primary)
+                    && !response.double_clicked()
+                    && !response.triple_clicked()
+            }) {
+                let handoff = match action {
+                    ImageAction::Copy => jterm_core::image_viewer::copy_rgba,
+                    ImageAction::Open => jterm_core::image_viewer::open_rgba,
+                };
+                if let Err(error) = handoff(image.width, image.height, image.data, |pixels| {
+                    pixels.as_slice()
+                }) {
+                    log::warn!("Could not {action:?} terminal image: {error}");
+                }
+            }
+        } else {
+            self.image_press = None;
+        }
 
         if let Some(frame) = &native_buffer {
             crate::vim9_buffer::paint(
@@ -8341,6 +8486,54 @@ impl TerminalRenderer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn image_copy_yields_to_links_and_checks_both_edges() {
+        use egui::{Event, Modifiers, PointerButton};
+        let pos = egui::pos2(14., 18.);
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(60., 60.));
+        let edge = |pressed, modifiers| Event::PointerButton {
+            button: PointerButton::Primary,
+            pressed,
+            pos,
+            modifiers,
+        };
+        let ctrl = Modifiers::CTRL;
+        let none = Modifiers::NONE;
+        let click = |events: &[Event], link| image_gesture(&mut None, events, 3, area, |_| link);
+        assert_eq!(
+            click(&[edge(true, none), edge(false, none)], true),
+            Some(ImageAction::Open)
+        );
+        let copy = [
+            edge(true, ctrl),
+            edge(false, ctrl),
+            Event::ModifiersChanged(none),
+        ];
+        assert_eq!(click(&copy, false), Some(ImageAction::Copy));
+        assert_eq!(click(&copy, true), None);
+        assert_eq!(click(&[edge(true, ctrl), edge(false, none)], false), None);
+        assert_eq!(
+            click(
+                &[
+                    edge(true, ctrl),
+                    Event::PointerMoved(egui::pos2(30., 18.)),
+                    edge(false, ctrl)
+                ],
+                false
+            ),
+            None
+        );
+        let mut pending = None;
+        assert_eq!(
+            image_gesture(&mut pending, &[edge(true, ctrl)], 3, area, |_| false),
+            None
+        );
+        assert_eq!(
+            image_gesture(&mut pending, &[edge(false, ctrl)], 4, area, |_| false),
+            None
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -11302,17 +11495,29 @@ mod tests {
             .unwrap();
         let viewport = terminal.projected_viewport(HistoryProjection::identity(), false);
         let ctx = egui::Context::default();
-        let mut output = ctx.run_ui(Default::default(), |ui| {
-            renderer.paint_kitty_image_layer(
-                &ctx,
-                ui.painter(),
-                &terminal,
-                &viewport,
-                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(160., 24.)),
-                2.,
-                1.,
-                KittyImageLayer::AboveText,
-            );
+        let input = egui::RawInput {
+            events: vec![egui::Event::PointerMoved(egui::pos2(1., 0.5))],
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            let (source, rect) = renderer
+                .paint_kitty_image_layer(
+                    &ctx,
+                    ui.painter(),
+                    &terminal,
+                    &viewport,
+                    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(160., 24.)),
+                    2.,
+                    1.,
+                    KittyImageLayer::AboveText,
+                )
+                .unwrap();
+            assert_eq!(rect.size(), egui::vec2(2., 1.));
+            assert_eq!((source.width, source.height), (8, 4));
+            assert!(std::sync::Arc::ptr_eq(
+                &source.data,
+                &terminal.kitty_graphics.get_image(17).unwrap().data
+            ));
         });
         // The 4x2 crop fills a 2x1 cell. Sampling the whole 8x4 source as
         // though it filled that cell would lose half the detail on each axis.

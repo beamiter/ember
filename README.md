@@ -1994,6 +1994,17 @@ Agent and Tasks surfaces remain available.
 滚动范围受终端的 scrollback 容量限制。
 新会话、任务终端和恢复的会话采用相同设置，不改写 CLI 配置文件。
 
+在本地全屏 Codex CLI 会话中，可以直接操作回复和侧栏里的图片。
+
+- **左键单击** 用系统默认图片查看器打开预览图。
+- **`Ctrl` + 左键单击** 复制预览图到剪贴板。已有的链接仍优先按链接处理。
+- **`Ctrl+Shift+V` 或 `Shift+Insert`** 粘贴文字或将剪贴板中的截图添加为附件。
+- **`Shift+Enter`** 在输入框里换行，继续编辑草稿。
+
+打开或复制的图片保留 Codex 发给终端的像素，分辨率可能低于原文件。
+图片粘贴已在 Codex CLI 0.179.0 上验证。使用旧版时可直接按 `Ctrl+V` 让 Codex 读取截图。
+图片剪贴板功能在 X11 下使用 `xclip`，在 Wayland 下使用 `wl-clipboard`。
+
 在 Codex CLI 的全屏备用屏幕中，单击回复里由 Codex 标出的图片链接即可在其右侧栏预览。
 在 Codex CLI 0.172.0-alpha.2 中，按 `Ctrl+X` 再按 `t` 打开 **Open in sidebar**，选中代码、Markdown 或图片文件并回车。
 打开预览后，按 `Ctrl+X` 再按 `s` 聚焦侧栏，按 `Ctrl+X` 再按 `z` 可放大或还原预览。

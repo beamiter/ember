@@ -677,6 +677,9 @@ pub struct TerminalState {
     /// A BEL arrived since the last `take_pending_bell`. Multiple rings in
     /// one batch collapse: the toast path is rate-limited per pane.
     pending_bell: bool,
+    /// OSC 7501 is a routing hint for explicit paste gestures only. It never
+    /// grants clipboard access or identifies the foreground process.
+    codex_cli: bool,
 
     /// Total lines ever pushed into `scrollback` (does not decrement on
     /// `pop_front`). Combined with current `scrollback.len()`, lets us

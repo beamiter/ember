@@ -130,6 +130,7 @@ impl TerminalState {
             colors: ColorState::new(TerminalDefaultColors::default()),
             pending_notifications: Vec::new(),
             pending_bell: false,
+            codex_cli: false,
             total_lines_scrolled: 0,
             next_raw_row_id,
             row_identity_revision: 1,

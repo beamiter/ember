@@ -92,6 +92,7 @@ impl super::TerminalState {
                 self.vt.screen.current_hyperlink = self.hyperlinks.apply_osc8(value);
             }
             NativeOsc::Color(command, value) => self.handle_osc_color(command, value),
+            NativeOsc::CodexState(_) => self.codex_cli = self.is_alt_buffer_active(),
             NativeOsc::Notification(notification) => notification.enqueue(
                 &mut self.pending_notifications,
                 || self.host_context.notification_app_name.clone(),
@@ -299,6 +300,7 @@ impl super::TerminalState {
         let before = self.vt.screen.use_alt_buffer;
         jterm_engine::native_alternate::leave_ember(self, restore_cursor);
         if before != self.vt.screen.use_alt_buffer {
+            self.codex_cli = false;
             self.retire_alternate_scroll();
         }
     }
@@ -385,6 +387,9 @@ impl super::TerminalState {
                     return;
                 }
                 if jterm_engine::native_alternate::apply_ember_mode(self, mode, enabled) {
+                    if !self.is_alt_buffer_active() {
+                        self.codex_cli = false;
+                    }
                     self.retire_alternate_scroll();
                 }
             }

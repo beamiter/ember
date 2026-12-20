@@ -44,6 +44,22 @@ mod unix_clipboard {
             .find(|mime| types.iter().any(|entry| entry.eq_ignore_ascii_case(mime)))
     }
 
+    fn image_only(types: &[String]) -> bool {
+        // X11 includes selection protocol targets alongside the MIME list.
+        // Leave text, files, URLs and ambiguous offers to ordinary paste.
+        first_offered_mime(types, IMAGE_MIME_TYPES).is_some()
+            && types.iter().all(|mime| {
+                mime.get(..6)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("image/"))
+                    || matches!(
+                        mime.as_str(),
+                        "TARGETS" | "TIMESTAMP" | "MULTIPLE" | "SAVE_TARGETS"
+                            // GTK advertises these icon and WebP aliases alongside PNG.
+                            | "application/ico" | "text/ico" | "audio/x-riff"
+                    )
+            })
+    }
+
     fn terminate_child_group(child: &mut Child) {
         // Clipboard helpers may fork while retaining our pipe. They are placed
         // in their own process group, so killing only the direct child is not
@@ -434,6 +450,21 @@ mod unix_clipboard {
             self.paste_contents_until(deadline)
         }
 
+        /// A host paste can delegate a pure image offer to the application.
+        /// Never snapshot binary data into the pending keyboard queue.
+        pub fn terminal_paste(&self, image_shortcut: bool) -> Result<super::TerminalPaste> {
+            let deadline = Instant::now() + CLIPBOARD_OPERATION_TIMEOUT;
+            if image_shortcut && image_only(&self.available_mime_types_until(deadline)) {
+                return Ok(super::TerminalPaste::ImageShortcut);
+            }
+            match self.paste_contents_until(deadline)? {
+                ClipboardContent::Text(text) => Ok(super::TerminalPaste::Text(text)),
+                ClipboardContent::Binary(_) => Err(anyhow::anyhow!(
+                    "Image paste requires an OSC 5522-aware application"
+                )),
+            }
+        }
+
         fn paste_contents_until(&self, deadline: Instant) -> Result<ClipboardContent> {
             if detect_wayland_clipboard() {
                 if let Some(types) = wl_list_types(deadline) {
@@ -517,18 +548,21 @@ mod unix_clipboard {
         }
 
         pub fn available_mime_types(&self) -> Result<Vec<String>> {
-            let deadline = Instant::now() + CLIPBOARD_OPERATION_TIMEOUT;
+            Ok(self.available_mime_types_until(Instant::now() + CLIPBOARD_OPERATION_TIMEOUT))
+        }
+
+        fn available_mime_types_until(&self, deadline: Instant) -> Vec<String> {
             if detect_wayland_clipboard() {
                 if let Some(types) = wl_list_types(deadline) {
-                    return Ok(types);
+                    return types;
                 }
             }
 
             if let Some(types) = xclip_list_types(deadline) {
-                return Ok(types);
+                return types;
             }
 
-            Ok(vec!["text/plain".to_string()])
+            vec!["text/plain".to_string()]
         }
 
         pub fn read_mime(&self, mime_type: &str) -> Result<Vec<u8>> {
@@ -561,6 +595,32 @@ mod unix_clipboard {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn codex_image_shortcut_preserves_every_mixed_text_offer() {
+            assert!(image_only(&["TARGETS".into(), "image/png".into()]));
+            let mut gtk = ["application/ico", "text/ico", "audio/x-riff"]
+                .map(String::from)
+                .to_vec();
+            assert!(!image_only(&gtk));
+            gtk.push("image/png".into());
+            assert!(image_only(&gtk));
+            gtk.push("text/plain".into());
+            assert!(!image_only(&gtk));
+            assert!(!image_only(&[]));
+            assert!(!image_only(&["application/octet-stream".into()]));
+            for mime in [
+                "UTF8_STRING",
+                "STRING",
+                "TEXT",
+                "text/plain",
+                "text/plain;charset=UTF-8",
+                "text/uri-list",
+                "text/html",
+            ] {
+                assert!(!image_only(&["image/png".into(), mime.into()]));
+            }
+        }
 
         #[test]
         fn clipboard_command_output_is_size_bounded() {
@@ -701,6 +761,10 @@ mod windows_clipboard {
             Ok(ClipboardContent::Text(String::new()))
         }
 
+        pub fn terminal_paste(&self, _image_shortcut: bool) -> Result<super::TerminalPaste> {
+            self.paste().map(super::TerminalPaste::Text)
+        }
+
         pub fn available_mime_types(&self) -> Result<Vec<String>> {
             Ok(vec!["text/plain".to_string()])
         }
@@ -716,3 +780,9 @@ pub use unix_clipboard::{ClipboardContent, ClipboardManager};
 
 #[cfg(windows)]
 pub use windows_clipboard::{ClipboardContent, ClipboardManager};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TerminalPaste {
+    Text(String),
+    ImageShortcut,
+}

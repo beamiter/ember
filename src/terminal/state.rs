@@ -471,6 +471,7 @@ impl super::TerminalState {
             colors: ColorState::new(TerminalDefaultColors::default()),
             pending_notifications: Vec::new(),
             pending_bell: false,
+            codex_cli: false,
             total_lines_scrolled: 0,
             next_raw_row_id,
             row_identity_revision: 1,
@@ -2542,6 +2543,7 @@ impl super::TerminalState {
         if self.vt.screen.use_alt_buffer {
             return;
         }
+        self.codex_cli = false;
         // A/B alone may be emitted by an application. A latched takeover
         // survives them until a shell-reported D and a later safe prompt.
         if self.chat_native_takeover_sequence.is_some()
@@ -4596,6 +4598,10 @@ impl super::TerminalState {
 
     pub fn is_alt_buffer_active(&self) -> bool {
         self.vt.screen.use_alt_buffer
+    }
+
+    pub fn codex_image_paste_flags(&self) -> Option<u16> {
+        (self.codex_cli && self.is_alt_buffer_active()).then(|| self.keyboard_enhancement_flags())
     }
 
     pub fn is_bracketed_paste_enabled(&self) -> bool {
