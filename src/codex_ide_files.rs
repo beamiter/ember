@@ -123,6 +123,8 @@ impl Change {
 enum ChangeAction {
     View,
     Toggle,
+    NextUnread,
+    ToggleCurrent,
 }
 
 #[derive(Debug)]
@@ -220,6 +222,9 @@ pub(super) struct Index {
     scope: Scope,
     // Scoped to the panel's project and thread alongside the file index.
     reviewed: HashMap<String, Change>,
+    // One change message can cover several paths. Follow the path as well
+    // as its evidence, independently of the selected mention or filters.
+    reviewing: Option<(String, Change)>,
     notes: notes::Notes,
     // Independent of the live mention cursor. Preserve insertion order even
     // when the transcript reorders files, or the filter hides picked paths.
@@ -327,6 +332,13 @@ impl Index {
                 .get(path)
                 .is_some_and(|&i| self.files[i].change == Some(*change))
         });
+        if self.reviewing.as_ref().is_some_and(|(path, change)| {
+            positions
+                .get(path)
+                .is_none_or(|&i| self.files[i].change != Some(*change))
+        }) {
+            self.reviewing = None;
+        }
         let before = self.picks.len();
         self.picks.retain(|pick| {
             positions
@@ -364,6 +376,18 @@ impl Index {
             .collect()
     }
 
+    fn next_unread(&self) -> Option<usize> {
+        let start = self
+            .reviewing
+            .as_ref()
+            .and_then(|(path, _)| self.files.iter().position(|file| &file.path == path))
+            .map_or(0, |at| at + 1);
+        (start..self.files.len()).chain(0..start).find(|&i| {
+            let file = &self.files[i];
+            file.change.is_some() && !self.reviewed.contains_key(&file.path)
+        })
+    }
+
     fn change_action(
         &mut self,
         index: usize,
@@ -374,25 +398,52 @@ impl Index {
         let stale = "对话或变更记录已更新，请重新核对。";
         let file = &self.files[index];
         let change = file.change.ok_or(stale)?;
+        if (action == ChangeAction::NextUnread && self.next_unread() != Some(index))
+            || (action == ChangeAction::ToggleCurrent
+                && !self
+                    .reviewing
+                    .as_ref()
+                    .is_some_and(|(path, seen)| path == &file.path && *seen == change))
+        {
+            return Err(stale.into());
+        }
         if shown.root != latest.root || shown.thread_id != latest.thread_id {
             return Err(stale.into());
         }
         // Revalidate the change independently of the live mention and of
         // any older reference that was explicitly pinned for the draft.
         if shown.revision != latest.revision {
-            let mut fresh = Self::default();
+            let mut fresh = Self {
+                reviewed: self.reviewed.clone(),
+                reviewing: self.reviewing.clone(),
+                ..Default::default()
+            };
             fresh.refresh(latest);
-            if !fresh.files.iter().any(|new| {
-                new.path == file.path
-                    && new.change == Some(change)
-                    && (self.scope != Scope::Turn || new.turn_change)
-            }) {
+            let valid = match action {
+                ChangeAction::NextUnread => {
+                    fresh.reviewing == self.reviewing
+                        && fresh.next_unread().is_some_and(|i| {
+                            let new = &fresh.files[i];
+                            new.path == file.path && new.change == Some(change)
+                        })
+                }
+                ChangeAction::ToggleCurrent => fresh.reviewing == self.reviewing,
+                _ => fresh.files.iter().any(|new| {
+                    new.path == file.path
+                        && new.change == Some(change)
+                        && (self.scope != Scope::Turn || new.turn_change)
+                }),
+            };
+            if !valid {
                 return Err(stale.into());
             }
         }
         match action {
-            ChangeAction::View => Ok(Some(Action::Locate(change.id))),
-            ChangeAction::Toggle => {
+            ChangeAction::NextUnread | ChangeAction::View => {
+                self.reviewing = Some((file.path.clone(), change));
+                Ok(Some(Action::Locate(change.id)))
+            }
+            ChangeAction::ToggleCurrent | ChangeAction::Toggle => {
                 if self.reviewed.remove(&file.path).is_none() {
                     self.reviewed.insert(file.path.clone(), change);
                 }
@@ -634,12 +685,68 @@ impl Index {
         Ok(out)
     }
 
-    fn review_controls(&self, ui: &mut egui::Ui, total: usize) -> bool {
+    fn next_button(&self, ui: &mut egui::Ui, action: &mut Option<(usize, ChangeAction)>) {
+        ui.weak("全索引");
+        let next = self.next_unread();
+        let target = next.map(|i| (&self.files[i].path, self.files[i].change));
+        ui.push_id(("next-unread", &self.reviewing, target), |ui| {
+            if ui
+                .add_enabled(next.is_some(), egui::Button::new("下一未阅").small())
+                .on_hover_text("按全部已索引文件顺序循环查看未阅变更，不受筛选影响，不自动标为已阅")
+                .on_disabled_hover_text("已阅完全部已索引变更")
+                .clicked()
+            {
+                *action = next.map(|i| (i, ChangeAction::NextUnread));
+            }
+        });
+    }
+
+    fn review_bar(&mut self, ui: &mut egui::Ui, id: egui::Id) -> Option<(usize, ChangeAction)> {
+        let (path, change) = self.reviewing.as_ref()?;
+        let i = self.files.iter().position(|file| &file.path == path)?;
+        let read = self.reviewed.contains_key(path);
+        let mut action = None;
+        let mut close = false;
+        ui.push_id((id, "review", path, change, read), |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(path).monospace()).truncate())
+                .on_hover_text(path);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .small_button(if read { "撤销已阅" } else { "标为已阅" })
+                    .on_hover_text("仅切换当前文件最新变更的已阅标记，不会批准操作")
+                    .clicked()
+                {
+                    action = Some((i, ChangeAction::ToggleCurrent));
+                }
+                self.next_button(ui, &mut action);
+                close = ui
+                    .small_button("退出审查")
+                    .on_hover_text("保留已阅标记和批注")
+                    .clicked();
+            });
+        });
+        if close {
+            self.stop_review();
+        }
+        action
+    }
+
+    pub(super) fn stop_review(&mut self) {
+        self.reviewing = None;
+    }
+
+    fn review_controls(
+        &self,
+        ui: &mut egui::Ui,
+        total: usize,
+        action: &mut Option<(usize, ChangeAction)>,
+    ) -> bool {
         if total == 0 {
             return false;
         }
         ui.label(format!("已阅 {} / {total}", self.reviewed.len()))
             .on_hover_text("统计索引中的全部变更文件，不受筛选影响。新变更会恢复未阅。");
+        self.next_button(ui, action);
         // A press spanning a stream update must not copy a different list.
         ui.push_id(self.changes().collect::<Vec<_>>(), |ui| {
             ui.small_button("复制审查清单")
@@ -656,13 +763,18 @@ impl Index {
         // An A → B → A revision while the popup is closed must still
         // invalidate notes and read marks. Keep indexing on demand until
         // there is evidence to protect, then refresh once per revision.
-        if !self.reviewed.is_empty() || self.notes.count() > 0 || self.notes.editing().is_some() {
+        if self.reviewing.is_some()
+            || !self.reviewed.is_empty()
+            || self.notes.count() > 0
+            || self.notes.editing().is_some()
+        {
             self.refresh(state);
         }
     }
 
     pub(super) fn show(
         &mut self,
+        ui: &mut egui::Ui,
         button: &egui::Response,
         popup_id: egui::Id,
         state: &Snapshot,
@@ -673,6 +785,12 @@ impl Index {
         let width = (button.ctx.content_rect().width() - 28.0).clamp(120.0, 440.0);
         let mut selected = None;
         let mut change_action = None;
+        if self.reviewing.is_some() {
+            let enabled = !egui::Popup::is_any_open(ui.ctx()) && !button.clicked();
+            change_action = ui
+                .add_enabled_ui(enabled, |ui| self.review_bar(ui, popup_id))
+                .inner;
+        }
         let mut save_note = false;
         let mut copy_checklist = false;
         let mut batch = None;
@@ -720,7 +838,8 @@ impl Index {
                         change_action = Some((index, ChangeAction::View));
                     }
                     ui.horizontal_wrapped(|ui| {
-                        copy_checklist = self.review_controls(ui, total_changes);
+                        copy_checklist =
+                            self.review_controls(ui, total_changes, &mut change_action);
                     });
                     batch = self.notes.append_button(ui, editable);
                     if batch.is_some() || change_action.is_some() {
@@ -878,7 +997,7 @@ impl Index {
                     "仅来自已加载的消息"
                 };
                 ui.horizontal_wrapped(|ui| {
-                    copy_checklist = self.review_controls(ui, total_changes);
+                    copy_checklist = self.review_controls(ui, total_changes, &mut change_action);
                     ui.weak(format!("{count} / {} 个路径 · {limit}", self.files.len()));
                 });
                 batch = self
@@ -886,7 +1005,10 @@ impl Index {
                     .or(self.notes.append_button(ui, editable));
                 if selected.is_some()
                     || batch.is_some()
-                    || matches!(change_action, Some((_, ChangeAction::View)))
+                    || matches!(
+                        change_action,
+                        Some((_, ChangeAction::View | ChangeAction::NextUnread))
+                    )
                 {
                     ui.close();
                 }
@@ -933,6 +1055,11 @@ impl Index {
             if !valid {
                 return Err(changed.into());
             }
+        }
+        // A selected mention can be a different file or an older
+        // revision. Never leave a mark button for the previous change.
+        if matches!(action, Action::Locate(_)) {
+            self.stop_review();
         }
         Ok(Some(action))
     }
@@ -1430,6 +1557,122 @@ mod tests {
     }
 
     #[test]
+    fn next_unread_cycles_by_path_across_all_filters_without_touching_pins() {
+        let state = Snapshot {
+            root: "/work".into(),
+            entries: vec![
+                reference(81, "a.rs:1:2"),
+                reference(79, "c.rs"),
+                Entry {
+                    paths: vec!["a.rs:2".into(), "b.rs".into()],
+                    ..reference(3, "")
+                },
+                Entry {
+                    item_type: "agentMessage".into(),
+                    kind: "assistant".into(),
+                    ..reference(9, "a.rs:9")
+                },
+                Entry {
+                    item_type: "activityGroup".into(),
+                    ..reference(20, "mention-only.rs")
+                },
+            ],
+            ..Default::default()
+        };
+        let mut index = Index {
+            scope: Scope::Turn,
+            filter: "not found".into(),
+            ..Default::default()
+        };
+        index.refresh(&state);
+        assert!(index.visible().is_empty());
+        index.files[1].selection = Some(0);
+        index.add_visible(&[1]);
+        let mut advance = |path: &str, id, read| {
+            let i = index.next_unread().unwrap();
+            assert_eq!(index.files[i].path, path);
+            let old = index.reviewed.clone();
+            let result = index.change_action(i, ChangeAction::NextUnread, &state, &state);
+            assert!(matches!(result, Ok(Some(Action::Locate(actual))) if actual == id));
+            assert_eq!(index.reviewing.as_ref().unwrap().0, path);
+            assert_eq!(index.reviewed, old);
+            if read {
+                index
+                    .change_action(i, ChangeAction::ToggleCurrent, &state, &state)
+                    .unwrap();
+            }
+        };
+        advance("a.rs", 3, false);
+        advance("b.rs", 3, true);
+        advance("c.rs", 79, false);
+        advance("a.rs", 3, true);
+        advance("c.rs", 79, true);
+        assert_eq!(index.next_unread(), None);
+        assert_eq!(index.files[1].current().target, "a.rs:1:2");
+        assert_eq!(index.picks, [index.files[1].current().clone()]);
+        assert_eq!(index.filter, "not found");
+        assert_eq!(index.scope, Scope::Turn);
+    }
+
+    #[test]
+    fn unread_navigation_rechecks_revisions_and_discards_a_replaced_cursor() {
+        let shown = Snapshot {
+            root: "/work".into(),
+            thread_id: Some("one".into()),
+            entries: vec![reference(1, "a.rs"), reference(2, "b.rs")],
+            ..Default::default()
+        };
+        let mut panel = super::super::Panel::default();
+        panel.sync_snapshot(&shown);
+        let index = &mut panel.files;
+        index.refresh(&shown);
+        let mut fresh = shown.clone();
+        fresh.revision += 1;
+        fresh.entries.insert(0, reference(34, "earlier.rs"));
+        index
+            .change_action(0, ChangeAction::NextUnread, &shown, &fresh)
+            .unwrap();
+        let mut replacement = fresh.clone();
+        replacement.entries[2].details = "+ changed".into();
+        let mut removed = fresh.clone();
+        removed.entries.pop();
+        for latest in [&replacement, &removed] {
+            assert!(index
+                .change_action(0, ChangeAction::ToggleCurrent, &shown, latest)
+                .is_err());
+            assert!(index
+                .change_action(1, ChangeAction::NextUnread, &shown, latest)
+                .is_err());
+            assert!(index.reviewed.is_empty());
+        }
+        fresh.entries[1].details = "+ new target".into();
+        assert!(index
+            .change_action(1, ChangeAction::NextUnread, &shown, &fresh)
+            .is_err());
+        index.observe_tracked(&replacement);
+        assert!(index.reviewing.is_none());
+        assert_eq!(index.next_unread(), Some(0));
+        index
+            .change_action(0, ChangeAction::NextUnread, &replacement, &replacement)
+            .unwrap();
+        removed.revision += 1;
+        index.observe_tracked(&removed);
+        assert!(index.reviewing.is_none());
+        index
+            .change_action(0, ChangeAction::NextUnread, &removed, &removed)
+            .unwrap();
+        let other = Snapshot {
+            thread_id: Some("two".into()),
+            ..removed.clone()
+        };
+        assert!(index
+            .change_action(1, ChangeAction::NextUnread, &removed, &other)
+            .is_err());
+        panel.sync_snapshot(&other);
+        assert!(panel.files.reviewing.is_none());
+    }
+
+    #[test]
     fn narrow_popup_navigates_without_closing_and_routes_the_selected_message() {
         let state = Snapshot {
             root: "/work".into(),
@@ -1456,7 +1699,7 @@ mod tests {
                 |ui| {
                     let button = ui.button("会话文件");
                     action = index
-                        .show(&button, id, &state, true, || state.clone().into())
+                        .show(ui, &button, id, &state, true, || state.clone().into())
                         .unwrap();
                 },
             );
@@ -1464,7 +1707,9 @@ mod tests {
             (action, output)
         };
         let mut click_after = |label, count, paste: Option<&str>| {
-            if !egui::Popup::is_id_open(&ctx, id) {
+            if !matches!(label, "标为已阅" | "撤销已阅" | "退出审查")
+                && !egui::Popup::is_id_open(&ctx, id)
+            {
                 egui::Popup::open_id(&ctx, id);
                 frame(vec![]);
             }
@@ -1514,6 +1759,14 @@ mod tests {
         assert!(click_after("有批注 1", "追加批注 · 1", None).is_none());
         assert!(click_after("复制审查清单", "编辑批注", Some("分页")).is_none());
         assert!(egui::Popup::is_id_open(&ctx, id));
+        assert!(matches!(
+            click_after("下一未阅", "全索引", None),
+            Some(Action::Locate(2))
+        ));
+        assert!(!egui::Popup::is_id_open(&ctx, id));
+        assert!(click_after("标为已阅", "src/demo.rs", None).is_none());
+        assert!(click_after("撤销已阅", "下一未阅", None).is_none());
+        assert!(click_after("退出审查", "标为已阅", None).is_none());
         let mut click = |label, count| click_after(label, count, None);
         assert!(matches!(
             click("追加批注 · 1", "编辑批注"),
@@ -1577,6 +1830,7 @@ mod tests {
             click("定位原文", "2 / 2"),
             Some(Action::Locate(2))
         ));
+        assert!(index.reviewing.is_none());
     }
 
     #[test]

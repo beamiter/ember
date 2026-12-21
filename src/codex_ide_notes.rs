@@ -548,7 +548,7 @@ mod tests {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let button = ui.button("会话文件");
                 assert!(index
-                    .show(&button, popup_id, snapshot, true, || unreachable!())
+                    .show(ui, &button, popup_id, snapshot, true, || unreachable!())
                     .unwrap()
                     .is_none());
             });

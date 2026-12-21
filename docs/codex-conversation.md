@@ -79,6 +79,18 @@ questions. **看变更** jumps to and expands the latest change for that
 file, even if a later reply mentions it or you selected an earlier line.
 Viewing a change leaves your read marks and draft selections intact.
 
+Click **下一未阅** next to the read count to cycle through unread files
+in index order, including paths outside your current filter. It expands
+the latest change for each path. If a single change covers several files,
+check the relative path above the conversation to see which one is active.
+
+Use **标为已阅** or **撤销已阅** for the displayed file. **下一未阅** moves
+on without marking anything and wraps to the first unread path. It becomes
+unavailable when all changes are marked. **退出审查** hides the controls.
+The controls also close if the active change is revised or removed, or if
+you search the conversation or jump to another message. Your file filters,
+chosen mentions, selections, notes and draft stay in place.
+
 Click **未阅** to mark that file as read. Use **已阅** to undo the mark.
 The counter covers all changed files in the index, including those hidden
 by your filters. Select **仅变更** to see both read and unread files.

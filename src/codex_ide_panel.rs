@@ -1679,8 +1679,12 @@ impl Panel {
         } else {
             None
         };
+        if self.reading.reveal || located.is_some() || !self.search.query.trim().is_empty() {
+            self.files.stop_review();
+        }
         let editable = self.can_edit(&state, changed_owner, request.is_some());
         match self.files.show(
+            ui,
             &files_button,
             editor_id.with("files-popup"),
             &state,
