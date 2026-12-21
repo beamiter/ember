@@ -2016,6 +2016,8 @@ Agent and Tasks surfaces remain available.
 这一路径只显示 Codex 通过 Kitty 图形协议发送的像素，不会让 Ember 另行读取链接文件。
 使用 `--no-alt-screen` 时，可通过主屏对话里的「查看图片」确认预览本地文件。
 
+本机前台运行 Codex CLI 时，单击回复中蓝色的 `sandbox:/mnt/data/…` 路径，即可用系统默认应用打开图片、报告、表格或 ZIP 文件，无需按 Ctrl。请点击路径本身。文件必须仍在本机的 `/mnt/data` 目录内，远程会话和指向目录外的符号链接不会触发打开。
+
 在本地全屏 Codex 中，单击文件链接即可预览。聚焦侧栏后，即使底栏没列出快捷键，也能用以下操作。
 
 | 操作 | 效果 |

@@ -1534,6 +1534,56 @@ fn link_at_renderer_pointer(
     )
 }
 
+fn sandbox_link_at_pointer(
+    terminal: &TerminalState,
+    viewport: &terminal::ProjectedViewport,
+    renderer: &TerminalRenderer,
+    origin: egui::Pos2,
+) -> Option<link::Link> {
+    let rect = renderer.last_content_rect?;
+    if !rect.contains(origin) || !viewport.is_available() || viewport.is_transformed() {
+        return None;
+    }
+    let (cols, rows) = terminal.get_dimensions();
+    let (row, col) = ui::grid_position_from_content(
+        renderer.canvas_pointer_position(origin),
+        renderer.canvas_mapping_rect(rect),
+        renderer.char_width,
+        renderer.line_height,
+        cols,
+        rows,
+    );
+    let cells = viewport.cells().get(row)?;
+    let mut text = String::new();
+    let mut hit = None;
+    for (x, cell) in cells.iter().enumerate() {
+        if cell.flags.wide_continuation() {
+            continue;
+        }
+        if cell.flags.concealed() {
+            return None;
+        }
+        if x == col || (cell.flags.wide() && x + 1 == col) {
+            hit = Some(text.chars().count());
+        }
+        if let Some(cluster) = terminal.native_grapheme_paint_text(viewport, row, x).ok()? {
+            text.push_str(cluster);
+        } else {
+            text.push(cell.character);
+        }
+    }
+    let uri = crate::codex_preview::sandbox::link_at(&text, hit?)?;
+    Some(link::Link {
+        group: None,
+        line: row,
+        col_start: col,
+        col_end: col + 1,
+        link_type: link::LinkType::Url,
+        text: uri.into(),
+        location: None,
+    })
+}
+
 fn projected_viewport_for_session(
     session: &mut Session,
     renderer: &TerminalRenderer,
@@ -1808,12 +1858,14 @@ const LINK_ACTIVATION_DRAG_THRESHOLD: f32 = 4.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LinkPressIntent {
     Control,
+    Sandbox,
 }
 
 impl LinkPressIntent {
     fn accepts(self, kind: link::LinkType, app_pointer: bool) -> bool {
         match self {
             Self::Control => link::host_activation_allowed(kind, app_pointer),
+            Self::Sandbox => false,
         }
     }
 }
@@ -1843,9 +1895,15 @@ fn link_activation_press(
             return None;
         };
         // Use the modifiers from the press rather than the end of the frame.
-        // On Linux/Windows, `command` aliases Ctrl. Plain clicks never open
-        // links or the preview sidebar so terminal focus/selection stays clean.
-        let intent = ctrl_only_modifiers(*modifiers).then_some(LinkPressIntent::Control);
+        // On Linux/Windows, `command` aliases Ctrl. Only a verified local
+        // Codex artifact may activate without Ctrl. Keep PTY pointer input intact.
+        let intent = if ctrl_only_modifiers(*modifiers) {
+            Some(LinkPressIntent::Control)
+        } else if modifiers.is_none() {
+            Some(LinkPressIntent::Sandbox)
+        } else {
+            None
+        };
         Some((
             intent,
             input
@@ -8872,7 +8930,22 @@ impl eframe::App for TerminalApp {
                         let terminal_ptr = Arc::as_ptr(&session.terminal) as usize;
                         let terminal = session.terminal.lock();
                         let app_pointer = terminal.application_owns_pointer();
-                        if intent == LinkPressIntent::Control
+                        if intent == LinkPressIntent::Sandbox
+                            && crate::codex_preview::foreground_codex(session.get_shell_pid())
+                                .is_some()
+                            && terminal.is_alt_buffer_active()
+                            && !terminal.vt.sync_output.active
+                            && !session
+                                .terminal_presentation
+                                .holding_frame(&terminal, Instant::now())
+                        {
+                            sandbox_link_at_pointer(
+                                &terminal,
+                                &mouse_projection_viewport,
+                                renderer,
+                                origin,
+                            )
+                        } else if intent == LinkPressIntent::Control
                             && renderer.pointer_link_eligible_projected(
                                 &terminal,
                                 &mouse_projection_viewport,
@@ -8942,7 +9015,7 @@ impl eframe::App for TerminalApp {
                                 cancelled: false,
                                 released_at: None,
                             });
-                        link_press_override = true;
+                        link_press_override = intent == LinkPressIntent::Control;
                     }
                 }
             }
@@ -9731,7 +9804,9 @@ impl eframe::App for TerminalApp {
 
                 // Retain the press target across modifier changes.
                 if let Some(pending) = self.pending_link_activation.as_mut() {
-                    if pending.session_id != active_session_id
+                    if (pending.link.text.starts_with("sandbox:")
+                        && !ctx.input(|input| input.modifiers.is_none()))
+                        || pending.session_id != active_session_id
                         || (pending.released_at.is_none()
                             && ctx.input(|input| {
                                 let start = input
@@ -9834,9 +9909,18 @@ impl eframe::App for TerminalApp {
                     .flatten();
                 if let Some(pending) = link {
                     let link = pending.link;
-                    let result: Result<(), Box<dyn std::error::Error>> = if link.link_type
-                        == link::LinkType::FilePath
+                    let result: Result<(), Box<dyn std::error::Error>> = if link
+                        .text
+                        .starts_with("sandbox:")
                     {
+                        if crate::codex_preview::foreground_codex(session.get_shell_pid()).is_none()
+                        {
+                            Err(std::io::Error::other("Codex session is no longer active").into())
+                        } else {
+                            crate::codex_preview::sandbox::open(&link.text)
+                                .map_err(|e| std::io::Error::other(e).into())
+                        }
+                    } else if link.link_type == link::LinkType::FilePath {
                         pending.local_cwd.as_deref()
                         .ok_or_else(|| "Local session working directory is unavailable; remote preview is not supported".to_string())
                         .and_then(|cwd| {
@@ -12678,7 +12762,7 @@ mod tests {
     }
 
     #[test]
-    fn link_press_requires_native_ctrl_and_ignores_plain_clicks() {
+    fn link_press_limits_plain_clicks_to_sandbox_intent() {
         let native_ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
         let origin = egui::pos2(10.0, 10.0);
         for (modifiers, expected) in [
@@ -12688,7 +12772,7 @@ mod tests {
             (native_ctrl | egui::Modifiers::ALT, None),
             (native_ctrl | egui::Modifiers::MAC_CMD, None),
             (egui::Modifiers::COMMAND | egui::Modifiers::MAC_CMD, None),
-            (egui::Modifiers::NONE, None),
+            (egui::Modifiers::NONE, Some(LinkPressIntent::Sandbox)),
         ] {
             let ctx = egui::Context::default();
             let mut press = None;

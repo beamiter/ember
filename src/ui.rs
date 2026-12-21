@@ -8037,6 +8037,16 @@ impl TerminalRenderer {
             let mut highlights = row_highlights(row_idx);
             let painter = self.canvas_row_painter(painter, content_rect, row_idx);
             let row_offset = self.canvas_geometry.row_offset(row_idx, line_height);
+            let (row_y, row_height) = snapped_span(content_rect.top(), row_idx, line_height);
+            if !cpu_row_visible(
+                painter.clip_rect(),
+                row_y - row_offset,
+                row_height,
+                line_height,
+            ) {
+                continue;
+            }
+
             let sel_cols = terminal.row_selection_cols_projected(viewport, row_idx);
 
             for (col_idx, cell) in row.iter().enumerate().take(cols) {
@@ -8127,6 +8137,16 @@ impl TerminalRenderer {
             let mut highlights = row_highlights(row_idx);
             let painter = self.canvas_row_painter(painter, content_rect, row_idx);
             let row_offset = self.canvas_geometry.row_offset(row_idx, line_height);
+            let (row_y, row_height) = snapped_span(content_rect.top(), row_idx, line_height);
+            if !cpu_row_visible(
+                painter.clip_rect(),
+                row_y - row_offset,
+                row_height,
+                line_height,
+            ) {
+                continue;
+            }
+
             let sel_cols = terminal.row_selection_cols_projected(viewport, row_idx);
             let (_, snapped_height) = snapped_span(content_rect.top(), row_idx, line_height);
             let y = snapped_span(content_rect.top(), row_idx, line_height).0 - row_offset;
@@ -16141,5 +16161,25 @@ mod native_rich_render_gate {
                 glyphs
             );
         }
+    }
+}
+
+// Keep one line of overscan for fallback-font ascenders, descenders and
+// decorations. Row positions include dock offsets and animation translation.
+fn cpu_row_visible(clip: egui::Rect, top: f32, height: f32, overscan: f32) -> bool {
+    clip.is_positive() && top - overscan < clip.bottom() && top + height + overscan > clip.top()
+}
+
+#[cfg(test)]
+mod codex_cpu_clip_tests {
+    use super::cpu_row_visible;
+    #[test]
+    fn clipped_animation_rows_keep_fallback_overscan() {
+        let clip = egui::Rect::from_min_max(egui::pos2(0., 100.), egui::pos2(500., 200.));
+        assert!(cpu_row_visible(clip, 85., 20., 20.));
+        assert!(cpu_row_visible(clip, 215., 20., 20.));
+        assert!(!cpu_row_visible(clip, 60., 20., 20.));
+        assert!(!cpu_row_visible(clip, 220., 20., 20.));
+        assert!(!cpu_row_visible(egui::Rect::NOTHING, 100., 20., 20.));
     }
 }
