@@ -420,24 +420,28 @@ fn take_command(events: &mut Vec<egui::Event>, target: egui::Key) -> bool {
     pressed
 }
 
-// egui forgets held keys when the window loses focus. An Escape held
-// through a popup dismissal must not become a fresh interrupt on refocus.
-fn fresh_escape(ctx: &egui::Context) -> bool {
-    let id = egui::Id::new("codex-ide-escape-held");
+// egui forgets held keys on focus loss. An Escape or Ctrl+Enter held
+// through a popup or a turn boundary must not interrupt or send on refocus.
+fn fresh_key(ctx: &egui::Context, target: egui::Key) -> Option<egui::Modifiers> {
+    let id = egui::Id::new(("codex-ide-key-held", target));
     let mut held = ctx.data(|data| data.get_temp::<bool>(id).unwrap_or_default());
-    let mut fresh = false;
+    let mut fresh = None;
     ctx.input(|input| {
         for event in &input.events {
             if let egui::Event::Key {
-                key: egui::Key::Escape,
+                key,
                 pressed,
                 repeat,
                 modifiers,
                 ..
             } = event
             {
-                fresh |= *pressed && !*repeat && !held && modifiers.is_none();
-                held = *pressed;
+                if *key == target {
+                    if *pressed && !*repeat && !held {
+                        fresh = Some(*modifiers);
+                    }
+                    held = *pressed;
+                }
             }
         }
     });
@@ -451,7 +455,8 @@ fn panel_command(
     find: egui::Id,
     ime_busy: bool,
 ) -> Option<egui::Key> {
-    let escape = fresh_escape(ctx);
+    let escape = fresh_key(ctx, egui::Key::Escape).is_some_and(|m| m.is_none());
+    let enter = fresh_key(ctx, egui::Key::Enter);
     if ime_busy || egui::Popup::is_any_open(ctx) || !ctx.input(|i| i.focused) {
         return None;
     }
@@ -461,6 +466,7 @@ fn panel_command(
     }
     if ctx.memory(|m| m.has_focus(editor) && m.had_focus_last_frame(editor))
         && ctx.input_mut(|i| take_command(&mut i.events, egui::Key::Enter))
+        && enter.is_some()
     {
         return Some(egui::Key::Enter);
     }
@@ -1177,6 +1183,7 @@ pub(crate) struct Panel {
     reading: ConversationReading,
     editor_epoch: u64,
     reveal_input: bool,
+    focus_initial: bool,
     composing: bool,
     pending_revision: Option<u64>,
     confirm_full: Option<u64>,
@@ -1192,6 +1199,7 @@ impl Panel {
         if let Some(root) = root {
             self.root = root;
         }
+        self.focus_initial = true;
         self.open = true;
     }
 
@@ -1238,7 +1246,7 @@ impl Panel {
             ui.visuals().warn_fg_color,
             "已保存和正在编辑的文件批注会被清空。消息草稿仍会按对话保留。",
         );
-        let escape = fresh_escape(ui.ctx());
+        let escape = fresh_key(ui.ctx(), egui::Key::Escape).is_some_and(|m| m.is_none());
         ui.push_id(("note-loss", self.editor_epoch, target), |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui.button("返回并保留批注").clicked() || (!ime_busy && escape) {
@@ -1368,6 +1376,7 @@ impl Panel {
             Ok(client) => {
                 self.root = client.snapshot().root.clone();
                 self.client = Some(client);
+                self.focus_initial = true;
                 self.error = None;
             }
             Err(error) => self.error = Some(error),
@@ -1403,16 +1412,26 @@ impl Panel {
             let root_edit = ui.add_enabled(
                 self.client.is_none(),
                 egui::TextEdit::singleline(&mut self.root)
+                    .id_salt(("codex-ide-project", self.editor_epoch))
                     .desired_width(width)
                     .hint_text("/绝对路径/项目"),
             );
             if self.client.is_none() {
-                if root_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    trigger_launch = true;
+                let busy = ui.input(|i| ime_owns_keys(&mut self.composing, &i.events));
+                let enter = fresh_key(ui.ctx(), egui::Key::Enter).is_some_and(|m| m.is_none());
+                if std::mem::take(&mut self.focus_initial) {
+                    // Give the next frame's text to the project field without
+                    // treating the gesture that opened the panel as a launch.
+                    root_edit.request_focus();
+                } else if root_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if !busy && enter {
+                        trigger_launch = true;
+                    } else {
+                        root_edit.request_focus();
+                    }
                 }
-                if ui.button("启动 Codex").clicked() {
-                    trigger_launch = true;
-                }
+                let launch = ui.add_enabled(!busy, egui::Button::new("启动 Codex"));
+                trigger_launch |= explicit_click(&launch, busy);
             } else if ui.button("断开").clicked() {
                 self.request_exit(PanelExit::Disconnect);
             }
@@ -1704,6 +1723,14 @@ impl Panel {
             self.files.stop_review();
         }
         let editable = self.can_edit(&state, changed_owner, request.is_some());
+        if editable
+            && std::mem::take(&mut self.focus_initial)
+            && !ime_busy
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.memory(|m| m.focused().is_none())
+        {
+            ui.memory_mut(|m| m.request_focus(editor_id));
+        }
         match self.files.show(
             ui,
             &files_button,
@@ -1899,20 +1926,14 @@ impl Panel {
                 ("codex-native-compose-scroll", self.editor_epoch),
                 height,
                 |ui| {
-                    editing |= ui.add_enabled(
-                        editable,
-                        egui::TextEdit::multiline(&mut self.draft.input)
-                            .id(editor_id)
-                            .desired_rows(3)
-                            .desired_width(f32::INFINITY)
-                            .hint_text(if can_add_text {
-                                "点击「补充本轮」发送文字，或等本轮结束后另发一条"
-                            } else if followup {
-                                "可先编辑下一条，稍后手动发送"
-                            } else {
-                                "向 Codex 发送任务 · Ctrl+V 附图 · Ctrl+Enter 发送"
-                            }),
-                    ).changed();
+                    let hint = if can_add_text {
+                        "点击「补充本轮」发送文字，或等本轮结束后另发一条"
+                    } else if followup {
+                        "可先编辑下一条，稍后手动发送"
+                    } else {
+                        "向 Codex 发送任务 · Ctrl+V 附图 · Ctrl+Enter 发送"
+                    };
+                    editing |= composer(ui, editor_id, &mut self.draft.input, hint, editable, supplement.is_some());
                     if std::mem::take(&mut self.reveal_input) {
                         ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
                     }
@@ -2069,6 +2090,30 @@ impl Panel {
         }
         preview.map(|target| (owner, target, root_path))
     }
+}
+
+fn composer(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    input: &mut String,
+    hint: &str,
+    editable: bool,
+    steering: bool,
+) -> bool {
+    let edit = ui.add_enabled(
+        editable,
+        egui::TextEdit::multiline(input)
+            .id(id)
+            .desired_rows(3)
+            .desired_width(f32::INFINITY)
+            .hint_text(hint),
+    );
+    if steering {
+        // TextEdit gives up focus for the outside click. Reclaim it after
+        // layout without resetting the selection, cursor or undo history.
+        edit.request_focus();
+    }
+    edit.changed()
 }
 
 // The editor is laid out before the transcript. Update its saved cursor now
@@ -2799,6 +2844,127 @@ mod tests {
             assert!(!panel.steering.observe(&mut panel.draft, &next, false));
             assert_eq!(panel.draft.input, original);
         }
+    }
+
+    #[test]
+    fn composer_keeps_the_cursor_and_immediate_text_during_steering() {
+        for status in ["Ready", "Delayed", "Stopped", "Failed", "Rejected"] {
+            let (mut draft, mut state) = steer_case();
+            draft.input = "左右".into();
+            let ctx = egui::Context::default();
+            let editor = egui::Id::new("composer");
+            let mut saved = egui::text_edit::TextEditState::default();
+            saved
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(
+                    egui::text::CCursor::new(1),
+                )));
+            saved.store(&ctx, editor);
+            let mut steering = Steering::Idle;
+            let mut frame = |state: &Snapshot, events, clicked| {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let editing = composer(ui, editor, &mut draft.input, "", true, clicked);
+                        if clicked {
+                            steering
+                                .submit(draft.input.clone(), &draft, state, state, |_, _| Ok(()))
+                                .unwrap();
+                        }
+                        steering.observe(&mut draft, state, editing);
+                    },
+                );
+                output.textures_delta.clear();
+            };
+            frame(&state, vec![], true);
+            assert!(ctx.memory(|m| m.has_focus(editor)));
+            state.status = status.into();
+            state.steer_token = None;
+            state.running = status == "Delayed";
+            state.steer_accepted = (!state.running && status != "Rejected").then_some(17);
+            frame(&state, vec![egui::Event::Text("新".into())], false);
+            state.steer_accepted = Some(17);
+            state.status = "Ready".into();
+            state.running = false;
+            frame(&state, vec![], false);
+            assert_eq!(draft.input, "左新右", "{status}");
+        }
+    }
+
+    #[test]
+    fn held_ctrl_enter_after_refocus_needs_a_release_before_another_send() {
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let editor = egui::Id::new("editor");
+        let mut draft = String::new();
+        let mut frame = |events| {
+            let mut command = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.memory_mut(|m| m.request_focus(editor));
+                    command = panel_command(ui.ctx(), editor, ui.id(), false);
+                    composer(ui, editor, &mut draft, "", true, false);
+                },
+            );
+            output.textures_delta.clear();
+            command
+        };
+        let enter = |pressed, repeat, modifiers| Event::Key {
+            key: Key::Enter,
+            physical_key: Some(Key::Enter),
+            pressed,
+            repeat,
+            modifiers,
+        };
+        let press = enter(true, false, Modifiers::CTRL);
+        let release = enter(false, false, Modifiers::CTRL);
+        frame(vec![]);
+        assert_eq!(frame(vec![press.clone()]), Some(Key::Enter));
+        frame(vec![Event::WindowFocused(false)]);
+        assert_eq!(
+            frame(vec![
+                Event::WindowFocused(true),
+                enter(true, true, Modifiers::CTRL)
+            ]),
+            None
+        );
+        frame(vec![release.clone()]);
+        assert_eq!(frame(vec![press, release.clone()]), Some(Key::Enter));
+        for modifiers in [Modifiers::CTRL | Modifiers::SHIFT, Modifiers::SHIFT] {
+            assert_eq!(
+                frame(vec![enter(true, false, modifiers), release.clone()]),
+                None
+            );
+        }
+        assert_eq!(draft, "\n");
+    }
+
+    #[test]
+    fn project_field_accepts_typing_after_open_without_launching_codex() {
+        let mut panel = Panel::default();
+        panel.open(Some("/work".into()));
+        let ctx = egui::Context::default();
+        for events in [vec![], vec![egui::Event::Text("/新项目".into())]] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    panel.show(ui);
+                },
+            );
+            output.textures_delta.clear();
+        }
+        assert_eq!(panel.root, "/work/新项目");
+        assert!(panel.client.is_none());
     }
 
     #[test]
