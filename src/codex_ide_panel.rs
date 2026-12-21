@@ -1214,6 +1214,34 @@ fn activity_header(
 // unsent new-thread slot, never a fallback for a missing historical thread.
 type Conversation = (String, Option<String>);
 
+// The active thread loses its parked markers on resume. A failed first
+// page still needs a retry target when the history filter hides that row.
+fn retryable_history(state: &Snapshot) -> Option<&str> {
+    if !idle(state) || state.error.is_none() || !state.entries.is_empty() {
+        return None;
+    }
+    state
+        .thread_id
+        .as_deref()
+        .filter(|id| state.threads.iter().any(|t| t.id == *id))
+}
+
+fn retry_history_button<'a>(
+    ui: &mut egui::Ui,
+    state: &'a Snapshot,
+    enabled: bool,
+    ime_busy: bool,
+) -> Option<&'a str> {
+    let id = retryable_history(state)?;
+    let button = ui
+        .push_id(("retry-history", &state.root, id, state.revision), |ui| {
+            ui.add_enabled(enabled, egui::Button::new("重试加载当前对话"))
+                .on_hover_text("重新读取当前对话的历史记录，保留筛选条件和草稿。")
+        })
+        .inner;
+    explicit_click(&button, ime_busy).then_some(id)
+}
+
 enum HistoryFilter {
     Any(String),
     Draft(String),
@@ -1602,6 +1630,11 @@ impl Panel {
                     if ui.add_enabled(idle, egui::Button::new("新对话")).clicked() {
                         request = Some(client.new_thread());
                     }
+                    if let Some(id) = retry_history_button(ui, &state, idle, ime_busy) {
+                        if Arc::ptr_eq(&state, &client.snapshot()) {
+                            request = Some(client.resume(id));
+                        }
+                    }
                     if let Some(active_id) = state.thread_id.as_deref() {
                         let archive = ui
                             .push_id((editor_id, "archive", active_id), |ui| {
@@ -1704,14 +1737,12 @@ impl Panel {
                                     continue;
                                 };
                                 let active = state.thread_id.as_ref() == Some(&thread.id);
-                                // A redundant resume would clear a live index and
-                                // regenerate its ids. Allow retry of a failed page.
-                                let retry = state.error.is_some() && state.entries.is_empty();
                                 if ui
                                     .selectable_label(active, title)
                                     .on_hover_text(&thread.id)
                                     .clicked()
-                                    && (!active || retry)
+                                    && (!active || retryable_history(&state).is_some())
+                                    && Arc::ptr_eq(&state, &client.snapshot())
                                 {
                                     request = Some(client.resume(&thread.id));
                                 }
@@ -3107,6 +3138,54 @@ mod tests {
         }
         assert_eq!(panel.root, "/work/新项目");
         assert!(panel.client.is_none());
+    }
+
+    #[test]
+    fn failed_first_page_can_retry_outside_filtered_history_without_retargeting() {
+        let mut state = snapshot("/work", Some("one"));
+        let row = Thread {
+            id: "one".into(),
+            title: "搜索结果".into(),
+        };
+        for query in ["@review 搜索", "@draft 搜索"] {
+            let filter = HistoryFilter::parse(query);
+            assert!(filter.label(&row, true, true).is_some());
+            assert!(filter.label(&row, false, false).is_none());
+        }
+        state.threads.push(row);
+        assert!(retryable_history(&state).is_none());
+        state.error = Some("first page failed".into());
+        let ctx = egui::Context::default();
+        let frame = |state: &Snapshot, events| {
+            let mut retry = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    // Allow the second click to be distinct from the stale press.
+                    predicted_dt: 0.3,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    retry = retry_history_button(ui, state, true, false).map(str::to_owned);
+                },
+            );
+            output.textures_delta.clear();
+            (retry, painted_position(&output, "重试加载当前对话"))
+        };
+        let (_, pos) = frame(&state, vec![]);
+        assert!(frame(&state, pointer(pos, true)).0.is_none());
+        state.revision += 1;
+        assert!(frame(&state, pointer(pos, false)).0.is_none());
+        assert!(frame(&state, pointer(pos, true)).0.is_none());
+        assert_eq!(frame(&state, pointer(pos, false)).0.as_deref(), Some("one"));
+        state.ready = false;
+        assert!(retryable_history(&state).is_none());
+        state.ready = true;
+        state.entries.push(message(1, "existing history"));
+        assert!(retryable_history(&state).is_none());
+        state.entries.clear();
+        state.threads.clear();
+        assert!(retryable_history(&state).is_none());
     }
 
     #[test]

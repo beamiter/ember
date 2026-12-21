@@ -24,6 +24,10 @@ and surrounding whitespace. It reads only one complete prefix. Type
 available and leaves the current conversation and draft in place. It never
 searches draft or note text.
 
+If the first page fails to load after a switch, click **重试加载当前对话**.
+The button works even when the filter hides the active conversation. Retrying
+keeps your draft and filter intact.
+
 Choose the model and reasoning effort while the IDE is idle. The available
 levels come from the local Codex server, including `max`, `ultra` and
 `persistent` on models that offer them.
