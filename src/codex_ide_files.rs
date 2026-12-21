@@ -3,6 +3,7 @@
 use super::{confine_workspace_target, egui, is_question, Draft, Snapshot};
 use crate::codex_conversation::{links, strip_line_col};
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 
@@ -573,6 +574,93 @@ impl Index {
         draft.append_text(&self.notes.compose())
     }
 
+    fn changes(&self) -> impl Iterator<Item = (&str, Change)> {
+        self.files
+            .iter()
+            .filter_map(|file| Some((file.path.as_str(), file.change?)))
+    }
+
+    fn checklist(&self, shown: &Snapshot, latest: &Snapshot) -> Result<String, String> {
+        let stale = "变更列表已更新，请重新核对后复制。";
+        if shown.root != latest.root || shown.thread_id != latest.thread_id {
+            return Err(stale.into());
+        }
+        if shown.revision != latest.revision {
+            let mut fresh = Self::default();
+            fresh.refresh(latest);
+            if !self.changes().eq(fresh.changes()) {
+                return Err(stale.into());
+            }
+        }
+        let total = self.changes().count();
+        if total == 0 {
+            return Err("当前没有可复制的变更记录。".into());
+        }
+        let mut out = format!("## 审查清单\n\n已阅 {} / {total}\n\n", self.reviewed.len());
+        let mut skipped = self.notes.count();
+        for (path, change) in self.changes() {
+            // local_target already rejects backticks, newlines and controls.
+            let mark = if self.reviewed.get(path) == Some(&change) {
+                'x'
+            } else {
+                ' '
+            };
+            writeln!(out, "- [{mark}] `{path}`").unwrap();
+            if let Some(note) = self.notes.current(path, change) {
+                skipped -= 1;
+                // Two spaces for the list and four for literal code. Normalize
+                // line separators first so no line can escape the code block.
+                out.push('\n');
+                let note = note
+                    .replace("\r\n", "\n")
+                    .replace(['\r', '\u{85}', '\u{2028}', '\u{2029}'], "\n");
+                for line in note.lines() {
+                    out.push_str("      ");
+                    out.extend(line.chars().map(|c| {
+                        if c.is_control() && c != '\t' {
+                            '\u{fffd}'
+                        } else {
+                            c
+                        }
+                    }));
+                    out.push('\n');
+                }
+                out.push('\n');
+            }
+        }
+        if skipped > 0 {
+            writeln!(out, "\n已跳过 {skipped} 条待核对批注。").unwrap();
+        }
+        Ok(out)
+    }
+
+    fn review_controls(&self, ui: &mut egui::Ui, total: usize) -> bool {
+        if total == 0 {
+            return false;
+        }
+        ui.label(format!("已阅 {} / {total}", self.reviewed.len()))
+            .on_hover_text("统计索引中的全部变更文件，不受筛选影响。新变更会恢复未阅。");
+        // A press spanning a stream update must not copy a different list.
+        ui.push_id(self.changes().collect::<Vec<_>>(), |ui| {
+            ui.small_button("复制审查清单")
+                .on_hover_text("复制全部已索引变更路径、已阅标记和有效批注为 Markdown，不受筛选影响，不含差异正文")
+                .clicked()
+        }).inner
+    }
+
+    pub(super) fn has_notes(&self) -> bool {
+        self.notes.has_content()
+    }
+
+    pub(super) fn observe_tracked(&mut self, state: &Snapshot) {
+        // An A → B → A revision while the popup is closed must still
+        // invalidate notes and read marks. Keep indexing on demand until
+        // there is evidence to protect, then refresh once per revision.
+        if !self.reviewed.is_empty() || self.notes.count() > 0 || self.notes.editing().is_some() {
+            self.refresh(state);
+        }
+    }
+
     pub(super) fn show(
         &mut self,
         button: &egui::Response,
@@ -581,10 +669,12 @@ impl Index {
         editable: bool,
         latest: impl FnOnce() -> std::sync::Arc<Snapshot>,
     ) -> Result<Option<Action>, String> {
+        self.observe_tracked(state);
         let width = (button.ctx.content_rect().width() - 28.0).clamp(120.0, 440.0);
         let mut selected = None;
         let mut change_action = None;
         let mut save_note = false;
+        let mut copy_checklist = false;
         let mut batch = None;
         egui::Popup::from_toggle_button_response(button)
             .id(popup_id)
@@ -619,11 +709,19 @@ impl Index {
                     )
                     .on_hover_text("查看全部批注，包括需要重新核对的变更");
                 });
+                let total_changes = self.changes().count();
                 if self.scope == Scope::Notes {
-                    let height = (ui.ctx().content_rect().height() - 168.0).clamp(60.0, 300.0);
-                    if let Some(index) = self.notes.list(ui, &self.files, height) {
+                    if let Some(index) = self.notes.list(
+                        ui,
+                        &self.files,
+                        popup_id,
+                        button.clicked() || old_scope != self.scope,
+                    ) {
                         change_action = Some((index, ChangeAction::View));
                     }
+                    ui.horizontal_wrapped(|ui| {
+                        copy_checklist = self.review_controls(ui, total_changes);
+                    });
                     batch = self.notes.append_button(ui, editable);
                     if batch.is_some() || change_action.is_some() {
                         ui.close();
@@ -644,12 +742,7 @@ impl Index {
                 }
                 let visible = self.visible();
                 let count = visible.len();
-                let total_changes = self
-                    .files
-                    .iter()
-                    .filter(|file| file.change.is_some())
-                    .count();
-                let footer = if self.notes.count() > 0 { 260.0 } else { 218.0 };
+                let footer = if self.notes.count() > 0 { 280.0 } else { 238.0 };
                 let height = (ui.ctx().content_rect().height() - footer).clamp(60.0, 300.0);
                 let mut scroll = egui::ScrollArea::vertical().max_height(height);
                 if edit.changed() || old_scope != self.scope {
@@ -785,12 +878,7 @@ impl Index {
                     "仅来自已加载的消息"
                 };
                 ui.horizontal_wrapped(|ui| {
-                    if total_changes > 0 {
-                        ui.label(format!("已阅 {} / {total_changes}", self.reviewed.len()))
-                            .on_hover_text(
-                                "统计索引中的全部变更文件，不受筛选影响。新变更会恢复未阅。",
-                            );
-                    }
+                    copy_checklist = self.review_controls(ui, total_changes);
                     ui.weak(format!("{count} / {} 个路径 · {limit}", self.files.len()));
                 });
                 batch = self
@@ -803,6 +891,10 @@ impl Index {
                     ui.close();
                 }
             });
+        if copy_checklist {
+            button.ctx.copy_text(self.checklist(state, &latest())?);
+            return Ok(None);
+        }
         if save_note {
             button.ctx.request_repaint();
             self.save_note(state, &latest())?;
@@ -1408,12 +1500,21 @@ mod tests {
                 ]
             };
             frame(event(true));
-            frame(event(false)).0
+            let (action, output) = frame(event(false));
+            if label == "复制审查清单" {
+                assert!(output.platform_output.commands.iter().any(|command| matches!(
+                    command, egui::OutputCommand::CopyText(text)
+                    if text.contains("- [ ] `src/demo.rs`") && text.contains("      验证\n      分页")
+                )));
+            }
+            action
         };
         assert!(click_after("批注", "有批注 0", None).is_none());
         assert!(click_after("保存批注", "5 / 2000", Some("验证\n分页")).is_none());
+        assert!(click_after("有批注 1", "追加批注 · 1", None).is_none());
+        assert!(click_after("复制审查清单", "编辑批注", Some("分页")).is_none());
+        assert!(egui::Popup::is_id_open(&ctx, id));
         let mut click = |label, count| click_after(label, count, None);
-        assert!(click("有批注 1", "追加批注 · 1").is_none());
         assert!(matches!(
             click("追加批注 · 1", "编辑批注"),
             Some(Action::Notes)

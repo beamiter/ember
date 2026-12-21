@@ -16,6 +16,7 @@ struct Note {
 #[derive(Default, Debug)]
 pub(super) struct Notes {
     saved: Vec<Note>,
+    filter: String,
     editor: Option<Note>,
     // Never share egui cursor, selection or undo state between edits.
     epoch: u64,
@@ -29,6 +30,14 @@ impl Notes {
                 note.change = None;
             }
         }
+    }
+
+    pub(super) fn has_content(&self) -> bool {
+        !self.saved.is_empty()
+            || self
+                .editor
+                .as_ref()
+                .is_some_and(|n| !n.text.trim().is_empty())
     }
 
     pub(super) fn count(&self) -> usize {
@@ -56,6 +65,21 @@ impl Notes {
 
     fn get(&self, path: &str) -> Option<&Note> {
         self.saved.iter().find(|n| n.path == path)
+    }
+
+    pub(super) fn current(&self, path: &str, change: Change) -> Option<&str> {
+        self.get(path)
+            .filter(|note| note.change == Some(change))
+            .map(|note| note.text.as_str())
+    }
+
+    fn filtered(&self) -> impl Iterator<Item = &Note> {
+        let query = self.filter.trim().to_lowercase();
+        self.saved.iter().filter(move |n| {
+            query.is_empty()
+                || n.path.to_lowercase().contains(&query)
+                || n.text.to_lowercase().contains(&query)
+        })
     }
 
     fn open(&mut self, path: &str, change: Option<Change>) {
@@ -207,43 +231,60 @@ impl Notes {
         &mut self,
         ui: &mut egui::Ui,
         files: &[Reference],
-        height: f32,
+        popup: egui::Id,
+        focus: bool,
     ) -> Option<usize> {
         let mut edit = None;
         let mut view = None;
-        egui::ScrollArea::vertical()
+        let filter = ui.add(
+            egui::TextEdit::singleline(&mut self.filter)
+                .id(popup.with("notes-filter"))
+                .char_limit(256)
+                .return_key(None)
+                .desired_width(f32::INFINITY)
+                .hint_text("筛选批注或文件路径"),
+        );
+        if focus {
+            filter.request_focus();
+        }
+        let height = (ui.ctx().content_rect().height() - 242.0).clamp(60.0, 300.0);
+        let mut scroll = egui::ScrollArea::vertical()
             .id_salt("notes")
-            .max_height(height)
-            .show(ui, |ui| {
-                if self.saved.is_empty() {
-                    ui.weak("在文件的变更记录旁点击「批注」即可添加。");
-                }
-                for note in &self.saved {
-                    let index = files
-                        .iter()
-                        .position(|f| f.path == note.path && f.change.is_some());
-                    let current = index.and_then(|i| files[i].change);
-                    ui.push_id((&note.path, current, note.change), |ui| {
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(&note.path).monospace()).wrap(),
-                        );
-                        ui.add(egui::Label::new(note.text.trim()).truncate())
-                            .on_hover_text(&note.text);
-                        ui.horizontal_wrapped(|ui| {
-                            if note.change.is_none() {
-                                ui.colored_label(ui.visuals().warn_fg_color, "待核对");
-                            }
-                            if ui.small_button("编辑批注").clicked() {
-                                edit = Some(note.path.clone());
-                            }
-                            if index.is_some() && ui.small_button("看变更").clicked() {
-                                view = index;
-                            }
-                        });
-                        ui.separator();
+            .max_height(height);
+        if filter.changed() {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        scroll.show(ui, |ui| {
+            let mut notes = self.filtered().peekable();
+            if self.saved.is_empty() {
+                ui.weak("在文件的变更记录旁点击「批注」即可添加。");
+            } else if notes.peek().is_none() {
+                ui.weak("没有匹配的批注或路径。");
+            }
+            for note in notes {
+                let index = files
+                    .iter()
+                    .position(|f| f.path == note.path && f.change.is_some());
+                let current = index.and_then(|i| files[i].change);
+                ui.push_id((&note.path, current, note.change), |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(&note.path).monospace()).wrap());
+                    ui.add(egui::Label::new(note.text.trim()).truncate())
+                        .on_hover_text(&note.text);
+                    ui.horizontal_wrapped(|ui| {
+                        if note.change.is_none() {
+                            ui.colored_label(ui.visuals().warn_fg_color, "待核对");
+                        }
+                        if ui.small_button("编辑批注").clicked() {
+                            edit = Some(note.path.clone());
+                        }
+                        if index.is_some() && ui.small_button("看变更").clicked() {
+                            view = index;
+                        }
                     });
-                }
-            });
+                    ui.separator();
+                });
+            }
+        });
         if let Some(path) = edit {
             self.open(&path, current_change(files, &path));
             ui.request_repaint();
@@ -439,5 +480,220 @@ mod tests {
             index.notes.get("src/例1.rs").unwrap().text.chars().count(),
             CHAR_LIMIT
         );
+    }
+
+    #[test]
+    fn panel_exit_protects_in_progress_and_saved_notes_while_parking_the_composer() {
+        use super::super::super::{Panel, PanelExit};
+        let mut panel = Panel::default();
+        panel.open(Some("/work".into()));
+        let shown = state(1);
+        panel.sync_snapshot(&shown);
+        panel.draft.input = "park me".into();
+        let path = "src/例1.rs";
+        panel.files.refresh(&shown);
+        panel
+            .files
+            .notes
+            .open(path, current_change(&panel.files.files, path));
+        assert!(!panel.files.has_notes());
+        panel.files.notes.editor.as_mut().unwrap().text = "writing".into();
+        assert!(!panel.close_panel());
+        assert_eq!(panel.confirm_exit, Some(PanelExit::Close));
+        let ctx = egui::Context::default();
+        let cancel = |panel: &mut Panel| {
+            let events = vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }];
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    panel.confirm_note_loss(ui);
+                },
+            );
+            output.textures_delta.clear();
+            assert!(panel.open && panel.confirm_exit.is_none());
+            assert!(panel.files.has_notes());
+        };
+        cancel(&mut panel);
+        assert_eq!(panel.files.notes.editor.as_ref().unwrap().text, "writing");
+        panel.files.save_note(&shown, &shown).unwrap();
+        assert!(!panel.request_exit(PanelExit::Reconnect));
+        cancel(&mut panel);
+        assert!(!panel.request_exit(PanelExit::Disconnect));
+        panel.finish_exit(PanelExit::Disconnect);
+        assert!(!panel.files.has_notes() && panel.open);
+        panel.sync_snapshot(&shown);
+        assert_eq!(panel.draft.input, "park me");
+        assert!(panel.close_panel());
+        assert!(!panel.open);
+    }
+
+    #[test]
+    fn hidden_popup_retires_read_marks_and_notes_even_if_the_patch_reverts() {
+        let ctx = egui::Context::default();
+        let popup_id = egui::Id::new("hidden");
+        let mut first = state(1);
+        let mut revised = first.clone();
+        revised.revision += 1;
+        revised.entries[0].details = "+replacement".into();
+        let update = |index: &mut Index, snapshot: &Snapshot| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let button = ui.button("会话文件");
+                assert!(index
+                    .show(&button, popup_id, snapshot, true, || unreachable!())
+                    .unwrap()
+                    .is_none());
+            });
+            output.textures_delta.clear();
+            assert!(!egui::Popup::is_id_open(&ctx, popup_id));
+        };
+        let mut untracked = Index::default();
+        update(&mut untracked, &first);
+        assert!(untracked.revision.is_none());
+        let mut saved = Index::default();
+        let mut editing = Index::default();
+        let mut reviewed = Index::default();
+        let path = "src/例1.rs";
+        saved.refresh(&first);
+        editing.refresh(&first);
+        reviewed.refresh(&first);
+        write(&mut saved, &first, path, "retained");
+        let change = current_change(&editing.files, path).unwrap();
+        editing.notes.open(path, Some(change));
+        reviewed.reviewed.insert(path.into(), change);
+        first.revision = revised.revision + 1;
+        for index in [&mut saved, &mut editing, &mut reviewed] {
+            update(index, &revised);
+            update(index, &first);
+        }
+        assert_eq!(saved.notes.get(path).unwrap().text, "retained");
+        assert_eq!(saved.notes.valid_count(), 0);
+        assert!(editing.notes.editor.as_ref().unwrap().change.is_none());
+        assert!(reviewed.reviewed.is_empty());
+    }
+
+    #[test]
+    fn checklist_exports_indexed_changes_in_file_order_and_only_current_notes() {
+        let mut shown = state(5);
+        shown.entries[4].item_type = "commandExecution".into();
+        shown.entries[4].details = "rm never-export-this".into();
+        let mut index = Index::default();
+        index.refresh(&shown);
+        write(&mut index, &shown, "src/例1.rs", "修改过的旧批注");
+        write(&mut index, &shown, "src/例2.rs", "valid");
+        write(&mut index, &shown, "src/例3.rs", "已移出的旧批注");
+        write(&mut index, &shown, "src/例4.rs", "保留原文");
+        shown.revision += 1;
+        shown.entries[0].details = "+PRIVATE-DIFF".into();
+        shown.entries.remove(2);
+        index.refresh(&shown);
+        index.filter = "unrelated".into();
+        index.notes.filter = "unrelated".into();
+        index.scope = super::super::Scope::Notes;
+        let path = "src/例4.rs";
+        index
+            .reviewed
+            .insert(path.into(), current_change(&index.files, path).unwrap());
+        index.add_visible(&[1]);
+        let checklist = index.checklist(&shown, &shown).unwrap();
+        assert_eq!(
+            checklist,
+            concat!(
+                "## 审查清单\n\n已阅 1 / 3\n\n",
+                "- [x] `src/例4.rs`\n\n      保留原文\n\n",
+                "- [ ] `src/例2.rs`\n\n      valid\n\n",
+                "- [ ] `src/例1.rs`\n\n已跳过 2 条待核对批注。\n"
+            )
+        );
+        assert_eq!(index.notes.count(), 4);
+        assert_eq!(index.notes.valid_count(), 2);
+        assert_eq!(index.picks[0].target, "src/例4.rs:9:2");
+        assert_eq!(index.reviewed.len(), 1);
+        assert_eq!(index.filter, "unrelated");
+        assert_eq!(index.notes.filter, "unrelated");
+    }
+
+    #[test]
+    fn checklist_treats_markdown_html_and_nonstandard_line_breaks_as_literal_text() {
+        let mut shown = state(1);
+        shown.entries[0].paths = vec!["/work/src/file with spaces.rs:8".into()];
+        let mut index = Index::default();
+        index.refresh(&shown);
+        let note = "中文\r\n```\r![img](https://example.com)\n~~~\u{2028}<img src=x>\u{2029}- [x] 伪造\u{85}ok\0";
+        write(&mut index, &shown, "src/file with spaces.rs", note);
+        let checklist = index.checklist(&shown, &shown).unwrap();
+        assert!(checklist.contains("- [ ] `src/file with spaces.rs`\n\n"));
+        assert!(!checklist.contains('\r'));
+        let block = checklist.split_once("`\n\n").unwrap().1;
+        assert_eq!(block.lines().filter(|line| !line.is_empty()).count(), 7);
+        assert!(block
+            .lines()
+            .all(|line| line.is_empty() || line.starts_with("      ")));
+        assert!(block.contains("      - [x] 伪造"));
+        assert!(block.contains("      ok�"));
+    }
+
+    #[test]
+    fn clipboard_revalidates_every_change_but_tolerates_unrelated_streams() {
+        let mut index = Index::default();
+        let shown = state(2);
+        assert!(index.checklist(&shown, &shown).is_err());
+        index.refresh(&shown);
+        let mut next = shown.clone();
+        next.revision += 1;
+        next.entries.push(Entry {
+            id: 3,
+            kind: "assistant".into(),
+            item_type: "agentMessage".into(),
+            paths: vec![],
+            ..shown.entries[0].clone()
+        });
+        assert_eq!(
+            index.checklist(&shown, &next),
+            index.checklist(&shown, &shown)
+        );
+        next.entries[0].details = "+new".into();
+        assert!(index.checklist(&shown, &next).is_err());
+        next.entries.remove(0);
+        assert!(index.checklist(&shown, &next).is_err());
+        for (root, thread) in [("/work", "different"), ("/new", "one")] {
+            let other = Snapshot {
+                root: root.into(),
+                thread_id: Some(thread.into()),
+                ..shown.clone()
+            };
+            assert!(index.checklist(&shown, &other).is_err());
+        }
+    }
+
+    #[test]
+    fn only_the_notes_filter_searches_saved_text_including_stale_notes() {
+        let mut index = Index::default();
+        let mut shown = state(2);
+        index.refresh(&shown);
+        write(&mut index, &shown, "src/例1.rs", "请复核\nRetry");
+        write(&mut index, &shown, "src/例2.rs", "other");
+        shown.entries.remove(0);
+        shown.revision += 1;
+        index.refresh(&shown);
+        for query in ["复核", " RETRY ", "例1.RS"] {
+            index.notes.filter = query.into();
+            assert_eq!(index.notes.filtered().count(), 1);
+            assert_eq!(index.notes.filtered().next().unwrap().path, "src/例1.rs");
+        }
+        index.filter = "other".into();
+        index.notes.filter = "Other".into();
+        assert!(index.visible().is_empty());
+        assert_eq!(index.notes.filtered().count(), 1);
+        index.notes.filter.clear();
+        assert_eq!(index.notes.filtered().count(), 2);
     }
 }

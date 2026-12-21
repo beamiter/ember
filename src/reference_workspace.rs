@@ -1465,7 +1465,10 @@ impl TerminalApp {
                     .clicked()
                 {
                     #[cfg(unix)]
-                    self.codex_ide_panel.close_panel();
+                    if !self.codex_ide_panel.close_panel() {
+                        ui.close();
+                        return;
+                    }
                     self.ai_chat_panel.close();
                     self.agent_sessions.workspace_task = None;
                     if self.new_tab().is_some() {
@@ -1479,7 +1482,10 @@ impl TerminalApp {
                         .clicked()
                 {
                     #[cfg(unix)]
-                    self.codex_ide_panel.close_panel();
+                    if !self.codex_ide_panel.close_panel() {
+                        ui.close();
+                        return;
+                    }
                     self.agent_sessions.workspace_task = None;
                     self.ai_chat_panel.open_workspace_chat(None, &self.config);
                     self.reference_navigation_entered_canvas(ui.ctx());

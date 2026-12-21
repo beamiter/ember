@@ -1009,6 +1009,13 @@ fn activity_header(
 // unsent new-thread slot, never a fallback for a missing historical thread.
 type Conversation = (String, Option<String>);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PanelExit {
+    Close,
+    Disconnect,
+    Reconnect,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Panel {
     pub(crate) open: bool,
@@ -1025,6 +1032,7 @@ pub(crate) struct Panel {
     composing: bool,
     pending_revision: Option<u64>,
     confirm_full: Option<u64>,
+    confirm_exit: Option<PanelExit>,
     paste: Option<std::sync::mpsc::Receiver<Result<Option<PastedImage>, String>>>,
     idle_last_frame: bool,
     client: Option<Client>,
@@ -1039,8 +1047,60 @@ impl Panel {
         self.open = true;
     }
 
-    pub(crate) fn close_panel(&mut self) {
-        self.close();
+    pub(crate) fn close_panel(&mut self) -> bool {
+        self.request_exit(PanelExit::Close)
+    }
+
+    fn request_exit(&mut self, target: PanelExit) -> bool {
+        if self.files.has_notes() {
+            self.confirm_exit = Some(target);
+            return false;
+        }
+        self.finish_exit(target);
+        true
+    }
+
+    fn finish_exit(&mut self, target: PanelExit) {
+        self.confirm_exit = None;
+        match target {
+            PanelExit::Close => self.close(),
+            PanelExit::Disconnect => self.disconnect(),
+            PanelExit::Reconnect => {
+                self.disconnect();
+                self.launch();
+            }
+        }
+    }
+
+    fn confirm_note_loss(&mut self, ui: &mut egui::Ui) {
+        if let Some(state) = self.client.as_ref().map(Client::snapshot) {
+            self.sync_snapshot(&state);
+            self.files.observe_tracked(&state);
+        }
+        let Some(target) = self.confirm_exit else {
+            return;
+        };
+        let label = match target {
+            PanelExit::Close => "放弃批注并关闭",
+            PanelExit::Disconnect => "放弃批注并断开",
+            PanelExit::Reconnect => "放弃批注并重连",
+        };
+        let ime_busy = ui.input(|input| ime_owns_keys(&mut self.composing, &input.events));
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            "已保存和正在编辑的文件批注会被清空。消息草稿仍会按对话保留。",
+        );
+        ui.push_id(("note-loss", self.editor_epoch, target), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("返回并保留批注").clicked()
+                    || (!ime_busy && ui.input(|i| i.key_pressed(egui::Key::Escape)))
+                {
+                    self.confirm_exit = None;
+                } else if explicit_click(&ui.button(label), ime_busy) {
+                    self.finish_exit(target);
+                }
+            });
+        });
     }
 
     pub(crate) fn preview_owner(&self) -> Option<String> {
@@ -1083,6 +1143,7 @@ impl Panel {
             .unwrap_or_default();
         self.owner = next;
         self.confirm_full = None;
+        self.confirm_exit = None;
         self.paste = None;
         self.files = files::Index::default();
         self.search = ConversationSearch::default();
@@ -1166,6 +1227,10 @@ impl Panel {
     }
 
     pub(crate) fn show(&mut self, ui: &mut egui::Ui) -> Option<(String, String, PathBuf)> {
+        if self.confirm_exit.is_some() {
+            self.confirm_note_loss(ui);
+            return None;
+        }
         let mut close = false;
         let mut reconnect = false;
         ui.horizontal_wrapped(|ui| {
@@ -1174,7 +1239,7 @@ impl Panel {
             close = ui.button("关闭并返回终端").clicked();
         });
         if close {
-            self.close();
+            self.close_panel();
             return None;
         }
         if self.client.is_none() {
@@ -1201,9 +1266,12 @@ impl Panel {
                     trigger_launch = true;
                 }
             } else if ui.button("断开").clicked() {
-                self.disconnect();
+                self.request_exit(PanelExit::Disconnect);
             }
         });
+        if self.confirm_exit.is_some() {
+            return None;
+        }
         if trigger_launch {
             self.launch();
         }
@@ -1803,8 +1871,7 @@ impl Panel {
             self.accept(result);
         }
         if reconnect {
-            self.disconnect();
-            self.launch();
+            self.request_exit(PanelExit::Reconnect);
         }
         preview.map(|target| (owner, target, root_path))
     }
