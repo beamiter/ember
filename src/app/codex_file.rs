@@ -403,7 +403,7 @@ mod tests {
 
     #[test]
     fn key_actions_require_matching_lowercase_text() {
-        for ch in "oefvtsbdyxrhawliguz".chars() {
+        for ch in "oefvtsbdyxrhawlinguz".chars() {
             let action = Action::key(ch).expect("known preview shortcut");
             let text = ch.to_string();
             let key = Key::from_name(&text).unwrap();

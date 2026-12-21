@@ -12,6 +12,21 @@ The adapter tests cover a real decoded terminal history, the raw switch, the nat
 
 The conversation icon below Search in the left activity rail opens or closes the native Codex IDE workspace. Its tooltip identifies Codex IDE and its selected state follows the open panel. The rail stays available when the navigation sidebar is collapsed. Opening the workspace keeps the active session’s verified project directory. The user chooses a project directory and explicitly starts Codex. The launch screen describes workspace write access and on-request approval. A separate app-server client owns its thread list and conversation. This surface provides multiline input, send, interrupt, new/resume thread and one-request approval controls. Closing or disconnecting drops the client.
 
+Choose the model and reasoning effort while the IDE is idle. The available
+levels come from the local Codex server, including `max`, `ultra` and
+`persistent` on models that offer them.
+
+Select **只读**, **工作区写入** (default) or **完全访问** for the next message.
+Confirm full access only for trusted work. It allows commands, network
+access and edits outside the project without individual prompts. Starting
+or resuming another conversation clears full access. The selection does
+not change the global configuration or override managed policies.
+
+Press **Ctrl+V** in the composer to attach a screenshot to the current draft.
+Review or remove it before sending. Pasted images are sent inline without
+saving files in the project. The limit is eight attachments and 8 MiB of
+pasted PNG, JPEG, WebP or GIF data per message. On Linux, image-only clipboard reads use `xclip` on X11 or `wl-paste` on Wayland.
+
 Files and images are opened through the same local read-only preview panel after a click. This workspace owns keyboard input while open and does not send messages through the underlying terminal or the restricted Agent Task driver.
 
 Open **提问目录** to see a numbered list of confirmed questions in the
@@ -76,7 +91,7 @@ Returning to a thread restores its draft, including after disconnecting.
 The history menu marks other conversations with unsent or recoverable
 messages as **[草稿]**, without displaying the draft text.
 Resolve drafts and attachments before archiving a thread.
-Ember checks that attached images still belong to the project before sending.
+Ember checks that attached project files still belong to the project before sending.
 Ember restores text and attachments if Codex rejects a submission or you
 interrupt the creation of a new thread.
 If you already started typing a follow-up, **切换暂存草稿** cycles through

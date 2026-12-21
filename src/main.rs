@@ -7108,6 +7108,10 @@ impl eframe::App for TerminalApp {
                 std::time::Instant::now(),
             );
             restore_missing_image_paste_key_event(&mut raw_input.events, &mut self.paste_key_state);
+        } else if raw_input.focused && self.codex_ide_open() {
+            // Text paste stays semantic. The IDE consumes a restored Ctrl+V
+            // only with a focused composer, never in search or the terminal.
+            restore_missing_image_paste_key_event(&mut raw_input.events, &mut self.paste_key_state);
         } else {
             self.paste_key_state.reset();
         }

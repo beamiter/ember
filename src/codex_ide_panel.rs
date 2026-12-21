@@ -4,7 +4,9 @@ use crate::preview_syntax::{
     MdBlock, MdInline,
 };
 use eframe::egui;
-use jterm_core::codex_ide::{Approval, Client, Entry, Snapshot};
+use jterm_core::codex_ide::{
+    Approval, Attachment, Client, Entry, PastedImage, Permission, Snapshot,
+};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -16,7 +18,7 @@ mod files;
 struct Draft {
     input: String,
     image_draft: String,
-    attached_images: Vec<String>,
+    attached_images: Vec<Attachment>,
     pending: Option<Submission>,
     stashed: Vec<Message>,
 }
@@ -24,7 +26,7 @@ struct Draft {
 #[derive(Debug, PartialEq, Eq)]
 struct Message {
     text: String,
-    images: Vec<String>,
+    images: Vec<Attachment>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -203,7 +205,7 @@ impl Draft {
         &mut self,
         shown: &Snapshot,
         latest: &Snapshot,
-        send: impl FnOnce(&str, Vec<String>) -> Result<(), String>,
+        send: impl FnOnce(&str, Vec<Attachment>) -> Result<(), String>,
     ) -> Result<(), String> {
         if self.pending.is_some()
             || shown.root != latest.root
@@ -217,7 +219,10 @@ impl Draft {
         let images = self
             .attached_images
             .iter()
-            .map(|path| workspace_image(root, path))
+            .map(|item| match item {
+                Attachment::File(path) => workspace_image(root, path).map(Attachment::File),
+                Attachment::Pasted(_) => Ok(item.clone()),
+            })
             .collect::<Result<_, _>>()?;
         send(&self.input, images)?;
         self.pending = Some(Submission {
@@ -1014,6 +1019,8 @@ pub(crate) struct Panel {
     reveal_input: bool,
     composing: bool,
     pending_revision: Option<u64>,
+    confirm_full: Option<u64>,
+    paste: Option<std::sync::mpsc::Receiver<Result<Option<PastedImage>, String>>>,
     idle_last_frame: bool,
     client: Option<Client>,
     error: Option<String>,
@@ -1070,6 +1077,8 @@ impl Panel {
             .and_then(|key| self.parked.remove(key))
             .unwrap_or_default();
         self.owner = next;
+        self.confirm_full = None;
+        self.paste = None;
         self.files = files::Index::default();
         self.search = ConversationSearch::default();
         self.reading = ConversationReading::default();
@@ -1359,6 +1368,25 @@ impl Panel {
                             }
                         });
 
+                    toolbar_combo(ui, "codex-native-permission", 156.0)
+                        .selected_text(format!("权限：{}", state.permission.label()))
+                        .show_ui(ui, |ui| {
+                            for mode in Permission::ALL {
+                                if ui
+                                    .selectable_label(state.permission == mode, mode.label())
+                                    .clicked()
+                                {
+                                    self.confirm_full = None;
+                                    if mode != state.permission {
+                                        if mode == Permission::Full {
+                                            self.confirm_full = Some(state.revision);
+                                        } else {
+                                            request = Some(client.set_permission(mode));
+                                        }
+                                    }
+                                }
+                            }
+                        });
                     if !state.models.is_empty() {
                         let active_model = state
                             .selected_model
@@ -1376,7 +1404,7 @@ impl Panel {
                                         let effort = model
                                             .default_effort
                                             .clone()
-                                            .or_else(|| state.selected_effort.clone());
+                                            .or_else(|| model.efforts.first().cloned());
                                         request =
                                             Some(client.set_model(Some(model.id.clone()), effort));
                                     }
@@ -1411,6 +1439,28 @@ impl Panel {
             ui.separator();
         }
 
+        if self.confirm_full.is_some() {
+            if !idle
+                || self.confirm_full != Some(state.revision)
+                || request.is_some()
+                || command == Some(egui::Key::Escape)
+            {
+                self.confirm_full = None;
+            } else {
+                ui.colored_label(ui.visuals().warn_fg_color,"完全访问允许读写项目外的文件、联网并执行命令，无需逐次批准。切换对话后恢复工作区权限。");
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("取消").clicked() {
+                        self.confirm_full = None;
+                    }
+                    if explicit_click(&ui.button("允许本对话完全访问"), ime_busy) {
+                        self.confirm_full = None;
+                        if Arc::ptr_eq(&state, &client.snapshot()) {
+                            request = Some(client.set_permission(Permission::Full));
+                        }
+                    }
+                });
+            }
+        }
         let mut preview = None;
         let mut append = None;
         let root_path = PathBuf::from(&state.root);
@@ -1447,6 +1497,39 @@ impl Panel {
             ui.memory_mut(|m| m.surrender_focus(find_id));
             ui.request_repaint();
         }
+        #[cfg(target_os = "linux")]
+        if editable
+            && self.paste.is_none()
+            && !ime_busy
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.memory(|m| m.has_focus(editor_id) && m.had_focus_last_frame(editor_id))
+            && ui.input_mut(|i| i.focused && take_command(&mut i.events, egui::Key::V))
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = ui.ctx().clone();
+            match std::thread::Builder::new()
+                .name("codex-paste".into())
+                .spawn(move || {
+                    let _ = tx.send(PastedImage::read_clipboard());
+                    ctx.request_repaint();
+                }) {
+                Ok(_) => self.paste = Some(rx),
+                Err(e) => self.error = Some(e.to_string()),
+            }
+        }
+        let mut pasted = false;
+        if let Some(rx) = self.paste.take() {
+            match rx.try_recv() {
+                Ok(Ok(Some(image))) if editable => {
+                    self.error =
+                        Attachment::paste_into(&mut self.draft.attached_images, image).err();
+                    pasted = true;
+                }
+                Ok(Err(e)) => self.error = Some(e),
+                Err(std::sync::mpsc::TryRecvError::Empty) => self.paste = Some(rx),
+                _ => {}
+            }
+        }
         let followup = state.running || self.draft.pending.is_some();
         // An input event arriving with the first idle snapshot still belongs
         // to the disabled send control. Require a fresh gesture after repaint.
@@ -1458,7 +1541,10 @@ impl Panel {
         let can_submit = ready
             && was_ready
             && append.is_none()
-            && !self.draft.input.trim().is_empty()
+            && self.paste.is_none()
+            && !pasted
+            && self.confirm_full.is_none()
+            && (!self.draft.input.trim().is_empty() || !self.draft.attached_images.is_empty())
             && !ime_busy
             && command != Some(egui::Key::F);
 
@@ -1483,6 +1569,7 @@ impl Panel {
                             "切换会保留当前文本和附件，不会自动发送。未确认的消息可能已送达，重发前请核对对话。",
                         );
                     if explicit_click(&swap, ime_busy) {
+                        self.paste = None;
                         self.draft.swap_stashed();
                         // Selection and undo history belong only to the
                         // outgoing draft, even within the same conversation.
@@ -1505,12 +1592,13 @@ impl Panel {
                         editable
                             && !self.draft.image_draft.trim().is_empty()
                             && self.draft.attached_images.len() < 8,
-                        egui::Button::new("附加图片"),
+                        egui::Button::new("附图 · Ctrl+V"),
                     )
                     .clicked()
                 {
                     match workspace_image(&root_path, &self.draft.image_draft) {
                         Ok(full) => {
+                            let full = Attachment::File(full);
                             if !self.draft.attached_images.contains(&full) {
                                 self.draft.attached_images.push(full);
                             }
@@ -1527,7 +1615,8 @@ impl Panel {
             if !self.draft.attached_images.is_empty() {
                 let mut remove_idx = None;
                 ui.horizontal_wrapped(|ui| {
-                    for (idx, path) in self.draft.attached_images.iter().enumerate() {
+                    for (idx, image) in self.draft.attached_images.iter().enumerate() {
+                        let path = image.label();
                         let name = path.rsplit('/').next().unwrap_or(path);
                         if ui
                             .add_enabled(editable, egui::Button::new(format!("▧ {name} ×")).small())
@@ -1564,7 +1653,7 @@ impl Panel {
                             .hint_text(if followup {
                                 "先写下一条，等本轮结束后手动发送"
                             } else {
-                                "向 Codex 发送任务，支持中文和多行（Ctrl+Enter 发送）"
+                                "向 Codex 发送任务 · Ctrl+V 附图 · Ctrl+Enter 发送"
                             }),
                     );
                     if std::mem::take(&mut self.reveal_input) {
@@ -1576,7 +1665,7 @@ impl Panel {
                 let result = self
                     .draft
                     .submit(&state, &client.snapshot(), |text, images| {
-                        client.send_with_images(text, images)
+                        client.send_with_attachments(text, images)
                     });
                 if result.is_ok() {
                     // The old text is now recoverable from pending. Give the
@@ -2388,7 +2477,10 @@ mod tests {
             draft.input,
             "  existing  \n\n`````c++\n````\n正文\n\n`````\n\n"
         );
-        assert_eq!(draft.attached_images, ["/project/pic.png"]);
+        assert_eq!(
+            draft.attached_images,
+            [Attachment::from("/project/pic.png")]
+        );
         let saved = draft.input.clone();
         for (id, index) in [(0, 2), (3, 0), (3, 3), (5, 2), (6, 0)] {
             assert!(draft.append_entry(id, Some(index), &shown, &live).is_err());
@@ -2613,7 +2705,10 @@ mod tests {
             "  第一行\n第\u{200b}二行 \n\n> 回复\n> \n> 代码\n> \n\n"
         );
         assert_eq!(draft.image_draft, "next.png");
-        assert_eq!(draft.attached_images, ["/project/current.png"]);
+        assert_eq!(
+            draft.attached_images,
+            [Attachment::from("/project/current.png")]
+        );
         assert!(draft.pending.is_none());
 
         let ctx = egui::Context::default();
@@ -3238,7 +3333,10 @@ mod tests {
         assert_ne!(panel.editor_epoch, epoch);
         assert_eq!(panel.draft.input, "draft alpha");
         assert_eq!(panel.draft.image_draft, "next.png");
-        assert_eq!(panel.draft.attached_images, ["/alpha/a.png"]);
+        assert_eq!(
+            panel.draft.attached_images,
+            [Attachment::from("/alpha/a.png")]
+        );
         for (state, text) in [(&other, "other"), (&new, "new"), (&beta, "beta")] {
             panel.sync_snapshot(state);
             assert_eq!(panel.draft.input, text);
@@ -3404,17 +3502,26 @@ mod tests {
             assert!(!draft.is_empty(), "unconfirmed messages block archiving");
             if followup {
                 assert_eq!(draft.input, "new draft");
-                assert_eq!(draft.attached_images, ["/project/new.png"]);
+                assert_eq!(
+                    draft.attached_images,
+                    [Attachment::from("/project/new.png")]
+                );
             } else {
                 assert!(draft.input.is_empty() && draft.attached_images.is_empty());
             }
             draft.swap_stashed();
             assert_eq!(draft.input, "original");
-            assert_eq!(draft.attached_images, ["/project/original.png"]);
+            assert_eq!(
+                draft.attached_images,
+                [Attachment::from("/project/original.png")]
+            );
             if followup {
                 draft.swap_stashed();
                 assert_eq!(draft.input, "new draft");
-                assert_eq!(draft.attached_images, ["/project/new.png"]);
+                assert_eq!(
+                    draft.attached_images,
+                    [Attachment::from("/project/new.png")]
+                );
             }
         }
     }
@@ -3548,7 +3655,10 @@ mod tests {
         state.entries.clear();
         panel.sync_snapshot(&state);
         assert_eq!(panel.draft.input, "original");
-        assert_eq!(panel.draft.attached_images, ["/project/sample.png"]);
+        assert_eq!(
+            panel.draft.attached_images,
+            [Attachment::from("/project/sample.png")]
+        );
         panel.sync_snapshot(&snapshot("/project", None));
         assert!(panel.draft.is_empty());
         panel.sync_snapshot(&state);
@@ -3584,7 +3694,10 @@ mod tests {
         assert!(draft.pending.is_none());
         draft.swap_stashed();
         assert_eq!(draft.input, "new draft");
-        assert_eq!(draft.attached_images, ["/project/new.png"]);
+        assert_eq!(
+            draft.attached_images,
+            [Attachment::from("/project/new.png")]
+        );
         assert!(draft.stashed.is_empty());
     }
 
@@ -3602,7 +3715,7 @@ mod tests {
         }
         let mut draft = Draft {
             input: "task".into(),
-            attached_images: vec![workspace_image(&root, "image.png").unwrap()],
+            attached_images: vec![workspace_image(&root, "image.png").unwrap().into()],
             ..Default::default()
         };
         fs::remove_file(&image).unwrap();
