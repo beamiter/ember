@@ -337,10 +337,13 @@ impl ReviewMemory {
         if archived {
             return;
         }
-        let review = leaving.unwrap_or_else(|| SavedReview {
+        let mut review = leaving.unwrap_or_else(|| SavedReview {
             reviewed: old.reviewed,
             notes: old.notes.saved_only(),
         });
+        // A mark that cannot survive replay must not evict another thread.
+        // Keep notes even when they will require confirmation on return.
+        review.reviewed.retain(|_, change| change.restorable);
         if !review.reviewed.is_empty() || review.notes.count() > 0 {
             self.recent.push_back((id.to_owned(), review));
             if self.recent.len() > Self::LIMIT {

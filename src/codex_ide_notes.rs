@@ -900,6 +900,98 @@ mod tests {
     }
 
     #[test]
+    fn history_filter_uses_only_existing_markers_and_public_titles_or_ids() {
+        use super::super::super::{HistoryFilter, Panel, Thread};
+        let mut panel = Panel::default();
+        review(&mut panel, &thread("Both-31"), "private-note");
+        panel.draft.input = "private-draft".into();
+        review(&mut panel, &thread("Mark-32"), "");
+        panel.sync_snapshot(&thread("Draft-33"));
+        panel.draft.input = "private-text".into();
+        panel.sync_snapshot(&thread("Current"));
+        panel.draft.input = "still editing".into();
+        let epoch = panel.editor_epoch;
+        let owner = panel.owner.clone();
+        let rows = [
+            ("Both-31", "修复 Search Panel"),
+            ("Mark-32", "@draft plan"),
+            ("Draft-33", "Discuss @Review"),
+            ("Current", "@reviewed"),
+        ];
+        let labels = |query: &str| {
+            let filter = HistoryFilter::parse(query);
+            rows.iter()
+                .filter_map(|&(id, title)| {
+                    let row = Thread {
+                        id: id.into(),
+                        title: title.into(),
+                    };
+                    let draft = panel
+                        .parked
+                        .contains_key(&("/work".into(), Some(id.into())));
+                    filter.label(&row, draft, panel.reviews.contains(id))
+                })
+                .collect::<Vec<_>>()
+        };
+        let both = "[草稿][审查] 修复 Search Panel";
+        let mark = "[审查] @draft plan";
+        let draft = "[草稿] Discuss @Review";
+        assert_eq!(labels(""), [both, mark, draft, "@reviewed"]);
+        assert_eq!(labels(" @ReView "), [both, mark]);
+        assert_eq!(labels("@DRAFT"), [both, draft]);
+        assert_eq!(labels("  @draft  修复 SEARCH panel "), [both]);
+        assert_eq!(labels("@review\t  MARK-32"), [mark]);
+        assert_eq!(labels("@draft 33"), [draft]);
+        assert_eq!(labels("@review @draft"), [mark]);
+        assert_eq!(labels("@reviewed"), ["@reviewed"]);
+        assert_eq!(labels("@@review"), [draft, "@reviewed"]);
+        assert_eq!(labels("@@DRAFT plan"), [mark]);
+        assert_eq!(labels("mArK"), [mark]);
+        for query in [
+            "@review private-note",
+            "@draft private-draft",
+            "private-text",
+            "@review 33",
+            "@draft 32",
+        ] {
+            assert!(labels(query).is_empty());
+        }
+        assert_eq!(panel.owner, owner);
+        assert_eq!(panel.editor_epoch, epoch);
+        assert_eq!(panel.draft.input, "still editing");
+        panel.sync_snapshot(&thread("Both-31"));
+        assert_eq!(panel.draft.input, "private-draft");
+        assert_eq!(panel.files.notes.get(PATH).unwrap().text, "private-note");
+    }
+
+    #[test]
+    fn transient_read_marks_never_evict_saved_notes_from_a_full_cache() {
+        let mut panel = super::super::super::Panel::default();
+        for i in 1..=8 {
+            let id = i.to_string();
+            review(&mut panel, &thread(&id), &id);
+        }
+        let mut clipped = thread("clipped");
+        clipped.entries[0].details.push('…');
+        review(&mut panel, &clipped, "");
+        assert!(panel.files.reviewed.contains_key(PATH));
+        panel.sync_snapshot(&thread("empty"));
+        assert!(!panel.reviews.contains("clipped"));
+        panel.sync_snapshot(&thread("1"));
+        assert_eq!(panel.files.notes.get(PATH).unwrap().text, "1");
+
+        review(&mut panel, &clipped, "keep for confirmation");
+        panel.sync_snapshot(&thread("empty"));
+        panel.sync_snapshot(&clipped);
+        assert!(panel.files.reviewed.is_empty());
+        assert_eq!(panel.files.notes.valid_count(), 0);
+        assert_eq!(
+            panel.files.notes.get(PATH).unwrap().text,
+            "keep for confirmation"
+        );
+    }
+
+    #[test]
     fn archive_clears_only_the_active_review_and_project_or_disconnect_clears_all() {
         use super::super::super::{Panel, PanelExit};
         let mut panel = Panel::default();

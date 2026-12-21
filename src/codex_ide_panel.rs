@@ -5,7 +5,7 @@ use crate::preview_syntax::{
 };
 use eframe::egui;
 use jterm_core::codex_ide::{
-    Approval, Attachment, Client, Entry, PastedImage, Permission, Snapshot,
+    Approval, Attachment, Client, Entry, PastedImage, Permission, Snapshot, Thread,
 };
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -1214,6 +1214,49 @@ fn activity_header(
 // unsent new-thread slot, never a fallback for a missing historical thread.
 type Conversation = (String, Option<String>);
 
+enum HistoryFilter {
+    Any(String),
+    Draft(String),
+    Review(String),
+}
+
+impl HistoryFilter {
+    fn parse(input: &str) -> Self {
+        let query = input.trim().to_lowercase();
+        let (first, rest) = query
+            .split_once(char::is_whitespace)
+            .unwrap_or((&query, ""));
+        match first {
+            "@draft" => Self::Draft(rest.trim_start().to_owned()),
+            "@review" => Self::Review(rest.trim_start().to_owned()),
+            "@@draft" | "@@review" => Self::Any(query[1..].to_owned()),
+            _ => Self::Any(query),
+        }
+    }
+
+    // Only visible markers and public thread metadata participate.
+    fn label(&self, thread: &Thread, draft: bool, review: bool) -> Option<String> {
+        let query = match self {
+            Self::Draft(_) if !draft => return None,
+            Self::Review(_) if !review => return None,
+            Self::Any(q) | Self::Review(q) | Self::Draft(q) => q,
+        };
+        if !query.is_empty()
+            && !thread.title.to_lowercase().contains(query)
+            && !thread.id.to_lowercase().contains(query)
+        {
+            return None;
+        }
+        let prefix = match (draft, review) {
+            (true, true) => "[草稿][审查] ",
+            (true, false) => "[草稿] ",
+            (false, true) => "[审查] ",
+            _ => "",
+        };
+        Some(format!("{prefix}{}", thread.title))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum PanelExit {
     Close,
@@ -1632,8 +1675,9 @@ impl Panel {
                         egui::TextEdit::singleline(&mut self.thread_filter)
                             .desired_width(140.0)
                             .hint_text("筛选历史…"),
+                    ).on_hover_text(
+                        "按标题或 ID 筛选，输入 @review 找审查、@draft 找草稿，可接空格和关键词。\n用 @@review 或 @@draft 搜索字面内容。不会搜索批注或草稿正文。",
                     );
-                    let query = self.thread_filter.trim().to_lowercase();
                     let selected = state
                         .threads
                         .iter()
@@ -1643,39 +1687,28 @@ impl Panel {
                     toolbar_combo(ui, "codex-native-thread-list", width)
                         .selected_text(selected)
                         .show_ui(ui, |ui| {
-                            let title = |id: Option<&str>, title: &str| {
-                                let key = (state.root.clone(), id.map(str::to_owned));
-                                let draft = self.parked.contains_key(&key);
-                                let review = id.is_some_and(|id| self.reviews.contains(id));
-                                match (draft, review) {
-                                    (true, true) => format!("[草稿][审查] {title}"),
-                                    (true, false) => format!("[草稿] {title}"),
-                                    (false, true) => format!("[审查] {title}"),
-                                    _ => title.to_owned(),
-                                }
+                            let new_label = if self.parked.contains_key(&(state.root.clone(), None)) {
+                                "[草稿] 新对话"
+                            } else {
+                                "新对话"
                             };
-                            if ui
-                                .selectable_label(state.thread_id.is_none(), title(None, "新对话"))
-                                .clicked()
-                            {
+                            if ui.selectable_label(state.thread_id.is_none(), new_label).clicked() {
                                 request = Some(client.new_thread());
                             }
+                            let filter = HistoryFilter::parse(&self.thread_filter);
                             for thread in &state.threads {
-                                if !query.is_empty()
-                                    && !thread.title.to_lowercase().contains(&query)
-                                    && !thread.id.to_lowercase().contains(&query)
-                                {
+                                let key = (state.root.clone(), Some(thread.id.clone()));
+                                let draft = self.parked.contains_key(&key);
+                                let review = self.reviews.contains(&thread.id);
+                                let Some(title) = filter.label(thread, draft, review) else {
                                     continue;
-                                }
+                                };
                                 let active = state.thread_id.as_ref() == Some(&thread.id);
                                 // A redundant resume would clear a live index and
                                 // regenerate its ids. Allow retry of a failed page.
                                 let retry = state.error.is_some() && state.entries.is_empty();
                                 if ui
-                                    .selectable_label(
-                                        active,
-                                        title(Some(&thread.id), &thread.title),
-                                    )
+                                    .selectable_label(active, title)
                                     .on_hover_text(&thread.id)
                                     .clicked()
                                     && (!active || retry)

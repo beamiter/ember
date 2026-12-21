@@ -16,6 +16,14 @@ On opening, the project directory field accepts keyboard input. Click
 **启动 Codex** or press Enter in that field to launch. Once Codex is ready,
 the composer takes focus unless you have already selected another control.
 
+Use **筛选历史** to find a loaded conversation by title or ID. Start with
+`@review` for **[审查]** or `@draft` for **[草稿]**. Add a space and a search
+term to narrow the results, as in `@review search`. The filter ignores case
+and surrounding whitespace. It reads only one complete prefix. Type
+`@@review` or `@@draft` to find the literal text. Filtering keeps **新对话**
+available and leaves the current conversation and draft in place. It never
+searches draft or note text.
+
 Choose the model and reasoning effort while the IDE is idle. The available
 levels come from the local Codex server, including `max`, `ultra` and
 `persistent` on models that offer them.
