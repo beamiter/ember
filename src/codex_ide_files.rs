@@ -6,6 +6,9 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 
+#[path = "codex_ide_notes.rs"]
+mod notes;
+
 const CAPACITY: usize = 128;
 const MAX_PICKS: usize = 32;
 const REVIEW: &str = "请只读审查以下位置涉及的改动，重点检查正确性、回归风险和缺失的测试。按严重程度列出有依据的问题，注明文件、行号和触发条件。若未发现问题，请说明剩余风险。不要修改文件。";
@@ -204,6 +207,7 @@ enum Scope {
     Turn,
     Unread,
     Picked,
+    Notes,
 }
 
 #[derive(Debug, Default)]
@@ -215,6 +219,7 @@ pub(super) struct Index {
     scope: Scope,
     // Scoped to the panel's project and thread alongside the file index.
     reviewed: HashMap<String, Change>,
+    notes: notes::Notes,
     // Independent of the live mention cursor. Preserve insertion order even
     // when the transcript reorders files, or the filter hides picked paths.
     picks: Vec<Mention>,
@@ -226,6 +231,7 @@ pub(super) enum Action {
     Insert(String),
     Batch { review: bool },
     Locate(u64),
+    Notes,
 }
 
 impl Index {
@@ -313,6 +319,8 @@ impl Index {
                 file.selection = file.mentions.iter().position(|m| m.id == *id);
             }
         }
+        self.notes
+            .observe(|path| positions.get(path).and_then(|&i| self.files[i].change));
         self.reviewed.retain(|path, change| {
             positions
                 .get(path)
@@ -347,7 +355,7 @@ impl Index {
                     Scope::Unread => {
                         file.change.is_some() && !self.reviewed.contains_key(&file.path)
                     }
-                    Scope::Picked => unreachable!(),
+                    Scope::Picked | Scope::Notes => unreachable!(),
                 };
                 (matches && (query.is_empty() || file.path.to_lowercase().contains(&query)))
                     .then_some(i)
@@ -526,6 +534,45 @@ impl Index {
         Ok(())
     }
 
+    fn save_note(&mut self, shown: &Snapshot, latest: &Snapshot) -> Result<(), String> {
+        let stale = "变更已更新，请重新核对批注。";
+        if shown.root != latest.root || shown.thread_id != latest.thread_id {
+            return Err(stale.into());
+        }
+        let path = self.notes.editing().ok_or(stale)?;
+        let before = notes::current_change(&self.files, path).ok_or(stale)?;
+        self.refresh(latest);
+        let path = self.notes.editing().ok_or(stale)?;
+        if notes::current_change(&self.files, path) != Some(before) {
+            return Err(stale.into());
+        }
+        self.notes.save(&self.files)
+    }
+
+    pub(super) fn append_notes(
+        &mut self,
+        draft: &mut Draft,
+        shown: &Snapshot,
+        latest: &Snapshot,
+    ) -> Result<(), String> {
+        let stale = "批注对应的变更已更新，请重新核对。";
+        let count = self.notes.valid_count();
+        if count == 0
+            || !latest.ready
+            || shown.root != latest.root
+            || shown.thread_id != latest.thread_id
+        {
+            return Err(stale.into());
+        }
+        self.refresh(latest);
+        // Refresh can only retire notes. Do not append a smaller set than
+        // the user saw on the button, even if a single patch just changed.
+        if count != self.notes.valid_count() {
+            return Err(stale.into());
+        }
+        draft.append_text(&self.notes.compose())
+    }
+
     pub(super) fn show(
         &mut self,
         button: &egui::Response,
@@ -537,6 +584,7 @@ impl Index {
         let width = (button.ctx.content_rect().width() - 28.0).clamp(120.0, 440.0);
         let mut selected = None;
         let mut change_action = None;
+        let mut save_note = false;
         let mut batch = None;
         egui::Popup::from_toggle_button_response(button)
             .id(popup_id)
@@ -545,6 +593,12 @@ impl Index {
             .show(|ui| {
                 self.refresh(state);
                 ui.set_width(width);
+                if self.notes.editing().is_some() {
+                    save_note = self
+                        .notes
+                        .editor(ui, popup_id, &self.files, button.clicked());
+                    return;
+                }
                 let old_scope = self.scope;
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut self.scope, Scope::All, "全部");
@@ -558,7 +612,24 @@ impl Index {
                         .on_hover_text("所有已加载提问中，最新变更仍未标为已阅的文件");
                     ui.selectable_value(&mut self.scope, Scope::Picked, "仅已选")
                         .on_hover_text("按选择顺序核对固定位置，不受路径筛选影响");
+                    ui.selectable_value(
+                        &mut self.scope,
+                        Scope::Notes,
+                        format!("有批注 {}", self.notes.count()),
+                    )
+                    .on_hover_text("查看全部批注，包括需要重新核对的变更");
                 });
+                if self.scope == Scope::Notes {
+                    let height = (ui.ctx().content_rect().height() - 168.0).clamp(60.0, 300.0);
+                    if let Some(index) = self.notes.list(ui, &self.files, height) {
+                        change_action = Some((index, ChangeAction::View));
+                    }
+                    batch = self.notes.append_button(ui, editable);
+                    if batch.is_some() || change_action.is_some() {
+                        ui.close();
+                    }
+                    return;
+                }
                 let picked_only = self.scope == Scope::Picked;
                 let edit = ui.add_enabled(
                     !picked_only,
@@ -578,7 +649,8 @@ impl Index {
                     .iter()
                     .filter(|file| file.change.is_some())
                     .count();
-                let height = (ui.ctx().content_rect().height() - 218.0).clamp(60.0, 300.0);
+                let footer = if self.notes.count() > 0 { 260.0 } else { 218.0 };
+                let height = (ui.ctx().content_rect().height() - footer).clamp(60.0, 300.0);
                 let mut scroll = egui::ScrollArea::vertical().max_height(height);
                 if edit.changed() || old_scope != self.scope {
                     scroll = scroll.vertical_scroll_offset(0.0);
@@ -667,6 +739,7 @@ impl Index {
                                     {
                                         change_action = Some((index, ChangeAction::Toggle));
                                     }
+                                    self.notes.button(ui, file);
                                 }
                             });
                             if let Some(pick) = frozen.filter(|pick| *pick != mention) {
@@ -720,7 +793,9 @@ impl Index {
                     }
                     ui.weak(format!("{count} / {} 个路径 · {limit}", self.files.len()));
                 });
-                batch = self.batch_controls(ui, &visible, editable);
+                batch = self
+                    .batch_controls(ui, &visible, editable)
+                    .or(self.notes.append_button(ui, editable));
                 if selected.is_some()
                     || batch.is_some()
                     || matches!(change_action, Some((_, ChangeAction::View)))
@@ -728,6 +803,11 @@ impl Index {
                     ui.close();
                 }
             });
+        if save_note {
+            button.ctx.request_repaint();
+            self.save_note(state, &latest())?;
+            return Ok(None);
+        }
         if let Some((index, action)) = change_action {
             button.ctx.request_repaint();
             return self.change_action(index, action, state, &latest());
@@ -1291,10 +1371,14 @@ mod tests {
             output.textures_delta.clear();
             (action, output)
         };
-        let mut click = |label, count| {
+        let mut click_after = |label, count, paste: Option<&str>| {
             if !egui::Popup::is_id_open(&ctx, id) {
                 egui::Popup::open_id(&ctx, id);
                 frame(vec![]);
+            }
+            if let Some(text) = paste {
+                frame(vec![]);
+                assert!(frame(vec![egui::Event::Paste(text.into())]).0.is_none());
             }
             let (_, out) = frame(vec![]);
             let position = |name| {
@@ -1326,6 +1410,19 @@ mod tests {
             frame(event(true));
             frame(event(false)).0
         };
+        assert!(click_after("批注", "有批注 0", None).is_none());
+        assert!(click_after("保存批注", "5 / 2000", Some("验证\n分页")).is_none());
+        let mut click = |label, count| click_after(label, count, None);
+        assert!(click("有批注 1", "追加批注 · 1").is_none());
+        assert!(matches!(
+            click("追加批注 · 1", "编辑批注"),
+            Some(Action::Notes)
+        ));
+        assert!(click("编辑批注", "看变更").is_none());
+        assert!(click("取消", "5 / 2000").is_none());
+        assert!(click("编辑批注", "有批注 1").is_none());
+        assert!(click("清除批注", "保存批注").is_none());
+        assert!(click("全部", "有批注 0").is_none());
         assert!(click("→", "2 / 2").is_none());
         assert!(click("←", "2 / 2").is_none());
         assert!(egui::Popup::is_id_open(&ctx, id));

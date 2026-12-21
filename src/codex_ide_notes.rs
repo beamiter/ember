@@ -1,0 +1,443 @@
+//! Local review notes, scoped to the conversation file index.
+use super::{egui, Action, Change, Reference};
+
+const FILE_LIMIT: usize = 32;
+const CHAR_LIMIT: usize = 2000;
+
+#[derive(Clone, Debug)]
+struct Note {
+    path: String,
+    text: String,
+    // Once the evidence changes or leaves the index, even a later replay of
+    // the original item requires the reader to confirm the note again.
+    change: Option<Change>,
+}
+
+#[derive(Default, Debug)]
+pub(super) struct Notes {
+    saved: Vec<Note>,
+    editor: Option<Note>,
+    // Never share egui cursor, selection or undo state between edits.
+    epoch: u64,
+    focus: bool,
+}
+
+impl Notes {
+    pub(super) fn observe(&mut self, current: impl Fn(&str) -> Option<Change>) {
+        for note in self.saved.iter_mut().chain(&mut self.editor) {
+            if note.change != current(&note.path) {
+                note.change = None;
+            }
+        }
+    }
+
+    pub(super) fn count(&self) -> usize {
+        self.saved.len()
+    }
+
+    pub(super) fn valid_count(&self) -> usize {
+        self.saved.iter().filter(|n| n.change.is_some()).count()
+    }
+
+    pub(super) fn compose(&self) -> String {
+        let mut addition = String::from(
+            "请逐项核对以下文件变更和我的批注，说明依据、风险和建议。请先回答，不要修改文件。",
+        );
+        for note in self.saved.iter().filter(|n| n.change.is_some()) {
+            addition.push_str("\n\n- ");
+            addition.push_str(&note.path);
+            for line in note.text.trim().lines() {
+                addition.push_str("\n  ");
+                addition.push_str(line);
+            }
+        }
+        addition
+    }
+
+    fn get(&self, path: &str) -> Option<&Note> {
+        self.saved.iter().find(|n| n.path == path)
+    }
+
+    fn open(&mut self, path: &str, change: Option<Change>) {
+        self.editor = self.get(path).cloned().or_else(|| {
+            let change = change?;
+            (self.count() < FILE_LIMIT).then(|| Note {
+                path: path.to_owned(),
+                text: String::new(),
+                change: Some(change),
+            })
+        });
+        self.epoch = self.epoch.wrapping_add(1);
+        self.focus = true;
+    }
+
+    pub(super) fn save(&mut self, files: &[Reference]) -> Result<(), String> {
+        let note = self.editor.as_ref().ok_or("请重新选择文件。")?;
+        let change = current_change(files, &note.path).ok_or("变更已移出列表，请先复制批注。")?;
+        if note.text.trim().is_empty() || note.text.chars().count() > CHAR_LIMIT {
+            return Err("请输入 1 到 2000 个字符。".into());
+        }
+        let index = self.saved.iter().position(|n| n.path == note.path);
+        if index.is_none() && self.count() >= FILE_LIMIT {
+            return Err("最多为 32 个文件添加批注。".into());
+        }
+        let mut saved = self.editor.take().unwrap();
+        saved.change = Some(change);
+        if let Some(i) = index {
+            self.saved[i] = saved;
+        } else {
+            self.saved.push(saved);
+        }
+        Ok(())
+    }
+
+    pub(super) fn editing(&self) -> Option<&str> {
+        self.editor.as_ref().map(|n| n.path.as_str())
+    }
+
+    pub(super) fn button(&mut self, ui: &mut egui::Ui, file: &Reference) {
+        let note = self.get(&file.path);
+        let label = match note {
+            Some(n) if n.change.is_none() => "待核对",
+            Some(_) => "编辑批注",
+            None => "批注",
+        };
+        if ui
+            .add_enabled(
+                note.is_some() || self.count() < FILE_LIMIT,
+                egui::Button::new(label).small(),
+            )
+            .on_hover_text("给此文件的最新变更写批注，仅保留在当前对话中")
+            .on_disabled_hover_text("最多为 32 个文件添加批注")
+            .clicked()
+        {
+            self.open(&file.path, file.change);
+            ui.request_repaint();
+        }
+    }
+
+    // Return to the exact list, scope and scroll offset after editing.
+    pub(super) fn editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        popup: egui::Id,
+        files: &[Reference],
+        reopened: bool,
+    ) -> bool {
+        let Some(path) = self.editing() else {
+            return false;
+        };
+        let saved = self.get(path).is_some();
+        let current = current_change(files, path);
+        let note = self.editor.as_mut().unwrap();
+        let stale = note.change.is_none();
+        ui.strong("变更批注");
+        ui.add(egui::Label::new(egui::RichText::new(&note.path).monospace()).truncate())
+            .on_hover_text(&note.path);
+        if current.is_none() {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "变更已移出列表。可复制文字或清除旧批注。",
+            );
+        } else if stale {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "变更已更新。请核对批注后再关联到最新变更。",
+            );
+        } else {
+            ui.weak("仅保存在本次对话中，切换对话会清空批注。");
+        }
+        let id = popup.with(("note", self.epoch));
+        let height = (ui.ctx().content_rect().height() - 210.0).clamp(54.0, 168.0);
+        egui::ScrollArea::vertical()
+            .id_salt(id)
+            .max_height(height)
+            .show(ui, |ui| {
+                let edit = ui.add(
+                    egui::TextEdit::multiline(&mut note.text)
+                        .id(id.with("input"))
+                        .char_limit(CHAR_LIMIT)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(4)
+                        .hint_text("记录问题、复现步骤或建议…"),
+                );
+                if std::mem::take(&mut self.focus) || reopened {
+                    edit.request_focus();
+                }
+            });
+        let mut cancel = false;
+        let mut delete = false;
+        let mut save = false;
+        ui.push_id((id, current, stale), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.small(format!("{} / {CHAR_LIMIT}", note.text.chars().count()));
+                let label = if stale {
+                    "确认关联并保存"
+                } else {
+                    "保存批注"
+                };
+                save = ui
+                    .add_enabled(
+                        current.is_some() && !note.text.trim().is_empty(),
+                        egui::Button::new(label),
+                    )
+                    .clicked();
+                cancel = ui.button("取消").clicked();
+                if saved {
+                    delete = ui
+                        .small_button("清除批注")
+                        .on_hover_text("仅清除此文件的批注，保留已生成的草稿")
+                        .clicked();
+                }
+            });
+        });
+        if delete {
+            self.saved.retain(|n| n.path != note.path);
+        }
+        if delete || cancel {
+            self.editor = None;
+            ui.request_repaint();
+        }
+        save
+    }
+
+    // The notebook is independent of the live index so even evicted paths can
+    // be recovered or deleted. Keep its own scroll position and insertion order.
+    pub(super) fn list(
+        &mut self,
+        ui: &mut egui::Ui,
+        files: &[Reference],
+        height: f32,
+    ) -> Option<usize> {
+        let mut edit = None;
+        let mut view = None;
+        egui::ScrollArea::vertical()
+            .id_salt("notes")
+            .max_height(height)
+            .show(ui, |ui| {
+                if self.saved.is_empty() {
+                    ui.weak("在文件的变更记录旁点击「批注」即可添加。");
+                }
+                for note in &self.saved {
+                    let index = files
+                        .iter()
+                        .position(|f| f.path == note.path && f.change.is_some());
+                    let current = index.and_then(|i| files[i].change);
+                    ui.push_id((&note.path, current, note.change), |ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&note.path).monospace()).wrap(),
+                        );
+                        ui.add(egui::Label::new(note.text.trim()).truncate())
+                            .on_hover_text(&note.text);
+                        ui.horizontal_wrapped(|ui| {
+                            if note.change.is_none() {
+                                ui.colored_label(ui.visuals().warn_fg_color, "待核对");
+                            }
+                            if ui.small_button("编辑批注").clicked() {
+                                edit = Some(note.path.clone());
+                            }
+                            if index.is_some() && ui.small_button("看变更").clicked() {
+                                view = index;
+                            }
+                        });
+                        ui.separator();
+                    });
+                }
+            });
+        if let Some(path) = edit {
+            self.open(&path, current_change(files, &path));
+            ui.request_repaint();
+        }
+        view
+    }
+
+    pub(super) fn append_button(&self, ui: &mut egui::Ui, editable: bool) -> Option<Action> {
+        if self.saved.is_empty() {
+            return None;
+        }
+        let valid = self.valid_count();
+        let skipped = self.count() - valid;
+        let destinations: Vec<_> = self.saved.iter().map(|n| (&n.path, n.change)).collect();
+        ui.push_id((self.epoch, destinations), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let add = ui
+                    .add_enabled(
+                        editable && valid > 0,
+                        egui::Button::new(format!("追加批注 · {valid}")),
+                    )
+                    .on_hover_text("将所有有效批注和路径追加到追问草稿，不受筛选影响，不发送")
+                    .clicked();
+                if skipped > 0 {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!("跳过 {skipped} 条待核对"),
+                    );
+                }
+                add.then_some(Action::Notes)
+            })
+            .inner
+        })
+        .inner
+    }
+}
+
+pub(super) fn current_change(files: &[Reference], path: &str) -> Option<Change> {
+    files.iter().find(|f| f.path == path).and_then(|f| f.change)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Draft, Index, Snapshot};
+    use super::*;
+    use jterm_core::codex_ide::{Attachment, Entry};
+
+    fn state(n: usize) -> Snapshot {
+        Snapshot {
+            root: "/work".into(),
+            thread_id: Some("one".into()),
+            ready: true,
+            entries: (1..=n)
+                .map(|i| Entry {
+                    id: i as u64,
+                    kind: "activity".into(),
+                    item_type: "fileChange".into(),
+                    paths: vec![format!("src/例{i}.rs:9:2")],
+                    text: "变更".into(),
+                    status: "completed".into(),
+                    details: "+x".into(),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn write(index: &mut Index, state: &Snapshot, path: &str, text: &str) {
+        index.notes.open(path, current_change(&index.files, path));
+        index.notes.editor.as_mut().unwrap().text = text.into();
+        index.save_note(state, state).unwrap();
+    }
+
+    #[test]
+    fn notes_follow_save_order_across_filtering_and_leave_drafts_and_picks_intact() {
+        let shown = state(2);
+        let mut index = Index::default();
+        index.refresh(&shown);
+        index.add_visible(&[0]);
+        write(&mut index, &shown, "src/例1.rs", "first");
+        write(&mut index, &shown, "src/例2.rs", "second");
+        write(&mut index, &shown, "src/例1.rs", "中文\n  第二行");
+        index.filter = "third".into();
+        let mut draft = Draft {
+            input: "keep\r\n".into(),
+            attached_images: vec![Attachment::File("/work/photo.png".into())],
+            ..Default::default()
+        };
+        index.append_notes(&mut draft, &shown, &shown).unwrap();
+        assert!(draft.input.starts_with("keep\r\n\n"));
+        assert!(draft
+            .input
+            .ends_with("- src/例1.rs\n  中文\n    第二行\n\n- src/例2.rs\n  second"));
+        assert_eq!(draft.attached_images.len(), 1);
+        assert!(draft.pending.is_none());
+        assert_eq!(index.picks[0].target, "src/例2.rs:9:2");
+        assert!(index.reviewed.is_empty());
+        assert_eq!(index.notes.count(), 2);
+
+        draft.input = "x".repeat(128 * 1024 - 1);
+        let before = draft.input.clone();
+        assert!(index.append_notes(&mut draft, &shown, &shown).is_err());
+        assert_eq!(draft.input, before);
+        assert_eq!(index.notes.valid_count(), 2);
+    }
+
+    #[test]
+    fn revised_or_evicted_notes_require_explicit_reconfirmation_and_cannot_race_export() {
+        let shown = state(2);
+        let mut index = Index::default();
+        index.refresh(&shown);
+        write(&mut index, &shown, "src/例1.rs", "original");
+        write(&mut index, &shown, "src/例2.rs", "other");
+        index.notes.open("src/例1.rs", None);
+        let mut latest = shown.clone();
+        latest.entries[0].details = "+y".into();
+        latest.revision += 1;
+        let mut draft = Draft::default();
+        assert!(index.append_notes(&mut draft, &shown, &latest).is_err());
+        assert!(draft.is_empty());
+        assert_eq!(index.notes.valid_count(), 1);
+        assert!(index.notes.editor.as_ref().unwrap().change.is_none());
+        index.append_notes(&mut draft, &latest, &latest).unwrap();
+        assert!(!draft.input.contains("original"));
+        assert!(draft.input.contains("other"));
+        index.save_note(&latest, &latest).unwrap();
+        assert_eq!(index.notes.valid_count(), 2);
+
+        index.notes.open("src/例1.rs", None);
+        let mut removed = latest.clone();
+        removed.entries.remove(0);
+        removed.revision += 1;
+        assert!(index.save_note(&latest, &removed).is_err());
+        assert_eq!(index.notes.get("src/例1.rs").unwrap().text, "original");
+        latest.revision = removed.revision + 1;
+        index.refresh(&latest);
+        assert_eq!(index.notes.valid_count(), 1);
+        assert!(index.notes.editor.as_ref().unwrap().change.is_none());
+    }
+
+    #[test]
+    fn notes_require_real_changes_and_do_not_cross_conversation_or_project_boundaries() {
+        let mut shown = state(2);
+        shown.entries[0].item_type = "activityGroup".into();
+        let mut panel = super::super::super::Panel::default();
+        for (root, thread) in [("/other", "one"), ("/work", "two")] {
+            panel.sync_snapshot(&shown);
+            let index = &mut panel.files;
+            index.refresh(&shown);
+            index
+                .notes
+                .open("src/例1.rs", current_change(&index.files, "src/例1.rs"));
+            assert!(index.notes.editing().is_none());
+            write(index, &shown, "src/例2.rs", "secret");
+            index.notes.open("src/例2.rs", None);
+            let other = Snapshot {
+                root: root.into(),
+                thread_id: Some(thread.into()),
+                ..shown.clone()
+            };
+            assert!(index.save_note(&shown, &other).is_err());
+            assert!(index
+                .append_notes(&mut Draft::default(), &shown, &other)
+                .is_err());
+            panel.sync_snapshot(&other);
+            assert_eq!(panel.files.notes.count(), 0);
+            assert!(panel.files.notes.editing().is_none());
+        }
+    }
+
+    #[test]
+    fn unicode_length_and_capacity_limits_still_allow_editing_existing_notes() {
+        let shown = state(FILE_LIMIT + 1);
+        let mut index = Index::default();
+        index.refresh(&shown);
+        for i in 1..=FILE_LIMIT {
+            write(&mut index, &shown, &format!("src/例{i}.rs"), "note");
+        }
+        let path = "src/例33.rs";
+        index.notes.open(path, current_change(&index.files, path));
+        assert!(index.notes.editing().is_none());
+        assert_eq!(index.notes.count(), FILE_LIMIT);
+        index.notes.open("src/例1.rs", None);
+        for text in ["🌿".repeat(CHAR_LIMIT + 1), "  \n  ".into()] {
+            index.notes.editor.as_mut().unwrap().text = text;
+            assert!(index.save_note(&shown, &shown).is_err());
+            assert_eq!(index.notes.get("src/例1.rs").unwrap().text, "note");
+        }
+        index.notes.editor.as_mut().unwrap().text = "🌿".repeat(CHAR_LIMIT);
+        index.save_note(&shown, &shown).unwrap();
+        assert_eq!(index.notes.count(), FILE_LIMIT);
+        assert_eq!(
+            index.notes.get("src/例1.rs").unwrap().text.chars().count(),
+            CHAR_LIMIT
+        );
+    }
+}

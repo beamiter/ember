@@ -89,6 +89,27 @@ Marks stay in memory while you filter or reopen the file list. A new
 change, a revision to the displayed change record, or its removal from
 the index resets the mark. Switching projects or threads clears all marks.
 
+### Follow up on file changes
+
+Click **批注** next to a recorded change. Write a question or a suggestion
+and click **保存批注**. Each conversation can hold one multiline note per
+file, up to 32 files and 2,000 characters per note. Notes stay in memory
+while this conversation is open. Switching threads or projects and
+disconnecting clear them.
+
+Open **有批注** to see all saved notes in the order you added them. Choose
+**编辑批注** to revise or clear one. If the change was revised, replaced or
+removed, its note is marked **待核对**. Check the latest change and choose
+**确认关联并保存** to use that note again. If the change left the file
+index, you can still copy the text or clear the note.
+
+**追加批注** adds every current note and its relative path to your draft,
+including files outside the filter. The button shows the number included.
+Notes awaiting confirmation are skipped and counted separately. You can
+edit the result before sending. Appending preserves your earlier text,
+attachments, selections, read marks and saved notes. If a change arrives
+during the click or the draft would exceed 128 KiB, nothing is appended.
+
 ### Assemble a review across files
 
 In **会话文件**, switch to **仅变更** to see paths with an explicit change

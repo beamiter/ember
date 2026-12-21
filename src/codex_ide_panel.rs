@@ -40,6 +40,7 @@ enum DraftAddition {
     Entry { id: u64, code: Option<usize> },
     Path(String),
     Batch { review: bool },
+    Notes,
 }
 
 fn draft_action(entry: &Entry) -> Option<(&'static str, &'static str)> {
@@ -1493,6 +1494,7 @@ impl Panel {
                 self.search = ConversationSearch::default();
                 located = Some(id);
             }
+            Ok(Some(files::Action::Notes)) => append = Some(DraftAddition::Notes),
             Ok(Some(files::Action::Insert(path))) => append = Some(DraftAddition::Path(path)),
             Ok(Some(files::Action::Batch { review })) => {
                 append = Some(DraftAddition::Batch { review });
@@ -1776,6 +1778,10 @@ impl Panel {
                         .append_entry(id, code, &state, &client.snapshot())
                 }
                 DraftAddition::Path(path) => self.draft.append_text(&path),
+                DraftAddition::Notes => {
+                    self.files
+                        .append_notes(&mut self.draft, &state, &client.snapshot())
+                }
                 DraftAddition::Batch { review } => {
                     self.files
                         .append_batch(review, &mut self.draft, &state, &client.snapshot())
