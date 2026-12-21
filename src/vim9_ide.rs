@@ -11,6 +11,7 @@ use jterm_core::vim9::{
     parse_vim9_location as parse_location, vim9_palette_matches, vim9_palette_query, Vim9Command,
     Vim9EntryRequest, Vim9PaletteCommand, Vim9ProjectFile, Vim9ProjectIndex, Vim9ProjectSnapshot,
     Vim9QuickOpenQuery, Vim9SearchCase, Vim9SearchOptions, Vim9Session, Vim9Snapshot, Vim9UiConfig,
+    Vim9WorkbenchAction,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -90,6 +91,55 @@ fn workspace_focus_restore_never_targets_hidden_tools() {
     );
     for focus in [Editor, Search, Build, Files, Output] {
         assert_eq!(restored_workspace_input(focus, false), None);
+    }
+}
+
+// A delayed click must never retarget a different Vim window or cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorkbenchShortcut {
+    action: Vim9WorkbenchAction,
+    source: (i64, i64, u64, u64, u64),
+}
+
+impl WorkbenchShortcut {
+    fn source(snapshot: &Vim9Snapshot) -> (i64, i64, u64, u64, u64) {
+        (
+            snapshot.window,
+            snapshot.buffer,
+            snapshot.changedtick,
+            snapshot.line,
+            snapshot.column,
+        )
+    }
+
+    fn available<'a>(
+        picker: &EditorDialog,
+        snapshot: &'a Vim9Snapshot,
+    ) -> impl Iterator<Item = (Self, &'static str)> + 'a {
+        let show = picker.kind == DialogKind::QuickOpen && picker.query.is_empty();
+        let source = Self::source(snapshot);
+        Vim9WorkbenchAction::QUICK_ACTIONS
+            .into_iter()
+            .filter(move |(action, _)| {
+                show && Vim9PaletteCommand::Workbench(*action)
+                    .unavailable_reason(snapshot)
+                    .is_none()
+            })
+            .map(move |(action, label)| (Self { action, source }, label))
+    }
+
+    fn command(
+        self,
+        picker: &EditorDialog,
+        snapshot: &Vim9Snapshot,
+    ) -> Result<Vim9Command, &'static str> {
+        if picker.kind != DialogKind::QuickOpen
+            || !picker.query.is_empty()
+            || self.source != Self::source(snapshot)
+        {
+            return Err("The Vim source or query changed. Choose an action again.");
+        }
+        Vim9PaletteCommand::Workbench(self.action).command(snapshot)
     }
 }
 
@@ -188,7 +238,7 @@ impl EditorDialog {
             return;
         };
         if self.ranked_query != self.query || self.ranked_files.is_some() {
-            self.command_matches = vim9_palette_matches(query, QUICK_OPEN_LIMIT);
+            self.command_matches = vim9_palette_matches(query, usize::MAX);
             self.matches.clear();
             self.ranked_files = None;
             self.ranked_query.clone_from(&self.query);
@@ -1288,6 +1338,8 @@ impl Workbench {
         let mut quick_valid = false;
         let mut cancel = false;
         let mut refresh = false;
+        let mut shortcut = None;
+        let mut shortcut_height = 0.0;
         let response = egui::Modal::new(egui::Id::new(("vim9_dialog", session_id)))
             .show(ctx, |ui| {
                 ui.set_width((ctx.viewport_rect().width() - 48.0).clamp(240.0, 720.0));
@@ -1334,6 +1386,21 @@ impl Workbench {
                     dialog.error = None;
                 }
                 if dialog.kind == DialogKind::QuickOpen {
+                    let mut shortcuts = WorkbenchShortcut::available(&dialog, &self.snapshot).peekable();
+                    if shortcuts.peek().is_some() {
+                        let strip = ui.horizontal_wrapped(|ui| {
+                            for (item, label) in shortcuts {
+                                let response = ui.push_id((item.source, label), |ui| {
+                                    ui.button(label).on_hover_text(item.action.title())
+                                }).inner;
+                                if response.clicked() {
+                                    shortcut = Some(item);
+                                    dialog.confirm_requested = true;
+                                }
+                            }
+                        });
+                        shortcut_height = strip.response.rect.height() + ui.spacing().item_spacing.y;
+                    }
                     let sections = self.snapshot.workbench.sections();
                     if !sections.is_empty() {
                         ui.horizontal_wrapped(|ui| {
@@ -1448,7 +1515,7 @@ impl Workbench {
                         ui.separator();
                         let results = egui::ScrollArea::vertical()
                             .id_salt(("vim9_quick_open_results", session_id))
-                            .max_height((ctx.viewport_rect().height() * 0.45).min(360.0))
+                            .max_height((ctx.viewport_rect().height() * 0.45 - shortcut_height).clamp(24.0, 360.0))
                             .show(ui, |ui| {
                                 if dialog.matches.is_empty() {
                                     ui.weak(if project.scanning { "Indexing project files…" } else { "No matching files" });
@@ -1510,7 +1577,11 @@ impl Workbench {
                 DialogKind::Goto => parse_location(&dialog.query)
                     .map(|(line, column)| Vim9Command::Goto { line, column }),
                 DialogKind::QuickOpen => {
-                    dialog.quick_action_command(&project, &self.session.snapshot())
+                    let snapshot = self.session.snapshot();
+                    match shortcut {
+                        Some(item) => item.command(&dialog, &snapshot),
+                        None => dialog.quick_action_command(&project, &snapshot),
+                    }
                 }
             };
             match command {
@@ -2913,6 +2984,60 @@ mod tests {
             connected: true,
             mode: "n".into(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn workbench_shortcuts_require_the_painted_source_and_an_empty_picker() {
+        let mut picker = EditorDialog::new(DialogKind::QuickOpen);
+        let mut source = Vim9Snapshot {
+            connected: true,
+            mode: "n".into(),
+            buffer: 3,
+            window: 1001,
+            changedtick: 7,
+            line: 4,
+            column: 8,
+            ..Default::default()
+        };
+        assert_eq!(WorkbenchShortcut::available(&picker, &source).count(), 0);
+        source.capabilities = vec!["simple_changes".into(), "simple_actions".into()];
+        let buttons = WorkbenchShortcut::available(&picker, &source).collect::<Vec<_>>();
+        assert_eq!(
+            buttons.iter().map(|(_, label)| *label).collect::<Vec<_>>(),
+            ["Actions", "Changes"]
+        );
+        let item = buttons[0].0;
+        assert_eq!(
+            serde_json::to_value(item.command(&picker, &source).unwrap()).unwrap(),
+            serde_json::json!({"action":"workbench", "command":"simple_actions", "buffer":3, "window":1001, "changedtick":7, "line":4, "column":8})
+        );
+        for change in [
+            |s: &mut Vim9Snapshot| s.buffer += 1,
+            |s: &mut Vim9Snapshot| s.window += 1,
+            |s: &mut Vim9Snapshot| s.changedtick += 1,
+            |s: &mut Vim9Snapshot| s.line += 1,
+            |s: &mut Vim9Snapshot| s.column += 1,
+            |s: &mut Vim9Snapshot| s.connected = false,
+            |s: &mut Vim9Snapshot| s.waiting_for_input = true,
+            |s: &mut Vim9Snapshot| s.capabilities.clear(),
+        ] {
+            let mut source = source.clone();
+            change(&mut source);
+            assert!(item.command(&picker, &source).is_err());
+        }
+        picker.kind = DialogKind::Goto;
+        assert_eq!(WorkbenchShortcut::available(&picker, &source).count(), 0);
+        assert!(item.command(&picker, &source).is_err());
+        picker.kind = DialogKind::QuickOpen;
+        picker.query = ">".into();
+        assert_eq!(WorkbenchShortcut::available(&picker, &source).count(), 0);
+        assert!(item.command(&picker, &source).is_err());
+        picker.refresh_command_matches();
+        for action in Vim9WorkbenchAction::ALL {
+            assert!(picker
+                .command_matches
+                .contains(&Vim9PaletteCommand::Workbench(action)));
         }
     }
 

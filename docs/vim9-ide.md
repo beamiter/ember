@@ -9,6 +9,17 @@ rename, code actions, Git status/diff/current hunk, Markdown preview, key help,
 or the Simple workbench. Availability follows the plugins and current buffer;
 an unavailable action explains what it needs.
 
+With the search field empty, click **Quick Open** for Simple's combined
+file, symbol and line picker, **Actions** for its command list, **Problems**
+for workspace diagnostics, **Windows** to switch across tabs, or **Changes**
+to review unsaved buffers. Only actions available in the current Vim session
+appear. Each click rechecks the buffer, window, edit revision and cursor
+before returning control to Vim.
+
+Typing hides these buttons. Press **Enter** to open the selected file as
+usual, or type `>` to browse the full command list. Clearing the field brings
+the buttons back. Existing Vim key mappings stay available.
+
 The picker also shows the Simple configuration's cached Git branch/change
 counts, diagnostic counts, remote workspace label and large-file mode when
 available. The same context appears in the optional native status bar. No
