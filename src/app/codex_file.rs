@@ -1,7 +1,7 @@
 //! An explicit sidebar action owns one short-lived request on the current
 //! local PTY. Never infer an open from output, a title, or a remembered tab.
 use crate::{
-    codex_preview::{open_system, Action, Poll, Preview, Target},
+    codex_preview::{open_system, Action, Feedback, Poll, Preview, Target},
     session::Session,
     session_manager::{ProtocolResponseSender, SessionInputBarriers},
     terminal::{Color, HistoryProjection, ProjectedViewport, TerminalState},
@@ -16,7 +16,6 @@ use std::time::{Duration, Instant};
 pub(crate) struct State {
     first_click: Option<CellClick>,
     pending: Option<Pending>,
-    notice: Option<&'static str>,
 }
 
 impl State {
@@ -48,7 +47,12 @@ impl CellClick {
 struct Pending {
     view: Attachment,
     foreground: i32,
-    preview: Preview,
+    request: Request,
+}
+
+enum Request {
+    Path(Preview),
+    Local(Feedback),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -170,7 +174,7 @@ pub(crate) fn route(
     state: &mut State,
     events: &[Event],
     pointer: Option<&TerminalRenderer>,
-    session: &Session,
+    session: &mut Session,
     barriers: &SessionInputBarriers,
     responses: &ProtocolResponseSender,
 ) -> Option<Gesture> {
@@ -243,29 +247,41 @@ pub(crate) fn route(
     if !preview.capture(|row, col| cell_style(&frame, row, col)) {
         return None;
     }
-    if let Some(message) = preview.notice() {
-        state.notice = Some(message);
-        return Some(gesture);
-    }
-    if !toggle(session, foreground, barriers, responses) {
+    if !session.shell.view_attached() || session.shell.output_finished() {
         return None;
     }
+    let request = if let Some(feedback) = session.codex_collection.local(&preview) {
+        Request::Local(feedback)
+    } else if toggle(session, foreground, barriers, responses) {
+        Request::Path(preview)
+    } else {
+        return None;
+    };
     state.first_click = None;
     state.pending = Some(Pending {
         view: session.shell.view_ticket(),
         foreground,
-        preview,
+        request,
     });
     Some(gesture)
 }
 
 impl TerminalApp {
+    fn copy_codex_text(&mut self, text: &str, message: &'static str) {
+        match self
+            .clipboard
+            .as_ref()
+            .map(|clipboard| clipboard.copy(text))
+        {
+            Some(Ok(())) => self.set_status(message),
+            Some(Err(error)) => self.set_status(format!("Copy failed: {error}")),
+            None => self.set_status("Clipboard is unavailable"),
+        }
+    }
+
     // Poll after the active PTY has been drained and the frame has finished
     // handling focus, pane changes and exits. Background output cannot open Vim.
     pub(crate) fn poll_codex_file(&mut self, ctx: &egui::Context) {
-        if let Some(message) = self.codex_file.notice.take() {
-            self.set_status_for(message, Duration::from_secs(8));
-        }
         let Some(pending) = self.codex_file.pending.take() else {
             return;
         };
@@ -277,6 +293,26 @@ impl TerminalApp {
         if session.shell.view_ticket() != pending.view || session.shell.output_finished() {
             return;
         }
+        // The same frame can close or switch panes after the key was admitted.
+        // Never publish a collection to the clipboard on a replacement view.
+        let preview = match pending.request {
+            Request::Local(feedback) => {
+                if session.shell.foreground_pgid() != Some(pending.foreground)
+                    || !session.terminal.lock().host_window_focused()
+                {
+                    return;
+                }
+                match feedback {
+                    Feedback::Notice(message) => {
+                        self.set_status_for(message, Duration::from_secs(8))
+                    }
+                    Feedback::Copy { text, message } => self.copy_codex_text(&text, message),
+                }
+                ctx.request_repaint();
+                return;
+            }
+            Request::Path(ref preview) => preview,
+        };
         let result = {
             let mut terminal = session.terminal.lock();
             if session
@@ -286,7 +322,7 @@ impl TerminalApp {
                 Poll::Waiting
             } else if let Some((text, _)) = screen(&mut terminal) {
                 drop(terminal);
-                pending.preview.poll(&text, session.get_shell_pid())
+                preview.poll(&text, session.get_shell_pid())
             } else {
                 return;
             }
@@ -316,19 +352,13 @@ impl TerminalApp {
                             }
                         }
                         Some(Target::Notice(message)) => self.set_status(message),
+                        Some(Target::Collect(excerpt)) => {
+                            let session = self.session_manager.get_active_session_mut();
+                            let message = session.codex_collection.add(excerpt);
+                            self.set_status(message);
+                        }
                         Some(Target::Copy { text, message }) => {
-                            // Only the explicit copy action writes to the host clipboard.
-                            match self
-                                .clipboard
-                                .as_ref()
-                                .map(|clipboard| clipboard.copy(&text))
-                            {
-                                Some(Ok(())) => self.set_status(message),
-                                Some(Err(error)) => {
-                                    self.set_status(format!("Copy failed: {error}"))
-                                }
-                                None => self.set_status("Clipboard is unavailable"),
-                            }
+                            self.copy_codex_text(&text, message)
                         }
                         None => self.set_status("Codex did not display a complete local file path"),
                     }
@@ -371,7 +401,7 @@ mod tests {
 
     #[test]
     fn key_actions_require_matching_lowercase_text() {
-        for ch in "oefvtsbdyxrh".chars() {
+        for ch in "oefvtsbdyxrhawuz".chars() {
             let action = Action::key(ch).expect("known preview shortcut");
             let text = ch.to_string();
             let key = Key::from_name(&text).unwrap();

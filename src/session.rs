@@ -271,6 +271,9 @@ pub struct Session {
     /// Retained exit metadata after the shared actor applies the final bytes.
     pub(crate) exit_tail: jterm_core::exit_status::ExitTail,
     pub(crate) terminal_presentation: TerminalPresentation,
+    /// Local to this PTY, never part of persisted session metadata.
+    #[allow(dead_code)] // Used only by the native binary.
+    pub(crate) codex_collection: crate::codex_preview::Collection,
     /// Session-owned view policy. Renderers are reused across tabs/panes and
     /// must never carry collapse state or projected scroll between sessions.
     pub projection_policy: ProjectionPolicy,
@@ -556,6 +559,7 @@ impl Session {
             pending_input: Vec::new(),
             exit_tail: jterm_core::exit_status::ExitTail::Complete,
             terminal_presentation: TerminalPresentation::default(),
+            codex_collection: Default::default(),
             projection_policy: ProjectionPolicy::new(),
             projection_view_state: ProjectionViewState::new(),
             transcript_canvas: crate::transcript_canvas::TranscriptCanvas::default(),
