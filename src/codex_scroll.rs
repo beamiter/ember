@@ -78,7 +78,9 @@ impl Motion {
                 if now <= self.deadline {
                     if let (Some(prior), Some((shift, columns))) = (
                         prior,
-                        motion::detect_columns(old, &self.text, self.direction, |_| 1),
+                        motion::detect_columns(old, &self.text, self.direction, |s| {
+                            s.chars().count()
+                        }),
                     ) {
                         self.travel = Some(motion::Travel::advance(
                             travel,
@@ -122,14 +124,12 @@ impl Motion {
                 offset: 0.,
             },
         ];
-        // A split adds just one stationary draw. Share the current grid
-        // and keep the separator outside the vertically translated slices.
-        if columns.len() != owner.2 {
-            let fixed = if columns.start == 0 {
-                columns.end..owner.2
-            } else {
-                0..columns.start
-            };
+        // Both neighbors remain fixed when the conversation sits between
+        // Command Center and a file. Keep both separators on the live grid.
+        for fixed in [0..columns.start, columns.end..owner.2] {
+            if fixed.is_empty() {
+                continue;
+            }
             slices.push(Slice {
                 grid: grid.clone(),
                 columns: fixed,
@@ -138,7 +138,7 @@ impl Motion {
                 offset: 0.,
             });
         }
-        let mut offset = -lag.clamp(top - bottom, bottom - top);
+        let offset = -lag.clamp(top - bottom, bottom - top);
         slices.push(Slice {
             grid,
             columns: columns.clone(),
@@ -146,25 +146,18 @@ impl Motion {
             bottom: bottom + offset.min(0.),
             offset,
         });
-        for (delta, edge) in &travel.edges {
-            let next = offset + *delta as f32;
-            let (lo, hi) = if offset < 0. {
-                (bottom + offset, bottom + next.min(0.))
-            } else {
-                (top + next.max(0.), top + offset)
-            };
-            slices.push(Slice {
-                grid: edge.clone(),
-                columns: columns.clone(),
-                top: lo,
-                bottom: hi,
-                offset: next,
-            });
-            if next.signum() != offset.signum() {
-                break;
-            }
-            offset = next;
-        }
+        let (lo, hi) = if offset < 0. {
+            (bottom + offset, bottom)
+        } else {
+            (top, top + offset)
+        };
+        slices.push(Slice {
+            grid: travel.old.clone(),
+            columns,
+            top: lo,
+            bottom: hi,
+            offset: offset + travel.delta as f32,
+        });
         Some(slices)
     }
 }
@@ -186,6 +179,41 @@ mod tests {
                 .collect(),
         )
     }
+    #[test]
+    fn middle_scroll_keeps_both_live_neighbors_and_dividers() {
+        let screen = |chat: &str| {
+            let mut text = String::from("Command Center│chat    │ file ×");
+            for c in chat.chars() {
+                text.push_str(&format!("\nproject       │{c}       │ code  "));
+            }
+            grid(&text)
+        };
+        let owner = (
+            1,
+            7,
+            31,
+            20f32.to_bits(),
+            310f32.to_bits(),
+            140f32.to_bits(),
+        );
+        let mut motion = Motion::default();
+        let new = screen("xabcde");
+        assert!(motion
+            .present(owner, screen("abcdef"), 1., 1., 20.)
+            .is_none());
+        let slices = motion.present(owner, new.clone(), 1.02, 0., 20.).unwrap();
+        assert!(!slices.spilled());
+        for neighbor in [0..15, 23..31] {
+            assert!(slices
+                .iter()
+                .any(|s| s.columns == neighbor && s.offset == 0. && Arc::ptr_eq(&s.grid, &new)));
+        }
+        assert!(slices
+            .iter()
+            .filter(|s| s.offset != 0.)
+            .all(|s| s.columns == (15..23)));
+    }
+
     #[test]
     fn idle_and_cancel_release_frames_but_reuse_text_storage() {
         let owner = (
