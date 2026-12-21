@@ -24,6 +24,11 @@ and surrounding whitespace. It reads only one complete prefix. Type
 available and leaves the current conversation and draft in place. It never
 searches draft or note text.
 
+A new conversation uses its ID as a temporary title. Ember can use the first
+confirmed user message as a title or show the title returned by a history
+refresh. Text awaiting confirmation stays out of the searchable title, even
+if the first send fails.
+
 If the first page fails to load after a switch, click **重试加载当前对话**.
 The button works even when the filter hides the active conversation. Retrying
 keeps your draft and filter intact.

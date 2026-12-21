@@ -17,11 +17,11 @@ oracle source locks: those identify the original production implementation.
 4. Update `frontend_core_revision` in `vendor/host-adapter-bundle.json`.
    Preserve `public_core_base`, `adapter_source_core_base`, the companion
    revision, source hashes and bundled bytes as historical export records.
-5. Run `bash scripts/package-shared-core.sh /path/to/core-git-repository` with a
-   repository containing the published commit. Commit all four generated outputs:
-   `packaging/jterm-core-src.tar.gz`, its `.sha256`, `jterm-core-revision`, and
-   `jterm-core-origin.json`. Never hand-edit the archive provenance to pretend an
-   old archive contains the new source.
+5. Update `packaging/jterm-core-production.json` with the published revision,
+   Git tree, recursive NAR hash of the complete Git export and dates of the
+   local and remote checks. Preserve the historical subset archive and its
+   provenance during a production repin. See [the packaging guide](../packaging/README.md)
+   for the separate archive refresh procedure.
 
 ## Required verification before publication
 
@@ -37,9 +37,10 @@ python3 font-group-harness/run.py
 git diff --check
 ```
 
-Run the exporter twice and compare output hashes for reproducibility. Review
-root and harness Cargo lock sources, host `frontend_core_revision`, exact deny allowlist
-URL, and packaging revision/origin together. Search the previous revision across
+If refreshing the historical archive, run the exporter twice and compare output
+hashes for reproducibility. Review root and harness Cargo lock sources, host
+`frontend_core_revision`, exact deny allowlist URL and production receipt together.
+Search the previous revision across
 the repository; classify every remaining hit as historical evidence or a live
 dependency before committing. Do not rewrite frozen test baselines to pass a
 repin. Keep all build output and generated scratch files out of the commit.
