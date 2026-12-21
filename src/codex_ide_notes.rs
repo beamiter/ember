@@ -21,6 +21,7 @@ pub(super) struct Notes {
     // Never share egui cursor, selection or undo state between edits.
     epoch: u64,
     focus: bool,
+    preedit: String,
 }
 
 impl Notes {
@@ -155,6 +156,54 @@ impl Notes {
         }
     }
 
+    // TextEdit normally writes preedit text, including unconfirmed
+    // phonetics, directly into its buffer and undo history. Keep the live
+    // candidate separate and let the native widget handle only commits.
+    fn composing(&mut self, ui: &egui::Ui, input: egui::Id) -> bool {
+        let mut busy = !self.preedit.is_empty();
+        if !ui.memory(|m| m.owns_ime_events(input)) {
+            self.preedit.clear();
+            return busy;
+        }
+        ui.input_mut(|i| {
+            i.events.retain(|event| {
+                match event {
+                    egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
+                        self.preedit = text.chars().take(64).collect();
+                        busy = true;
+                        return false;
+                    }
+                    egui::Event::Ime(egui::ImeEvent::Commit(_)) => {
+                        busy = true;
+                        self.preedit.clear();
+                    }
+                    #[allow(deprecated)]
+                    egui::Event::Ime(egui::ImeEvent::Disabled)
+                    | egui::Event::WindowFocused(false) => {
+                        self.preedit.clear();
+                    }
+                    _ => {}
+                }
+                true
+            });
+            // Some bridges deliver the composition key as well as its IME
+            // result. Do not erase committed text or add a second newline.
+            if busy {
+                i.events.retain(|event| {
+                    !matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::Backspace | egui::Key::Delete | egui::Key::Enter,
+                            pressed: true,
+                            ..
+                        }
+                    )
+                });
+            }
+        });
+        busy
+    }
+
     // Return to the exact list, scope and scroll offset after editing.
     pub(super) fn editor(
         &mut self,
@@ -168,9 +217,15 @@ impl Notes {
         };
         let saved = self.get(path).is_some();
         let current = current_change(files, path);
+        let id = popup.with(("note", self.epoch));
+        let composing = self.composing(ui, id.with("input"));
         let note = self.editor.as_mut().unwrap();
         let stale = note.change.is_none();
-        ui.strong("变更批注");
+        if self.preedit.is_empty() {
+            ui.strong("变更批注");
+        } else {
+            ui.add(egui::Label::new(format!("正在输入  {}", self.preedit)).truncate());
+        }
         ui.add(egui::Label::new(egui::RichText::new(&note.path).monospace()).truncate())
             .on_hover_text(&note.path);
         if current.is_none() {
@@ -186,7 +241,6 @@ impl Notes {
         } else {
             ui.weak("仅保存在本次对话中，切换对话会清空批注。");
         }
-        let id = popup.with(("note", self.epoch));
         let height = (ui.ctx().content_rect().height() - 210.0).clamp(54.0, 168.0);
         egui::ScrollArea::vertical()
             .id_salt(id)
@@ -207,7 +261,10 @@ impl Notes {
         let mut cancel = false;
         let mut delete = false;
         let mut save = false;
-        ui.push_id((id, current, stale), |ui| {
+        let controls = ui.push_id((id, current, stale, composing), |ui| {
+            if composing {
+                ui.disable();
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.small(format!("{} / {CHAR_LIMIT}", note.text.chars().count()));
                 let label = if stale {
@@ -230,6 +287,9 @@ impl Notes {
                 }
             });
         });
+        if composing && controls.response.contains_pointer() {
+            ui.memory_mut(|m| m.request_focus(id.with("input")));
+        }
         if delete {
             self.saved.retain(|n| n.path != note.path);
         }
@@ -391,6 +451,7 @@ mod tests {
         let active = index.reviewing.clone().unwrap();
         let ctx = egui::Context::default();
         let popup = egui::Id::new("review-note");
+        let command = std::cell::Cell::new(None);
         let frame = |index: &mut Index, events| {
             let mut output = ctx.run_ui(
                 egui::RawInput {
@@ -402,6 +463,12 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
+                    command.set(super::super::super::panel_command(
+                        ui.ctx(),
+                        popup.with("composer"),
+                        popup.with("find"),
+                        false,
+                    ));
                     let button = ui.button("会话文件");
                     assert!(index
                         .show(ui, &button, popup, &shown, true, || shown.clone().into())
@@ -447,16 +514,84 @@ mod tests {
         frame(&mut index, vec![]);
         frame(&mut index, vec![]);
         frame(&mut index, vec![egui::Event::Paste("保留这一行".into())]);
+        let preedit = egui::ImeEvent::Preedit {
+            text: "ni".into(),
+            active_range_chars: None,
+        };
+        frame(&mut index, vec![egui::Event::Ime(preedit.clone())]);
+        assert_eq!(index.notes.preedit, "ni");
+        click(&mut index, "保存批注");
+        assert!(index.notes.saved.is_empty());
+        assert_eq!(index.notes.editor.as_ref().unwrap().text, "保留这一行");
+        frame(
+            &mut index,
+            vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: String::new(),
+                active_range_chars: None,
+            })],
+        );
+        assert!(index.notes.preedit.is_empty());
         let epoch = index.notes.epoch;
-        egui::Popup::close_id(&ctx, popup);
-        frame(&mut index, vec![]);
+        let escape = |pressed, repeat| egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![escape(true, false)],
+            vec![escape(true, true)],
+            vec![egui::Event::WindowFocused(false)],
+            vec![egui::Event::WindowFocused(true), escape(true, true)],
+            vec![escape(false, false)],
+        ] {
+            frame(&mut index, events);
+            assert!(!egui::Popup::is_id_open(&ctx, popup));
+            assert_eq!(command.get(), None);
+        }
+        frame(&mut index, vec![escape(true, false), escape(false, false)]);
+        assert_eq!(command.get(), Some(egui::Key::Escape));
         click(&mut index, "继续批注");
+        frame(&mut index, vec![]);
+        frame(&mut index, vec![]);
+        frame(&mut index, vec![egui::Event::Ime(preedit)]);
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(
+            &mut index,
+            vec![
+                key(egui::Key::Backspace),
+                egui::Event::Ime(egui::ImeEvent::Preedit {
+                    text: "n".into(),
+                    active_range_chars: None,
+                }),
+            ],
+        );
+        assert_eq!(index.notes.editor.as_ref().unwrap().text, "保留这一行");
+        click(&mut index, "取消");
+        assert!(index.notes.editor.is_some());
+        frame(
+            &mut index,
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Commit("你".into())),
+                key(egui::Key::Enter),
+            ],
+        );
         assert_eq!(index.notes.epoch, epoch);
         click(&mut index, "保存批注");
         frame(&mut index, vec![]);
         assert!(ctx.memory(|m| m.has_focus(origin)));
         assert!(!egui::Popup::is_id_open(&ctx, popup));
-        assert_eq!(index.notes.current(&active.0, active.1), Some("保留这一行"));
+        assert_eq!(
+            index.notes.current(&active.0, active.1),
+            Some("保留这一行你")
+        );
         for label in ["取消", "清除批注"] {
             click(&mut index, "编辑批注");
             frame(&mut index, vec![]);
@@ -467,7 +602,7 @@ mod tests {
             assert!(!egui::Popup::is_id_open(&ctx, popup));
             assert_eq!(
                 index.notes.current(&active.0, active.1),
-                (label == "取消").then_some("保留这一行")
+                (label == "取消").then_some("保留这一行你")
             );
         }
         assert!(index.reviewed.is_empty());
@@ -650,13 +785,15 @@ mod tests {
         assert_eq!(panel.confirm_exit, Some(PanelExit::Close));
         let ctx = egui::Context::default();
         let cancel = |panel: &mut Panel| {
-            let events = vec![egui::Event::Key {
-                key: egui::Key::Escape,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            }];
+            let events = [true, false]
+                .map(|pressed| egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+                .to_vec();
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     events,

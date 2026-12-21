@@ -420,12 +420,38 @@ fn take_command(events: &mut Vec<egui::Event>, target: egui::Key) -> bool {
     pressed
 }
 
+// egui forgets held keys when the window loses focus. An Escape held
+// through a popup dismissal must not become a fresh interrupt on refocus.
+fn fresh_escape(ctx: &egui::Context) -> bool {
+    let id = egui::Id::new("codex-ide-escape-held");
+    let mut held = ctx.data(|data| data.get_temp::<bool>(id).unwrap_or_default());
+    let mut fresh = false;
+    ctx.input(|input| {
+        for event in &input.events {
+            if let egui::Event::Key {
+                key: egui::Key::Escape,
+                pressed,
+                repeat,
+                modifiers,
+                ..
+            } = event
+            {
+                fresh |= *pressed && !*repeat && !held && modifiers.is_none();
+                held = *pressed;
+            }
+        }
+    });
+    ctx.data_mut(|data| data.insert_temp(id, held));
+    fresh
+}
+
 fn panel_command(
     ctx: &egui::Context,
     editor: egui::Id,
     find: egui::Id,
     ime_busy: bool,
 ) -> Option<egui::Key> {
+    let escape = fresh_escape(ctx);
     if ime_busy || egui::Popup::is_any_open(ctx) || !ctx.input(|i| i.focused) {
         return None;
     }
@@ -438,14 +464,7 @@ fn panel_command(
     {
         return Some(egui::Key::Enter);
     }
-    ctx.input(|i| {
-        i.events.iter().any(|event| {
-            matches!(event, egui::Event::Key {
-                key: egui::Key::Escape, pressed: true, repeat: false, modifiers, ..
-            } if modifiers.is_none())
-        })
-    })
-    .then_some(egui::Key::Escape)
+    escape.then_some(egui::Key::Escape)
 }
 
 fn idle(state: &Snapshot) -> bool {
@@ -1219,11 +1238,10 @@ impl Panel {
             ui.visuals().warn_fg_color,
             "已保存和正在编辑的文件批注会被清空。消息草稿仍会按对话保留。",
         );
+        let escape = fresh_escape(ui.ctx());
         ui.push_id(("note-loss", self.editor_epoch, target), |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.button("返回并保留批注").clicked()
-                    || (!ime_busy && ui.input(|i| i.key_pressed(egui::Key::Escape)))
-                {
+                if ui.button("返回并保留批注").clicked() || (!ime_busy && escape) {
                     self.confirm_exit = None;
                 } else if explicit_click(&ui.button(label), ime_busy) {
                     self.finish_exit(target);

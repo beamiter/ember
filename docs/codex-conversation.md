@@ -117,7 +117,10 @@ same review control if the change is still current. Your file filter,
 selections, read marks and message draft stay in place. **继续批注**
 reopens unfinished text, including after Esc. If the unfinished note is for
 a different file, finish it in **会话文件** before starting another.
-Ctrl+Enter in the note editor never sends a message.
+While composing with an input method, the editor shows the candidate
+separately. Commit it before saving. Ctrl+Enter in the note editor never
+sends a message. Holding Esc after dismissing the editor does not interrupt
+the turn. Release Esc and press it again to interrupt.
 
 Open **有批注** to see saved notes in the order you added them. Type part
 of a path or note in **筛选批注或文件路径** to find it, including notes that
