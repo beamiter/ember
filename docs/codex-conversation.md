@@ -111,6 +111,14 @@ and work in progress. Closing the Codex panel, disconnecting or reconnecting
 asks before discarding notes. Choose **返回并保留批注** or press Esc to
 keep working. Switching threads or projects and quitting Ember clear notes.
 
+While reviewing a file, click **批注** or **编辑批注** above the
+conversation. Saving, cancelling or clearing a note returns focus to the
+same review control if the change is still current. Your file filter,
+selections, read marks and message draft stay in place. **继续批注**
+reopens unfinished text, including after Esc. If the unfinished note is for
+a different file, finish it in **会话文件** before starting another.
+Ctrl+Enter in the note editor never sends a message.
+
 Open **有批注** to see saved notes in the order you added them. Type part
 of a path or note in **筛选批注或文件路径** to find it, including notes that
 need confirmation. This filter is independent of the file path filter.

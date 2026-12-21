@@ -125,6 +125,7 @@ enum ChangeAction {
     Toggle,
     NextUnread,
     ToggleCurrent,
+    EditCurrent(egui::Id),
 }
 
 #[derive(Debug)]
@@ -225,6 +226,7 @@ pub(super) struct Index {
     // One change message can cover several paths. Follow the path as well
     // as its evidence, independently of the selected mention or filters.
     reviewing: Option<(String, Change)>,
+    return_to_review: Option<egui::Id>,
     notes: notes::Notes,
     // Independent of the live mention cursor. Preserve insertion order even
     // when the transcript reorders files, or the filter hides picked paths.
@@ -399,11 +401,13 @@ impl Index {
         let file = &self.files[index];
         let change = file.change.ok_or(stale)?;
         if (action == ChangeAction::NextUnread && self.next_unread() != Some(index))
-            || (action == ChangeAction::ToggleCurrent
-                && !self
-                    .reviewing
-                    .as_ref()
-                    .is_some_and(|(path, seen)| path == &file.path && *seen == change))
+            || (matches!(
+                action,
+                ChangeAction::ToggleCurrent | ChangeAction::EditCurrent(_)
+            ) && !self
+                .reviewing
+                .as_ref()
+                .is_some_and(|(path, seen)| path == &file.path && *seen == change))
         {
             return Err(stale.into());
         }
@@ -427,7 +431,9 @@ impl Index {
                             new.path == file.path && new.change == Some(change)
                         })
                 }
-                ChangeAction::ToggleCurrent => fresh.reviewing == self.reviewing,
+                ChangeAction::ToggleCurrent | ChangeAction::EditCurrent(_) => {
+                    fresh.reviewing == self.reviewing
+                }
                 _ => fresh.files.iter().any(|new| {
                     new.path == file.path
                         && new.change == Some(change)
@@ -442,6 +448,14 @@ impl Index {
             ChangeAction::NextUnread | ChangeAction::View => {
                 self.reviewing = Some((file.path.clone(), change));
                 Ok(Some(Action::Locate(change.id)))
+            }
+            ChangeAction::EditCurrent(button) => {
+                self.notes.open(&file.path, file.change);
+                if self.notes.editing() != Some(file.path.as_str()) {
+                    return Err("请先在会话文件中核对批注。".into());
+                }
+                self.return_to_review = Some(button);
+                Ok(None)
             }
             ChangeAction::ToggleCurrent | ChangeAction::Toggle => {
                 if self.reviewed.remove(&file.path).is_none() {
@@ -717,6 +731,10 @@ impl Index {
                     .clicked()
                 {
                     action = Some((i, ChangeAction::ToggleCurrent));
+                }
+                let note = self.notes.shortcut(ui, &self.files[i]);
+                if note.clicked() {
+                    action = Some((i, ChangeAction::EditCurrent(note.id)));
                 }
                 self.next_button(ui, &mut action);
                 close = ui
@@ -1017,14 +1035,32 @@ impl Index {
             button.ctx.copy_text(self.checklist(state, &latest())?);
             return Ok(None);
         }
-        if save_note {
-            button.ctx.request_repaint();
-            self.save_note(state, &latest())?;
+        if save_note || self.return_to_review.is_some() {
+            if save_note {
+                button.ctx.request_repaint();
+                self.save_note(state, &latest())?;
+            }
+            if self.notes.editing().is_none() {
+                // Save, cancel and clear return to the invoking review control.
+                // A changed patch retires that control while preserving the editor.
+                if let Some(origin) = self.return_to_review.take() {
+                    egui::Popup::close_id(ui.ctx(), popup_id);
+                    if self.reviewing.is_some() {
+                        ui.memory_mut(|m| m.request_focus(origin));
+                    }
+                }
+            } else if !egui::Popup::is_id_open(ui.ctx(), popup_id) {
+                self.return_to_review = None;
+            }
             return Ok(None);
         }
         if let Some((index, action)) = change_action {
             button.ctx.request_repaint();
-            return self.change_action(index, action, state, &latest());
+            let result = self.change_action(index, action, state, &latest())?;
+            if matches!(action, ChangeAction::EditCurrent(_)) {
+                egui::Popup::open_id(ui.ctx(), popup_id);
+            }
+            return Ok(result);
         }
         let Some((index, action)) = selected else {
             return Ok(batch);

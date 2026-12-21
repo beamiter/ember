@@ -51,7 +51,7 @@ enum Steering {
 }
 
 impl Steering {
-    fn token(&self, draft: &Draft, state: &Snapshot) -> Option<u64> {
+    fn available(&self, draft: &Draft, state: &Snapshot) -> Option<u64> {
         let token = state.steer_token?;
         (token != 0
             && state.ready
@@ -63,10 +63,13 @@ impl Steering {
             && !matches!(self, Self::Pending { .. })
             && draft.pending.is_none()
             && draft.attached_images.is_empty()
-            && draft.image_draft.is_empty()
-            && draft.input.len() <= 64 * 1024
-            && !draft.input.trim().is_empty())
+            && draft.image_draft.is_empty())
         .then_some(token)
+    }
+
+    fn token(&self, draft: &Draft, state: &Snapshot) -> Option<u64> {
+        self.available(draft, state)
+            .filter(|_| draft.input.len() <= 64 * 1024 && !draft.input.trim().is_empty())
     }
 
     fn button(
@@ -1757,6 +1760,7 @@ impl Panel {
             && self.paste.is_none()
             && !pasted
             && self.confirm_full.is_none()
+            && !egui::Popup::is_any_open(ui.ctx())
             && (!self.draft.input.trim().is_empty() || !self.draft.attached_images.is_empty())
             && !ime_busy
             && command != Some(egui::Key::F);
@@ -1770,6 +1774,7 @@ impl Panel {
             && !ime_busy
             && command.is_none()
             && !egui::Popup::is_any_open(ui.ctx());
+        let can_add_text = can_steer && self.steering.available(&self.draft, &state).is_some();
         // Bottom-up layout reserves exact space for composer & approval card, giving all
         // remaining vertical height to the scrollable conversation with zero clipping.
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -1882,8 +1887,10 @@ impl Panel {
                             .id(editor_id)
                             .desired_rows(3)
                             .desired_width(f32::INFINITY)
-                            .hint_text(if followup {
+                            .hint_text(if can_add_text {
                                 "点击「补充本轮」发送文字，或等本轮结束后另发一条"
+                            } else if followup {
+                                "可先编辑下一条，稍后手动发送"
                             } else {
                                 "向 Codex 发送任务 · Ctrl+V 附图 · Ctrl+Enter 发送"
                             }),
@@ -2646,6 +2653,7 @@ mod tests {
             ))
             .is_err());
         draft.input = " \n ".into();
+        assert_eq!(steering.available(&draft, &shown), Some(17));
         assert!(steering.token(&draft, &shown).is_none());
         draft.input = "🌿".repeat(16 * 1024);
         assert_eq!(steering.token(&draft, &shown), Some(17));
@@ -2669,6 +2677,7 @@ mod tests {
         draft.input = "新的要求".into();
         state.revision += 1;
         draft.observe_send(&state);
+        assert!(Steering::Idle.available(&draft, &state).is_none());
         assert!(Steering::Idle.token(&draft, &state).is_none());
         state.revision += 1;
         state.entries.push(Entry {
@@ -4104,6 +4113,11 @@ mod tests {
         };
         assert_eq!(frame(vec![ctrl(Key::Enter)], Some(editor)), None);
         assert_eq!(frame(vec![ctrl(Key::Enter)], None), Some(Key::Enter));
+        // A note popup can open before its text editor takes focus.
+        let notes = egui::Id::new("review-note");
+        egui::Popup::open_id(&ctx, notes);
+        assert_eq!(frame(vec![ctrl(Key::Enter)], None), None);
+        egui::Popup::close_id(&ctx, notes);
         let preedit = ImeEvent::Preedit {
             text: "ni".into(),
             active_range_chars: None,

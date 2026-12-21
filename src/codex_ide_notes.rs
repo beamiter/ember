@@ -82,7 +82,15 @@ impl Notes {
         })
     }
 
-    fn open(&mut self, path: &str, change: Option<Change>) {
+    pub(super) fn open(&mut self, path: &str, change: Option<Change>) {
+        // Closing the popup keeps unsaved text and undo history. A shortcut
+        // must never replace that editor with a saved copy or another path.
+        if let Some(editing) = self.editing() {
+            if editing == path {
+                self.focus = true;
+            }
+            return;
+        }
         self.editor = self.get(path).cloned().or_else(|| {
             let change = change?;
             (self.count() < FILE_LIMIT).then(|| Note {
@@ -119,22 +127,29 @@ impl Notes {
         self.editor.as_ref().map(|n| n.path.as_str())
     }
 
-    pub(super) fn button(&mut self, ui: &mut egui::Ui, file: &Reference) {
+    pub(super) fn shortcut(&self, ui: &mut egui::Ui, file: &Reference) -> egui::Response {
+        if let Some(path) = self.editing() {
+            return ui
+                .add_enabled(path == file.path, egui::Button::new("继续批注").small())
+                .on_hover_text("继续编辑此文件未保存的批注")
+                .on_disabled_hover_text(format!("请先在会话文件中处理未完成的批注：{path}"));
+        }
         let note = self.get(&file.path);
         let label = match note {
             Some(n) if n.change.is_none() => "待核对",
             Some(_) => "编辑批注",
             None => "批注",
         };
-        if ui
-            .add_enabled(
-                note.is_some() || self.count() < FILE_LIMIT,
-                egui::Button::new(label).small(),
-            )
-            .on_hover_text("给此文件的最新变更写批注，仅保留在当前对话中")
-            .on_disabled_hover_text("最多为 32 个文件添加批注")
-            .clicked()
-        {
+        ui.add_enabled(
+            note.is_some() || self.count() < FILE_LIMIT,
+            egui::Button::new(label).small(),
+        )
+        .on_hover_text("给此文件的最新变更写批注，仅保留在当前对话中")
+        .on_disabled_hover_text("最多为 32 个文件添加批注")
+    }
+
+    pub(super) fn button(&mut self, ui: &mut egui::Ui, file: &Reference) {
+        if self.shortcut(ui, file).clicked() {
             self.open(&file.path, file.change);
             ui.request_repaint();
         }
@@ -356,6 +371,139 @@ mod tests {
         index.notes.open(path, current_change(&index.files, path));
         index.notes.editor.as_mut().unwrap().text = text.into();
         index.save_note(state, state).unwrap();
+    }
+
+    #[test]
+    fn review_note_shortcut_returns_focus_and_keeps_the_review_and_filters() {
+        use super::super::{ChangeAction, Scope};
+        let shown = state(2);
+        let mut index = Index {
+            filter: "does not match".into(),
+            scope: Scope::Unread,
+            ..Default::default()
+        };
+        index.refresh(&shown);
+        index.add_visible(&[1]);
+        let picks = index.picks.clone();
+        index
+            .change_action(0, ChangeAction::NextUnread, &shown, &shown)
+            .unwrap();
+        let active = index.reviewing.clone().unwrap();
+        let ctx = egui::Context::default();
+        let popup = egui::Id::new("review-note");
+        let frame = |index: &mut Index, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(290.0, 460.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let button = ui.button("会话文件");
+                    assert!(index
+                        .show(ui, &button, popup, &shown, true, || shown.clone().into())
+                        .unwrap()
+                        .is_none());
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let click = |index: &mut Index, label: &str| {
+            frame(index, vec![]);
+            let output = frame(index, vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        let center = t.pos + t.galley.size() * 0.5;
+                        assert!(s.clip_rect.contains(center));
+                        Some(center)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"));
+            for pressed in [true, false] {
+                frame(
+                    index,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: egui::PointerButton::Primary,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        click(&mut index, "批注");
+        let origin = index.return_to_review.unwrap();
+        frame(&mut index, vec![]);
+        frame(&mut index, vec![]);
+        frame(&mut index, vec![egui::Event::Paste("保留这一行".into())]);
+        let epoch = index.notes.epoch;
+        egui::Popup::close_id(&ctx, popup);
+        frame(&mut index, vec![]);
+        click(&mut index, "继续批注");
+        assert_eq!(index.notes.epoch, epoch);
+        click(&mut index, "保存批注");
+        frame(&mut index, vec![]);
+        assert!(ctx.memory(|m| m.has_focus(origin)));
+        assert!(!egui::Popup::is_id_open(&ctx, popup));
+        assert_eq!(index.notes.current(&active.0, active.1), Some("保留这一行"));
+        for label in ["取消", "清除批注"] {
+            click(&mut index, "编辑批注");
+            frame(&mut index, vec![]);
+            frame(&mut index, vec![egui::Event::Paste("不要保存".into())]);
+            click(&mut index, label);
+            frame(&mut index, vec![]);
+            assert!(ctx.memory(|m| m.has_focus(origin)));
+            assert!(!egui::Popup::is_id_open(&ctx, popup));
+            assert_eq!(
+                index.notes.current(&active.0, active.1),
+                (label == "取消").then_some("保留这一行")
+            );
+        }
+        assert!(index.reviewed.is_empty());
+        assert_eq!(index.reviewing, Some(active));
+        assert_eq!(index.scope, Scope::Unread);
+        assert_eq!(index.filter, "does not match");
+        assert_eq!(index.picks, picks);
+    }
+
+    #[test]
+    fn review_note_shortcut_rejects_changed_evidence_and_never_replaces_hidden_edits() {
+        use super::super::ChangeAction;
+        let shown = state(2);
+        let mut index = Index::default();
+        index.refresh(&shown);
+        index
+            .change_action(0, ChangeAction::NextUnread, &shown, &shown)
+            .unwrap();
+        let mut newer = shown.clone();
+        newer.revision += 1;
+        newer.entries[1].details.push_str(" changed");
+        let edit = ChangeAction::EditCurrent(egui::Id::new("edit"));
+        assert!(index.change_action(0, edit, &shown, &newer).is_err());
+        assert!(index.notes.editing().is_none());
+        index.change_action(0, edit, &shown, &shown).unwrap();
+        index.notes.editor.as_mut().unwrap().text = "unsaved".into();
+        index
+            .change_action(1, ChangeAction::NextUnread, &shown, &shown)
+            .unwrap();
+        assert!(index.change_action(1, edit, &shown, &shown).is_err());
+        assert_eq!(index.notes.editing(), Some("src/例2.rs"));
+        assert!(index.save_note(&shown, &newer).is_err());
+        let pending = index.notes.editor.as_ref().unwrap();
+        assert_eq!(pending.text, "unsaved");
+        assert!(pending.change.is_none());
+        assert!(index.notes.saved.is_empty());
     }
 
     #[test]
