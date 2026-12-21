@@ -15,6 +15,7 @@ pub(crate) struct Motion {
 }
 pub(crate) struct Slice {
     pub grid: Grid,
+    pub columns: std::ops::Range<usize>,
     pub top: f32,
     pub bottom: f32,
     pub offset: f32,
@@ -61,12 +62,14 @@ impl Motion {
                 let old = std::mem::replace(&mut self.text, text);
                 let travel = self.travel.take();
                 if now <= self.deadline {
-                    if let (Some(prior), Some(shift)) =
-                        (prior, motion::detect(&old, &self.text, self.direction))
-                    {
+                    if let (Some(prior), Some((shift, columns))) = (
+                        prior,
+                        motion::detect_columns(&old, &self.text, self.direction, |_| 1),
+                    ) {
                         self.travel = Some(motion::Travel::advance(
                             travel,
                             motion::Band {
+                                columns,
                                 top: (shift.band.start as f32 * line).round() as i32,
                                 bottom: (shift.band.end as f32 * line).round() as i32,
                             },
@@ -88,23 +91,43 @@ impl Motion {
         }
         let top = travel.band.top as f32;
         let bottom = travel.band.bottom as f32;
+        let columns = travel.band.columns.range(owner.2);
         let mut slices = vec![
             Slice {
                 grid: grid.clone(),
+                columns: 0..owner.2,
                 top: 0.,
                 bottom: top,
                 offset: 0.,
             },
             Slice {
                 grid: grid.clone(),
+                columns: 0..owner.2,
                 top: bottom,
                 bottom: owner.1 as f32 * line,
                 offset: 0.,
             },
         ];
+        // A split adds just one stationary draw. Share the current grid
+        // and keep the separator outside the vertically translated slices.
+        if columns.len() != owner.2 {
+            let fixed = if columns.start == 0 {
+                columns.end..owner.2
+            } else {
+                0..columns.start
+            };
+            slices.push(Slice {
+                grid: grid.clone(),
+                columns: fixed,
+                top,
+                bottom,
+                offset: 0.,
+            });
+        }
         let mut offset = -lag.clamp(top - bottom, bottom - top);
         slices.push(Slice {
             grid,
+            columns: columns.clone(),
             top: top + offset.max(0.),
             bottom: bottom + offset.min(0.),
             offset,
@@ -118,6 +141,7 @@ impl Motion {
             };
             slices.push(Slice {
                 grid: edge.clone(),
+                columns: columns.clone(),
                 top: lo,
                 bottom: hi,
                 offset: next,

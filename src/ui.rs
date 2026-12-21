@@ -2084,7 +2084,7 @@ pub struct TerminalRenderer {
     /// prepares all callbacks before painting any of them, so pane renderers
     /// must not share instance or uniform storage.
     gpu_surface_id: gpu::callback::GridSurfaceId,
-    codex_gpu_surfaces: [gpu::callback::GridSurfaceId; 7],
+    codex_gpu_surfaces: [gpu::callback::GridSurfaceId; 8],
     /// Pending cursor movement input (arrow keys) from mouse clicks
     pub cursor_move_input: Vec<u8>,
     /// Stable identity of the terminal that produced `cursor_move_input`.
@@ -6730,9 +6730,22 @@ impl TerminalRenderer {
             // clips for each draw. The old edge uses a separate grid.
             let mut last_grid = None;
             for (index, slice) in slices.into_iter().enumerate() {
+                let boundary = |col: usize| {
+                    if col >= cols {
+                        content_rect.right()
+                    } else {
+                        content_rect.left() + col as f32 * char_width
+                    }
+                };
                 let clip = egui::Rect::from_min_max(
-                    egui::pos2(content_rect.left(), content_rect.top() + slice.top),
-                    egui::pos2(content_rect.right(), content_rect.top() + slice.bottom),
+                    egui::pos2(
+                        boundary(slice.columns.start),
+                        content_rect.top() + slice.top,
+                    ),
+                    egui::pos2(
+                        boundary(slice.columns.end),
+                        content_rect.top() + slice.bottom,
+                    ),
                 )
                 .intersect(content_rect);
                 if clip.is_positive() {
