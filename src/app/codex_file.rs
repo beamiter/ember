@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 pub(crate) struct State {
     first_click: Option<CellClick>,
     pending: Option<Pending>,
+    notice: Option<&'static str>,
 }
 
 impl State {
@@ -139,9 +140,13 @@ fn screen(terminal: &mut TerminalState) -> Option<(String, ProjectedViewport)> {
     Some((text, frame))
 }
 
-fn cell_style(frame: &ProjectedViewport, row: usize, col: usize) -> Option<(bool, bool)> {
+fn cell_style(frame: &ProjectedViewport, row: usize, col: usize) -> Option<(bool, bool, bool)> {
     let cell = frame.cells().get(row)?.get(col)?;
-    Some((cell.flags.dim(), cell.background != Color::Default))
+    Some((
+        cell.flags.dim(),
+        cell.background != Color::Default,
+        cell.flags.inverse(),
+    ))
 }
 
 // Use the same nonblocking foreground and ordering fence as Chat controls.
@@ -235,9 +240,14 @@ pub(crate) fn route(
     drop(terminal);
     let foreground = session.shell.foreground_pgid()?;
     let mut preview = Preview::begin(&text, session.get_shell_pid(), action)?;
-    if !preview.capture(|row, col| cell_style(&frame, row, col))
-        || !toggle(session, foreground, barriers, responses)
-    {
+    if !preview.capture(|row, col| cell_style(&frame, row, col)) {
+        return None;
+    }
+    if let Some(message) = preview.notice() {
+        state.notice = Some(message);
+        return Some(gesture);
+    }
+    if !toggle(session, foreground, barriers, responses) {
         return None;
     }
     state.first_click = None;
@@ -253,6 +263,9 @@ impl TerminalApp {
     // Poll after the active PTY has been drained and the frame has finished
     // handling focus, pane changes and exits. Background output cannot open Vim.
     pub(crate) fn poll_codex_file(&mut self, ctx: &egui::Context) {
+        if let Some(message) = self.codex_file.notice.take() {
+            self.set_status_for(message, Duration::from_secs(8));
+        }
         let Some(pending) = self.codex_file.pending.take() else {
             return;
         };
@@ -302,14 +315,15 @@ impl TerminalApp {
                                 self.set_status(format!("Could not open Codex preview: {error}"));
                             }
                         }
-                        Some(Target::Reference(reference)) => {
+                        Some(Target::Notice(message)) => self.set_status(message),
+                        Some(Target::Copy { text, message }) => {
                             // Only the explicit copy action writes to the host clipboard.
                             match self
                                 .clipboard
                                 .as_ref()
-                                .map(|clipboard| clipboard.copy(&reference))
+                                .map(|clipboard| clipboard.copy(&text))
                             {
-                                Some(Ok(())) => self.set_status("Copied Markdown source link"),
+                                Some(Ok(())) => self.set_status(message),
                                 Some(Err(error)) => {
                                     self.set_status(format!("Copy failed: {error}"))
                                 }
@@ -357,7 +371,7 @@ mod tests {
 
     #[test]
     fn key_actions_require_matching_lowercase_text() {
-        for ch in "oefvtsbdy".chars() {
+        for ch in "oefvtsbdyxrh".chars() {
             let action = Action::key(ch).expect("known preview shortcut");
             let text = ch.to_string();
             let key = Key::from_name(&text).unwrap();
@@ -451,14 +465,14 @@ mod tests {
     fn line_number_styles_come_from_the_same_frame_as_the_preview() {
         let mut t = TerminalState::new(12, 4);
         t.set_host_window_focused(true);
-        t.process_input(b"\x1b[?1049h\x1b[?25l\x1b[2;4H\x1b[2m1\x1b[44m2\x1b[22m3\x1b[0m4");
+        t.process_input(b"\x1b[?1049h\x1b[?25l\x1b[2;4H\x1b[2m1\x1b[44m2\x1b[7;22m3\x1b[0m4");
         let (text, frame) = screen(&mut t).unwrap();
         assert!(text.contains("   1234"));
         t.process_input(b"\x1b[2J");
-        assert_eq!(cell_style(&frame, 1, 3), Some((true, false)));
-        assert_eq!(cell_style(&frame, 1, 4), Some((true, true)));
-        assert_eq!(cell_style(&frame, 1, 5), Some((false, true)));
-        assert_eq!(cell_style(&frame, 1, 6), Some((false, false)));
+        assert_eq!(cell_style(&frame, 1, 3), Some((true, false, false)));
+        assert_eq!(cell_style(&frame, 1, 4), Some((true, true, false)));
+        assert_eq!(cell_style(&frame, 1, 5), Some((false, true, true)));
+        assert_eq!(cell_style(&frame, 1, 6), Some((false, false, false)));
         assert_eq!(cell_style(&frame, 4, 3), None);
         assert_eq!(cell_style(&frame, 1, 12), None);
     }
