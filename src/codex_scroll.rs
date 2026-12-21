@@ -1,5 +1,6 @@
 //! Display-only interpolation of verified fullscreen Codex row translations.
 use crate::terminal::TerminalCell;
+use smallvec::{smallvec, SmallVec};
 use std::sync::Arc;
 #[path = "codex_preview/motion.rs"]
 mod motion;
@@ -9,6 +10,7 @@ pub(crate) struct Motion {
     owner: Option<(usize, usize, usize, u32, u32, u32)>,
     before: Option<Grid>,
     text: String,
+    scratch: String,
     deadline: f64,
     direction: i32,
     travel: Option<motion::Travel<Grid>>,
@@ -25,7 +27,13 @@ impl Motion {
         self.owner.is_some() && now <= self.deadline
     }
     pub fn reset(&mut self) {
-        *self = Self::default();
+        self.owner = None;
+        self.before = None;
+        self.text.clear();
+        self.scratch.clear();
+        self.travel = None;
+        self.deadline = 0.;
+        self.direction = 0;
     }
     pub fn present(
         &mut self,
@@ -34,10 +42,14 @@ impl Motion {
         now: f64,
         wheel: f32,
         line: f32,
-    ) -> Option<Vec<Slice>> {
+    ) -> Option<SmallVec<[Slice; 8]>> {
         if self.owner != Some(owner) {
             self.reset();
             self.owner = Some(owner);
+        }
+        if wheel == 0. && !self.active(now) {
+            self.reset();
+            return None;
         }
         let time = (now * 1_000_000.) as i64;
         if wheel != 0. {
@@ -50,21 +62,23 @@ impl Motion {
             .as_ref()
             .is_some_and(|prev| Arc::ptr_eq(prev, &grid))
         {
-            let mut text = String::with_capacity(owner.1.saturating_mul(owner.2));
+            self.scratch.clear();
+            let text = &mut self.scratch;
             for (i, row) in grid.iter().enumerate() {
                 if i > 0 {
                     text.push('\n');
                 }
                 text.extend(row.iter().map(|cell| cell.character));
             }
-            if text != self.text {
+            if *text != self.text {
                 let prior = self.before.take();
-                let old = std::mem::replace(&mut self.text, text);
+                std::mem::swap(&mut self.text, &mut self.scratch);
+                let old = &self.scratch;
                 let travel = self.travel.take();
                 if now <= self.deadline {
                     if let (Some(prior), Some((shift, columns))) = (
                         prior,
-                        motion::detect_columns(&old, &self.text, self.direction, |_| 1),
+                        motion::detect_columns(old, &self.text, self.direction, |_| 1),
                     ) {
                         self.travel = Some(motion::Travel::advance(
                             travel,
@@ -92,7 +106,7 @@ impl Motion {
         let top = travel.band.top as f32;
         let bottom = travel.band.bottom as f32;
         let columns = travel.band.columns.range(owner.2);
-        let mut slices = vec![
+        let mut slices = smallvec![
             Slice {
                 grid: grid.clone(),
                 columns: 0..owner.2,
@@ -152,5 +166,50 @@ impl Motion {
             offset = next;
         }
         Some(slices)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn grid(text: &str) -> Grid {
+        Arc::new(
+            text.lines()
+                .map(|r| {
+                    r.chars()
+                        .map(|character| TerminalCell {
+                            character,
+                            ..Default::default()
+                        })
+                        .collect()
+                })
+                .collect(),
+        )
+    }
+    #[test]
+    fn idle_and_cancel_release_frames_but_reuse_text_storage() {
+        let owner = (
+            1,
+            10,
+            20,
+            20f32.to_bits(),
+            400f32.to_bits(),
+            200f32.to_bits(),
+        );
+        let a = grid("prompt\na\nb\nc\nd\ne\nf\n\n› draft\nstatus");
+        let b = grid("prompt\nx\na\nb\nc\nd\ne\n\n› draft\nstatus");
+        let mut motion = Motion::default();
+        assert!(motion.present(owner, a.clone(), 1., 1., 20.).is_none());
+        let slices = motion.present(owner, b.clone(), 1.02, 0., 20.).unwrap();
+        assert!(!slices.spilled());
+        assert!(slices.iter().all(|s| s.columns.end <= owner.2));
+        let capacity = motion.text.capacity() + motion.scratch.capacity();
+        drop(slices);
+        assert!(motion.present(owner, b.clone(), 2., 0., 20.).is_none());
+        assert!(motion.before.is_none() && motion.travel.is_none());
+        assert_eq!(motion.text.capacity() + motion.scratch.capacity(), capacity);
+        assert!(motion.present(owner, a, 3., 1., 20.).is_none());
+        motion.reset();
+        assert!(motion.present(owner, b, 3.01, 0., 20.).is_none());
     }
 }
