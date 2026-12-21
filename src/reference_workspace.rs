@@ -1312,7 +1312,11 @@ impl TerminalApp {
             .show_bounded(root, |ui| {
                 chrome_style(ui, scale);
                 let nav_visible = self.reference_navigation_visible(ui.ctx());
-                for (key, hint) in conversation::RAIL_NAVIGATION {
+                let entries = conversation::RAIL_NAVIGATION
+                    .iter()
+                    .copied()
+                    .chain(cfg!(unix).then_some(("codex-ide", "打开或关闭本地 Codex 原生工作区")));
+                for (key, hint) in entries {
                     let hint = if key == "workspace" {
                         if nav_visible {
                             "Hide left sidebar"
@@ -1322,7 +1326,9 @@ impl TerminalApp {
                     } else {
                         hint
                     };
-                    let kind = if key == "workspace" {
+                    let kind = if key == "codex-ide" {
+                        Icon::Conversation
+                    } else if key == "workspace" {
                         Icon::Grid
                     } else {
                         Icon::from_key(key)
@@ -1344,6 +1350,8 @@ impl TerminalApp {
                             self.sidebar.visible && self.sidebar.view == sidebar::SidebarView::Tasks
                         }
                         "search" => self.command_palette.is_open,
+                        #[cfg(unix)]
+                        "codex-ide" => self.codex_ide_panel.open,
                         _ => false,
                     };
                     let size = shell::SELECTED_RAIL_SIZE;
@@ -1388,6 +1396,9 @@ impl TerminalApp {
                                 ui.ctx(),
                                 crate::keybindings::Command::SidebarToggle,
                             );
+                        } else if key == "codex-ide" {
+                            #[cfg(unix)]
+                            self.toggle_reference_codex_ide(ui.ctx());
                         } else if key == "search" {
                             self.open_command_palette(ui.ctx());
                         } else {
@@ -1397,6 +1408,18 @@ impl TerminalApp {
                     ui.add_space(4.0);
                 }
             });
+    }
+
+    #[cfg(unix)]
+    fn toggle_reference_codex_ide(&mut self, ctx: &egui::Context) {
+        if self.codex_ide_panel.open {
+            self.codex_ide_panel.close_panel();
+        } else {
+            let session = self.session_manager.get_active_session_mut();
+            let root = verified_session_directory(session).map(|path| path.display().to_string());
+            self.codex_ide_panel.open(root);
+            self.reference_navigation_entered_canvas(ctx);
+        }
     }
 
     pub(crate) fn set_agent_workspace_enabled(&mut self, ctx: &egui::Context, enabled: bool) {
@@ -1435,22 +1458,6 @@ impl TerminalApp {
                 .clicked()
             {
                 self.set_agent_workspace_enabled(ui.ctx(), !enabled);
-            }
-            #[cfg(unix)]
-            if ui
-                .selectable_label(self.codex_ide_panel.open, "Codex IDE")
-                .on_hover_text("打开或关闭本地 Codex 原生工作区")
-                .clicked()
-            {
-                if self.codex_ide_panel.open {
-                    self.codex_ide_panel.close_panel();
-                } else {
-                    let session = self.session_manager.get_active_session_mut();
-                    let root =
-                        verified_session_directory(session).map(|path| path.display().to_string());
-                    self.codex_ide_panel.open(root);
-                    self.reference_navigation_entered_canvas(ui.ctx());
-                }
             }
             let new_menu = ui.menu_button("New", |ui| {
                 if ui
