@@ -1994,31 +1994,9 @@ impl Panel {
                                     });
                             } else {
                                 let enabled = editable && !ime_busy && request.is_none();
-                                ui.horizontal_wrapped(|ui| {
-                                    if selected {
-                                        ui.strong("▶");
-                                    }
-                                    ui.strong(match entry.kind.as_str() {
-                                        "user" => "你",
-                                        "assistant" if entry.item_type == "plan" => "Codex · 计划",
-                                        "assistant" => "Codex",
-                                        _ => "状态",
-                                    });
-                                    if entry.kind == "assistant"
-                                        && ui.small_button("复制").clicked()
-                                    {
-                                        ui.ctx().copy_text(entry.text.clone());
-                                    }
-                                    if let Some((label, hint)) = draft_action(entry) {
-                                        if ui
-                                            .add_enabled(enabled, egui::Button::new(label).small())
-                                            .on_hover_text(hint)
-                                            .clicked()
-                                        {
-                                            append = Some(DraftAddition::Entry { id: entry.id, code: None });
-                                        }
-                                    }
-                                });
+                                if entry_heading(ui, entry, selected, enabled, ime_busy) {
+                                    append = Some(DraftAddition::Entry { id: entry.id, code: None });
+                                }
                                 if entry.kind == "assistant" {
                                     if let Some(block) = render_markdown(ui, entry, enabled) {
                                         append = Some(DraftAddition::Entry { id: entry.id, code: Some(block) });
@@ -2090,6 +2068,63 @@ impl Panel {
         }
         preview.map(|target| (owner, target, root_path))
     }
+}
+
+fn entry_heading(
+    ui: &mut egui::Ui,
+    entry: &Entry,
+    selected: bool,
+    editable: bool,
+    ime_busy: bool,
+) -> bool {
+    let unconfirmed = entry.kind == "status" && entry.item_type == "unconfirmedInput";
+    let append = ui
+        .horizontal_wrapped(|ui| {
+            if selected {
+                ui.strong("▶");
+            }
+            if unconfirmed {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    egui::RichText::new("发送未确认").strong(),
+                );
+                // Bind press and release to the text shown. Never reconstruct
+                // input from the warning, attachment paths or display labels.
+                let copy = ui
+                    .push_id((entry.id, &entry.text), |ui| {
+                        ui.add_enabled(
+                            !entry.text.trim().is_empty(),
+                            egui::Button::new("复制原文").small(),
+                        )
+                        .on_hover_text("仅复制消息文字，不含附件，不会重新发送")
+                        .on_disabled_hover_text("没有可复制的文字")
+                    })
+                    .inner;
+                if explicit_click(&copy, ime_busy) {
+                    ui.ctx().copy_text(entry.text.clone());
+                }
+                return false;
+            }
+            ui.strong(match entry.kind.as_str() {
+                "user" => "你",
+                "assistant" if entry.item_type == "plan" => "Codex · 计划",
+                "assistant" => "Codex",
+                _ => "状态",
+            });
+            if entry.kind == "assistant" && ui.small_button("复制").clicked() {
+                ui.ctx().copy_text(entry.text.clone());
+            }
+            draft_action(entry).is_some_and(|(label, hint)| {
+                ui.add_enabled(editable, egui::Button::new(label).small())
+                    .on_hover_text(hint)
+                    .clicked()
+            })
+        })
+        .inner;
+    if unconfirmed && !entry.details.is_empty() {
+        ui.add(egui::Label::new(&entry.details).wrap());
+    }
+    append
 }
 
 fn composer(
@@ -3023,6 +3058,92 @@ mod tests {
         assert!(frame(pointer(true), &shown).0.is_none());
         shown.steer_token = Some(18);
         assert!(frame(pointer(false), &shown).0.is_none());
+    }
+
+    #[test]
+    fn unconfirmed_notice_copies_only_the_displayed_original_on_explicit_request() {
+        let raw = "  只读检查 \n中文与 [Image]  ";
+        let entry = Entry {
+            kind: "status".into(),
+            item_type: "unconfirmedInput".into(),
+            details: "请先核对会话再决定是否重发。复制原文不包含附件。".into(),
+            paths: vec!["private.png".into()],
+            ..message(71, raw)
+        };
+        assert!(!is_question(&entry));
+        assert!(draft_action(&entry).is_none());
+        let ctx = egui::Context::default();
+        let frame = |entry: &Entry, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    assert!(!entry_heading(ui, entry, false, false, false));
+                },
+            );
+            output.textures_delta.clear();
+            let labels: HashMap<_, _> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => {
+                        Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let copied = output
+                .platform_output
+                .commands
+                .into_iter()
+                .filter_map(|cmd| match cmd {
+                    egui::OutputCommand::CopyText(value) => Some(value),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            (labels, copied)
+        };
+        let (labels, copied) = frame(&entry, vec![]);
+        assert!(copied.is_empty());
+        assert!(labels.contains_key("发送未确认"));
+        assert!(labels.contains_key(&entry.details));
+        let pos = labels["复制原文"];
+        let pointer = |pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        assert!(frame(&entry, pointer(true)).1.is_empty());
+        assert_eq!(frame(&entry, pointer(false)).1, [raw]);
+        let empty = Entry {
+            text: String::new(),
+            ..entry.clone()
+        };
+        frame(&empty, vec![]);
+        frame(&empty, pointer(true));
+        assert!(frame(&empty, pointer(false)).1.is_empty());
+        frame(&entry, vec![]);
+        frame(&entry, pointer(true));
+        let replaced = Entry {
+            text: "替换后的文字".into(),
+            ..entry.clone()
+        };
+        assert!(frame(&replaced, pointer(false)).1.is_empty());
+        let other = Entry {
+            item_type: "other".into(),
+            ..entry
+        };
+        let (labels, copied) = frame(&other, vec![]);
+        assert!(copied.is_empty() && labels.contains_key("状态"));
+        assert!(!labels.contains_key("复制原文"));
     }
 
     fn message(id: u64, text: &str) -> Entry {

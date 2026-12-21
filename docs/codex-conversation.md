@@ -216,6 +216,11 @@ Ember never resends the instruction automatically.
 
 ### Preserve drafts across conversations
 
+If a message appears under **发送未确认**, check the conversation before
+retrying. **复制原文** copies the exact input text to the clipboard, leaving
+out the warning and attachments. It is disabled for messages without text.
+Copying keeps your current draft intact and never resends the message.
+
 Unsent text, image paths and attachments stay in this window, keyed by the
 project directory and thread. Each project has a separate new-thread draft.
 Returning to a thread restores its draft, including after disconnecting.
