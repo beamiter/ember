@@ -303,8 +303,10 @@ impl TerminalApp {
                     return;
                 }
                 match feedback {
+                    // The status bar sanitizes control characters, including
+                    // line breaks in the grouped sidebar shortcut guide.
                     Feedback::Notice(message) => {
-                        self.set_status_for(message, Duration::from_secs(8))
+                        self.set_status_for(message.replace('\n', "  |  "), Duration::from_secs(8))
                     }
                     Feedback::Copy { text, message } => self.copy_codex_text(&text, message),
                 }
@@ -401,7 +403,7 @@ mod tests {
 
     #[test]
     fn key_actions_require_matching_lowercase_text() {
-        for ch in "oefvtsbdyxrhawuz".chars() {
+        for ch in "oefvtsbdyxrhawliguz".chars() {
             let action = Action::key(ch).expect("known preview shortcut");
             let text = ch.to_string();
             let key = Key::from_name(&text).unwrap();
