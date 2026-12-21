@@ -70,6 +70,35 @@ read the file at that message's line and column when available. Project
 previews reject symbolic links and paths outside the project. **插入路径**
 appends only the relative path to the draft, without a line number or attachment.
 
+### Assemble a review across files
+
+In **会话文件**, switch to **仅变更** to see paths with an explicit change
+record. **本轮变更** narrows this to paths with a change record after the
+last confirmed question in the loaded conversation. A pending question
+does not start a new turn here. If no confirmed question is loaded, this
+list stays empty until you load a question. Both filters apply to paths.
+You can still navigate to earlier mentions and keep previous selections.
+
+Choose a mention with the arrows, then click **选择** to keep its
+exact location. **选中匹配** adds matches in list order until you have
+32 distinct files. Filtering or closing the popup keeps your selection.
+Open **仅已选** to check the complete list in selection order, including
+paths hidden by the filter. Use **移除** and select again to change a
+location, or **清空** to start over.
+
+**插入已选** appends a list of relative paths with any recorded line and
+column numbers. **审查草稿** also asks Codex for a read-only review of
+correctness, regression risks and missing tests. This adds instructions to
+the draft without changing the permission setting. Both actions preserve
+existing text and attachments. Neither reads files nor sends the draft.
+
+If a selected mention changes location or leaves the index, Ember removes
+it. Choose **核对已选** to review what remains before inserting. An append
+over 128 KiB leaves the draft and selection intact. A successful batch
+append, changing projects or switching conversations clears the selection.
+
+### Reuse conversation text
+
 Choose **复用** on a question to reuse its text or **引用** on a reply to
 append a Markdown quote. **引用代码** inserts only the selected code block
 with a Markdown fence and leaves a blank line for your question. These

@@ -1,11 +1,13 @@
 //! On-demand index of references already visible in a Codex conversation.
 //! No path probing. Only a separate, explicitly confirmed preview reads a file.
-use super::{confine_workspace_target, egui, Snapshot};
+use super::{confine_workspace_target, egui, is_question, Draft, Snapshot};
 use crate::codex_conversation::{links, strip_line_col};
 use std::collections::HashMap;
 use std::path::Path;
 
 const CAPACITY: usize = 128;
+const MAX_PICKS: usize = 32;
+const REVIEW: &str = "请只读审查以下位置涉及的改动，重点检查正确性、回归风险和缺失的测试。按严重程度列出有依据的问题，注明文件、行号和触发条件。若未发现问题，请说明剩余风险。不要修改文件。";
 
 fn local_target(root: &Path, raw: &str) -> Option<String> {
     let path = strip_line_col(raw).0;
@@ -59,10 +61,16 @@ pub(super) fn targets(root: &Path, paths: &[String], text: &str) -> Vec<(String,
     out
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Mention {
     target: String,
     id: u64,
+}
+
+impl Mention {
+    fn path(&self) -> &str {
+        strip_line_col(&self.target).0
+    }
 }
 
 #[derive(Debug)]
@@ -73,6 +81,7 @@ struct Reference {
     // stays on the same message when the next snapshot arrives.
     selection: Option<usize>,
     change: bool,
+    turn_change: bool,
 }
 
 impl Reference {
@@ -139,17 +148,32 @@ impl Reference {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    #[default]
+    All,
+    Changes,
+    Turn,
+    Picked,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Index {
     revision: Option<u64>,
     files: Vec<Reference>,
     truncated: bool,
     filter: String,
+    scope: Scope,
+    // Independent of the live mention cursor. Preserve insertion order even
+    // when the transcript reorders files, or the filter hides picked paths.
+    picks: Vec<Mention>,
+    pruned: bool,
 }
 
 pub(super) enum Action {
     Preview(String),
     Insert(String),
+    Batch { review: bool },
     Locate(u64),
 }
 
@@ -167,7 +191,17 @@ impl Index {
         self.truncated = false;
         let mut positions = HashMap::<String, usize>::new();
         let root = Path::new(&state.root);
-        for entry in state.entries.iter().rev().filter(|e| e.id != 0) {
+        // The newest confirmed question can have no paths, or be older than
+        // a prepended entry by numeric ID. Use loaded transcript order.
+        let question = state.entries.iter().rposition(is_question);
+        for (at, entry) in state
+            .entries
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, e)| e.id != 0)
+        {
+            let in_turn = question.is_some_and(|start| at > start);
             let text = if entry.kind == "activity" {
                 &entry.details
             } else {
@@ -180,6 +214,7 @@ impl Index {
                 if let Some(&i) = positions.get(path) {
                     let file = &mut self.files[i];
                     file.change |= change;
+                    file.turn_change |= change && in_turn;
                     // Multiple links and structured paths in one message share
                     // a destination. Prefer its last explicit line and column.
                     if let Some(last) = file.mentions.last_mut().filter(|m| m.id == entry.id) {
@@ -202,6 +237,7 @@ impl Index {
                         }],
                         selection: None,
                         change,
+                        turn_change: change && in_turn,
                     });
                 } else {
                     self.truncated = true;
@@ -215,6 +251,172 @@ impl Index {
                 file.selection = file.mentions.iter().position(|m| m.id == *id);
             }
         }
+        let before = self.picks.len();
+        self.picks.retain(|pick| {
+            positions
+                .get(pick.path())
+                .is_some_and(|&i| self.files[i].mentions.contains(pick))
+        });
+        self.pruned |= self.picks.len() != before;
+    }
+
+    fn visible(&self) -> Vec<usize> {
+        if self.scope == Scope::Picked {
+            return self
+                .picks
+                .iter()
+                .filter_map(|pick| self.files.iter().position(|f| f.path == pick.path()))
+                .collect();
+        }
+        let query = self.filter.trim().to_lowercase();
+        self.files
+            .iter()
+            .enumerate()
+            .filter_map(|(i, file)| {
+                let matches = match self.scope {
+                    Scope::All => true,
+                    Scope::Changes => file.change,
+                    Scope::Turn => file.turn_change,
+                    Scope::Picked => unreachable!(),
+                };
+                (matches && (query.is_empty() || file.path.to_lowercase().contains(&query)))
+                    .then_some(i)
+            })
+            .collect()
+    }
+
+    fn pick(&self, path: &str) -> Option<usize> {
+        self.picks.iter().position(|p| p.path() == path)
+    }
+
+    fn add_visible(&mut self, visible: &[usize]) {
+        for &i in visible {
+            if self.picks.len() == MAX_PICKS {
+                break;
+            }
+            if self.pick(&self.files[i].path).is_none() {
+                self.picks.push(self.files[i].current().clone());
+            }
+        }
+    }
+
+    fn batch_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        visible: &[usize],
+        editable: bool,
+    ) -> Option<Action> {
+        let mut batch = None;
+        // Bind press and release to the same set of exact destinations.
+        let id = ui.id().with(&self.picks);
+        ui.push_id(id, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("已选 {} / {MAX_PICKS}", self.picks.len()))
+                    .on_hover_text("包含筛选外的位置，每个文件只保留一处");
+                if self.scope != Scope::Picked {
+                    let additions: Vec<_> = visible
+                        .iter()
+                        .filter(|&&i| self.pick(&self.files[i].path).is_none())
+                        .take(MAX_PICKS - self.picks.len())
+                        .map(|&i| self.files[i].current())
+                        .collect();
+                    let add = ui
+                        .push_id(&additions, |ui| {
+                            ui.add_enabled(
+                                !additions.is_empty(),
+                                egui::Button::new(format!("选中匹配 +{}", additions.len())).small(),
+                            )
+                            .on_hover_text("按当前列表顺序补选，最多 32 个文件")
+                            .clicked()
+                        })
+                        .inner;
+                    if add {
+                        self.add_visible(visible);
+                    }
+                }
+                if ui
+                    .add_enabled(!self.picks.is_empty(), egui::Button::new("清空").small())
+                    .on_hover_text("清空所有已选位置，保留草稿")
+                    .clicked()
+                {
+                    self.clear_picks();
+                }
+            });
+            if self.pruned {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(ui.visuals().warn_fg_color, "已移除失效位置");
+                    if ui.small_button("核对已选").clicked() {
+                        self.scope = Scope::Picked;
+                        self.pruned = false;
+                    }
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    let enabled = editable && !self.picks.is_empty();
+                    if ui
+                        .add_enabled(enabled, egui::Button::new("插入已选"))
+                        .on_hover_text("按选择顺序追加所有已选路径和行列号，不读取文件")
+                        .clicked()
+                    {
+                        batch = Some(Action::Batch { review: false });
+                    }
+                    if ui
+                        .add_enabled(enabled, egui::Button::new("审查草稿"))
+                        .on_hover_text(format!("{REVIEW}\n\n将以上请求和所有已选位置追加到草稿，不会发送消息或调整权限。"))
+                        .clicked()
+                    {
+                        batch = Some(Action::Batch { review: true });
+                    }
+                });
+            }
+        });
+        batch
+    }
+
+    fn clear_picks(&mut self) {
+        self.picks.clear();
+        self.pruned = false;
+        if self.scope == Scope::Picked {
+            self.scope = Scope::All;
+        }
+    }
+
+    pub(super) fn append_batch(
+        &mut self,
+        review: bool,
+        draft: &mut Draft,
+        shown: &Snapshot,
+        latest: &Snapshot,
+    ) -> Result<(), String> {
+        // Validate the whole set immediately before editing the composer.
+        // A stale action must never append a surviving subset.
+        let changed = "对话或所选位置已变化，请重新核对会话文件。";
+        if !latest.ready
+            || shown.root != latest.root
+            || shown.thread_id != latest.thread_id
+            || self.picks.is_empty()
+        {
+            return Err(changed.into());
+        }
+        self.refresh(latest);
+        if self.pruned {
+            return Err(changed.into());
+        }
+        let mut addition = String::new();
+        if review {
+            addition.push_str(REVIEW);
+            addition.push_str("\n\n");
+        }
+        for (i, pick) in self.picks.iter().enumerate() {
+            if i != 0 {
+                addition.push('\n');
+            }
+            addition.push_str("- ");
+            addition.push_str(&pick.target);
+        }
+        draft.append_text(&addition)?;
+        self.clear_picks();
+        Ok(())
     }
 
     pub(super) fn show(
@@ -227,6 +429,7 @@ impl Index {
     ) -> Result<Option<Action>, String> {
         let width = (button.ctx.content_rect().width() - 28.0).clamp(120.0, 440.0);
         let mut selected = None;
+        let mut batch = None;
         egui::Popup::from_toggle_button_response(button)
             .id(popup_id)
             .width(width)
@@ -234,38 +437,75 @@ impl Index {
             .show(|ui| {
                 self.refresh(state);
                 ui.set_width(width);
-                let edit = ui.add(
+                let old_scope = self.scope;
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut self.scope, Scope::All, "全部");
+                    ui.selectable_value(&mut self.scope, Scope::Changes, "仅变更")
+                        .on_hover_text("仅显示有 Codex 文件变更记录的路径");
+                    ui.selectable_value(&mut self.scope, Scope::Turn, "本轮变更")
+                        .on_hover_text(
+                            "仅筛选最后一次已确认提问后有变更记录的路径，仍可查看历史提及",
+                        );
+                    ui.selectable_value(&mut self.scope, Scope::Picked, "仅已选")
+                        .on_hover_text("按选择顺序核对固定位置，不受路径筛选影响");
+                });
+                let picked_only = self.scope == Scope::Picked;
+                let edit = ui.add_enabled(
+                    !picked_only,
                     egui::TextEdit::singleline(&mut self.filter)
                         .desired_width(f32::INFINITY)
                         .char_limit(256)
                         .return_key(None)
                         .hint_text("筛选项目相对路径"),
                 );
-                if button.clicked() {
+                if button.clicked() && !picked_only {
                     edit.request_focus();
                 }
-                let query = self.filter.trim().to_lowercase();
-                let mut count = 0;
-                let height = (ui.ctx().content_rect().height() * 0.45).min(300.0);
+                let visible = self.visible();
+                let count = visible.len();
+                let height = (ui.ctx().content_rect().height() - 196.0).clamp(60.0, 300.0);
                 let mut scroll = egui::ScrollArea::vertical().max_height(height);
-                if edit.changed() {
+                if edit.changed() || old_scope != self.scope {
                     scroll = scroll.vertical_scroll_offset(0.0);
                 }
                 scroll.show(ui, |ui| {
-                    for (index, file) in self.files.iter_mut().enumerate() {
-                        if !query.is_empty() && !file.path.to_lowercase().contains(&query) {
-                            continue;
-                        }
-                        count += 1;
-                        let mention = file.current();
+                    for &index in &visible {
+                        let file = &self.files[index];
+                        let picked = self.pick(&file.path);
+                        let frozen = picked.map(|i| &self.picks[i]);
+                        let mention = if picked_only {
+                            let Some(pick) = frozen else { continue };
+                            pick
+                        } else {
+                            file.current()
+                        };
                         let mut selection = file.selection;
-                        ui.push_id((mention.id, &mention.target), |ui| {
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(&mention.target).monospace())
-                                    .truncate(),
-                            )
+                        let mut toggle = false;
+                        ui.push_id((mention, frozen), |ui| {
+                            let name =
+                                egui::Label::new(egui::RichText::new(&mention.target).monospace());
+                            ui.add(if picked_only {
+                                name.wrap()
+                            } else {
+                                name.truncate()
+                            })
                             .on_hover_text(&mention.target);
                             ui.horizontal_wrapped(|ui| {
+                                if let Some(pick) = frozen {
+                                    toggle = ui
+                                        .small_button("移除")
+                                        .on_hover_text(format!("移除已选位置 {}", pick.target))
+                                        .clicked();
+                                } else {
+                                    toggle = ui
+                                        .add_enabled(
+                                            self.picks.len() < MAX_PICKS,
+                                            egui::Button::new("选择").small(),
+                                        )
+                                        .on_hover_text("固定当前消息的位置，加入已选列表")
+                                        .on_disabled_hover_text("最多选择 32 个文件")
+                                        .clicked();
+                                }
                                 if ui.small_button("预览").clicked() {
                                     selected =
                                         Some((index, Action::Preview(mention.target.clone())));
@@ -284,37 +524,59 @@ impl Index {
                                 {
                                     selected = Some((index, Action::Locate(mention.id)));
                                 }
-                                selection = file.navigation(ui);
+                                if !picked_only {
+                                    selection = file.navigation(ui);
+                                }
                                 if file.change {
                                     ui.weak("变更记录").on_hover_text(
                                         "Codex 的文件变更操作提及此路径，未核实磁盘状态",
                                     );
                                 }
                             });
+                            if let Some(pick) = frozen.filter(|pick| *pick != mention) {
+                                ui.add(
+                                    egui::Label::new(format!("已选：{}", pick.target)).truncate(),
+                                )
+                                .on_hover_text("已选位置保持不变。要更新位置，请先移除再选择。");
+                            }
                             ui.separator();
                         });
-                        file.selection = selection;
+                        self.files[index].selection = selection;
+                        if toggle {
+                            if let Some(i) = picked {
+                                self.picks.remove(i);
+                            } else {
+                                self.add_visible(&[index]);
+                            }
+                        }
                     }
                     if count == 0 {
-                        ui.weak(if self.files.is_empty() {
+                        ui.weak(if picked_only {
+                            "请切换到其他范围选择文件。"
+                        } else if self.scope == Scope::Turn && self.filter.trim().is_empty() {
+                            "已加载的消息中，最近一次已确认提问后暂无文件变更记录。"
+                        } else if self.files.is_empty() {
                             "已加载的消息中暂无可用的项目文件引用。"
                         } else {
                             "没有匹配的路径，请修改筛选条件。"
                         });
                     }
                 });
-                let limit = if self.truncated {
+                let limit = if picked_only {
+                    "按选择顺序"
+                } else if self.truncated {
                     "最近 128 个路径"
                 } else {
                     "仅来自已加载的消息"
                 };
                 ui.weak(format!("{count} / {} 个路径 · {limit}", self.files.len()));
-                if selected.is_some() {
+                batch = self.batch_controls(ui, &visible, editable);
+                if selected.is_some() || batch.is_some() {
                     ui.close();
                 }
             });
         let Some((index, action)) = selected else {
-            return Ok(None);
+            return Ok(batch);
         };
         let file = &self.files[index];
         let latest = latest();
@@ -325,7 +587,19 @@ impl Index {
         if state.revision != latest.revision {
             let mut fresh = Self::default();
             fresh.refresh(&latest);
-            if !fresh.files.iter().any(|new| file.matches_snapshot(new)) {
+            let valid = if self.scope == Scope::Picked {
+                self.pick(&file.path).is_some_and(|i| {
+                    fresh
+                        .files
+                        .iter()
+                        .any(|new| new.mentions.contains(&self.picks[i]))
+                })
+            } else {
+                fresh.files.iter().any(|new| {
+                    (self.scope != Scope::Turn || new.turn_change) && file.matches_snapshot(new)
+                })
+            };
+            if !valid {
                 return Err(changed.into());
             }
         }
@@ -336,7 +610,7 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jterm_core::codex_ide::Entry;
+    use jterm_core::codex_ide::{Attachment, Entry};
 
     fn reference(id: u64, raw: &str) -> Entry {
         Entry {
@@ -464,6 +738,215 @@ mod tests {
     }
 
     #[test]
+    fn turn_scope_tracks_confirmed_questions_but_keeps_older_mentions_and_picks() {
+        let question = |id| Entry {
+            kind: "user".into(),
+            item_type: "userMessage".into(),
+            paths: Vec::new(),
+            ..reference(id, "")
+        };
+        let mut state = Snapshot {
+            root: "/work".into(),
+            entries: vec![
+                Entry {
+                    details: "[example](prose.rs:7)".into(),
+                    ..reference(2, "src/changed.rs:9")
+                },
+                Entry {
+                    item_type: "activityGroup".into(),
+                    ..reference(3, "grouped.rs")
+                },
+                question(0),
+            ],
+            ..Default::default()
+        };
+        let mut index = Index {
+            scope: Scope::Turn,
+            ..Default::default()
+        };
+        index.refresh(&state);
+        assert!(index.visible().is_empty());
+        // An earlier page introduces the missing question. Only the structured
+        // path after that question counts, including when the operation failed.
+        state.entries.splice(
+            0..0,
+            [
+                question(120),
+                reference(121, "older.rs"),
+                reference(122, "src/changed.rs:5:4"),
+                question(123),
+            ],
+        );
+        state.revision += 1;
+        index.refresh(&state);
+        let visible = index.visible();
+        assert_eq!(visible.len(), 1);
+        let file = &mut index.files[visible[0]];
+        assert_eq!(file.path, "src/changed.rs");
+        assert_eq!(file.current().id, 2);
+        file.selection = Some(0);
+        index.add_visible(&visible);
+        assert_eq!(index.picks[0].target, "src/changed.rs:5:4");
+        index.filter = "other".into();
+        assert!(index.visible().is_empty());
+        index.filter.clear();
+
+        *state.entries.last_mut().unwrap() = question(4);
+        state.revision += 1;
+        index.refresh(&state);
+        assert!(index.visible().is_empty());
+        assert_eq!(index.picks[0].id, 122);
+        index.scope = Scope::Changes;
+        assert_eq!(index.visible().len(), 2);
+        index.scope = Scope::Turn;
+        state.entries.push(reference(5, "src/changed.rs:24"));
+        state.revision += 1;
+        index.refresh(&state);
+        let file = &index.files[index.visible()[0]];
+        assert_eq!(file.mentions.len(), 3);
+        assert_eq!(file.current().id, 122);
+        assert_eq!(&index.picks[0], file.current());
+    }
+
+    #[test]
+    fn review_keeps_chosen_locations_and_order_across_filters_and_streaming() {
+        let mut state = Snapshot {
+            root: "/work".into(),
+            thread_id: Some("t".into()),
+            ready: true,
+            entries: vec![
+                reference(99, "/work/src/main.rs:6:4"),
+                reference(1, "src/other.rs"),
+                Entry {
+                    item_type: "activityGroup".into(),
+                    ..reference(2, "src/group.rs")
+                },
+                reference(3, "./src/main.rs:8"),
+            ],
+            ..Default::default()
+        };
+        let mut index = Index::default();
+        index.refresh(&state);
+        index.files[0].selection = Some(0);
+        index.filter = "MAIN".into();
+        index.add_visible(&index.visible());
+        index.files[0].selection = Some(1);
+        index.filter.clear();
+        index.scope = Scope::Changes;
+        index.add_visible(&index.visible());
+        assert_eq!(index.picks.len(), 2);
+        assert_eq!(index.picks[0].id, 99);
+        assert_eq!(index.picks[1].id, 1);
+
+        state.entries.insert(0, reference(110, "src/main.rs:1"));
+        state.entries.push(reference(4, "src/other.rs:12"));
+        state.revision += 1;
+        index.refresh(&state);
+        index.filter = "hidden".into();
+        index.scope = Scope::Picked;
+        assert_eq!(index.visible(), [1, 0]);
+        let mut draft = Draft {
+            input: "已有草稿\n".into(),
+            attached_images: vec!["/work/img.png".into()],
+            ..Default::default()
+        };
+        index
+            .append_batch(true, &mut draft, &state, &state)
+            .unwrap();
+        assert_eq!(
+            draft.input,
+            format!("已有草稿\n\n{REVIEW}\n\n- src/main.rs:6:4\n- src/other.rs")
+        );
+        assert_eq!(draft.attached_images, [Attachment::from("/work/img.png")]);
+        assert!(draft.pending.is_none());
+        assert!(index.picks.is_empty());
+        assert_eq!(index.scope, Scope::All);
+    }
+
+    #[test]
+    fn batch_caps_selection_and_appends_only_when_the_whole_list_fits() {
+        let state = Snapshot {
+            root: "/work".into(),
+            ready: true,
+            entries: (1..=40)
+                .map(|id| reference(id, &format!("文件{id}.rs:{id}")))
+                .collect(),
+            ..Default::default()
+        };
+        let mut index = Index::default();
+        index.refresh(&state);
+        index.add_visible(&[39]);
+        index.add_visible(&index.visible());
+        index.add_visible(&index.visible());
+        assert_eq!(index.picks.len(), MAX_PICKS);
+        assert_eq!(index.picks.first().unwrap().id, 1);
+        assert_eq!(index.picks.last().unwrap().id, 10);
+        let text = std::iter::once(1)
+            .chain((10..=40).rev())
+            .map(|id| format!("- 文件{id}.rs:{id}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let existing = "a".repeat(128 * 1024 - text.len() - 1);
+        let mut draft = Draft {
+            input: existing.clone(),
+            ..Default::default()
+        };
+        assert!(index
+            .append_batch(false, &mut draft, &state, &state)
+            .is_err());
+        assert_eq!(draft.input, existing);
+        assert_eq!(index.picks.len(), MAX_PICKS);
+        draft.input.pop();
+        index
+            .append_batch(false, &mut draft, &state, &state)
+            .unwrap();
+        assert!(draft.input.ends_with(&format!("\n\n{text}")));
+        assert_eq!(draft.input.len(), 128 * 1024);
+    }
+
+    #[test]
+    fn stale_batches_never_retarget_a_path_or_insert_an_unchecked_subset() {
+        let shown = Snapshot {
+            root: "/work".into(),
+            thread_id: Some("t".into()),
+            ready: true,
+            entries: vec![reference(1, "a.rs:2"), reference(2, "b.rs:4")],
+            ..Default::default()
+        };
+        for replacement in [reference(1, "a.rs:3"), reference(3, "a.rs:2")] {
+            let mut index = Index::default();
+            index.refresh(&shown);
+            index.add_visible(&index.visible());
+            let mut draft = Draft::default();
+            let mut latest = shown.clone();
+            latest.root = "/elsewhere".into();
+            assert!(index
+                .append_batch(true, &mut draft, &shown, &latest)
+                .is_err());
+            latest.root = shown.root.clone();
+            latest.thread_id = Some("other".into());
+            assert!(index
+                .append_batch(true, &mut draft, &shown, &latest)
+                .is_err());
+            latest.thread_id = shown.thread_id.clone();
+            latest.entries[0] = replacement;
+            latest.revision += 1;
+            assert!(index
+                .append_batch(true, &mut draft, &shown, &latest)
+                .is_err());
+            assert!(draft.is_empty());
+            assert_eq!(index.picks.len(), 1);
+            assert!(index.pruned);
+            assert!(index
+                .append_batch(false, &mut draft, &latest, &latest)
+                .is_err());
+            index.clear_picks();
+            assert!(index.picks.is_empty());
+            assert!(!index.pruned);
+        }
+    }
+
+    #[test]
     fn narrow_popup_navigates_without_closing_and_routes_the_selected_message() {
         let state = Snapshot {
             root: "/work".into(),
@@ -536,6 +1019,29 @@ mod tests {
         assert!(click("←", "2 / 2").is_none());
         assert!(egui::Popup::is_id_open(&ctx, id));
         assert!(click("←", "1 / 2").is_none());
+        assert!(click("选择", "1 / 2").is_none());
+        assert!(click("→", "1 / 2").is_none());
+        assert!(click("仅已选", "2 / 2").is_none());
+        assert!(matches!(
+            click("定位原文", "src/demo.rs:18:4"),
+            Some(Action::Locate(41))
+        ));
+        assert!(matches!(
+            click("审查草稿", "src/demo.rs:18:4"),
+            Some(Action::Batch { review: true })
+        ));
+        assert!(click("移除", "src/demo.rs:18:4").is_none());
+        assert!(click("仅变更", "仅已选").is_none());
+        assert!(click("选中匹配 +1", "2 / 2").is_none());
+        assert!(matches!(
+            click("插入已选", "已选 1 / 32"),
+            Some(Action::Batch { review: false })
+        ));
+        assert!(click("清空", "已选 1 / 32").is_none());
+        assert!(click("插入已选", "已选 0 / 32").is_none());
+        assert!(click("本轮变更", "仅变更").is_none());
+        assert!(click("全部", "选中匹配 +0").is_none());
+        assert!(click("←", "2 / 2").is_none());
         assert!(matches!(
             click("定位原文", "1 / 2"),
             Some(Action::Locate(41))

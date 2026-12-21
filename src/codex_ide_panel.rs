@@ -39,6 +39,7 @@ struct Submission {
 enum DraftAddition {
     Entry { id: u64, code: Option<usize> },
     Path(String),
+    Batch { review: bool },
 }
 
 fn draft_action(entry: &Entry) -> Option<(&'static str, &'static str)> {
@@ -1107,6 +1108,7 @@ impl Panel {
             });
             let next = (state.root.clone(), state.thread_id.clone());
             if created && self.draft.pending.is_some() && !self.parked.contains_key(&next) {
+                self.files = files::Index::default();
                 // This is the same editor receiving its server identity. Keep
                 // the follow-up, cursor and IME intact. Earlier recoveries from
                 // the empty slot still belong there, not to the new thread.
@@ -1489,6 +1491,9 @@ impl Panel {
                 located = Some(id);
             }
             Ok(Some(files::Action::Insert(path))) => append = Some(DraftAddition::Path(path)),
+            Ok(Some(files::Action::Batch { review })) => {
+                append = Some(DraftAddition::Batch { review });
+            }
             Err(error) => self.error = Some(error),
             Ok(None) => {}
         }
@@ -1768,6 +1773,10 @@ impl Panel {
                         .append_entry(id, code, &state, &client.snapshot())
                 }
                 DraftAddition::Path(path) => self.draft.append_text(&path),
+                DraftAddition::Batch { review } => {
+                    self.files
+                        .append_batch(review, &mut self.draft, &state, &client.snapshot())
+                }
             }
             .err();
             if self.error.is_none() {
