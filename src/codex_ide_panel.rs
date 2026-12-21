@@ -36,6 +36,131 @@ struct Submission {
     message: Message,
 }
 
+/// Steering augments one active turn. Its acknowledgement is independent
+/// of both the optimistic echo and the original submission's recovery.
+#[derive(Debug, Default)]
+enum Steering {
+    #[default]
+    Idle,
+    Pending {
+        token: u64,
+        original: Option<String>,
+    },
+    Accepted,
+    Unconfirmed,
+}
+
+impl Steering {
+    fn token(&self, draft: &Draft, state: &Snapshot) -> Option<u64> {
+        let token = state.steer_token?;
+        (token != 0
+            && state.ready
+            && state.running
+            && state.thread_id.is_some()
+            && state.approval.is_none()
+            && state.approvals_pending == 0
+            && state.steer_accepted != Some(token)
+            && !matches!(self, Self::Pending { .. })
+            && draft.pending.is_none()
+            && draft.attached_images.is_empty()
+            && draft.image_draft.is_empty()
+            && draft.input.len() <= 64 * 1024
+            && !draft.input.trim().is_empty())
+        .then_some(token)
+    }
+
+    fn button(
+        &self,
+        ui: &mut egui::Ui,
+        editor: egui::Id,
+        draft: &Draft,
+        state: &Snapshot,
+        available: bool,
+    ) -> Option<String> {
+        let token = self.token(draft, state).filter(|_| available);
+        let text = token.map(|_| draft.input.as_str());
+        // Bind the press and release to one turn and the exact text shown.
+        let button = ui.push_id((editor, "steer", token, text), |ui| {
+            let label = if matches!(self, Self::Pending { .. }) {
+                "补充确认中…"
+            } else {
+                "补充本轮"
+            };
+            ui.add_enabled(token.is_some(), egui::Button::new(label))
+                .on_hover_text("将当前文字发送到正在进行的回合，不开启新回合")
+                .on_disabled_hover_text("请等待原消息确认或审批完成。仅支持不超过 64 KiB 的文字，请移除图片并清空图片路径。")
+        }).inner;
+        if button.clicked_by(egui::PointerButton::Primary)
+            && !button.double_clicked()
+            && !button.triple_clicked()
+        {
+            text.map(str::to_owned)
+        } else {
+            None
+        }
+    }
+
+    fn submit(
+        &mut self,
+        text: String,
+        draft: &Draft,
+        shown: &Snapshot,
+        latest: &Snapshot,
+        send: impl FnOnce(u64, &str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let stale = "本轮或草稿已变化，请核对后再补充。";
+        let token = self.token(draft, shown).ok_or(stale)?;
+        if draft.input != text
+            || shown.root != latest.root
+            || shown.thread_id != latest.thread_id
+            || self.token(draft, latest) != Some(token)
+        {
+            return Err(stale.into());
+        }
+        send(token, &text)?;
+        *self = Self::Pending {
+            token,
+            original: Some(text),
+        };
+        Ok(())
+    }
+
+    fn interrupt(&mut self) {
+        if matches!(self, Self::Pending { .. }) {
+            *self = Self::Unconfirmed;
+        }
+    }
+
+    /// Return true only when the old text editor state should also be reset.
+    fn observe(&mut self, draft: &mut Draft, state: &Snapshot, editing: bool) -> bool {
+        let Self::Pending { token, original } = self else {
+            return false;
+        };
+        // Invalidate the source permanently after an edit. Typing the same
+        // characters later must not accidentally remove a new message.
+        if editing
+            || !draft.attached_images.is_empty()
+            || !draft.image_draft.is_empty()
+            || original.as_ref() != Some(&draft.input)
+        {
+            *original = None;
+        }
+        if !state.ready || matches!(state.status.as_str(), "Stopping…" | "Stopped" | "Failed") {
+            *self = Self::Unconfirmed;
+        } else if state.steer_accepted == Some(*token) {
+            let unchanged = original.is_some();
+            if unchanged {
+                draft.input.clear();
+            }
+            *self = Self::Accepted;
+            return unchanged;
+        } else if !state.running || state.steer_token.is_some_and(|new| new != *token) {
+            *self = Self::Unconfirmed;
+        }
+        false
+    }
+}
+
 enum DraftAddition {
     Entry { id: u64, code: Option<usize> },
     Path(String),
@@ -1023,6 +1148,7 @@ pub(crate) struct Panel {
     thread_filter: String,
     owner: Option<Conversation>,
     draft: Draft,
+    steering: Steering,
     parked: HashMap<Conversation, Draft>,
     files: files::Index,
     search: ConversationSearch,
@@ -1142,6 +1268,7 @@ impl Panel {
             .and_then(|key| self.parked.remove(key))
             .unwrap_or_default();
         self.owner = next;
+        self.steering = Steering::Idle;
         self.confirm_full = None;
         self.confirm_exit = None;
         self.paste = None;
@@ -1298,6 +1425,7 @@ impl Panel {
         let find_id = ui.make_persistent_id(("codex-native-find", self.editor_epoch));
         let ime_busy = ui.input(|input| ime_owns_keys(&mut self.composing, &input.events));
         let editor_id = ui.make_persistent_id(("codex-native-compose", self.editor_epoch));
+        let mut editing = ime_busy || self.paste.is_some();
         let compact = state.running && ui.available_height() < 510.0;
         let files_button = ui
             .horizontal_wrapped(|ui| {
@@ -1355,6 +1483,7 @@ impl Panel {
                     )
                     .inner;
                 if explicit_click(&interrupt, ime_busy) {
+                    self.steering.interrupt();
                     request = Some(client.interrupt());
                 }
                 if disconnected && ui.button("重连").clicked() {
@@ -1378,6 +1507,7 @@ impl Panel {
             if !self.search.query.is_empty() || ui.memory(|m| m.had_focus_last_frame(find_id)) {
                 self.search = ConversationSearch::default();
             } else if state.running {
+                self.steering.interrupt();
                 request = Some(client.interrupt());
             }
         }
@@ -1611,7 +1741,8 @@ impl Panel {
         let followup = state.running || self.draft.pending.is_some();
         // An input event arriving with the first idle snapshot still belongs
         // to the disabled send control. Require a fresh gesture after repaint.
-        let ready = idle && editable && !followup;
+        let ready =
+            idle && editable && !followup && !matches!(self.steering, Steering::Pending { .. });
         let was_ready = std::mem::replace(&mut self.idle_last_frame, ready);
         if ready && !was_ready {
             ui.request_repaint();
@@ -1626,10 +1757,20 @@ impl Panel {
             && !ime_busy
             && command != Some(egui::Key::F);
 
+        let can_steer = editable
+            && request.is_none()
+            && self.pending_revision.is_none()
+            && append.is_none()
+            && self.paste.is_none()
+            && !pasted
+            && !ime_busy
+            && command.is_none()
+            && !egui::Popup::is_any_open(ui.ctx());
         // Bottom-up layout reserves exact space for composer & approval card, giving all
         // remaining vertical height to the scrollable conversation with zero clipping.
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             let mut trigger_send = can_submit && command == Some(egui::Key::Enter);
+            let mut supplement = None;
             ui.horizontal_wrapped(|ui| {
                 let send = ui.push_id((editor_id, "send", can_submit), |ui| {
                     ui.add_enabled(can_submit, egui::Button::new("发送"))
@@ -1641,12 +1782,16 @@ impl Panel {
                         })
                 }).inner;
                 trigger_send |= explicit_click(&send, ime_busy);
+                if state.running {
+                    supplement = self.steering.button(ui, editor_id, &self.draft, &state, can_steer);
+                }
                 if !self.draft.stashed.is_empty() {
                     let swap = ui.add_enabled(editable && !ime_busy && !trigger_send, egui::Button::new("切换暂存草稿"))
                         .on_hover_text(
                             "切换会保留当前文本和附件，不会自动发送。未确认的消息可能已送达，重发前请核对对话。",
                         );
                     if explicit_click(&swap, ime_busy) {
+                        editing = true;
                         self.paste = None;
                         self.draft.swap_stashed();
                         // Selection and undo history belong only to the
@@ -1658,13 +1803,13 @@ impl Panel {
                     }
                 }
                 let path_width = (ui.available_size_before_wrap().x - 86.0).clamp(58.0, 180.0);
-                ui.add_enabled(
+                editing |= ui.add_enabled(
                     editable,
                     egui::TextEdit::singleline(&mut self.draft.image_draft)
                         .id_salt(("codex-native-image", self.editor_epoch))
                         .desired_width(path_width)
                         .hint_text(if path_width < 138.0 { "附图相对路径" } else { "附图相对路径 (如 ui.png)" }),
-                );
+                ).changed();
                 if ui
                     .add_enabled(
                         editable
@@ -1687,7 +1832,12 @@ impl Panel {
                     }
                 }
                 if ui.available_size_before_wrap().x >= 12.0 * ui.text_style_height(&egui::TextStyle::Body) {
-                    ui.weak(if followup { "可写下一条 · 不自动发送" } else { "Ctrl+Enter 发送 · Esc 中断" });
+                    ui.weak(match self.steering {
+                        Steering::Accepted if followup => "本轮已收到补充",
+                        Steering::Unconfirmed => "补充未确认，请核对对话",
+                        _ if followup => "可写下一条 · 不自动发送",
+                        _ => "Ctrl+Enter 发送 · Esc 中断",
+                    });
                 }
             });
             if !self.draft.attached_images.is_empty() {
@@ -1722,30 +1872,35 @@ impl Panel {
                 ("codex-native-compose-scroll", self.editor_epoch),
                 height,
                 |ui| {
-                    ui.add_enabled(
+                    editing |= ui.add_enabled(
                         editable,
                         egui::TextEdit::multiline(&mut self.draft.input)
                             .id(editor_id)
                             .desired_rows(3)
                             .desired_width(f32::INFINITY)
                             .hint_text(if followup {
-                                "先写下一条，等本轮结束后手动发送"
+                                "点击「补充本轮」发送文字，或等本轮结束后另发一条"
                             } else {
                                 "向 Codex 发送任务 · Ctrl+V 附图 · Ctrl+Enter 发送"
                             }),
-                    );
+                    ).changed();
                     if std::mem::take(&mut self.reveal_input) {
                         ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
                     }
                 },
             );
-            if trigger_send {
+            if let Some(text) = supplement {
+                request = Some(self.steering.submit(text, &self.draft, &state, &client.snapshot(), |token, text| {
+                    client.steer(token, text)
+                }));
+            } else if trigger_send {
                 let result = self
                     .draft
                     .submit(&state, &client.snapshot(), |text, images| {
                         client.send_with_attachments(text, images)
                     });
                 if result.is_ok() {
+                    self.steering = Steering::Idle;
                     // The old text is now recoverable from pending. Give the
                     // next draft its own undo history and keep keyboard focus.
                     egui::text_edit::TextEditState::default().store(ui.ctx(), editor_id);
@@ -1860,6 +2015,16 @@ impl Panel {
                 focus_composer(ui.ctx(), editor_id, &self.draft.input);
                 self.reveal_input = true;
             }
+            ui.ctx().request_repaint();
+        }
+        // Process the acknowledgement after all local edits, including
+        // keystrokes and paste actions that arrived in this same frame.
+        if self.steering.observe(
+            &mut self.draft,
+            &state,
+            editing || pasted || self.paste.is_some(),
+        ) {
+            egui::text_edit::TextEditState::default().store(ui.ctx(), editor_id);
             ui.ctx().request_repaint();
         }
         if let Some(result) = request {
@@ -2420,6 +2585,247 @@ mod tests {
             ready: true,
             ..Snapshot::default()
         }
+    }
+
+    fn steer_case() -> (Draft, Snapshot) {
+        let draft = Draft {
+            input: "先保留兼容性\n再跑测试".into(),
+            ..Default::default()
+        };
+        let shown = Snapshot {
+            running: true,
+            steer_token: Some(17),
+            ..snapshot("/work", Some("thread"))
+        };
+        (draft, shown)
+    }
+
+    #[test]
+    fn steering_revalidates_owner_token_and_plain_utf8_text_after_render() {
+        let (mut draft, shown) = steer_case();
+        let mut steering = Steering::Idle;
+        for latest in [
+            Snapshot {
+                root: "/other".into(),
+                ..shown.clone()
+            },
+            Snapshot {
+                thread_id: Some("other".into()),
+                ..shown.clone()
+            },
+            Snapshot {
+                steer_token: Some(18),
+                ..shown.clone()
+            },
+            Snapshot {
+                running: false,
+                ..shown.clone()
+            },
+            Snapshot {
+                approvals_pending: 1,
+                ..shown.clone()
+            },
+            Snapshot {
+                steer_token: None,
+                ..shown.clone()
+            },
+        ] {
+            assert!(steering
+                .submit(draft.input.clone(), &draft, &shown, &latest, |_, _| panic!(
+                    "stale request"
+                ))
+                .is_err());
+        }
+        assert!(steering
+            .submit("previous".into(), &draft, &shown, &shown, |_, _| panic!(
+                "stale text"
+            ))
+            .is_err());
+        draft.input = " \n ".into();
+        assert!(steering.token(&draft, &shown).is_none());
+        draft.input = "🌿".repeat(16 * 1024);
+        assert_eq!(steering.token(&draft, &shown), Some(17));
+        draft.input.push('a');
+        assert!(steering.token(&draft, &shown).is_none());
+        draft.input.pop();
+        draft.image_draft = "photo.png".into();
+        assert!(steering.token(&draft, &shown).is_none());
+        draft.image_draft.clear();
+        draft
+            .attached_images
+            .push(Attachment::File("photo.png".into()));
+        assert!(steering.token(&draft, &shown).is_none());
+    }
+
+    #[test]
+    fn steering_waits_until_the_initial_user_message_is_confirmed() {
+        let (mut draft, mut state) = steer_case();
+        let idle = snapshot("/work", Some("thread"));
+        draft.submit(&idle, &idle, |_, _| Ok(())).unwrap();
+        draft.input = "新的要求".into();
+        state.revision += 1;
+        draft.observe_send(&state);
+        assert!(Steering::Idle.token(&draft, &state).is_none());
+        state.revision += 1;
+        state.entries.push(Entry {
+            kind: "user".into(),
+            ..message(1, "原消息")
+        });
+        draft.observe_send(&state);
+        assert_eq!(Steering::Idle.token(&draft, &state), Some(17));
+    }
+
+    #[test]
+    fn steering_waits_for_the_specific_ack_without_overwriting_later_edits() {
+        for mode in ["same", "edit", "undo", "image", "paste", "same-frame"] {
+            let (mut draft, shown) = steer_case();
+            let mut steering = Steering::Idle;
+            let mut next = shown.clone();
+            next.revision += 1;
+            let original = draft.input.clone();
+            steering
+                .submit(original.clone(), &draft, &shown, &next, |token, text| {
+                    assert_eq!((token, text), (17, original.as_str()));
+                    Ok(())
+                })
+                .unwrap();
+            assert!(steering
+                .submit(original.clone(), &draft, &shown, &shown, |_, _| panic!(
+                    "duplicate"
+                ))
+                .is_err());
+            assert_eq!(draft.input, original);
+            next.steer_token = None;
+            next.steer_accepted = Some(16);
+            match mode {
+                "edit" | "undo" => draft.input.push('!'),
+                "image" => draft
+                    .attached_images
+                    .push(Attachment::File("new.png".into())),
+                _ => {}
+            }
+            assert!(!steering.observe(&mut draft, &next, mode == "paste"));
+            if mode == "undo" {
+                draft.input.pop();
+            }
+            let before = draft.input.clone();
+            next.steer_accepted = Some(17);
+            next.steer_token = Some(18);
+            assert_eq!(
+                steering.observe(&mut draft, &next, mode == "same-frame"),
+                mode == "same"
+            );
+            assert_eq!(draft.input, if mode == "same" { "" } else { &before });
+            assert_eq!(draft.attached_images.len(), usize::from(mode == "image"));
+            draft.input = "later".into();
+            assert!(!steering.observe(&mut draft, &next, false));
+            assert_eq!(draft.input, "later");
+            assert!(draft.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn unconfirmed_steering_survives_rejection_stop_disconnect_and_late_replies() {
+        for mode in [
+            "reject",
+            "queue",
+            "interrupt",
+            "stop",
+            "finished",
+            "disconnect",
+        ] {
+            let (draft, shown) = steer_case();
+            let mut panel = Panel::default();
+            panel.sync_snapshot(&shown);
+            panel.draft = draft;
+            let original = panel.draft.input.clone();
+            let result =
+                panel
+                    .steering
+                    .submit(original.clone(), &panel.draft, &shown, &shown, |_, _| {
+                        if mode == "queue" {
+                            Err("full".into())
+                        } else {
+                            Ok(())
+                        }
+                    });
+            assert_eq!(result.is_err(), mode == "queue");
+            let mut next = shown.clone();
+            next.steer_token = None;
+            match mode {
+                "reject" => next.steer_token = Some(19),
+                "interrupt" => panel.steering.interrupt(),
+                "stop" => next.status = "Stopped".into(),
+                "finished" => next.running = false,
+                "disconnect" => {
+                    panel.disconnect();
+                    panel.sync_snapshot(&shown);
+                }
+                _ => {}
+            }
+            assert!(!panel.steering.observe(&mut panel.draft, &next, false));
+            next.steer_accepted = Some(17);
+            assert!(!panel.steering.observe(&mut panel.draft, &next, false));
+            assert_eq!(panel.draft.input, original);
+        }
+    }
+
+    #[test]
+    fn steer_button_requires_a_fresh_pointer_click_on_the_same_turn() {
+        let (draft, mut shown) = steer_case();
+        let ctx = egui::Context::default();
+        let frame = |events, state: &Snapshot| {
+            let mut result = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    result = Steering::Idle.button(ui, ui.id(), &draft, state, true);
+                },
+            );
+            output.textures_delta.clear();
+            let center = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "补充本轮" => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            (result, center)
+        };
+        let (_, pos) = frame(vec![], &shown);
+        let pointer = |pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        assert!(frame(pointer(true), &shown).0.is_none());
+        assert_eq!(
+            frame(pointer(false), &shown).0.as_deref(),
+            Some(draft.input.as_str())
+        );
+        let key = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        };
+        assert!(frame(vec![key], &shown).0.is_none());
+        assert!(frame(pointer(true), &shown).0.is_none());
+        shown.steer_token = Some(18);
+        assert!(frame(pointer(false), &shown).0.is_none());
     }
 
     fn message(id: u64, text: &str) -> Entry {

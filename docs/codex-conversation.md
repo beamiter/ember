@@ -173,6 +173,21 @@ is pending. **引用** captures the reply so far. The new draft and its images
 stay separate from the message in flight. Once the turn ends, press
 **发送** or Ctrl+Enter to send the next message. Nothing is queued.
 
+### Add an instruction during a turn
+
+Click **补充本轮** to send your current text to the active turn. The button
+becomes available once Codex confirms your original message and the turn
+is running with no pending approval. Use plain text up to 64 KiB in UTF-8.
+Remove attached images and clear the image path first. Ctrl+Enter never
+sends this kind of instruction.
+
+The text stays in the composer until Codex acknowledges this instruction.
+Edits and new attachments are preserved while you wait. If the request is
+rejected, interrupted or unconfirmed, check the conversation before retrying.
+Ember never resends the instruction automatically.
+
+### Preserve drafts across conversations
+
 Unsent text, image paths and attachments stay in this window, keyed by the
 project directory and thread. Each project has a separate new-thread draft.
 Returning to a thread restores its draft, including after disconnecting.
