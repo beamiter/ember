@@ -504,6 +504,7 @@ enum SearchScope {
     Questions,
     Replies,
     Activities,
+    Changes,
 }
 
 impl SearchScope {
@@ -513,6 +514,7 @@ impl SearchScope {
             Self::Questions => "提问",
             Self::Replies => "回复",
             Self::Activities => "操作",
+            Self::Changes => "变更",
         }
     }
 
@@ -522,6 +524,7 @@ impl SearchScope {
             Self::Questions => is_question(entry),
             Self::Replies => entry.kind == "assistant",
             Self::Activities => entry.kind == "activity",
+            Self::Changes => entry.kind == "activity" && entry.item_type == "fileChange",
         }
     }
 }
@@ -658,7 +661,7 @@ impl ConversationSearch {
                     .selected_text(self.scope.label())
                     .show_ui(ui, |ui| {
                         use SearchScope::*;
-                        for scope in [All, Questions, Replies, Activities] {
+                        for scope in [All, Questions, Replies, Activities, Changes] {
                             if ui.selectable_value(&mut self.scope, scope, scope.label()).clicked() {
                                 editor.request_focus();
                             }
@@ -2804,6 +2807,7 @@ mod tests {
             Entry {
                 kind: "activity".into(),
                 details: "Tag TAG".into(),
+                item_type: "fileChange".into(),
                 ..message(2, "tool")
             },
             prompt(3, "tag"),
@@ -2829,6 +2833,7 @@ mod tests {
             (Replies, &[8, 4][..], 1),
             (All, &[7, 8, 2, 3, 4, 5, 0], 4),
             (Activities, &[2, 5], 0),
+            (Changes, &[2], 0),
             (Questions, &[7, 3], 0),
         ] {
             search.scope = scope;

@@ -41,7 +41,9 @@ resume following the conversation. Loading earlier turns keeps your place.
 **搜索当前对话内容** (Ctrl+F) searches loaded messages, tool details and
 file paths as literal text, ignoring case. Each matching message counts
 once. After typing, choose **全部** (all), **提问** (confirmed prompts),
-**回复** (replies and plans) or **操作** (activities). Changing scope keeps
+**回复** (replies and plans), **操作** (activities) or **变更** (file changes).
+Choose **变更** to search recorded diffs and their paths while skipping
+command output and ordinary mentions. Changing scope keeps
 the current match when possible, otherwise it selects the first result.
 Use **上一条** / **下一条** or Shift+Enter / Enter to move between matches.
 Load earlier turns to include more history.
