@@ -30,9 +30,17 @@ struct Message {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+enum Delivery {
+    Queued,
+    Running,
+    Unconfirmed,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct Submission {
     revision: u64,
-    last_user_id: u64,
+    last_entry_id: u64,
+    delivery: Delivery,
     message: Message,
 }
 
@@ -223,7 +231,31 @@ impl Draft {
             && self.stashed.is_empty()
     }
 
+    fn awaiting_send(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.delivery != Delivery::Unconfirmed)
+    }
+
+    fn can_recover(&self) -> bool {
+        !self.stashed.is_empty()
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.delivery == Delivery::Unconfirmed)
+    }
+
+    fn stash_unconfirmed(&mut self) {
+        if let Some(pending) = self
+            .pending
+            .take_if(|p| p.delivery == Delivery::Unconfirmed)
+        {
+            self.stashed.push(pending.message);
+        }
+    }
+
     fn swap_stashed(&mut self) {
+        self.stash_unconfirmed();
         if let Some(mut message) = self.stashed.pop() {
             std::mem::swap(&mut self.input, &mut message.text);
             std::mem::swap(&mut self.attached_images, &mut message.images);
@@ -299,34 +331,53 @@ impl Draft {
         Ok(())
     }
 
-    // Entry 0 is an optimistic echo. Older user messages can contain the
-    // identical prompt, so use the server client's monotonically assigned ids.
     fn observe_send(&mut self, state: &Snapshot) {
-        let Some(pending) = &self.pending else { return };
-        if pending.revision == state.revision {
+        let Some(pending) = &mut self.pending else {
+            return;
+        };
+        if state.revision <= pending.revision {
             return;
         }
-        if state
+        pending.revision = state.revision;
+        // Ignore the optimistic echo (id 0) and older history prepended
+        // after submission, even when its new local ids are larger.
+        let last = pending.last_entry_id;
+        let mut appended = state
             .entries
             .iter()
-            .any(|entry| entry.kind == "user" && entry.id > pending.last_user_id)
-        {
+            .rev()
+            .take_while(|e| e.id == 0 || e.id > last);
+        if appended.clone().any(|e| e.id != 0 && e.kind == "user") {
             self.pending = None;
-        } else if !state.running {
-            if let Some(pending) = self.pending.take() {
-                // The core reports interrupted turns as Stopped. Delivery is
-                // uncertain, so keep the message out of the composer until
-                // review. A successful turn can also omit the user item.
-                let interrupted = state.status == "Stopped" && state.thread_id.is_some();
-                if !interrupted && state.error.is_none() && state.thread_id.is_some() {
-                    return;
-                }
-                // A cancelled thread/start has no thread and was never sent.
-                let restore = !interrupted && self.is_empty();
-                self.stashed.push(pending.message);
-                if restore {
-                    self.swap_stashed();
-                }
+            return;
+        }
+        if state.running {
+            pending.delivery = Delivery::Running;
+            return;
+        }
+        let interrupted = state.status == "Stopped" && state.thread_id.is_some();
+        if state.ready
+            && !interrupted
+            && state.error.is_none()
+            && (state.thread_id.is_some() || pending.delivery != Delivery::Running)
+        {
+            // A token-usage update can publish Ready before the worker
+            // consumes the queued send. Retain the original and all images
+            // for manual recovery, but allow a new draft. A later receipt
+            // can still retire the untouched copy without duplicating it.
+            if appended.any(|e| e.id != 0 && e.kind == "assistant") {
+                self.pending = None;
+            } else {
+                pending.delivery = Delivery::Unconfirmed;
+            }
+            return;
+        }
+        // A cancelled thread/start has no thread and was never sent.
+        if let Some(pending) = self.pending.take() {
+            let restore = !interrupted && self.is_empty();
+            self.stashed.push(pending.message);
+            if restore {
+                self.swap_stashed();
             }
         }
     }
@@ -337,7 +388,7 @@ impl Draft {
         latest: &Snapshot,
         send: impl FnOnce(&str, Vec<Attachment>) -> Result<(), String>,
     ) -> Result<(), String> {
-        if self.pending.is_some()
+        if self.awaiting_send()
             || shown.root != latest.root
             || shown.thread_id != latest.thread_id
             || shown.revision != latest.revision
@@ -355,12 +406,13 @@ impl Draft {
             })
             .collect::<Result<_, _>>()?;
         send(&self.input, images)?;
+        self.stash_unconfirmed();
         self.pending = Some(Submission {
             revision: shown.revision,
-            last_user_id: shown
+            delivery: Delivery::Queued,
+            last_entry_id: shown
                 .entries
                 .iter()
-                .filter(|entry| entry.kind == "user")
                 .map(|entry| entry.id)
                 .max()
                 .unwrap_or(0),
@@ -1790,7 +1842,7 @@ impl Panel {
                 _ => {}
             }
         }
-        let followup = state.running || self.draft.pending.is_some();
+        let followup = state.running || self.draft.awaiting_send();
         // An input event arriving with the first idle snapshot still belongs
         // to the disabled send control. Require a fresh gesture after repaint.
         let ready =
@@ -1839,7 +1891,7 @@ impl Panel {
                 if state.running {
                     supplement = self.steering.button(ui, editor_id, &self.draft, &state, can_steer);
                 }
-                if !self.draft.stashed.is_empty() {
+                if self.draft.can_recover() {
                     let swap = ui.add_enabled(editable && !ime_busy && !trigger_send, egui::Button::new("切换暂存草稿"))
                         .on_hover_text(
                             "切换会保留当前文本和附件，不会自动发送。未确认的消息可能已送达，重发前请核对对话。",
@@ -4280,7 +4332,8 @@ mod tests {
             let mut draft = Draft {
                 pending: Some(Submission {
                     revision: state.revision,
-                    last_user_id: 4,
+                    last_entry_id: 4,
+                    delivery: Delivery::Queued,
                     message: Message {
                         text: "original".into(),
                         images: vec!["/project/original.png".into()],
@@ -4353,6 +4406,125 @@ mod tests {
         });
         draft.observe_send(&state);
         assert!(draft.is_empty());
+    }
+
+    fn queued_image() -> (Draft, Snapshot, Attachment) {
+        let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let image = Attachment::Pasted(PastedImage::from_data_url(url).unwrap());
+        let mut draft = Draft {
+            input: "原文\n第二行".into(),
+            attached_images: vec![image.clone()],
+            ..Default::default()
+        };
+        let mut state = snapshot("/project", Some("one"));
+        state.entries = vec![prompt(1, &draft.input), message(2, "previous reply")];
+        draft.submit(&state, &state, |_, _| Ok(())).unwrap();
+        state.revision += 1;
+        state.token_summary = Some("24k".into());
+        draft.observe_send(&state);
+        assert!(draft.can_recover());
+        assert!(!draft.awaiting_send());
+        (draft, state, image)
+    }
+
+    #[test]
+    fn intervening_idle_before_rejection_keeps_exactly_one_copy_of_every_attachment() {
+        for followup in [true, false] {
+            let (mut draft, mut state, image) = queued_image();
+            if followup {
+                draft.input = "next".into();
+                draft.image_draft = "more.png".into();
+                draft.attached_images.push("/project/new.png".into());
+            }
+            state.revision += 1;
+            state.error = Some("turn/start rejected".into());
+            state.entries.push(Entry {
+                kind: "status".into(),
+                item_type: "unconfirmedInput".into(),
+                ..message(3, "原文\n第二行")
+            });
+            draft.observe_send(&state);
+            draft.observe_send(&state);
+            assert!(draft.pending.is_none());
+            if followup {
+                assert_eq!(draft.input, "next");
+                assert_eq!(draft.image_draft, "more.png");
+                assert_eq!(
+                    draft.attached_images,
+                    [Attachment::from("/project/new.png")]
+                );
+                assert_eq!(draft.stashed.len(), 1);
+                draft.swap_stashed();
+            }
+            assert_eq!(draft.input, "原文\n第二行");
+            assert_eq!(draft.attached_images, [image]);
+            assert_eq!(draft.stashed.len(), usize::from(followup));
+        }
+    }
+
+    #[test]
+    fn delayed_user_receipt_retires_only_the_unclaimed_recovery_copy() {
+        for recovered in [false, true] {
+            let (mut draft, mut state, image) = queued_image();
+            if recovered {
+                draft.swap_stashed();
+                draft.input.push('!');
+            }
+            state.revision += 1;
+            state.entries.insert(0, prompt(3, "older history"));
+            state.entries.push(prompt(0, "optimistic"));
+            draft.observe_send(&state);
+            assert_eq!(draft.can_recover(), !recovered);
+            let mut late = state.clone();
+            late.error = Some("stale error".into());
+            state.running = true;
+            state.revision += 1;
+            draft.observe_send(&state);
+            draft.observe_send(&late);
+            assert_eq!(draft.awaiting_send(), !recovered);
+            state.entries.push(prompt(4, "原文\n第二行[Image]"));
+            state.revision += 1;
+            draft.observe_send(&state);
+            state.running = false;
+            state.error = Some("later tool failed".into());
+            state.revision += 1;
+            draft.observe_send(&state);
+            assert!(!draft.can_recover() && draft.pending.is_none());
+            if recovered {
+                assert_eq!(draft.input, "原文\n第二行!");
+                assert_eq!(draft.attached_images, [image]);
+            } else {
+                assert!(draft.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn an_ambiguous_receipt_neither_blocks_a_new_send_nor_crosses_threads() {
+        let (draft, mut state, image) = queued_image();
+        let mut panel = Panel::default();
+        panel.sync_snapshot(&state);
+        panel.draft = draft;
+        panel.draft.input = "next".into();
+        assert!(panel
+            .draft
+            .submit(&state, &state, |_, _| Err("busy".into()))
+            .is_err());
+        assert!(panel.draft.can_recover());
+        assert_eq!(panel.draft.input, "next");
+        panel.draft.submit(&state, &state, |_, _| Ok(())).unwrap();
+        assert!(panel.draft.awaiting_send());
+        state.entries.push(prompt(4, "next"));
+        state.revision += 1;
+        panel.sync_snapshot(&state);
+        assert!(!panel.draft.awaiting_send());
+        panel.sync_snapshot(&snapshot("/project", Some("other")));
+        assert!(panel.draft.is_empty());
+        panel.sync_snapshot(&state);
+        panel.draft.swap_stashed();
+        assert_eq!(panel.draft.input, "原文\n第二行");
+        assert_eq!(panel.draft.attached_images, [image]);
+        assert!(!panel.draft.can_recover());
     }
 
     #[test]
@@ -4450,7 +4622,8 @@ mod tests {
         panel.sync_snapshot(&state);
         panel.draft.pending = Some(Submission {
             revision: state.revision,
-            last_user_id: 0,
+            last_entry_id: 0,
+            delivery: Delivery::Queued,
             message: Message {
                 text: "original".into(),
                 images: vec!["/project/sample.png".into()],

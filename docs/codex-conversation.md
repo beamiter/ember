@@ -20,7 +20,9 @@ Choose the model and reasoning effort while the IDE is idle. The available
 levels come from the local Codex server, including `max`, `ultra` and
 `persistent` on models that offer them.
 
-Select **只读**, **工作区写入** (default) or **完全访问** for the next message.
+Select **只读**, **工作区写入** (default) or **完全访问** to set permissions
+starting with the next message. The selection stays in effect for later
+messages in this conversation until you change it.
 Confirm full access only for trusted work. It allows commands, network
 access and edits outside the project without individual prompts. Starting
 or resuming another conversation clears full access. The selection does
@@ -231,8 +233,11 @@ Ember checks that attached project files still belong to the project before send
 Ember restores text and attachments if Codex rejects a submission or you
 interrupt the creation of a new thread.
 If you already started typing a follow-up, **切换暂存草稿** cycles through
-recoverable drafts without sending them. It also lets you review messages
-whose delivery was unconfirmed at disconnect.
+recoverable drafts without sending them. If Codex reports that it is idle
+before confirming a message, the original text and pasted images remain
+available here. A later confirmation removes the untouched recovery copy.
+Once you retrieve it, a late response cannot clear your edits. Check the
+conversation before resending, especially after a disconnect.
 
 The one-line **计划** / **思考摘要** control opens a scrollable view of
 the plan and summary supplied by Codex. Click it again or press Esc to
