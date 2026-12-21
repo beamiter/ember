@@ -54,10 +54,10 @@ to your previous reading position instead. Closing search resets the scope
 to **全部**. **有新内容 ↓** returns to live output. Approvals stay visible.
 
 **会话文件** lists up to 128 distinct project paths from loaded messages
-and tool activity, most recent first. It considers the same 16 references
-per message as the inline buttons. Filter by relative path. **变更记录**
-identifies an explicit file-change record when available. It makes no claim
-about the current file on disk. Building the list never scans the project.
+and tool activity, most recent first. The list includes up to 24 structured
+paths per file-change record and up to 16 references per other message.
+Filter by relative path. The list uses loaded messages only. It never scans
+the project or verifies the current contents of files on disk.
 
 For files mentioned in several messages, **←** and **→** select an earlier
 or later message. The count starts at 1 for the oldest loaded mention and
@@ -69,6 +69,23 @@ message leaves the loaded history, the selection returns to the latest mention.
 read the file at that message's line and column when available. Project
 previews reject symbolic links and paths outside the project. **插入路径**
 appends only the relative path to the draft, without a line number or attachment.
+
+### Track unread changes
+
+Choose **待审查** to see files with unread changes across all loaded
+questions. **看变更** jumps to and expands the latest change for that
+file, even if a later reply mentions it or you selected an earlier line.
+Viewing a change leaves your read marks and draft selections intact.
+
+Click **未阅** to mark that file as read. Use **已阅** to undo the mark.
+The counter covers all changed files in the index, including those hidden
+by your filters. Select **仅变更** to see both read and unread files.
+You can select the remaining files to prepare a review
+draft. A read mark neither approves an operation nor indicates success.
+
+Marks stay in memory while you filter or reopen the file list. A new
+change, a revision to the displayed change record, or its removal from
+the index resets the mark. Switching projects or threads clears all marks.
 
 ### Assemble a review across files
 

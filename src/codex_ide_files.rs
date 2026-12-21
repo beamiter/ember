@@ -3,6 +3,7 @@
 use super::{confine_workspace_target, egui, is_question, Draft, Snapshot};
 use crate::codex_conversation::{links, strip_line_col};
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 
 const CAPACITY: usize = 128;
@@ -39,24 +40,43 @@ fn local_target(root: &Path, raw: &str) -> Option<String> {
     Some(target)
 }
 
-// Structured paths precede links found in prose or activity details. This is
-// the same bounded selection used by the inline file chips.
+const INLINE_LIMIT: usize = 16;
+const CHANGE_PATH_LIMIT: usize = 24;
+
 pub(super) fn targets(root: &Path, paths: &[String], text: &str) -> Vec<(String, bool)> {
+    collect_targets(root, paths, text, INLINE_LIMIT)
+}
+
+// Keep inline chips and prose bounded separately from the core's full
+// structured change list. A large edit must not lose its last eight paths.
+fn collect_targets(
+    root: &Path,
+    paths: &[String],
+    text: &str,
+    path_limit: usize,
+) -> Vec<(String, bool)> {
     let mut out = Vec::new();
-    let mut add = |raw: &str, structured| {
-        if out.len() < 16 {
-            if let Some(target) = local_target(root, raw) {
-                if !out.iter().any(|(t, _)| t == &target) {
-                    out.push((target, structured));
-                }
+    let add = |out: &mut Vec<(String, bool)>, raw: &str, structured| {
+        if let Some(target) = local_target(root, raw) {
+            if !out.iter().any(|(t, _)| t == &target) {
+                out.push((target, structured));
             }
         }
     };
     for path in paths {
-        add(path, true);
+        if out.len() == path_limit {
+            break;
+        }
+        add(&mut out, path, true);
     }
-    for link in links(text) {
-        add(&link.target, false);
+    // Once full, skip scanning the message body for links we cannot display.
+    if out.len() < INLINE_LIMIT {
+        for link in links(text) {
+            add(&mut out, &link.target, false);
+            if out.len() == INLINE_LIMIT {
+                break;
+            }
+        }
     }
     out
 }
@@ -73,6 +93,34 @@ impl Mention {
     }
 }
 
+// One identity per structured change message, shared by all of its paths.
+// Fingerprint the displayed evidence once, without retaining a copy of the diff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Change {
+    id: u64,
+    fingerprint: u64,
+}
+
+impl Change {
+    fn from_entry(entry: &jterm_core::codex_ide::Entry) -> Option<Self> {
+        if entry.kind != "activity" || entry.item_type != "fileChange" {
+            return None;
+        }
+        let mut hash = DefaultHasher::new();
+        (&entry.status, &entry.text, &entry.details, &entry.paths).hash(&mut hash);
+        Some(Self {
+            id: entry.id,
+            fingerprint: hash.finish(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChangeAction {
+    View,
+    Toggle,
+}
+
 #[derive(Debug)]
 struct Reference {
     path: String,
@@ -80,7 +128,7 @@ struct Reference {
     // None follows the latest mention. A manual choice, even the last one,
     // stays on the same message when the next snapshot arrives.
     selection: Option<usize>,
-    change: bool,
+    change: Option<Change>,
     turn_change: bool,
 }
 
@@ -95,7 +143,7 @@ impl Reference {
 
     fn matches_snapshot(&self, fresh: &Self) -> bool {
         self.path == fresh.path
-            && self.change == fresh.change
+            && self.change.is_some() == fresh.change.is_some()
             && if self.selection.is_some() {
                 fresh.mentions.contains(self.current())
             } else {
@@ -154,6 +202,7 @@ enum Scope {
     All,
     Changes,
     Turn,
+    Unread,
     Picked,
 }
 
@@ -164,6 +213,8 @@ pub(super) struct Index {
     truncated: bool,
     filter: String,
     scope: Scope,
+    // Scoped to the panel's project and thread alongside the file index.
+    reviewed: HashMap<String, Change>,
     // Independent of the live mention cursor. Preserve insertion order even
     // when the transcript reorders files, or the filter hides picked paths.
     picks: Vec<Mention>,
@@ -207,14 +258,25 @@ impl Index {
             } else {
                 &entry.text
             };
-            for (target, structured) in targets(root, &entry.paths, text).into_iter().rev() {
+            let evidence = Change::from_entry(entry);
+            let path_limit = if evidence.is_some() {
+                CHANGE_PATH_LIMIT
+            } else {
+                INLINE_LIMIT
+            };
+            for (target, structured) in collect_targets(root, &entry.paths, text, path_limit)
+                .into_iter()
+                .rev()
+            {
                 let path = strip_line_col(&target).0;
                 // A merged activityGroup does not preserve per-path provenance.
-                let change = structured && entry.item_type == "fileChange";
+                let change = evidence.filter(|_| structured);
                 if let Some(&i) = positions.get(path) {
                     let file = &mut self.files[i];
-                    file.change |= change;
-                    file.turn_change |= change && in_turn;
+                    // Newest first. A later mention or an earlier page
+                    // must not move the direct jump away from the latest change.
+                    file.change = file.change.or(change);
+                    file.turn_change |= change.is_some() && in_turn;
                     // Multiple links and structured paths in one message share
                     // a destination. Prefer its last explicit line and column.
                     if let Some(last) = file.mentions.last_mut().filter(|m| m.id == entry.id) {
@@ -237,7 +299,7 @@ impl Index {
                         }],
                         selection: None,
                         change,
-                        turn_change: change && in_turn,
+                        turn_change: change.is_some() && in_turn,
                     });
                 } else {
                     self.truncated = true;
@@ -251,6 +313,11 @@ impl Index {
                 file.selection = file.mentions.iter().position(|m| m.id == *id);
             }
         }
+        self.reviewed.retain(|path, change| {
+            positions
+                .get(path)
+                .is_some_and(|&i| self.files[i].change == Some(*change))
+        });
         let before = self.picks.len();
         self.picks.retain(|pick| {
             positions
@@ -275,14 +342,54 @@ impl Index {
             .filter_map(|(i, file)| {
                 let matches = match self.scope {
                     Scope::All => true,
-                    Scope::Changes => file.change,
+                    Scope::Changes => file.change.is_some(),
                     Scope::Turn => file.turn_change,
+                    Scope::Unread => {
+                        file.change.is_some() && !self.reviewed.contains_key(&file.path)
+                    }
                     Scope::Picked => unreachable!(),
                 };
                 (matches && (query.is_empty() || file.path.to_lowercase().contains(&query)))
                     .then_some(i)
             })
             .collect()
+    }
+
+    fn change_action(
+        &mut self,
+        index: usize,
+        action: ChangeAction,
+        shown: &Snapshot,
+        latest: &Snapshot,
+    ) -> Result<Option<Action>, String> {
+        let stale = "对话或变更记录已更新，请重新核对。";
+        let file = &self.files[index];
+        let change = file.change.ok_or(stale)?;
+        if shown.root != latest.root || shown.thread_id != latest.thread_id {
+            return Err(stale.into());
+        }
+        // Revalidate the change independently of the live mention and of
+        // any older reference that was explicitly pinned for the draft.
+        if shown.revision != latest.revision {
+            let mut fresh = Self::default();
+            fresh.refresh(latest);
+            if !fresh.files.iter().any(|new| {
+                new.path == file.path
+                    && new.change == Some(change)
+                    && (self.scope != Scope::Turn || new.turn_change)
+            }) {
+                return Err(stale.into());
+            }
+        }
+        match action {
+            ChangeAction::View => Ok(Some(Action::Locate(change.id))),
+            ChangeAction::Toggle => {
+                if self.reviewed.remove(&file.path).is_none() {
+                    self.reviewed.insert(file.path.clone(), change);
+                }
+                Ok(None)
+            }
+        }
     }
 
     fn pick(&self, path: &str) -> Option<usize> {
@@ -429,6 +536,7 @@ impl Index {
     ) -> Result<Option<Action>, String> {
         let width = (button.ctx.content_rect().width() - 28.0).clamp(120.0, 440.0);
         let mut selected = None;
+        let mut change_action = None;
         let mut batch = None;
         egui::Popup::from_toggle_button_response(button)
             .id(popup_id)
@@ -446,6 +554,8 @@ impl Index {
                         .on_hover_text(
                             "仅筛选最后一次已确认提问后有变更记录的路径，仍可查看历史提及",
                         );
+                    ui.selectable_value(&mut self.scope, Scope::Unread, "待审查")
+                        .on_hover_text("所有已加载提问中，最新变更仍未标为已阅的文件");
                     ui.selectable_value(&mut self.scope, Scope::Picked, "仅已选")
                         .on_hover_text("按选择顺序核对固定位置，不受路径筛选影响");
                 });
@@ -463,7 +573,12 @@ impl Index {
                 }
                 let visible = self.visible();
                 let count = visible.len();
-                let height = (ui.ctx().content_rect().height() - 196.0).clamp(60.0, 300.0);
+                let total_changes = self
+                    .files
+                    .iter()
+                    .filter(|file| file.change.is_some())
+                    .count();
+                let height = (ui.ctx().content_rect().height() - 218.0).clamp(60.0, 300.0);
                 let mut scroll = egui::ScrollArea::vertical().max_height(height);
                 if edit.changed() || old_scope != self.scope {
                     scroll = scroll.vertical_scroll_offset(0.0);
@@ -481,7 +596,8 @@ impl Index {
                         };
                         let mut selection = file.selection;
                         let mut toggle = false;
-                        ui.push_id((mention, frozen), |ui| {
+                        let reviewed = self.reviewed.contains_key(&file.path);
+                        ui.push_id((mention, frozen, file.change, reviewed), |ui| {
                             let name =
                                 egui::Label::new(egui::RichText::new(&mention.target).monospace());
                             ui.add(if picked_only {
@@ -527,10 +643,30 @@ impl Index {
                                 if !picked_only {
                                     selection = file.navigation(ui);
                                 }
-                                if file.change {
-                                    ui.weak("变更记录").on_hover_text(
-                                        "Codex 的文件变更操作提及此路径，未核实磁盘状态",
-                                    );
+                                if file.change.is_some() {
+                                    if ui
+                                        .small_button("看变更")
+                                        .on_hover_text(
+                                            "展开该文件最新的变更记录，不读取磁盘或标记已阅",
+                                        )
+                                        .clicked()
+                                    {
+                                        change_action = Some((index, ChangeAction::View));
+                                    }
+                                    if ui
+                                        .selectable_label(
+                                            reviewed,
+                                            if reviewed { "已阅" } else { "未阅" },
+                                        )
+                                        .on_hover_text(if reviewed {
+                                            "恢复待审查，不影响其他文件"
+                                        } else {
+                                            "将该文件最新变更标为已阅，不代表批准操作"
+                                        })
+                                        .clicked()
+                                    {
+                                        change_action = Some((index, ChangeAction::Toggle));
+                                    }
                                 }
                             });
                             if let Some(pick) = frozen.filter(|pick| *pick != mention) {
@@ -553,6 +689,12 @@ impl Index {
                     if count == 0 {
                         ui.weak(if picked_only {
                             "请切换到其他范围选择文件。"
+                        } else if self.scope == Scope::Unread && self.filter.trim().is_empty() {
+                            if total_changes == 0 {
+                                "已加载的消息中暂无变更记录。"
+                            } else {
+                                "已阅完当前列表中的所有变更。"
+                            }
                         } else if self.scope == Scope::Turn && self.filter.trim().is_empty() {
                             "已加载的消息中，最近一次已确认提问后暂无文件变更记录。"
                         } else if self.files.is_empty() {
@@ -569,12 +711,27 @@ impl Index {
                 } else {
                     "仅来自已加载的消息"
                 };
-                ui.weak(format!("{count} / {} 个路径 · {limit}", self.files.len()));
+                ui.horizontal_wrapped(|ui| {
+                    if total_changes > 0 {
+                        ui.label(format!("已阅 {} / {total_changes}", self.reviewed.len()))
+                            .on_hover_text(
+                                "统计索引中的全部变更文件，不受筛选影响。新变更会恢复未阅。",
+                            );
+                    }
+                    ui.weak(format!("{count} / {} 个路径 · {limit}", self.files.len()));
+                });
                 batch = self.batch_controls(ui, &visible, editable);
-                if selected.is_some() || batch.is_some() {
+                if selected.is_some()
+                    || batch.is_some()
+                    || matches!(change_action, Some((_, ChangeAction::View)))
+                {
                     ui.close();
                 }
             });
+        if let Some((index, action)) = change_action {
+            button.ctx.request_repaint();
+            return self.change_action(index, action, state, &latest());
+        }
         let Some((index, action)) = selected else {
             return Ok(batch);
         };
@@ -596,7 +753,9 @@ impl Index {
                 })
             } else {
                 fresh.files.iter().any(|new| {
-                    (self.scope != Scope::Turn || new.turn_change) && file.matches_snapshot(new)
+                    (self.scope != Scope::Turn || new.turn_change)
+                        && (self.scope != Scope::Unread || new.change == file.change)
+                        && file.matches_snapshot(new)
                 })
             };
             if !valid {
@@ -654,8 +813,8 @@ mod tests {
         assert_eq!(first.path, "src/demo.rs");
         assert_eq!(first.current().target, "src/demo.rs:7:2");
         assert_eq!(first.current().id, 2);
-        assert!(first.change);
-        assert!(!index.files[1].change);
+        assert_eq!(first.change.unwrap().id, 98);
+        assert!(index.files[1].change.is_none());
         state.entries[2].text = "[Demo](src/demo.rs)".into();
         state.revision += 1;
         index.refresh(&state);
@@ -947,6 +1106,158 @@ mod tests {
     }
 
     #[test]
+    fn review_retains_all_structured_changes_beyond_the_inline_limit() {
+        let state = Snapshot {
+            root: "/work".into(),
+            entries: vec![Entry {
+                paths: (1..=24).map(|i| format!("src/{i}.rs")).collect(),
+                ..reference(1, "")
+            }],
+            ..Default::default()
+        };
+        let mut index = Index {
+            scope: Scope::Unread,
+            ..Default::default()
+        };
+        index.refresh(&state);
+        assert_eq!(index.visible().len(), 24);
+        assert_eq!(
+            targets(Path::new("/work"), &state.entries[0].paths, "").len(),
+            16
+        );
+    }
+
+    #[test]
+    fn review_follows_the_latest_change_per_file_without_moving_pins() {
+        let mut state = Snapshot {
+            root: "/work".into(),
+            entries: vec![
+                reference(99, "a.rs:1"),
+                Entry {
+                    paths: vec!["a.rs:2".into(), "b.rs".into()],
+                    details: "[doc](guide.md)".into(),
+                    ..reference(3, "")
+                },
+                Entry {
+                    item_type: "agentMessage".into(),
+                    kind: "assistant".into(),
+                    ..reference(8, "a.rs:9")
+                },
+            ],
+            ..Default::default()
+        };
+        let mut index = Index {
+            scope: Scope::Unread,
+            ..Default::default()
+        };
+        index.refresh(&state);
+        assert_eq!(index.visible().len(), 2);
+        assert_eq!(index.files[0].current().id, 8);
+        index.files[0].selection = Some(0);
+        index.add_visible(&[0]);
+        assert!(matches!(
+            index.change_action(0, ChangeAction::View, &state, &state),
+            Ok(Some(Action::Locate(3)))
+        ));
+        assert!(index.reviewed.is_empty());
+        assert!(index
+            .change_action(0, ChangeAction::Toggle, &state, &state)
+            .is_ok());
+        assert_eq!(index.visible().len(), 1);
+        assert_eq!(index.files[index.visible()[0]].path, "b.rs");
+        index.add_visible(&index.visible());
+        assert_eq!(index.picks[0].target, "a.rs:1");
+        assert_eq!(index.picks[1].target, "b.rs");
+
+        index.filter = "b".into();
+        state.entries.insert(0, reference(150, "a.rs:40"));
+        state.entries.push(reference(9, "b.rs"));
+        state.entries.push(reference(0, "a.rs"));
+        state.revision += 1;
+        index.refresh(&state);
+        assert_eq!(index.reviewed["a.rs"].id, 3);
+        index.filter.clear();
+        assert_eq!(index.visible(), [0]);
+        assert!(index
+            .change_action(0, ChangeAction::Toggle, &state, &state)
+            .is_ok());
+        assert!(index.visible().is_empty());
+        // A new change resets only that path, even with older references selected.
+        state.entries.push(reference(10, "a.rs:10"));
+        state.revision += 1;
+        index.refresh(&state);
+        assert_eq!(index.visible(), [0]);
+        assert_eq!(index.files[0].current().id, 99);
+        assert_eq!(index.picks[0].id, 99);
+        assert_eq!(index.reviewed.len(), 1);
+        assert_eq!(index.reviewed["b.rs"].id, 9);
+        // Evict the reviewed message. Its predecessor needs independent review.
+        state.entries.retain(|e| e.id != 9);
+        state.revision += 1;
+        index.refresh(&state);
+        assert!(index.reviewed.is_empty());
+        assert_eq!(index.visible().len(), 2);
+    }
+
+    #[test]
+    fn review_rejects_stale_actions_and_resets_on_changed_evidence_or_owner() {
+        let shown = Snapshot {
+            root: "/work".into(),
+            thread_id: Some("one".into()),
+            entries: vec![reference(1, "a.rs:2")],
+            ..Default::default()
+        };
+        for replacement in [
+            Entry {
+                status: "completed".into(),
+                ..shown.entries[0].clone()
+            },
+            Entry {
+                details: "+ new output".into(),
+                ..shown.entries[0].clone()
+            },
+            reference(1, "a.rs:3"),
+            reference(2, "a.rs:2"),
+        ] {
+            let mut index = Index::default();
+            index.refresh(&shown);
+            let mut latest = shown.clone();
+            latest.revision += 1;
+            latest.entries[0] = replacement;
+            for action in [ChangeAction::Toggle, ChangeAction::View] {
+                assert!(index.change_action(0, action, &shown, &latest).is_err());
+            }
+            assert!(index.reviewed.is_empty());
+            assert!(index
+                .change_action(0, ChangeAction::Toggle, &shown, &shown)
+                .is_ok());
+            index.refresh(&latest);
+            assert!(index.reviewed.is_empty());
+        }
+
+        for (root, thread) in [("/work", "two"), ("/other", "one")] {
+            let mut panel = super::super::Panel::default();
+            panel.sync_snapshot(&shown);
+            panel.files.refresh(&shown);
+            assert!(panel
+                .files
+                .change_action(0, ChangeAction::Toggle, &shown, &shown)
+                .is_ok());
+            let latest = Snapshot {
+                root: root.into(),
+                thread_id: Some(thread.into()),
+                ..shown.clone()
+            };
+            assert!(panel
+                .files
+                .change_action(0, ChangeAction::View, &shown, &latest)
+                .is_err());
+            panel.sync_snapshot(&latest);
+            assert!(panel.files.reviewed.is_empty());
+        }
+    }
+
+    #[test]
     fn narrow_popup_navigates_without_closing_and_routes_the_selected_message() {
         let state = Snapshot {
             root: "/work".into(),
@@ -1021,6 +1332,17 @@ mod tests {
         assert!(click("←", "1 / 2").is_none());
         assert!(click("选择", "1 / 2").is_none());
         assert!(click("→", "1 / 2").is_none());
+        assert!(click("仅已选", "2 / 2").is_none());
+        assert!(matches!(
+            click("看变更", "已阅 0 / 1"),
+            Some(Action::Locate(2))
+        ));
+        assert!(click("未阅", "src/demo.rs:18:4").is_none());
+        assert!(egui::Popup::is_id_open(&ctx, id));
+        assert!(click("待审查", "已阅 1 / 1").is_none());
+        assert!(click("仅变更", "选中匹配 +0").is_none());
+        assert!(click("已阅", "已阅 1 / 1").is_none());
+        assert!(click("待审查", "已阅 0 / 1").is_none());
         assert!(click("仅已选", "2 / 2").is_none());
         assert!(matches!(
             click("定位原文", "src/demo.rs:18:4"),
