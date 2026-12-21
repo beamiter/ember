@@ -8033,6 +8033,8 @@ impl TerminalRenderer {
             )
         };
 
+        let visible_columns =
+            cpu_visible_columns(painter.clip_rect(), content_rect.left(), char_width, cols);
         for (row_idx, row) in grid.iter().enumerate().take(rows) {
             let mut highlights = row_highlights(row_idx);
             let painter = self.canvas_row_painter(painter, content_rect, row_idx);
@@ -8049,7 +8051,12 @@ impl TerminalRenderer {
 
             let sel_cols = terminal.row_selection_cols_projected(viewport, row_idx);
 
-            for (col_idx, cell) in row.iter().enumerate().take(cols) {
+            for (col_idx, cell) in row
+                .iter()
+                .enumerate()
+                .take(visible_columns.end)
+                .skip(visible_columns.start)
+            {
                 if native_buffer
                     .is_some_and(|frame| crate::vim9_buffer::covers(frame, row_idx, col_idx))
                 {
@@ -8151,8 +8158,8 @@ impl TerminalRenderer {
             let (_, snapped_height) = snapped_span(content_rect.top(), row_idx, line_height);
             let y = snapped_span(content_rect.top(), row_idx, line_height).0 - row_offset;
 
-            let mut col_idx = 0;
-            while col_idx < cols {
+            let mut col_idx = visible_columns.start;
+            while col_idx < visible_columns.end {
                 if native_buffer
                     .is_some_and(|frame| crate::vim9_buffer::covers(frame, row_idx, col_idx))
                 {
@@ -16164,6 +16171,29 @@ mod native_rich_render_gate {
     }
 }
 
+// Native cluster painting still needs only the cells intersecting this slice.
+// Two extra cells retain a wide glyph whose head sits outside the scissor.
+fn cpu_visible_columns(
+    clip: egui::Rect,
+    left: f32,
+    cell: f32,
+    cols: usize,
+) -> std::ops::Range<usize> {
+    if !clip.is_positive() {
+        return 0..0;
+    }
+    if !cell.is_finite() || cell <= 0. || !left.is_finite() {
+        return 0..cols;
+    }
+    let first = (((clip.left() - left) / cell).floor().max(0.) as usize)
+        .saturating_sub(2)
+        .min(cols);
+    let last = (((clip.right() - left) / cell).ceil().max(0.) as usize)
+        .saturating_add(2)
+        .min(cols);
+    first..last.max(first)
+}
+
 // Keep one line of overscan for fallback-font ascenders, descenders and
 // decorations. Row positions include dock offsets and animation translation.
 fn cpu_row_visible(clip: egui::Rect, top: f32, height: f32, overscan: f32) -> bool {
@@ -16172,7 +16202,41 @@ fn cpu_row_visible(clip: egui::Rect, top: f32, height: f32, overscan: f32) -> bo
 
 #[cfg(test)]
 mod codex_cpu_clip_tests {
-    use super::cpu_row_visible;
+    use super::{cpu_row_visible, cpu_visible_columns};
+    #[test]
+    fn three_pane_scissors_visit_one_grid_with_bounded_overscan() {
+        let ranges = [0..36, 37..146, 147..204];
+        let visits: usize = ranges
+            .iter()
+            .map(|r| {
+                let clip = egui::Rect::from_min_max(
+                    egui::pos2(r.start as f32 * 10., 0.),
+                    egui::pos2(r.end as f32 * 10., 100.),
+                );
+                cpu_visible_columns(clip, 0., 10., 204).len()
+            })
+            .sum();
+        assert!(visits <= 216, "three pane slices visited {visits} cells");
+        assert!(visits < 3 * 204 / 2);
+    }
+    #[test]
+    fn native_columns_follow_fractional_slice_edges_and_wide_overscan() {
+        let rect = |a, b| egui::Rect::from_min_max(egui::pos2(a, 0.), egui::pos2(b, 100.));
+        assert_eq!(cpu_visible_columns(rect(310., 510.), 10., 10., 200), 28..52);
+        assert_eq!(
+            cpu_visible_columns(rect(310.2, 509.9), 10., 10., 200),
+            28..52
+        );
+        assert_eq!(
+            cpu_visible_columns(rect(-100., 2000.), 10., 10., 100),
+            0..100
+        );
+        assert_eq!(
+            cpu_visible_columns(egui::Rect::NOTHING, 10., 10., 100),
+            0..0
+        );
+        assert_eq!(cpu_visible_columns(rect(20., 30.), 10., 0., 100), 0..100);
+    }
     #[test]
     fn clipped_animation_rows_keep_fallback_overscan() {
         let clip = egui::Rect::from_min_max(egui::pos2(0., 100.), egui::pos2(500., 200.));

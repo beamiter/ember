@@ -9767,16 +9767,35 @@ impl eframe::App for TerminalApp {
                 // Sample the rendered session after any same-frame pane focus
                 // change, rather than reusing the frame-start keyboard owner.
                 let link_has_preedit = !terminal.preedit_text.is_empty();
+                let sandbox_hover = !link_has_preedit
+                    && terminal.is_alt_buffer_active()
+                    && !terminal.vt.sync_output.active
+                    && !terminal.has_text_selection()
+                    && ctx.input(|input| input.modifiers.is_none() && !input.pointer.any_down())
+                    && pointer.is_some_and(|point| {
+                        let renderer = active_pane_renderer_idx
+                            .and_then(|i| self.pane_renderers.get(i))
+                            .unwrap_or(&self.renderer);
+                        sandbox_link_at_pointer(
+                            &terminal,
+                            &mouse_projection_viewport,
+                            renderer,
+                            point,
+                        )
+                        .is_some()
+                    });
                 drop(terminal);
+                let sandbox_hover = sandbox_hover
+                    && crate::codex_preview::foreground_codex(session.get_shell_pid()).is_some();
                 if !hovered_link_eligible {
                     self.hovered_link = None;
                 }
-                if self.hovered_link.is_some() {
+                if self.hovered_link.is_some() || sandbox_hover {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
 
-                // 链接悬停提示:仅按住 Ctrl 时在指针右下方显示完整路径/URL 与操作提示,
-                // 避免普通浏览终端时出现手型光标或误触预览侧边栏。
+                // Ctrl links show the full target popup. Local Codex sandbox
+                // links also expose a hand cursor for their single-click action.
                 if let Some(link) = self
                     .hovered_link
                     .as_ref()
