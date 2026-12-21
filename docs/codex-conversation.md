@@ -105,17 +105,15 @@ draft. A read mark neither approves an operation nor indicates success.
 
 Marks stay in memory while you filter or reopen the file list. A new
 change, a revision to the displayed change record, or its removal from
-the index resets the mark. Switching projects or threads clears all marks.
+the index resets the mark.
 
 ### Follow up on file changes
 
 Click **批注** next to a recorded change. Write a question or a suggestion
 and click **保存批注**. Each conversation can hold one multiline note per
-file, up to 32 files and 2,000 characters per note. Notes stay in memory
-while this conversation is open. Closing the file list keeps saved notes
-and work in progress. Closing the Codex panel, disconnecting or reconnecting
-asks before discarding notes. Choose **返回并保留批注** or press Esc to
-keep working. Switching threads or projects and quitting Ember clear notes.
+file, up to 32 files and 2,000 characters per note. Closing the file list
+keeps your work in progress. Save before switching conversations. Unfinished
+edits, file selections and the active review do not follow you.
 
 While reviewing a file, click **批注** or **编辑批注** above the
 conversation. Saving, cancelling or clearing a note returns focus to the
@@ -143,6 +141,25 @@ Notes awaiting confirmation are skipped and counted separately. You can
 edit the result before sending. Appending preserves your earlier text,
 attachments, selections, read marks and saved notes. If a change arrives
 during the click or the draft would exceed 128 KiB, nothing is appended.
+
+### Resume a review
+
+Look for **[审查]** in the conversation list. In this window and project,
+Ember remembers saved notes and read marks for up to eight other conversations
+with review work. Returning to a conversation makes it the most recent.
+When the list fills, the least recently used review is discarded.
+
+Ember checks each file against the latest change on the first loaded page.
+The change must be complete and its details and paths must match. Missing,
+revised or truncated changes lose their read marks and their notes become
+**待核对**. If you load an earlier page, confirm the note before using it
+again.
+
+Review work lives only in memory. Archiving a conversation clears its review.
+Switching projects or quitting Ember clears all reviews. Closing the Codex
+panel, disconnecting or reconnecting asks before discarding notes, including
+those saved in other conversations. Choose **返回并保留批注** or press Esc
+to keep working.
 
 ### Copy a review checklist
 

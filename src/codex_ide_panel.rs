@@ -1231,6 +1231,8 @@ pub(crate) struct Panel {
     steering: Steering,
     parked: HashMap<Conversation, Draft>,
     files: files::Index,
+    reviews: files::ReviewMemory,
+    archiving: bool,
     search: ConversationSearch,
     reading: ConversationReading,
     editor_epoch: u64,
@@ -1260,7 +1262,7 @@ impl Panel {
     }
 
     fn request_exit(&mut self, target: PanelExit) -> bool {
-        if self.files.has_notes() {
+        if self.files.has_notes() || self.reviews.has_notes() {
             self.confirm_exit = Some(target);
             return false;
         }
@@ -1296,7 +1298,7 @@ impl Panel {
         let ime_busy = ui.input(|input| ime_owns_keys(&mut self.composing, &input.events));
         ui.colored_label(
             ui.visuals().warn_fg_color,
-            "已保存和正在编辑的文件批注会被清空。消息草稿仍会按对话保留。",
+            "本窗口所有对话的批注和已阅记录会被清空。消息草稿仍会按对话保留。",
         );
         let escape = fresh_key(ui.ctx(), egui::Key::Escape).is_some_and(|m| m.is_none());
         ui.push_id(("note-loss", self.editor_epoch, target), |ui| {
@@ -1333,6 +1335,12 @@ impl Panel {
     }
 
     fn switch_owner(&mut self, next: Option<Conversation>) {
+        self.reviews.switch(
+            &mut self.files,
+            self.owner.as_ref(),
+            next.as_ref(),
+            std::mem::take(&mut self.archiving),
+        );
         if let Some(previous) = self.owner.take() {
             // A disconnect before confirmation leaves delivery uncertain.
             // Make recovery explicit and never retry the request automatically.
@@ -1353,7 +1361,6 @@ impl Panel {
         self.confirm_full = None;
         self.confirm_exit = None;
         self.paste = None;
-        self.files = files::Index::default();
         self.search = ConversationSearch::default();
         self.reading = ConversationReading::default();
         self.error = None;
@@ -1369,6 +1376,9 @@ impl Panel {
     fn sync_snapshot(&mut self, state: &Snapshot) -> bool {
         if self.pending_revision != Some(state.revision) {
             self.pending_revision = None;
+            if state.error.is_some() {
+                self.archiving = false;
+            }
         }
         let changed = !self
             .owner
@@ -1403,6 +1413,7 @@ impl Panel {
             self.switch_owner(Some(next));
             self.draft.pending = pending;
         }
+        self.reviews.resume(&mut self.files, state);
         self.draft.observe_send(state);
         changed
     }
@@ -1511,6 +1522,7 @@ impl Panel {
             }));
 
         let mut request = None;
+        let mut archive_requested = false;
         let idle = idle(&state) && self.pending_revision.is_none() && !changed_owner;
         let disconnected = !state.ready && !state.running && state.error.is_some();
 
@@ -1554,13 +1566,14 @@ impl Panel {
                                     idle && self.draft.is_empty(),
                                     egui::Button::new("归档"),
                                 )
-                                .on_hover_text("归档当前历史对话")
+                                .on_hover_text("归档当前历史对话并清除该对话的批注和已阅记录")
                                 .on_disabled_hover_text(
                                     "请等待操作结束，并先处理此对话的草稿、暂存消息和附件。",
                                 )
                             })
                             .inner;
                         if explicit_click(&archive, ime_busy) {
+                            archive_requested = true;
                             request = Some(client.archive_thread(active_id));
                         }
                     }
@@ -1632,10 +1645,13 @@ impl Panel {
                         .show_ui(ui, |ui| {
                             let title = |id: Option<&str>, title: &str| {
                                 let key = (state.root.clone(), id.map(str::to_owned));
-                                if self.parked.contains_key(&key) {
-                                    format!("[草稿] {title}")
-                                } else {
-                                    title.to_owned()
+                                let draft = self.parked.contains_key(&key);
+                                let review = id.is_some_and(|id| self.reviews.contains(id));
+                                match (draft, review) {
+                                    (true, true) => format!("[草稿][审查] {title}"),
+                                    (true, false) => format!("[草稿] {title}"),
+                                    (false, true) => format!("[审查] {title}"),
+                                    _ => title.to_owned(),
                                 }
                             };
                             if ui
@@ -1651,13 +1667,18 @@ impl Panel {
                                 {
                                     continue;
                                 }
+                                let active = state.thread_id.as_ref() == Some(&thread.id);
+                                // A redundant resume would clear a live index and
+                                // regenerate its ids. Allow retry of a failed page.
+                                let retry = state.error.is_some() && state.entries.is_empty();
                                 if ui
                                     .selectable_label(
-                                        state.thread_id.as_deref() == Some(thread.id.as_str()),
+                                        active,
                                         title(Some(&thread.id), &thread.title),
                                     )
                                     .on_hover_text(&thread.id)
                                     .clicked()
+                                    && (!active || retry)
                                 {
                                     request = Some(client.resume(&thread.id));
                                 }
@@ -2109,6 +2130,7 @@ impl Panel {
         }
         if let Some(result) = request {
             if result.is_ok() {
+                self.archiving = archive_requested;
                 self.pending_revision = Some(state.revision);
                 self.idle_last_frame = false;
                 ui.ctx().request_repaint();

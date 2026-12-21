@@ -2,7 +2,7 @@
 //! No path probing. Only a separate, explicitly confirmed preview reads a file.
 use super::{confine_workspace_target, egui, is_question, Draft, Snapshot};
 use crate::codex_conversation::{links, strip_line_col};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
@@ -103,9 +103,31 @@ impl Mention {
 struct Change {
     id: u64,
     fingerprint: u64,
+    restorable: bool,
 }
 
 impl Change {
+    fn complete_details(entry: &jterm_core::codex_ide::Entry) -> bool {
+        // Core prepends the caption to published activity details.
+        let patch = entry
+            .details
+            .strip_prefix(&entry.text)
+            .unwrap_or(&entry.details)
+            .trim();
+        // CRLF normalization can shorten a clipped patch enough for later
+        // files to follow the truncation marker. Check the entire preview.
+        if patch.is_empty() || patch.len() >= 24 * 1024 || patch.contains('…') {
+            return false;
+        }
+        // Operation headers alone cannot establish a file version.
+        !patch.starts_with("--- ")
+            || patch.split("\n\n--- ").all(|section| {
+                section
+                    .split_once('\n')
+                    .is_some_and(|(_, body)| !body.trim().is_empty())
+            })
+    }
+
     fn from_entry(entry: &jterm_core::codex_ide::Entry) -> Option<Self> {
         if entry.kind != "activity" || entry.item_type != "fileChange" {
             return None;
@@ -115,7 +137,20 @@ impl Change {
         Some(Self {
             id: entry.id,
             fingerprint: hash.finish(),
+            // A truncated preview can be identical even if its hidden tail
+            // changed while away. The core's local revision resets on replay.
+            restorable: entry.status == "completed"
+                && Self::complete_details(entry)
+                && !entry.text.contains("差异预览已达上限")
+                && !entry.text.contains("仅统计前 24 项")
+                && !entry.text.contains("仅索引前 24 个路径"),
         })
+    }
+
+    // Only a fresh history load may exchange local ids. In a live thread
+    // the normal exact identity checks still invalidate replacements.
+    fn rebind(self, current: Option<Self>) -> Option<Self> {
+        current.filter(|c| self.restorable && c.restorable && self.fingerprint == c.fingerprint)
     }
 }
 
@@ -240,6 +275,102 @@ pub(super) enum Action {
     Batch { review: bool },
     Locate(u64),
     Notes,
+}
+
+// Retain only saved work. Message bodies, dialogs, unsaved edits, selections,
+// and command targets belong to the previous view and must never be replayed.
+#[derive(Debug)]
+struct SavedReview {
+    reviewed: HashMap<String, Change>,
+    notes: notes::Notes,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ReviewMemory {
+    recent: VecDeque<(String, SavedReview)>,
+    // An assigned thread id may arrive one frame before its first history page.
+    loading: Option<SavedReview>,
+}
+
+impl ReviewMemory {
+    const LIMIT: usize = 8;
+
+    pub(super) fn has_notes(&self) -> bool {
+        self.loading
+            .iter()
+            .chain(self.recent.iter().map(|(_, r)| r))
+            .any(|review| review.notes.count() != 0)
+    }
+
+    pub(super) fn contains(&self, thread: &str) -> bool {
+        self.recent.iter().any(|(id, _)| id == thread)
+    }
+
+    pub(super) fn switch(
+        &mut self,
+        index: &mut Index,
+        previous: Option<&super::Conversation>,
+        next: Option<&super::Conversation>,
+        archived: bool,
+    ) {
+        let old = std::mem::take(index);
+        let (Some((root, from)), Some((new_root, to))) = (previous, next) else {
+            *self = Self::default();
+            return;
+        };
+        if root != new_root || root.is_empty() {
+            *self = Self::default();
+            return;
+        }
+        // Take the destination out first, even if it is the oldest entry
+        // in a full cache. Missing from the 32-thread list is not archival.
+        let leaving = self.loading.take();
+        self.loading = self
+            .recent
+            .iter()
+            .position(|(id, _)| Some(id) == to.as_ref())
+            .and_then(|i| self.recent.remove(i))
+            .map(|(_, review)| review);
+        let Some(id) = from.as_deref().filter(|s| !s.trim().is_empty()) else {
+            return;
+        };
+        if archived {
+            return;
+        }
+        let review = leaving.unwrap_or_else(|| SavedReview {
+            reviewed: old.reviewed,
+            notes: old.notes.saved_only(),
+        });
+        if !review.reviewed.is_empty() || review.notes.count() > 0 {
+            self.recent.push_back((id.to_owned(), review));
+            if self.recent.len() > Self::LIMIT {
+                self.recent.pop_front();
+            }
+        }
+    }
+
+    pub(super) fn resume(&mut self, index: &mut Index, state: &Snapshot) {
+        if !state.ready && state.error.is_none() {
+            return;
+        }
+        let Some(mut saved) = self.loading.take() else {
+            return;
+        };
+        // The file popup might have indexed the interim empty page.
+        *index = Index::default();
+        index.refresh(state);
+        let current = |path: &str| notes::current_change(&index.files, path);
+        saved.reviewed.retain(|path, old| {
+            let Some(change) = old.rebind(current(path)) else {
+                return false;
+            };
+            *old = change;
+            true
+        });
+        saved.notes.rebind(current);
+        index.notes = saved.notes;
+        index.reviewed = saved.reviewed;
+    }
 }
 
 impl Index {
@@ -1116,6 +1247,24 @@ mod tests {
             details: String::new(),
             paths: vec![raw.into()],
         }
+    }
+
+    #[test]
+    fn a_caption_or_empty_file_section_never_establishes_the_same_version() {
+        let mut entry = reference(1, "src/a.rs");
+        entry.status = "completed".into();
+        entry.text = "文件 1 · completed".into();
+        for body in [
+            "",
+            "--- src/a.rs [update]",
+            "--- src/a.rs\n+x\n\n--- b.rs [add]",
+            "--- src/a.rs\n\n--- b.rs\n+y",
+        ] {
+            entry.details = format!("{}\n{body}", entry.text);
+            assert!(!Change::from_entry(&entry).unwrap().restorable);
+        }
+        entry.details = format!("{}\n--- src/a.rs\n+x\n\n--- b.rs\n+y", entry.text);
+        assert!(Change::from_entry(&entry).unwrap().restorable);
     }
 
     #[test]

@@ -25,6 +25,19 @@ pub(super) struct Notes {
 }
 
 impl Notes {
+    pub(super) fn saved_only(self) -> Self {
+        Self {
+            saved: self.saved,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn rebind(&mut self, current: impl Fn(&str) -> Option<Change>) {
+        for note in &mut self.saved {
+            note.change = note.change.and_then(|old| old.rebind(current(&note.path)));
+        }
+    }
+
     pub(super) fn observe(&mut self, current: impl Fn(&str) -> Option<Change>) {
         for note in self.saved.iter_mut().chain(&mut self.editor) {
             if note.change != current(&note.path) {
@@ -239,7 +252,7 @@ impl Notes {
                 "变更已更新。请核对批注后再关联到最新变更。",
             );
         } else {
-            ui.weak("仅保存在本次对话中，切换对话会清空批注。");
+            ui.weak("切换对话前请先保存。此窗口保留最近 8 个其他对话的审查记录。");
         }
         let height = (ui.ctx().content_rect().height() - 210.0).clamp(54.0, 168.0);
         egui::ScrollArea::vertical()
@@ -736,6 +749,190 @@ mod tests {
             assert_eq!(panel.files.notes.count(), 0);
             assert!(panel.files.notes.editing().is_none());
         }
+    }
+
+    const PATH: &str = "src/例1.rs";
+
+    fn thread(id: &str) -> Snapshot {
+        Snapshot {
+            thread_id: Some(id.to_owned()),
+            ..state(1)
+        }
+    }
+
+    fn review(panel: &mut super::super::super::Panel, shown: &Snapshot, text: &str) -> Change {
+        panel.sync_snapshot(shown);
+        let index = &mut panel.files;
+        index.refresh(shown);
+        let change = current_change(&index.files, PATH).unwrap();
+        index.reviewed.insert(PATH.into(), change);
+        if !text.is_empty() {
+            write(index, shown, PATH, text);
+        }
+        change
+    }
+
+    #[test]
+    fn replay_restores_saved_work_only_after_the_first_history_page() {
+        use super::super::super::{Panel, PanelExit};
+        let mut panel = Panel::default();
+        let mut shown = state(1);
+        let other = thread("two");
+        let old = review(&mut panel, &shown, "saved");
+        panel.files.notes.open(PATH, Some(old));
+        panel.files.notes.editor.as_mut().unwrap().text = "unfinished".into();
+        panel.files.reviewing = Some((PATH.into(), old));
+        panel.files.filter = "hidden".into();
+        panel.files.add_visible(&[0]);
+        let epoch = panel.editor_epoch;
+        panel.sync_snapshot(&other);
+        assert!(panel.reviews.contains("one"));
+        assert!(panel.files.reviewed.is_empty() && !panel.files.has_notes());
+        assert!(!panel.request_exit(PanelExit::Disconnect));
+        let loading = Snapshot {
+            ready: false,
+            ..state(0)
+        };
+        for _ in 0..2 {
+            panel.sync_snapshot(&loading);
+            panel.files.refresh(&loading);
+            assert!(panel.reviews.has_notes() && !panel.files.has_notes());
+            assert!(!panel.close_panel());
+            panel.sync_snapshot(&other);
+            assert!(panel.reviews.contains("one"));
+        }
+        panel.sync_snapshot(&loading);
+        shown.revision += 1;
+        shown.entries[0].id = 74;
+        panel.sync_snapshot(&shown);
+        let new = panel.files.reviewed[PATH];
+        assert_eq!(new.id, 74);
+        assert_eq!(panel.files.notes.current(PATH, new), Some("saved"));
+        assert_eq!(panel.files.notes.current(PATH, old), None);
+        assert!(panel.files.notes.editing().is_none());
+        assert!(panel.files.reviewing.is_none() && panel.files.picks.is_empty());
+        assert!(panel.files.filter.is_empty() && panel.editor_epoch != epoch);
+        assert!(!panel.reviews.has_notes());
+        // An id change within the live conversation is still a replacement.
+        shown.revision += 1;
+        shown.entries[0].id += 1;
+        panel.files.observe_tracked(&shown);
+        panel.sync_snapshot(&other);
+        panel.sync_snapshot(&shown);
+        assert!(panel.files.reviewed.is_empty());
+        assert_eq!(panel.files.notes.valid_count(), 0);
+    }
+
+    #[test]
+    fn restored_unverified_notes_stay_out_of_drafts_and_checklists() {
+        let mut shown = state(10);
+        shown.entries[0].status = "inProgress".into();
+        shown.entries[1].details = String::new();
+        shown.entries[2].details = "+x…\n\n--- src/other.rs\n+small".into();
+        shown.entries[3].text.push_str(" · 差异预览已达上限");
+        shown.entries[4].text.push_str(" · 仅统计前 24 项");
+        shown.entries[5].text.push_str(" · 仅索引前 24 个路径");
+        let mut panel = super::super::super::Panel::default();
+        panel.sync_snapshot(&shown);
+        panel.files.refresh(&shown);
+        for n in 1..=10 {
+            let path = format!("src/例{n}.rs");
+            let change = current_change(&panel.files.files, &path).unwrap();
+            panel.files.reviewed.insert(path.clone(), change);
+            write(&mut panel.files, &shown, &path, &format!("secret-{n}."));
+        }
+        panel.sync_snapshot(&thread("two"));
+        let mut replay = shown.clone();
+        replay.entries[6].details = "+revised".into();
+        replay.entries[7].paths.push("src/extra.rs".into());
+        replay.entries.remove(8);
+        replay.has_more_turns = true;
+        replay.entries.last_mut().unwrap().id = 90;
+        let mut earlier = replay.entries.last().unwrap().clone();
+        earlier.id = 999;
+        earlier.details = "+older".into();
+        replay.entries.insert(0, earlier);
+        panel.sync_snapshot(&replay);
+        assert_eq!(panel.files.reviewed.len(), 1);
+        assert_eq!(panel.files.reviewed["src/例10.rs"].id, 90);
+        assert_eq!(panel.files.notes.count(), 10);
+        assert_eq!(panel.files.notes.valid_count(), 1);
+        let mut draft = Draft::default();
+        panel
+            .files
+            .append_notes(&mut draft, &replay, &replay)
+            .unwrap();
+        for text in [
+            draft.input,
+            panel.files.checklist(&replay, &replay).unwrap(),
+        ] {
+            assert!(text.contains("secret-10."));
+            assert_eq!(text.matches("secret-").count(), 1);
+        }
+        // A subsequent older page cannot silently resurrect the missing note.
+        shown.revision += 1;
+        panel.files.observe_tracked(&shown);
+        assert_eq!(panel.files.notes.valid_count(), 0);
+    }
+
+    #[test]
+    fn review_memory_evicts_the_least_recent_of_eight_inactive_threads() {
+        let mut panel = super::super::super::Panel::default();
+        for i in 1..=9 {
+            let id = i.to_string();
+            review(&mut panel, &thread(&id), &id);
+        }
+        panel.sync_snapshot(&thread("1"));
+        assert_eq!(panel.files.notes.get(PATH).unwrap().text, "1");
+        assert!(panel.reviews.contains("2") && panel.reviews.contains("9"));
+        review(&mut panel, &thread("10"), "");
+        assert!(!panel.reviews.contains("2"));
+        assert!(panel.reviews.contains("1") && panel.reviews.contains("3"));
+        panel.sync_snapshot(&thread("empty"));
+        panel.sync_snapshot(&thread("another-empty"));
+        assert!(!panel.reviews.contains("empty"));
+        assert!(panel.reviews.contains("10") && panel.reviews.contains("4"));
+        assert!(!panel.reviews.contains("3"));
+        panel.sync_snapshot(&thread("10"));
+        assert!(panel.files.reviewed.contains_key(PATH) && !panel.files.has_notes());
+        panel.sync_snapshot(&thread("2"));
+        assert!(panel.files.reviewed.is_empty() && !panel.files.has_notes());
+    }
+
+    #[test]
+    fn archive_clears_only_the_active_review_and_project_or_disconnect_clears_all() {
+        use super::super::super::{Panel, PanelExit};
+        let mut panel = Panel::default();
+        let mut first = state(1);
+        let second = thread("two");
+        let blank = Snapshot {
+            thread_id: None,
+            ..state(1)
+        };
+        review(&mut panel, &first, "keep");
+        panel.archiving = true;
+        first.error = Some("archive refused".into());
+        panel.sync_snapshot(&first);
+        review(&mut panel, &second, "archive");
+        panel.archiving = true;
+        review(&mut panel, &blank, "unnamed");
+        assert!(!panel.reviews.contains("two"));
+        panel.sync_snapshot(&first);
+        assert_eq!(panel.files.notes.get(PATH).unwrap().text, "keep");
+        panel.sync_snapshot(&blank);
+        assert!(!panel.files.has_notes());
+        panel.sync_snapshot(&Snapshot {
+            root: "/another".into(),
+            ..first.clone()
+        });
+        panel.sync_snapshot(&first);
+        assert!(!panel.files.has_notes() && !panel.reviews.has_notes());
+        review(&mut panel, &first, "discard");
+        panel.sync_snapshot(&second);
+        assert!(!panel.request_exit(PanelExit::Disconnect));
+        panel.finish_exit(PanelExit::Disconnect);
+        panel.sync_snapshot(&first);
+        assert!(panel.files.reviewed.is_empty() && !panel.files.has_notes());
     }
 
     #[test]
