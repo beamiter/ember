@@ -15,6 +15,7 @@ pub mod clipboard;
 // The library stores a session's collection. The native binary handles gestures.
 #[allow(dead_code)]
 mod codex_preview;
+mod codex_scroll;
 pub mod color;
 pub mod command_palette;
 pub mod config;

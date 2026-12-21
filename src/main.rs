@@ -16,6 +16,7 @@ mod codex_gui;
 #[cfg(unix)]
 mod codex_ide_panel;
 mod codex_preview;
+mod codex_scroll;
 mod color;
 mod command_correction;
 mod command_palette;

@@ -2075,3 +2075,5 @@ Block / Chat 中，主屏 CLI 的原生会话沿用连续画布：滚轮平滑�
 将输出保留在主屏历史中。用户也可以直接传入此参数。
 `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=0 claude` 可显式使用 Claude 全屏模式。
 用 `JTERM_AGENT_SCROLLBACK=0` 启动终端可关闭主屏 CLI 阅读适配及 Claude 的兼容默认值。
+
+全屏 Codex CLI 的滚轮阅读会对已确认平移的正文区域进行短暂平滑过渡，固定提示行和底部输入区保持原位。该效果仅用于本地前台 Codex，保留原始鼠标报告，不产生额外输入。键盘操作、鼠标按下、选择、输入法组合、窗口尺寸变化或无法确认内容平移时会结束过渡。图片覆盖层和减少动态效果模式下不启用。可在配置中设置 `codex_smooth_scroll = false` 关闭。

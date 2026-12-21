@@ -333,6 +333,9 @@ pub struct Config {
     #[serde(default = "default_scroll_speed")]
     pub scroll_speed: u32,
 
+    #[serde(default = "default_true")]
+    pub codex_smooth_scroll: bool,
+
     #[serde(default)]
     pub ui_scale: Option<f32>,
 
@@ -756,6 +759,7 @@ impl Default for Config {
             gpu_rendering: default_gpu_rendering(),
             app_renderer: AppRendererType::default(),
             scroll_speed: default_scroll_speed(),
+            codex_smooth_scroll: true,
             subpixel_rendering: default_subpixel_rendering(),
             font_ligatures: default_font_ligatures(),
             ui_scale: None,

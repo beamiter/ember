@@ -3221,6 +3221,7 @@ impl TerminalApp {
         self.renderer.native_vim9_input =
             native_editor.map(|editor| std::sync::Arc::clone(&editor.native_input));
         self.renderer.native_vim9_smooth_scroll = self.config.vim9.smooth_scroll;
+        self.renderer.codex_smooth_scroll = self.config.codex_smooth_scroll;
         self.renderer.native_vim9_input_snapshot = native_editor
             .filter(|_| self.config.vim9.native_buffer)
             .map(|editor| editor.session.input_snapshot());
@@ -3386,6 +3387,7 @@ impl TerminalApp {
                 renderer.native_vim9_input =
                     native_editor.map(|editor| std::sync::Arc::clone(&editor.native_input));
                 renderer.native_vim9_smooth_scroll = self.config.vim9.smooth_scroll;
+                renderer.codex_smooth_scroll = self.config.codex_smooth_scroll;
                 renderer.native_vim9_input_snapshot = native_editor
                     .filter(|_| self.config.vim9.native_buffer)
                     .map(|editor| editor.session.input_snapshot());

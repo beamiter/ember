@@ -2033,6 +2033,8 @@ pub struct TerminalRenderer {
     pub chat_input_action: Option<(usize, crate::terminal::ChatInputAction, i32)>,
     /// Native shell/foreground identity supplied by the owning session.
     pub chat_native_owner: Option<(i32, i32)>,
+    pub codex_smooth_scroll: bool,
+    codex_motion: crate::codex_scroll::Motion,
     /// Pointer-down lifecycle token; a release can never target a replacement prompt.
     chat_pressed_action: Option<(usize, crate::terminal::ChatInputAction, i32)>,
     /// Projection-only state is renderer-owned and versioned independently
@@ -2082,6 +2084,7 @@ pub struct TerminalRenderer {
     /// prepares all callbacks before painting any of them, so pane renderers
     /// must not share instance or uniform storage.
     gpu_surface_id: gpu::callback::GridSurfaceId,
+    codex_gpu_surfaces: [gpu::callback::GridSurfaceId; 7],
     /// Pending cursor movement input (arrow keys) from mouse clicks
     pub cursor_move_input: Vec<u8>,
     /// Stable identity of the terminal that produced `cursor_move_input`.
@@ -2211,6 +2214,8 @@ impl TerminalRenderer {
             projection_view_rows: None,
             chat_input_action: None,
             chat_native_owner: None,
+            codex_smooth_scroll: true,
+            codex_motion: Default::default(),
             chat_pressed_action: None,
             history_projection: HistoryProjection::identity(),
             retained_graphics: None,
@@ -2238,6 +2243,7 @@ impl TerminalRenderer {
             projected_kitty_rows_remaining: None,
             wgpu_render_state: None,
             gpu_surface_id: gpu::callback::GridSurfaceId::allocate(),
+            codex_gpu_surfaces: std::array::from_fn(|_| gpu::callback::GridSurfaceId::allocate()),
             cursor_move_input: Vec::new(),
             cursor_move_terminal_ptr: None,
             click_tracker: jterm_core::click_cursor::ClickTracker::default(),
@@ -6613,27 +6619,170 @@ impl TerminalRenderer {
         // The native buffer uses egui's GPU text pipeline. Only Vim's command
         // line / compatible margins use terminal-cell rendering in this mode.
         let hints = link_hint_rows(links, hovered_link.as_ref(), rows);
-        let gpu_rendered = if self.gpu_rendering && self.native_vim9_font_size.is_none() {
-            self.render_grid_gpu(
-                ui,
-                terminal,
-                &viewport,
-                search_state,
-                &hints,
-                &grid,
-                rows,
-                cols,
-                content_rect,
-                char_width,
+        let eligible = self.codex_smooth_scroll
+            && interaction_enabled
+            && focus_enabled
+            && !retained
+            && terminal.is_alt_buffer_active()
+            && terminal.application_owns_pointer()
+            && terminal.preedit_text.is_empty()
+            && !terminal.has_text_selection()
+            && terminal.kitty_graphics.get_placements().is_empty()
+            && native_buffer.is_none()
+            && !search_state.is_open
+            && self.canvas_geometry.translation == 0.0
+            && (6..=512).contains(&rows)
+            && rows.saturating_mul(cols) <= 128 * 1024;
+        let gesture = eligible
+            .then(|| {
+                ui.input(|input| {
+                    let mut wheel = 0.0;
+                    if !input.focused {
+                        return None;
+                    }
+                    for event in &input.events {
+                        match event {
+                            egui::Event::MouseWheel {
+                                delta, modifiers, ..
+                            } if modifiers.is_none()
+                                && input
+                                    .pointer
+                                    .hover_pos()
+                                    .is_some_and(|p| content_rect.contains(p)) =>
+                            {
+                                wheel += delta.y;
+                            }
+                            egui::Event::Key { pressed: true, .. }
+                            | egui::Event::Text(_)
+                            | egui::Event::PointerButton { .. }
+                            | egui::Event::PointerGone
+                            | egui::Event::Paste(_)
+                            | egui::Event::Ime(_) => return None,
+                            _ => {}
+                        }
+                    }
+                    Some((input.time, wheel))
+                })
+            })
+            .flatten()
+            .filter(|&(now, wheel)| {
+                if wheel == 0. {
+                    return self.codex_motion.active(now);
+                }
+                self.chat_native_owner.is_some_and(|(child, foreground)| {
+                    crate::codex_preview::foreground_codex(child) == Some(foreground)
+                })
+            })
+            .filter(|_| {
+                !ui.ctx().data(|data| {
+                    data.get_temp::<bool>(egui::Id::new("organism_system_reduced_motion"))
+                        .unwrap_or(false)
+                })
+            });
+        let slices = if let Some((now, wheel)) = gesture {
+            self.codex_motion.present(
+                (
+                    terminal_ptr,
+                    rows,
+                    cols,
+                    line_height.to_bits(),
+                    content_rect.width().to_bits(),
+                    content_rect.height().to_bits(),
+                ),
+                grid.clone(),
+                now,
+                wheel,
                 line_height,
-                &block_row_backdrops,
-                retained,
             )
         } else {
-            false
+            self.codex_motion.reset();
+            None
         };
+        if slices.is_some() {
+            ui.ctx().request_repaint();
+        }
+        let gpu_rendered =
+            if slices.is_none() && self.gpu_rendering && self.native_vim9_font_size.is_none() {
+                self.render_grid_gpu(
+                    ui,
+                    terminal,
+                    &viewport,
+                    search_state,
+                    &hints,
+                    &grid,
+                    rows,
+                    cols,
+                    content_rect,
+                    char_width,
+                    line_height,
+                    &block_row_backdrops,
+                    retained,
+                )
+            } else {
+                false
+            };
 
-        if !gpu_rendered {
+        if let Some(slices) = slices {
+            let surface = self.gpu_surface_id;
+            let original_clip = ui.clip_rect();
+            // The two fixed regions and the moving body share one raw grid.
+            // Build its glyph instances once, with independent uniforms and
+            // clips for each draw. The old edge uses a separate grid.
+            let mut last_grid = None;
+            for (index, slice) in slices.into_iter().enumerate() {
+                let clip = egui::Rect::from_min_max(
+                    egui::pos2(content_rect.left(), content_rect.top() + slice.top),
+                    egui::pos2(content_rect.right(), content_rect.top() + slice.bottom),
+                )
+                .intersect(content_rect);
+                if clip.is_positive() {
+                    let shifted = content_rect.translate(egui::vec2(0., slice.offset));
+                    ui.set_clip_rect(original_clip.intersect(clip));
+                    self.gpu_surface_id = self.codex_gpu_surfaces[index];
+                    let identity = std::sync::Arc::as_ptr(&slice.grid);
+                    if last_grid != Some(identity) {
+                        self.last_rendered_rows = 0;
+                    }
+                    let gpu = self.gpu_rendering
+                        && self.render_grid_gpu(
+                            ui,
+                            terminal,
+                            &viewport,
+                            search_state,
+                            &hints,
+                            &slice.grid,
+                            rows,
+                            cols,
+                            shifted,
+                            char_width,
+                            line_height,
+                            &block_row_backdrops,
+                            true,
+                        );
+                    last_grid = gpu.then_some(identity);
+                    if !gpu {
+                        self.render_grid_cpu(
+                            ui,
+                            &painter.with_clip_rect(clip),
+                            terminal,
+                            &viewport,
+                            search_state,
+                            &hints,
+                            &slice.grid,
+                            rows,
+                            cols,
+                            shifted,
+                            char_width,
+                            line_height,
+                            None,
+                        );
+                    }
+                }
+            }
+            ui.set_clip_rect(original_clip);
+            self.gpu_surface_id = surface;
+            self.last_rendered_rows = 0;
+        } else if !gpu_rendered {
             // Fallback: CPU rendering via egui painter
             self.render_grid_cpu(
                 ui,
