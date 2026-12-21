@@ -9,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import select
 import time
 import sys
 if sys.version_info < (3, 11):
@@ -154,17 +153,9 @@ def main():
         return observe_button('terminal-confirmation', 'Close window')
 
     try:
-        xvfb_log = (out / 'xvfb.log').open('w')
-        smoke.logs.append(xvfb_log)
-        xvfb = subprocess.Popen(['Xvfb', '-displayfd', '1', '-screen', '0', '1280x900x24', '-nolisten', 'tcp'],
-                                env=smoke.env, stdout=subprocess.PIPE, stderr=xvfb_log, text=True)
-        smoke.processes.append(xvfb)
-        assert select.select([xvfb.stdout], [], [], 15)[0], 'Xvfb did not allocate display'
-        number = xvfb.stdout.readline().strip()
-        assert number.isdigit() and xvfb.poll() is None, 'Xvfb exited before readiness'
-        smoke.env['DISPLAY'] = ':' + number
-        smoke.spawn(['openbox', '--sm-disable'], 'openbox')
-        time.sleep(.5)
+        # Xvfb can accept clients before Openbox owns the root window.
+        # Wait for the shared X11 and EWMH readiness checks before activation.
+        smoke.start_desktop()
         app = smoke.app = smoke.spawn([str(args.binary.resolve())], app_name)
         wait(smoke.app_window, 'native app window')
         time.sleep(1)
