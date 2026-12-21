@@ -1242,6 +1242,13 @@ fn retry_history_button<'a>(
     explicit_click(&button, ime_busy).then_some(id)
 }
 
+// Adjacent threads can have the same title. A press belongs to the
+// original project and thread even if the menu reorders before release.
+fn history_row(ui: &mut egui::Ui, key: &Conversation, active: bool, label: &str) -> egui::Response {
+    ui.push_id(("history", key), |ui| ui.selectable_label(active, label))
+        .inner
+}
+
 enum HistoryFilter {
     Any(String),
     Draft(String),
@@ -1720,12 +1727,13 @@ impl Panel {
                     toolbar_combo(ui, "codex-native-thread-list", width)
                         .selected_text(selected)
                         .show_ui(ui, |ui| {
-                            let new_label = if self.parked.contains_key(&(state.root.clone(), None)) {
+                            let new_key = (state.root.clone(), None);
+                            let new_label = if self.parked.contains_key(&new_key) {
                                 "[草稿] 新对话"
                             } else {
                                 "新对话"
                             };
-                            if ui.selectable_label(state.thread_id.is_none(), new_label).clicked() {
+                            if history_row(ui, &new_key, state.thread_id.is_none(), new_label).clicked() {
                                 request = Some(client.new_thread());
                             }
                             let filter = HistoryFilter::parse(&self.thread_filter);
@@ -1737,8 +1745,7 @@ impl Panel {
                                     continue;
                                 };
                                 let active = state.thread_id.as_ref() == Some(&thread.id);
-                                if ui
-                                    .selectable_label(active, title)
+                                if history_row(ui, &key, active, &title)
                                     .on_hover_text(&thread.id)
                                     .clicked()
                                     && (!active || retryable_history(&state).is_some())
@@ -3138,6 +3145,38 @@ mod tests {
         }
         assert_eq!(panel.root, "/work/新项目");
         assert!(panel.client.is_none());
+    }
+
+    #[test]
+    fn pressing_a_history_row_cannot_switch_to_a_reordered_namesake() {
+        let ctx = egui::Context::default();
+        let frame = |ids: [&str; 2], events| {
+            let mut selected = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    for id in ids {
+                        let key = ("/work".into(), Some(id.into()));
+                        if history_row(ui, &key, false, "同名对话").clicked() {
+                            selected = Some(id.to_owned());
+                        }
+                    }
+                },
+            );
+            output.textures_delta.clear();
+            (selected, painted_position(&output, "同名对话"))
+        };
+        let (_, pos) = frame(["one", "two"], vec![]);
+        assert!(frame(["one", "two"], pointer(pos, true)).0.is_none());
+        assert!(frame(["two", "one"], pointer(pos, false)).0.is_none());
+        assert!(frame(["two", "one"], pointer(pos, true)).0.is_none());
+        assert_eq!(
+            frame(["two", "one"], pointer(pos, false)).0.as_deref(),
+            Some("two")
+        );
     }
 
     #[test]
