@@ -9,9 +9,9 @@ use crate::codex_preview::VimStart;
 use eframe::egui;
 use jterm_core::vim9::{
     parse_vim9_location as parse_location, vim9_palette_matches, vim9_palette_query, Vim9Command,
-    Vim9EntryRequest, Vim9PaletteCommand, Vim9ProjectFile, Vim9ProjectIndex, Vim9ProjectSnapshot,
-    Vim9QuickOpenQuery, Vim9SearchCase, Vim9SearchOptions, Vim9Session, Vim9SimpleQuery,
-    Vim9Snapshot, Vim9UiConfig, Vim9WorkbenchAction,
+    Vim9EntryRequest, Vim9FileAction, Vim9PaletteCommand, Vim9ProjectFile, Vim9ProjectIndex,
+    Vim9ProjectSnapshot, Vim9QuickOpenQuery, Vim9SearchCase, Vim9SearchOptions, Vim9Session,
+    Vim9SimpleQuery, Vim9Snapshot, Vim9UiConfig, Vim9WorkbenchAction,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -210,6 +210,8 @@ struct EditorDialog {
     query_widget: Option<egui::Id>,
     confirm_requested: bool,
     peek_requested: bool,
+    file_action_requested: Option<(Vim9FileAction, Vim9SimpleQuery)>,
+    available_file_actions: Vec<Vim9FileAction>,
     error: Option<String>,
 }
 
@@ -234,6 +236,8 @@ impl EditorDialog {
             query_widget: None,
             confirm_requested: false,
             peek_requested: false,
+            file_action_requested: None,
+            available_file_actions: Vec::new(),
             error: None,
         }
     }
@@ -247,6 +251,7 @@ impl EditorDialog {
         self.activated_command = None;
         self.confirm_requested = false;
         self.peek_requested = false;
+        self.file_action_requested = None;
         self.selected = 0;
         self.selection_delta = 0;
         self.page_delta = 0;
@@ -356,6 +361,17 @@ impl EditorDialog {
     ) -> Result<Vim9Command, &'static str> {
         let activated = self.activated_command.take();
         let peek = std::mem::take(&mut self.peek_requested);
+        if let Some((action, observed)) = self.file_action_requested.take() {
+            return self
+                .simple_rows
+                .get(self.selected)
+                .filter(|row| {
+                    activated.is_none() && self.ranked_query == self.query && **row == observed
+                })
+                .and_then(|row| row.file_action(action, snapshot))
+                .ok_or("Select a current file item supporting this action.")?
+                .command(snapshot);
+        }
         if activated
             .as_ref()
             .is_some_and(|(query, _)| query != &self.query)
@@ -574,6 +590,40 @@ fn route_dialog_events(
                 claimed_suffix = true;
             }
             return false;
+        }
+        if modifiers.ctrl
+            && !modifiers.shift
+            && !modifiers.alt
+            && !modifiers.mac_cmd
+            && query_owns_keyboard
+            && !focus_may_have_moved
+            && dialog.kind == DialogKind::QuickOpen
+            && !dialog.simple_rows.is_empty()
+        {
+            let action = match key {
+                egui::Key::R => Some(Vim9FileAction::Run),
+                egui::Key::B => Some(Vim9FileAction::Debug),
+                egui::Key::E => Some(Vim9FileAction::Failure),
+                egui::Key::L => Some(Vim9FileAction::Log),
+                egui::Key::D => Some(Vim9FileAction::Diff),
+                egui::Key::F => Some(Vim9FileAction::Fix),
+                egui::Key::K => Some(Vim9FileAction::Code),
+                _ => None,
+            };
+            if let Some(action) =
+                action.filter(|action| dialog.available_file_actions.contains(action))
+            {
+                if !*repeat {
+                    dialog.file_action_requested = dialog
+                        .simple_rows
+                        .get(dialog.selected)
+                        .cloned()
+                        .map(|row| (action, row));
+                    dialog.confirm_requested = true;
+                    claimed_suffix = true;
+                }
+                return false;
+            }
         }
         if modifiers.any() {
             return true;
@@ -1774,6 +1824,19 @@ impl Workbench {
                         ui.weak("↑ ↓ / PgUp PgDn select · Enter opens · Esc returns to Vim · > for editor commands");
                     }
                 }
+                let file_actions = dialog.simple_rows.get(dialog.selected)
+                    .map(|row| row.file_actions(&self.snapshot)).unwrap_or_default();
+                if !file_actions.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        for action in file_actions {
+                            let label = format!("{} · Ctrl+{}", action.label(), action.key().to_ascii_uppercase());
+                            if ui.push_id((&dialog.query, dialog.selected, action.key()), |ui| ui.button(label)).inner.clicked() {
+                                dialog.file_action_requested = dialog.simple_rows.get(dialog.selected).cloned().map(|row| (action, row));
+                                dialog.confirm_requested = true;
+                            }
+                        }
+                    });
+                }
                 if let Some(error) = &dialog.error {
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
@@ -1829,8 +1892,11 @@ impl Workbench {
                 DialogKind::QuickOpen => {
                     let snapshot = self.session.snapshot();
                     match shortcut {
-                        Some(_) if dialog.peek_requested => {
+                        Some(_)
+                            if dialog.peek_requested || dialog.file_action_requested.is_some() =>
+                        {
                             dialog.peek_requested = false;
+                            dialog.file_action_requested = None;
                             Err("The selection changed. Choose an item again.")
                         }
                         Some(item) => item.command(&dialog, &snapshot),
@@ -2448,6 +2514,11 @@ impl TerminalApp {
             || dialog
                 .query_widget
                 .is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)));
+        dialog.available_file_actions = dialog
+            .simple_rows
+            .get(dialog.selected)
+            .map(|row| row.file_actions(&editor.snapshot))
+            .unwrap_or_default();
         let cancel = ctx
             .input_mut(|input| route_dialog_events(dialog, query_owns_keyboard, &mut input.events));
         if cancel {
@@ -2759,6 +2830,70 @@ fn shell_exit_status(code: Option<i32>) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn file_action_chord_binds_the_displayed_row_and_rejects_selection_change() {
+        let state: Vim9Snapshot = serde_json::from_value(serde_json::json!({
+            "connected":true,"mode":"n","file":"/src/test.py","root":"/src",
+            "window":1001,"buffer":4,"line":1,"column":1,"changedtick":5,"line_count":24,
+            "capabilities":["simple_quick_query","simple_quick_query_v3","simple_inspector",
+                "simple_file_results","simple_file_items","simple_file_peek","simple_file_actions"],
+            "file_items":[{"label":"test_login","kind":"test","line":14,"column":1,
+                "fingerprint":"a".repeat(64),"actions":["run"]},
+                {"label":"test_logout","kind":"test","line":18,"column":1,
+                "fingerprint":"b".repeat(64),"actions":["run"]}]
+        }))
+        .unwrap();
+        let mut dialog = EditorDialog::new(DialogKind::QuickOpen);
+        dialog.query = "[test".into();
+        dialog.refresh_simple_query(&state);
+        dialog.available_file_actions = dialog.simple_rows[0].file_actions(&state);
+        let mut chord = key(egui::Key::R);
+        if let egui::Event::Key { modifiers, .. } = &mut chord {
+            modifiers.ctrl = true;
+        }
+        let mut unfocused = vec![chord.clone()];
+        route_dialog_events(&mut dialog, false, &mut unfocused);
+        assert_eq!(unfocused.len(), 1);
+        assert!(dialog.file_action_requested.is_none());
+        let mut events = vec![chord.clone(), key(egui::Key::Enter)];
+        route_dialog_events(&mut dialog, true, &mut events);
+        assert!(events.is_empty());
+        assert!(dialog.confirm_requested && dialog.file_action_requested.is_some());
+        dialog.selected = 1;
+        assert!(dialog
+            .quick_action_command(&Vim9ProjectSnapshot::default(), &state)
+            .is_err());
+        dialog.available_file_actions.clear();
+        let mut unsupported = vec![chord];
+        route_dialog_events(&mut dialog, true, &mut unsupported);
+        assert_eq!(unsupported.len(), 1);
+    }
+
+    #[test]
+    fn selected_file_actions_reject_replaced_results() {
+        let mut state: Vim9Snapshot = serde_json::from_value(serde_json::json!({
+            "connected":true,"mode":"n","file":"/src/test.py","root":"/src",
+            "window":1001,"buffer":4,"line":1,"column":1,"changedtick":5,"line_count":24,
+            "capabilities":["simple_quick_query","simple_quick_query_v3","simple_inspector",
+                "simple_file_results","simple_file_items","simple_file_peek","simple_file_actions"],
+            "file_items":[{"label":"test_login","kind":"test","line":14,"column":1,
+                "fingerprint":"a".repeat(64),"actions":["run","debug"]}]
+        }))
+        .unwrap();
+        let rows = Vim9SimpleQuery::parse("[test", &state)
+            .unwrap()
+            .rows(&state, 9);
+        let action = rows[0]
+            .file_action(jterm_core::vim9::Vim9FileAction::Run, &state)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(action.command(&state).unwrap()).unwrap()["action"],
+            "workbench_file_action"
+        );
+        state.file_items = std::sync::Arc::from([]);
+        assert!(action.command(&state).is_err());
+    }
+
     #[test]
     fn source_preview_is_bound_to_the_displayed_item_and_optional_protocol() {
         let mut state: Vim9Snapshot = serde_json::from_value(serde_json::json!({
