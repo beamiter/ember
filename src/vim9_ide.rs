@@ -32,7 +32,26 @@ fn simple_picker_help(snapshot: &Vim9Snapshot) -> String {
             "\n& quickfix · ' recent files · ? key bindings"
         ));
     }
+    if Vim9SimpleQuery::quickfix_results(snapshot) {
+        help.push_str("\nType &text to jump to a local quickfix match.");
+    }
+    if snapshot
+        .capabilities
+        .iter()
+        .any(|id| id.starts_with("simple_test_"))
+    {
+        help.push_str("\n>tests · run tests, view results or jump to failures");
+    }
     help
+}
+
+fn simple_result_scope(query: &str) -> &'static str {
+    match query.as_bytes().first() {
+        Some(b'%') => "Open buffers",
+        Some(b'&') => "Quickfix results",
+        Some(b'=') => "Problems in this file",
+        _ => "Quick Open",
+    }
 }
 
 /// The socket worker publishes validated frames into a latest-value slot.
@@ -110,15 +129,18 @@ fn workspace_focus_restore_never_targets_hidden_tools() {
     }
 }
 
-// A delayed click must never retarget a different Vim window or cursor.
+// Bind both Quick Open rows and shortcuts to the source the user saw.
+// A delayed click or Enter must never run a different nearest test.
+type WorkbenchSource = (i64, i64, u64, u64, u64);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WorkbenchShortcut {
     action: Vim9WorkbenchAction,
-    source: (i64, i64, u64, u64, u64),
+    source: WorkbenchSource,
 }
 
 impl WorkbenchShortcut {
-    fn source(snapshot: &Vim9Snapshot) -> (i64, i64, u64, u64, u64) {
+    fn source(snapshot: &Vim9Snapshot) -> WorkbenchSource {
         (
             snapshot.window,
             snapshot.buffer,
@@ -167,6 +189,7 @@ struct EditorDialog {
     matches: Vec<Vim9ProjectFile>,
     command_matches: Vec<Vim9PaletteCommand>,
     activated_command: Option<(String, Vim9PaletteCommand)>,
+    command_source: Option<WorkbenchSource>,
     simple_rows: Vec<Vim9SimpleQuery>,
     selected: usize,
     needs_focus: bool,
@@ -189,6 +212,7 @@ impl EditorDialog {
             matches: Vec::new(),
             command_matches: Vec::new(),
             activated_command: None,
+            command_source: None,
             simple_rows: Vec::new(),
             selected: 0,
             needs_focus: true,
@@ -283,11 +307,12 @@ impl EditorDialog {
         query.command(self.matches.get(self.selected))
     }
 
-    fn refresh_command_matches(&mut self) {
+    fn refresh_command_matches(&mut self, snapshot: &Vim9Snapshot) {
         let Some(query) = vim9_palette_query(&self.query) else {
             return;
         };
         if self.ranked_query != self.query || self.ranked_files.is_some() {
+            self.command_source = Some(WorkbenchShortcut::source(snapshot));
             self.command_matches = vim9_palette_matches(query, usize::MAX);
             self.matches.clear();
             self.ranked_files = None;
@@ -296,6 +321,19 @@ impl EditorDialog {
             self.reveal_selection = true;
             self.error = None;
         }
+    }
+
+    fn command_reason(
+        &self,
+        command: Vim9PaletteCommand,
+        snapshot: &Vim9Snapshot,
+    ) -> Option<&'static str> {
+        if matches!(command, Vim9PaletteCommand::Workbench(_))
+            && self.command_source != Some(WorkbenchShortcut::source(snapshot))
+        {
+            return Some("Vim source changed. Edit the query or reopen Quick Open.");
+        }
+        command.unavailable_reason(snapshot)
     }
 
     fn quick_action_command(
@@ -326,7 +364,7 @@ impl EditorDialog {
                 .command(snapshot);
         }
         if vim9_palette_query(&self.query).is_some() {
-            self.refresh_command_matches();
+            self.refresh_command_matches(snapshot);
             let command = if let Some((_, command)) = activated {
                 if !self.command_matches.contains(&command) {
                     return Err("The command list changed. Choose a command again.");
@@ -338,8 +376,10 @@ impl EditorDialog {
                     .get(self.selected)
                     .ok_or("Choose a matching editor command.")?
             };
-            // Availability can change after paint, including when a running
-            // search/build finishes. The current snapshot owns activation.
+            // Recheck live availability without rebinding a workbench action.
+            if let Some(reason) = self.command_reason(command, snapshot) {
+                return Err(reason);
+            }
             command.command(snapshot)
         } else if activated.is_some() {
             Err("The command query changed. Choose a command again.")
@@ -383,11 +423,7 @@ impl EditorDialog {
     ) -> bool {
         let count = self.simple_rows.len();
         if count > 1 {
-            let scope = if self.query.starts_with('%') {
-                "Open buffers"
-            } else {
-                "Problems in this file"
-            };
+            let scope = simple_result_scope(&self.query);
             ui.small(format!("{scope} · {} shown", count - 1));
             ui.separator();
         }
@@ -1583,13 +1619,13 @@ impl Workbench {
                     quick_valid = command_available;
                 } else if command_mode {
                     quick_valid = true;
-                    dialog.refresh_command_matches();
+                    dialog.refresh_command_matches(&self.snapshot);
                     let delta = std::mem::take(&mut dialog.selection_delta);
                     dialog.move_selection(delta);
                     dialog.move_page_selection();
                     let snapshot = self.session.snapshot();
                     command_available = dialog.command_matches.get(dialog.selected)
-                        .is_some_and(|command| command.unavailable_reason(&snapshot).is_none());
+                        .is_some_and(|command| dialog.command_reason(*command, &snapshot).is_none());
                     ui.small(format!("Editor commands · {} matches", dialog.command_matches.len()));
                     ui.separator();
                     let results = egui::ScrollArea::vertical()
@@ -1600,7 +1636,7 @@ impl Workbench {
                                 ui.weak("No matching editor commands. Try >save, >split, or >definition.");
                             }
                             for (index, command) in dialog.command_matches.clone().into_iter().enumerate() {
-                                let reason = command.unavailable_reason(&snapshot);
+                                let reason = dialog.command_reason(command, &snapshot);
                                 let label = if command.shortcut().is_empty() {
                                     command.title().to_owned()
                                 } else {
@@ -2890,7 +2926,7 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(dialog.page_delta, 0);
         dialog.query = ">".into();
-        dialog.refresh_command_matches();
+        dialog.refresh_command_matches(&palette_snapshot());
         dialog.page_delta = 6;
         dialog.move_page_selection();
         assert_eq!(dialog.selected, 6.min(dialog.command_matches.len() - 1));
@@ -3187,6 +3223,93 @@ mod tests {
     }
 
     #[test]
+    fn quickfix_selection_stays_bound_to_the_displayed_list() {
+        let mut source = simple_results_snapshot();
+        source.root = "/project".into();
+        source.capabilities.extend([
+            "simple_quick_query_v2".into(),
+            "simple_finder_quickfix".into(),
+        ]);
+        source.quickfix = jterm_core::vim9::Vim9Quickfix {
+            list_id: 9,
+            changedtick: 3,
+            count: 1,
+            index: 1,
+            items: vec![jterm_core::vim9::Vim9QuickfixItem {
+                index: 1,
+                file: "/project/other.rs".into(),
+                line: 12,
+                column: 3,
+                text: "failed assertion".into(),
+                kind: "E".into(),
+                fingerprint: "a".repeat(64),
+            }],
+            ..Default::default()
+        };
+        assert!(!simple_picker_help(&source).contains("&text"));
+        source.capabilities.push("simple_quickfix_results".into());
+        assert!(simple_picker_help(&source).contains("&text"));
+        let project = Vim9ProjectSnapshot::default();
+        let mut picker = EditorDialog::new(DialogKind::QuickOpen);
+        picker.query = "&failed".into();
+        picker.refresh_simple_query(&source);
+        assert_eq!(simple_result_scope(&picker.query), "Quickfix results");
+        assert_eq!(picker.simple_rows.len(), 2);
+        assert!(picker.simple_rows[0].is_direct());
+        assert!(!picker.simple_rows[1].is_direct());
+        assert!(matches!(
+            picker.quick_action_command(&project, &source),
+            Ok(Vim9Command::WorkbenchPick { .. })
+        ));
+        let painted = picker.simple_rows.clone();
+        source.quickfix.changedtick += 1;
+        picker.refresh_simple_query(&source);
+        assert_eq!(picker.simple_rows, painted);
+        assert!(picker.quick_action_command(&project, &source).is_err());
+        picker.selection_delta = 1;
+        picker.refresh_simple_query(&source);
+        assert!(matches!(
+            picker.quick_action_command(&project, &source),
+            Ok(Vim9Command::WorkbenchQuery { .. })
+        ));
+    }
+
+    #[test]
+    fn tests_filter_dispatches_only_available_workbench_actions() {
+        let mut source = simple_results_snapshot();
+        let project = Vim9ProjectSnapshot::default();
+        let mut picker = EditorDialog::new(DialogKind::QuickOpen);
+        picker.select_workbench_section(">tests");
+        picker.refresh_command_matches(&source);
+        let commands = picker.command_matches.clone();
+        assert_eq!(commands.len(), 7);
+        for (index, command) in commands.into_iter().enumerate() {
+            let Vim9PaletteCommand::Workbench(action) = command else {
+                panic!("unexpected test command");
+            };
+            assert!(action.capability().starts_with("simple_test_"));
+            picker.selected = index;
+            source.capabilities = vec!["simple_quick_query".into(), action.capability().into()];
+            assert!(simple_picker_help(&source).contains(">tests"));
+            let result = picker.quick_action_command(&project, &source).unwrap();
+            assert_eq!(
+                serde_json::to_value(result).unwrap()["command"],
+                action.capability()
+            );
+            let mut moved = source.clone();
+            moved.line += 1;
+            picker.refresh_command_matches(&moved);
+            assert!(picker.command_reason(command, &moved).is_some());
+            assert!(picker.quick_action_command(&project, &moved).is_err());
+            picker.activated_command = Some((picker.query.clone(), command));
+            assert!(picker.quick_action_command(&project, &moved).is_err());
+            source.capabilities.retain(|id| id != action.capability());
+            assert!(!simple_picker_help(&source).contains(">tests"));
+            assert!(picker.quick_action_command(&project, &source).is_err());
+        }
+    }
+
+    #[test]
     fn simple_results_keyboard_navigation_keeps_the_full_picker_last() {
         let source = simple_results_snapshot();
         let project = Vim9ProjectSnapshot::default();
@@ -3398,7 +3521,8 @@ mod tests {
         picker.query.push('界');
         picker.refresh_simple_query(&source);
         assert!(picker.quick_action_command(&project, &source).is_err());
-        picker.select_workbench_section(">save");
+        // Recent Save All commands can change the first match for >save.
+        picker.select_workbench_section(">save current buffer");
         assert!(matches!(
             picker.quick_action_command(&project, &source),
             Ok(Vim9Command::Save)
@@ -3451,7 +3575,7 @@ mod tests {
         picker.query = ">".into();
         assert_eq!(WorkbenchShortcut::available(&picker, &source).count(), 0);
         assert!(item.command(&picker, &source).is_err());
-        picker.refresh_command_matches();
+        picker.refresh_command_matches(&source);
         for action in Vim9WorkbenchAction::ALL {
             assert!(picker
                 .command_matches
@@ -3486,7 +3610,7 @@ mod tests {
             capabilities: vec!["simple_git_status".into()],
             ..Default::default()
         };
-        picker.refresh_command_matches();
+        picker.refresh_command_matches(&source);
         picker.selected = picker
             .command_matches
             .iter()
@@ -3628,22 +3752,22 @@ mod tests {
             scanning: true,
             error: Some("index unavailable".into()),
             files: Arc::new(vec![Vim9ProjectFile {
-                path: PathBuf::from("/project/>save"),
-                relative: ">save".into(),
+                path: PathBuf::from("/project/>save current buffer"),
+                relative: ">save current buffer".into(),
             }]),
             ..Default::default()
         };
         let mut picker = EditorDialog::new(DialogKind::QuickOpen);
-        picker.query = ">save".into();
+        picker.query = ">save current buffer".into();
         assert!(matches!(
             picker.quick_action_command(&project, &palette_snapshot()),
             Ok(Vim9Command::Save)
         ));
         assert!(picker.matches.is_empty());
-        picker.query = "./>save".into();
+        picker.query = "./>save current buffer".into();
         assert!(matches!(
             picker.quick_action_command(&project, &palette_snapshot()),
-            Ok(Vim9Command::Open { path, .. }) if path == "/project/>save"
+            Ok(Vim9Command::Open { path, .. }) if path == "/project/>save current buffer"
         ));
         assert!(picker.command_matches.is_empty());
         picker.query = ":42:8".into();
@@ -3667,7 +3791,7 @@ mod tests {
         let project = Vim9ProjectSnapshot::default();
         let mut picker = EditorDialog::new(DialogKind::QuickOpen);
         picker.query = ">".into();
-        picker.refresh_command_matches();
+        picker.refresh_command_matches(&palette_snapshot());
         picker.activated_command = Some((picker.query.clone(), Vim9PaletteCommand::Save));
         picker.command_matches.reverse();
         assert!(matches!(
@@ -3681,7 +3805,7 @@ mod tests {
             .unwrap_err()
             .contains("query changed"));
         picker.query = ">cancel search".into();
-        picker.refresh_command_matches();
+        picker.refresh_command_matches(&palette_snapshot());
         let mut snapshot = palette_snapshot();
         snapshot.search.running = true;
         assert!(Vim9PaletteCommand::CancelSearch
@@ -3704,20 +3828,23 @@ mod tests {
     fn command_confirmation_uses_same_batch_edits_and_owns_the_suffix() {
         let mut picker = EditorDialog::new(DialogKind::QuickOpen);
         let mut events = vec![
-            egui::Event::Text(">save".into()),
+            egui::Event::Text(">save current buffer".into()),
             key(egui::Key::Enter),
             egui::Event::Text("must-not-reach-vim".into()),
         ];
         assert!(!route_dialog_events(&mut picker, true, &mut events));
         assert!(picker.confirm_requested);
-        assert_eq!(events, vec![egui::Event::Text(">save".into())]);
-        picker.query = ">save".into();
+        assert_eq!(
+            events,
+            vec![egui::Event::Text(">save current buffer".into())]
+        );
+        picker.query = ">save current buffer".into();
         assert!(matches!(
             picker.quick_action_command(&Vim9ProjectSnapshot::default(), &palette_snapshot()),
             Ok(Vim9Command::Save)
         ));
         picker.query = ">".into();
-        picker.refresh_command_matches();
+        picker.refresh_command_matches(&palette_snapshot());
         let count = picker.command_matches.len();
         assert!(count > 1);
         picker.move_selection(-1);

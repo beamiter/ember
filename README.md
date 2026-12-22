@@ -55,6 +55,12 @@ Eva 协调器支持对话压缩时，可在近期完整对话之外携带更早�
 
 ## Native Vim9 IDE
 
+使用 Vimrc v17 时，先在 `~/.vimrc.local` 里用 `g:vimrc_tests` 为项目指定测试命令，详见 [pytest 示例](docs/vim9-ide.md#simple-plugin-workbench)。
+保存文件后按 **Ctrl+Shift+P**，输入 `>tests`，选择运行光标所在的测试、当前文件或整个项目的测试。
+也可以重跑上次测试、查看结果、跳到上一个或下一个失败位置。
+测试结果进入 quickfix 列表后，再次打开命令面板，输入 `&failed` 可直接跳到项目内其他文件的匹配项。
+最后一行打开完整列表。纯终端 Vim 也可按默认的 **空格 Tn** 运行光标所在的测试，按 **空格 Tr** 查看结果。
+
 Run `ember --ide /path/to/project` (or `ember --ide file.rs`) to open a real
 Vim9 editor with a native egui buffer surface and workbench: file navigation,
 buffers, saving, project search, asynchronous builds, output and clickable

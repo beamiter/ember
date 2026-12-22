@@ -9,6 +9,37 @@ rename, code actions, Git status/diff/current hunk, Markdown preview, key help,
 or the Simple workbench. Availability follows the plugins and current buffer;
 an unavailable action explains what it needs.
 
+With Vimrc v17, configure a test runner for your project in
+`~/.vimrc.local`. For example, to run pytest in `~/src/my-app`, add these
+lines to a legacy Vimscript settings file and reopen Vim.
+
+```vim
+let g:vimrc_tests = get(g:, 'vimrc_tests', {})
+let g:vimrc_tests[resolve(expand('~/src/my-app'))] = {'pytest': ['python3', '-m', 'pytest', '-q']}
+```
+
+Save the test file, press **Ctrl+Shift+P** in Normal mode and type
+`>tests`. Choose the nearest test, the current file or
+the project. The same menu lets you rerun the last selection, view results,
+and go to the next or previous failure. If the Vim window, buffer, text or
+cursor changes after you type the query, edit it or reopen Quick Open to
+select a test at the new position.
+
+The default Vim bindings also work in a plain terminal. Use **Space Tn**,
+**Space Tf** or **Space Tp** to run,
+**Space Tl** to repeat, **Space Tr** for results and **Space Tj** or
+**Space Tk** to navigate failures.
+
+When the current quickfix list contains results, type `&failed` in Quick
+Open to jump to a matching local project file. This searches quickfix
+entries across files. Use `=failed` for diagnostics in this buffer.
+The native list shows up to eight matches by filename, message or
+location. It considers only the first 64 entries, up to 64 KiB. Use the
+last row or a bare `&` to open the full Vim picker. If another job replaces
+the list, edit the query to refresh disabled rows. To always use the Vim
+picker, set `let g:vimrc_native_quickfix = 0` in `~/.vimrc.local`. Vimrc
+v16 sessions already use that picker for `&failed`.
+
 With Vimrc v15, press **Ctrl+Shift+P** in Normal mode and type `%config`
 to find another open buffer, or `=unused` to find a diagnostic in the
 current file. Quick Open shows up to eight local matches from Vim. The
@@ -80,6 +111,7 @@ directly in Quick Open.
 | `>simpletree` | Toggle, reveal and refresh the project tree |
 | `>simpleplug` | Plugin status, update checks, install/update/stop, change review, startup profile and health |
 | `>simpleline` or `>simplestatusbar` | Statusline health and visibility |
+| `>tests` | Run the nearest test, file or project, repeat the last selection, inspect results and navigate failures |
 | `>tasks` | Choose, stop or retry a task, inspect logs and send errors to quickfix or a window's location list |
 | `>simpleterminal` | Switch to this project's shell, search sessions or import terminal diagnostics |
 | `>simplefinder` | Search files, buffers, windows and quickfix entries |
