@@ -21,6 +21,20 @@ const QUICK_OPEN_LIMIT: usize = 40;
 // Reserve the final row for opening the full picker in Vim.
 const SIMPLE_RESULT_LIMIT: usize = 9;
 
+fn simple_picker_help(snapshot: &Vim9Snapshot) -> String {
+    let mut help = String::from(concat!(
+        "@ document symbols · # workspace symbols · ! text · = problems · ~ windows\n",
+        "% buffers · ^ TODOs · , recent edits · ; task output · * related files"
+    ));
+    if Vim9SimpleQuery::extended(snapshot) {
+        help.push_str(concat!(
+            "\n] compare Git ref · $ commits · + search changed files",
+            "\n& quickfix · ' recent files · ? key bindings"
+        ));
+    }
+    help
+}
+
 /// The socket worker publishes validated frames into a latest-value slot.
 /// No fixed repaint poll, and this worker does not keep the editor alive.
 struct RenderWake {
@@ -1499,6 +1513,7 @@ impl Workbench {
                         .id(query_id)
                         .desired_width(f32::INFINITY)
                         .hint_text(match dialog.kind {
+                            DialogKind::QuickOpen if Vim9SimpleQuery::extended(&self.snapshot) => "File:line, :line, >command, @symbol, !text, $commit, &quickfix…",
                             DialogKind::QuickOpen if simple_enabled => "File[:line[:column]], :line, >command, %buffer, =problem, @symbol, #workspace or !text",
                             DialogKind::QuickOpen => "File[:line[:column]], :line, or >command…",
                             DialogKind::Goto => "Line or line:column, for example 42:8",
@@ -1555,11 +1570,10 @@ impl Workbench {
                 }
 
                 if simple_enabled {
-                    edit.on_hover_text(concat!(
-                        "@ document symbols · # workspace symbols · ! text · = problems · ~ windows\n",
-                        "% buffers · ^ TODOs · , recent edits · ; task output · * related files\n",
-                        "Type %name or =text for quick jumps. Start with ./ for a literal file name."
-                    ));
+                    edit.on_hover_ui(|ui| {
+                        ui.label(simple_picker_help(&self.snapshot));
+                        ui.label("Type %name or =text for quick jumps. Start with ./ for a literal file name.");
+                    });
                 }
                 dialog.refresh_simple_query(&self.snapshot);
                 command_mode = !dialog.simple_rows.is_empty() || (dialog.kind == DialogKind::QuickOpen
@@ -3336,6 +3350,17 @@ mod tests {
             ..palette_snapshot()
         };
         let mut picker = EditorDialog::new(DialogKind::QuickOpen);
+        let mut extended = source.clone();
+        extended.capabilities.push("simple_quick_query_v2".into());
+        assert!(!simple_picker_help(&source).contains("$ commits"));
+        assert!(simple_picker_help(&extended).contains("$ commits"));
+        picker.query = "$fix".into();
+        picker.refresh_simple_query(&extended);
+        assert!(matches!(
+            picker.quick_action_command(&project, &extended),
+            Ok(Vim9Command::WorkbenchQuery { .. })
+        ));
+        assert!(picker.quick_action_command(&project, &source).is_err());
         for (input, snapshot) in [("@main", &palette_snapshot()), ("./@main", &source)] {
             picker.query = input.into();
             picker.refresh_simple_query(snapshot);

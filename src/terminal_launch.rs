@@ -1,26 +1,66 @@
 //! One-window terminal launch options. Vim and the embedded workspace host
 //! own their own command lines and must never pass child flags through here.
 use crate::config::TerminalMode;
-use std::ffi::OsString;
+use std::{ffi::OsString, path::Path, sync::LazyLock};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Launch {
     pub mode: Option<TerminalMode>,
     pub no_restore: bool,
+    /// Set only by --terminal. Remains separate from the user's saved preferences.
+    pub terminal_directory: Option<String>,
 }
 
 impl Launch {
-    pub fn current() -> Self {
-        Self::parse(std::env::args_os().skip(1)).unwrap_or_else(|message| {
-            eprintln!("{}: {message}", env!("CARGO_PKG_NAME"));
-            std::process::exit(2);
-        })
+    pub fn current() -> &'static Self {
+        static LAUNCH: LazyLock<Launch> = LazyLock::new(|| {
+            Launch::parse(std::env::args_os().skip(1)).unwrap_or_else(|message| {
+                eprintln!("{}: {message}", env!("CARGO_PKG_NAME"));
+                std::process::exit(2);
+            })
+        });
+        &LAUNCH
+    }
+
+    pub fn terminal_only(&self) -> bool {
+        self.terminal_directory.is_some()
+    }
+
+    // The launch override must survive settings reloads and nested shells.
+    pub fn auto_vim_gui(&self, configured: bool) -> bool {
+        configured && !self.terminal_only()
     }
 
     fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, &'static str> {
-        let mut args = args.into_iter();
+        let mut args = args.into_iter().peekable();
         let mut launch = Self::default();
-        const USAGE: &str = "Use --mode shell|block|unified|chat and/or --no-restore";
+        const USAGE: &str = "Use --terminal [--] [DIRECTORY] alone, or --mode shell|block|unified|chat and/or --no-restore";
+        if args.next_if(|arg| arg == "--terminal").is_some() {
+            let directory = match args.next() {
+                Some(arg) if arg == "--" => args.next().ok_or(USAGE)?,
+                Some(arg) if arg.as_encoded_bytes().starts_with(b"-") => return Err(USAGE),
+                Some(arg) => arg,
+                None => OsString::from("."),
+            };
+            if args.next().is_some() {
+                return Err(USAGE);
+            }
+            // Use a PTY working directory, never shell text or a process-wide chdir.
+            let path = Path::new(&directory)
+                .canonicalize()
+                .ok()
+                .filter(|path| path.is_dir())
+                .ok_or("--terminal requires an existing directory")?;
+            return Ok(Self {
+                mode: Some(TerminalMode::Shell),
+                no_restore: true,
+                terminal_directory: Some(
+                    path.into_os_string()
+                        .into_string()
+                        .map_err(|_| "--terminal requires a UTF-8 directory")?,
+                ),
+            });
+        }
         while let Some(arg) = args.next() {
             if arg == "--no-restore" {
                 launch.no_restore = true;
@@ -30,7 +70,9 @@ impl Launch {
                 args.next().ok_or(USAGE)?
             } else if let Some(name) = arg.to_str().and_then(|s| s.strip_prefix("--mode=")) {
                 OsString::from(name)
-            } else if launch == Self::default() {
+            } else if launch == Self::default()
+                && !arg.as_encoded_bytes().starts_with(b"--terminal=")
+            {
                 // Preserve existing positional and editor launches.
                 break;
             } else {
@@ -58,6 +100,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn terminal_is_a_fresh_shell_without_automatic_vim_entry() {
+        let parse = |argv: &[&str]| Launch::parse(argv.iter().map(OsString::from));
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        for argv in [
+            vec!["--terminal"],
+            vec!["--terminal", "."],
+            vec!["--terminal", "--", "."],
+        ] {
+            let launch = parse(&argv).unwrap();
+            assert_eq!(launch.mode, Some(TerminalMode::Shell));
+            assert!(launch.no_restore);
+            assert_eq!(launch.terminal_directory.as_deref(), here.to_str());
+            assert!(!launch.auto_vim_gui(true));
+            assert!(!launch.auto_vim_gui(false));
+        }
+        let shell = parse(&["--mode", "shell", "--no-restore"]).unwrap();
+        assert!(shell.auto_vim_gui(true));
+        assert!(!shell.auto_vim_gui(false));
+        assert_eq!(
+            parse(&["--ide", "--", "--terminal"]).unwrap(),
+            Launch::default()
+        );
+    }
+
+    #[test]
+    fn terminal_rejects_conflicts_and_invalid_directories() {
+        for argv in [
+            vec!["--terminal", "--terminal"],
+            vec!["--terminal=."],
+            vec!["--terminal", "--ide"],
+            vec!["--terminal", "--mode", "shell"],
+            vec!["--mode", "chat", "--terminal"],
+            vec!["--no-restore", "--terminal"],
+            vec!["--terminal", "--"],
+            vec!["--terminal", ".", "."],
+            vec!["--terminal", ""],
+            vec!["--terminal", "Cargo.toml"],
+            vec!["--terminal", "Cargo.toml/no-such-dir"],
+        ] {
+            assert!(
+                Launch::parse(argv.iter().map(OsString::from)).is_err(),
+                "{argv:?}"
+            );
+        }
+    }
+
+    #[test]
     fn explicit_launch_modes_do_not_parse_editor_arguments_or_change_defaults() {
         let parse = |argv: &[&str]| Launch::parse(argv.iter().map(OsString::from));
         for mode in TerminalMode::PRESENTATIONS {
@@ -67,7 +156,8 @@ mod tests {
                 parse(&["--no-restore", &format!("--mode={name}")]).unwrap(),
                 Launch {
                     mode: Some(mode),
-                    no_restore: true
+                    no_restore: true,
+                    terminal_directory: None,
                 }
             );
         }

@@ -920,9 +920,11 @@ fn main() -> Result<(), eframe::Error> {
                 cc.wgpu_render_state.clone(),
             )
             .map(|mut app| {
-                let wake = crate::runtime_wake::egui_wake(cc.egui_ctx.clone());
-                if let Err(error) = jterm_core::vim9::set_shell_vim_wake(wake) {
-                    log::warn!("Could not register the Vim9 shell host wake: {error}");
+                if !launch.terminal_only() {
+                    let wake = crate::runtime_wake::egui_wake(cc.egui_ctx.clone());
+                    if let Err(error) = jterm_core::vim9::set_shell_vim_wake(wake) {
+                        log::warn!("Could not register the Vim9 shell host wake: {error}");
+                    }
                 }
                 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
                 let native = cc
@@ -3424,7 +3426,8 @@ impl TerminalApp {
         let terminal_font_pixels_per_point = repaint_ctx.pixels_per_point();
         #[cfg(target_os = "linux")]
         let workspace_ui_wake = runtime_wake::egui_wake(repaint_ctx.clone());
-        crate::pty::set_auto_vim_gui(cfg.vim9.auto_gui);
+        let launch = terminal_launch::Launch::current();
+        crate::pty::set_auto_vim_gui(launch.auto_vim_gui(cfg.vim9.auto_gui));
         let startup_request = vim9_ide::startup_target()?;
         let shell_entry = startup_request
             .as_ref()
@@ -3444,8 +3447,12 @@ impl TerminalApp {
             rows
         );
 
-        // 尝试获取实例锁，成功表示没有其他实例在运行
-        let lock_file = session_persistence::try_acquire_instance_lock().map(Arc::new);
+        // A --terminal window must not prevent a later normal window from restoring.
+        let lock_file = if launch.terminal_only() {
+            None
+        } else {
+            session_persistence::try_acquire_instance_lock().map(Arc::new)
+        };
         let is_first_instance = lock_file.is_some();
 
         let mut session_restore_notice = None;
@@ -3499,7 +3506,7 @@ impl TerminalApp {
                 }
             }
         } else {
-            if !is_first_instance {
+            if !is_first_instance && !launch.terminal_only() {
                 eprintln!("[SessionPersistence] Another instance is running, starting fresh");
             }
             None
@@ -3509,6 +3516,7 @@ impl TerminalApp {
         let first_cwd = startup_root
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| launch.terminal_directory.clone())
             .or_else(|| {
                 saved_snapshot
                     .as_ref()
@@ -3546,7 +3554,11 @@ impl TerminalApp {
             Err(error) if startup_editor.is_some() => {
                 return Err(format!("Vim9 editor process could not start: {error:#}"));
             }
-            Err(error) if first_cwd.is_some() && ShellSession::failed_working_directory(&error) => {
+            Err(error)
+                if saved_snapshot.is_some()
+                    && first_cwd.is_some()
+                    && ShellSession::failed_working_directory(&error) =>
+            {
                 eprintln!("✗ Failed to start shell with saved cwd, falling back: {error:#}");
                 ShellSession::new_with_cwd(
                     cols,
@@ -3579,7 +3591,8 @@ impl TerminalApp {
                 first_session_id,
                 vim9_ide::Workbench::new(editor, &cfg.vim9),
             );
-        } else if saved_snapshot.is_none() && cfg.show_welcome_on_startup {
+        } else if !launch.terminal_only() && saved_snapshot.is_none() && cfg.show_welcome_on_startup
+        {
             session.entry = crate::session::EntryPhase::Welcome;
         }
         let mut session_manager = SessionManager::new(session, repaint_ctx, configured_shell);
@@ -3880,7 +3893,9 @@ impl TerminalApp {
 
     fn apply_runtime_config(&mut self, ctx: &egui::Context) {
         self.sync_tab_presentation();
-        crate::pty::set_auto_vim_gui(self.config.vim9.auto_gui);
+        crate::pty::set_auto_vim_gui(
+            terminal_launch::Launch::current().auto_vim_gui(self.config.vim9.auto_gui),
+        );
         self.osc52_read_allowed
             .store(self.config.osc52_clipboard_read, Ordering::Release);
         if !self.config.command_cards_enabled() {

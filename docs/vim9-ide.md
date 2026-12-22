@@ -34,14 +34,22 @@ also works on its own.
 | `~tests` | Windows across tabs | `%config` | Open buffers |
 | `^FIXME` | Project TODOs | `,parser` | Recent edits |
 | `;failed` | Task output | `*test` | Related files |
+| `]main` | Compare a Git branch or tag | `$fix` | Commit history |
+| `+retry` | Search changed files | `&warning` | Quickfix entries |
+| `'config` | Recent files | `?rename` | Key bindings |
+
+The final three rows appear in Quick Open help when Vimrc advertises
+`simple_quick_query_v2`. Older sessions treat these six prefixes as file
+searches. To search for a file starting with a prefix, type `./` first,
+as in `./$fix` or `./?rename`.
 
 These searches accept up to 256 Unicode characters including the prefix.
 The picker checks the original Vim window, buffer, edit revision and cursor
 again on confirmation. If they changed, reopen Quick Open. Vimrc checks
-the provider before opening it. Use `./@main` for a literal file name.
+the provider before opening it.
 Paths such as `~/src/main.rs`, `:42:8` locations and `>save` commands keep
-their usual interpretation. Without the v14 capability, the new prefixes
-remain ordinary file searches.
+their usual interpretation. Without the original v14 query capability,
+all of these prefixes remain ordinary file searches.
 
 With the search field empty, click **Quick Open** for Simple's combined
 file, symbol and line picker, **Actions** for its command list, **Problems**
@@ -60,10 +68,10 @@ available. The same context appears in the optional native status bar. No
 extra panel is enabled, and the native buffer retains all space when the
 picker is closed. Context collection does not start Git, LSP, or remote jobs.
 
-The picker now provides **Git**, **Code**, **Tree**, **Plugins**, and **Status**
-filters. Each button shows the corresponding live cached state on hover;
-selecting it keeps focus in the search field and displays a detailed summary.
-The filters can also be typed directly:
+The picker includes **Git**, **Code**, **Tree**, **Plugins** and **Status**.
+**Tasks** appears when Vimrc reports tasks for this project. Hover for cached
+status or select a group to narrow the search. You can also type a filter
+directly in Quick Open.
 
 | Filter | Available workflows |
 | --- | --- |
@@ -72,6 +80,19 @@ The filters can also be typed directly:
 | `>simpletree` | Toggle, reveal and refresh the project tree |
 | `>simpleplug` | Plugin status, update checks, install/update/stop, change review, startup profile and health |
 | `>simpleline` or `>simplestatusbar` | Statusline health and visibility |
+| `>tasks` | Choose, stop or retry a task, inspect logs and send errors to quickfix or a window's location list |
+| `>simpleterminal` | Switch to this project's shell, search sessions or import terminal diagnostics |
+| `>simplefinder` | Search files, buffers, windows and quickfix entries |
+| `>simpleremote` | Select a remote workspace or reopen a recent one |
+| `>simpletreesitter` | Browse document symbols |
+| `>simplemarkdown` | Preview Markdown or browse project tasks in Markdown files |
+| `>simplewhichkey` | Explore or search key bindings |
+
+Configure project commands in `g:vimrc_tasks` in your own Vim settings.
+Select **Tasks** and choose a task to run it. The picker and optional
+status bar show the task name and state. Type `;error` to inspect matching
+log lines in Vim. Use `>tasks quickfix` to transfer diagnostics, then
+`:cnext` to visit the next error.
 
 A filter chooses a category; a command runs only after selecting a result.
 Unavailable commands retain their explanation. Switching filters clears old
@@ -172,7 +193,15 @@ launcher. Use `JTERM_VIM9_AUTO_GUI=0 vim file` or the absolute Vim executable fo
 a one-off terminal session; `[vim9] auto_gui = false` disables injection for
 new shell sessions. `nvim` remains separate.
 
-Explicit editor launches remain available:
+For a fresh Shell tab, run `ember --terminal` or
+`ember --terminal "$HOME/my project"`. Use `ember --terminal -- -demo`
+for a directory beginning with a dash. Supply one existing UTF-8 directory
+or omit it to start here. This standalone option skips the welcome screen,
+session restore and layout writes. Local shells in this window keep Vim
+in the terminal even after a settings reload. The Vim9 toolbar button and
+`ember --ide` remain available.
+
+To open an editor directly, run one of these commands.
 
 ```sh
 ember --ide /path/to/project
