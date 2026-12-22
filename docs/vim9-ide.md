@@ -9,11 +9,23 @@ rename, code actions, Git status/diff/current hunk, Markdown preview, key help,
 or the Simple workbench. Availability follows the plugins and current buffer;
 an unavailable action explains what it needs.
 
-With the v14 Vimrc bridge, press **Ctrl+Shift+P** in Normal mode, type
-`@main`, then press **Enter** or click the result. The document symbol
-picker opens in Vim with `main` already entered. Keep typing to narrow
-the results, or press **Esc** to dismiss the picker. Each prefix also
-works on its own.
+With Vimrc v15, press **Ctrl+Shift+P** in Normal mode and type `%config`
+to find another open buffer, or `=unused` to find a diagnostic in the
+current file. Quick Open shows up to eight local matches from Vim. The
+first match is selected. Use **↑ ↓** or **PgUp PgDn** and **Enter** to jump,
+or scroll and click a result. Hover over a clipped row to read its summary (up to 180 characters).
+
+The last row opens the full Simple picker with your search filled in.
+Press **↑** from the first match to reach it. A bare `%` or `=` opens
+the picker directly on **Enter**. The picker is also available when no
+local results match. If a result changes or disappears, Ember keeps its
+place and disables the jump. Edit the search or reopen Quick Open to
+refresh the results.
+
+The other prefixes open Simple pickers in Vim. For example, type `@main`
+and press **Enter** to find document symbols matching `main`. Keep typing
+to narrow the results, or press **Esc** to dismiss the picker. Each prefix
+also works on its own.
 
 | Example | Simple picker | Example | Simple picker |
 | --- | --- | --- | --- |

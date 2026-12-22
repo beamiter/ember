@@ -73,10 +73,12 @@ rechecks the current Vim state. Remove `>` to find files, or use `:42` and
 `file.rs:42:8` for locations. A literal filename beginning with `>` can be
 opened as `./>filename`.
 
-With [Vimrc v14](https://github.com/beamiter/vimrc), type `@main` in Quick
-Open and press Enter to see document symbols matching `main`. Try `#Client`
-for workspace symbols or `!retry` for project text. Use `./@main` to find
-a literal file. The [Simple workbench guide](docs/vim9-ide.md#simple-plugin-workbench)
+With [Vimrc v15](https://github.com/beamiter/vimrc), type `%config` in Quick
+Open to switch buffers or `=unused` to jump to a problem in this file.
+Click a match or use **↑ ↓** and **Enter**. The last row opens the full
+Simple picker. Try `@main` for document symbols, `#Client` for workspace
+symbols or `!retry` for project text. Use `./@main` to find a literal file.
+The [Simple workbench guide](docs/vim9-ide.md#simple-plugin-workbench)
 lists all ten prefixes.
 
 **Back / Forward** (`Alt+Left` / `Alt+Right`) follows Vim's real jump list.

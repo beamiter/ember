@@ -18,6 +18,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const QUICK_OPEN_LIMIT: usize = 40;
+// Reserve the final row for opening the full picker in Vim.
+const SIMPLE_RESULT_LIMIT: usize = 9;
 
 /// The socket worker publishes validated frames into a latest-value slot.
 /// No fixed repaint poll, and this worker does not keep the editor alive.
@@ -151,7 +153,7 @@ struct EditorDialog {
     matches: Vec<Vim9ProjectFile>,
     command_matches: Vec<Vim9PaletteCommand>,
     activated_command: Option<(String, Vim9PaletteCommand)>,
-    simple_query: Option<Vim9SimpleQuery>,
+    simple_rows: Vec<Vim9SimpleQuery>,
     selected: usize,
     needs_focus: bool,
     reveal_selection: bool,
@@ -173,7 +175,7 @@ impl EditorDialog {
             matches: Vec::new(),
             command_matches: Vec::new(),
             activated_command: None,
-            simple_query: None,
+            simple_rows: Vec::new(),
             selected: 0,
             needs_focus: true,
             reveal_selection: true,
@@ -191,7 +193,7 @@ impl EditorDialog {
             return;
         }
         self.query = query.to_owned();
-        self.simple_query = None;
+        self.simple_rows.clear();
         self.activated_command = None;
         self.confirm_requested = false;
         self.selected = 0;
@@ -202,26 +204,34 @@ impl EditorDialog {
         self.error = None;
     }
 
-    // Capture the source on text changes only. Repaints and index updates
-    // must never turn a stale Simple row into a file or retarget its cursor.
+    // Freeze both source and ranked targets until the next edit. Refreshing a
+    // snapshot may disable a result, but must never change what a click opens.
     fn refresh_simple_query(&mut self, snapshot: &Vim9Snapshot) {
         if self.kind != DialogKind::QuickOpen {
             return;
         }
         if self.ranked_query != self.query {
-            self.simple_query = Vim9SimpleQuery::parse(&self.query, snapshot);
-            if self.simple_query.is_some() {
+            self.simple_rows = Vim9SimpleQuery::parse(&self.query, snapshot)
+                .map(|query| query.rows(snapshot, SIMPLE_RESULT_LIMIT))
+                .unwrap_or_default();
+            if !self.simple_rows.is_empty() {
                 self.ranked_query.clone_from(&self.query);
                 self.ranked_files = None;
                 self.matches.clear();
                 self.command_matches.clear();
                 self.selected = 0;
+                self.reveal_selection = true;
                 self.error = None;
             }
         }
-        if self.simple_query.is_some() {
-            self.selection_delta = 0;
-            self.page_delta = 0;
+        if !self.simple_rows.is_empty() {
+            let delta = std::mem::take(&mut self.selection_delta);
+            let previous = self.selected;
+            self.move_selection(delta);
+            self.move_page_selection();
+            if self.selected != previous {
+                self.error = None;
+            }
         }
     }
 
@@ -288,14 +298,18 @@ impl EditorDialog {
         }
         // A batch can contain new text and Enter. Resolve unranked input
         // before file lookup, without replacing an already displayed row.
-        if self.simple_query.is_none() && self.ranked_query != self.query {
+        if self.simple_rows.is_empty() && self.ranked_query != self.query {
             self.refresh_simple_query(snapshot);
         }
-        if let Some(query) = &self.simple_query {
+        if !self.simple_rows.is_empty() {
             if activated.is_some() || self.ranked_query != self.query {
                 return Err("The Simple query changed. Choose it again.");
             }
-            return query.command(snapshot);
+            return self
+                .simple_rows
+                .get(self.selected)
+                .ok_or("Choose a Simple result.")?
+                .command(snapshot);
         }
         if vim9_palette_query(&self.query).is_some() {
             self.refresh_command_matches();
@@ -320,13 +334,19 @@ impl EditorDialog {
         }
     }
 
-    fn move_page_selection(&mut self) {
-        let delta = std::mem::take(&mut self.page_delta);
-        let count = if vim9_palette_query(&self.query).is_some() {
+    fn result_count(&self) -> usize {
+        if !self.simple_rows.is_empty() {
+            self.simple_rows.len()
+        } else if vim9_palette_query(&self.query).is_some() {
             self.command_matches.len()
         } else {
             self.matches.len()
-        };
+        }
+    }
+
+    fn move_page_selection(&mut self) {
+        let delta = std::mem::take(&mut self.page_delta);
+        let count = self.result_count();
         if delta != 0 && count > 0 {
             self.selected = self.selected.saturating_add_signed(delta).min(count - 1);
             self.reveal_selection = true;
@@ -334,15 +354,82 @@ impl EditorDialog {
     }
 
     fn move_selection(&mut self, delta: isize) {
-        let count = if vim9_palette_query(&self.query).is_some() {
-            self.command_matches.len()
-        } else {
-            self.matches.len()
-        };
+        let count = self.result_count();
         if delta != 0 && count > 0 {
             self.selected = (self.selected as isize + delta).rem_euclid(count as isize) as usize;
             self.reveal_selection = true;
         }
+    }
+
+    fn show_simple_results(
+        &mut self,
+        ui: &mut egui::Ui,
+        snapshot: &Vim9Snapshot,
+        session_id: &str,
+    ) -> bool {
+        let count = self.simple_rows.len();
+        if count > 1 {
+            let scope = if self.query.starts_with('%') {
+                "Open buffers"
+            } else {
+                "Problems in this file"
+            };
+            ui.small(format!("{scope} · {} shown", count - 1));
+            ui.separator();
+        }
+        let results = egui::ScrollArea::vertical()
+            .id_salt(("vim9_simple_results", session_id))
+            .max_height((ui.ctx().viewport_rect().height() * 0.45).clamp(24.0, 360.0))
+            .show(ui, |ui| {
+                for (index, query) in self.simple_rows.iter().enumerate() {
+                    let reason = query.unavailable_reason(snapshot);
+                    let title = crate::review_text::visible_bounded(&query.title(), 4096);
+                    let label = if query.is_direct() {
+                        title
+                    } else {
+                        format!("Open Simple picker · {title}")
+                    };
+                    let row = ui
+                        .push_id(("simple-query", &self.query, index), |ui| {
+                            ui.add_enabled(
+                                reason.is_none(),
+                                egui::Button::new(label.as_str())
+                                    .selected(index == self.selected)
+                                    .truncate()
+                                    .min_size(egui::vec2(ui.available_width(), 24.0)),
+                            )
+                            .on_hover_text(label.as_str())
+                            .on_disabled_hover_text(reason.unwrap_or_default())
+                        })
+                        .inner;
+                    if index == self.selected && self.reveal_selection {
+                        row.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    if row.clicked() {
+                        self.error = None;
+                        self.selected = index;
+                        self.confirm_requested = true;
+                    }
+                }
+            });
+        self.page_rows =
+            visible_result_rows(results.inner_rect.height(), results.content_size.y, count);
+        self.reveal_selection = false;
+        let Some(selected) = self.simple_rows.get(self.selected) else {
+            return false;
+        };
+        let reason = selected.unavailable_reason(snapshot);
+        if let Some(reason) = reason.filter(|reason| Some(*reason) != self.error.as_deref()) {
+            ui.colored_label(ui.visuals().error_fg_color, reason);
+        }
+        if count > 1 {
+            ui.weak("↑ ↓ / PgUp PgDn select · Enter opens · Esc returns to Vim");
+        } else {
+            ui.weak(
+                "Enter opens the Simple picker · Esc returns to Vim · ./ searches literal files",
+            );
+        }
+        reason.is_none()
     }
 }
 
@@ -1412,7 +1499,7 @@ impl Workbench {
                         .id(query_id)
                         .desired_width(f32::INFINITY)
                         .hint_text(match dialog.kind {
-                            DialogKind::QuickOpen if simple_enabled => "File[:line[:column]], :line, >command, @symbol, #workspace, !text or =problem",
+                            DialogKind::QuickOpen if simple_enabled => "File[:line[:column]], :line, >command, %buffer, =problem, @symbol, #workspace or !text",
                             DialogKind::QuickOpen => "File[:line[:column]], :line, or >command…",
                             DialogKind::Goto => "Line or line:column, for example 42:8",
                         })
@@ -1471,31 +1558,15 @@ impl Workbench {
                     edit.on_hover_text(concat!(
                         "@ document symbols · # workspace symbols · ! text · = problems · ~ windows\n",
                         "% buffers · ^ TODOs · , recent edits · ; task output · * related files\n",
-                        "Start with ./ for a literal file name."
+                        "Type %name or =text for quick jumps. Start with ./ for a literal file name."
                     ));
                 }
                 dialog.refresh_simple_query(&self.snapshot);
-                command_mode = dialog.simple_query.is_some() || (dialog.kind == DialogKind::QuickOpen
+                command_mode = !dialog.simple_rows.is_empty() || (dialog.kind == DialogKind::QuickOpen
                     && vim9_palette_query(&dialog.query).is_some());
-                if let Some(query) = &dialog.simple_query {
-                    let reason = query.unavailable_reason(&self.snapshot);
-                    command_available = reason.is_none();
+                if !dialog.simple_rows.is_empty() {
+                    command_available = dialog.show_simple_results(ui, &self.snapshot, session_id);
                     quick_valid = command_available;
-                    let label = crate::review_text::visible_bounded(&query.title(), 4096);
-                    let row = ui.push_id(("simple-query", &dialog.query), |ui| {
-                        ui.add_enabled(command_available, egui::Button::new(label.as_str())
-                            .selected(true)
-                            .truncate()
-                            .min_size(egui::vec2(ui.available_width(), 24.0)))
-                            .on_hover_text(label.as_str())
-                    }).inner;
-                    if row.clicked() {
-                        dialog.confirm_requested = true;
-                    }
-                    if let Some(reason) = reason.filter(|reason| Some(*reason) != dialog.error.as_deref()) {
-                        ui.colored_label(ui.visuals().error_fg_color, reason);
-                    }
-                    ui.weak("Enter opens the Simple picker · Esc returns to Vim · ./ searches literal files");
                 } else if command_mode {
                     quick_valid = true;
                     dialog.refresh_command_matches();
@@ -1616,8 +1687,8 @@ impl Workbench {
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    let (label, command_id) = if dialog.simple_query.is_some() {
-                        ("Open picker", "simple-query")
+                    let (label, command_id) = if let Some(row) = dialog.simple_rows.get(dialog.selected) {
+                        (if row.is_direct() { "Open result" } else { "Open picker" }, "simple-query")
                     } else if command_mode {
                         ("Run selected", dialog.command_matches.get(dialog.selected).map(|command| command.title()).unwrap_or("command"))
                     } else if dialog.kind == DialogKind::Goto || current_buffer {
@@ -1628,7 +1699,7 @@ impl Workbench {
                     let enabled = if command_mode { command_available } else {
                         dialog.kind == DialogKind::Goto || (quick_valid && (current_buffer || !dialog.matches.is_empty()))
                     };
-                    if ui.push_id(("confirm", &dialog.query, command_id), |ui|
+                    if ui.push_id(("confirm", &dialog.query, command_id, dialog.selected), |ui|
                         ui.add_enabled(enabled, egui::Button::new(label))
                     ).inner.clicked() {
                         if command_mode {
@@ -3064,6 +3135,188 @@ mod tests {
         }
     }
 
+    fn simple_results_snapshot() -> Vim9Snapshot {
+        let file = "/project/main.rs";
+        Vim9Snapshot {
+            window: 1001,
+            buffer: 3,
+            changedtick: 7,
+            line: 4,
+            column: 8,
+            line_count: 20,
+            file: file.into(),
+            root: "/project".into(),
+            capabilities: vec![
+                "simple_quick_query".into(),
+                "simple_buffers".into(),
+                "simple_problems".into(),
+            ],
+            buffers: (10..21)
+                .map(|id| jterm_core::vim9::Vim9Buffer {
+                    id,
+                    name: format!("/project/config{id}.rs"),
+                    ..Default::default()
+                })
+                .collect(),
+            diagnostics: [5, 8]
+                .into_iter()
+                .map(|line| jterm_core::vim9::Vim9Diagnostic {
+                    filename: file.into(),
+                    line,
+                    column: 2,
+                    text: format!("unused value {line}"),
+                    kind: "W".into(),
+                })
+                .collect(),
+            ..palette_snapshot()
+        }
+    }
+
+    #[test]
+    fn simple_results_keyboard_navigation_keeps_the_full_picker_last() {
+        let source = simple_results_snapshot();
+        let project = Vim9ProjectSnapshot::default();
+        let mut picker = EditorDialog::new(DialogKind::QuickOpen);
+        picker.query = "%config".into();
+        assert!(matches!(
+            picker.quick_action_command(&project, &source),
+            Ok(Vim9Command::WorkbenchPick { .. })
+        ));
+        assert_eq!(picker.simple_rows.len(), 9);
+        assert!(picker.simple_rows[..8]
+            .iter()
+            .all(Vim9SimpleQuery::is_direct));
+        assert!(!picker.simple_rows[8].is_direct());
+        picker.page_rows = 3;
+        for (key_code, expected) in [
+            (egui::Key::ArrowDown, 1),
+            (egui::Key::PageDown, 4),
+            (egui::Key::PageUp, 1),
+            (egui::Key::ArrowUp, 0),
+            (egui::Key::ArrowUp, 8),
+        ] {
+            picker.reveal_selection = false;
+            picker.error = Some("The Vim target changed. Reopen Quick Open".into());
+            let mut events = vec![key(key_code), key(egui::Key::Enter)];
+            assert!(!route_dialog_events(&mut picker, true, &mut events));
+            assert!(events.is_empty());
+            picker.refresh_simple_query(&source);
+            assert!(picker.error.is_none());
+            assert!(picker.reveal_selection && std::mem::take(&mut picker.confirm_requested));
+            assert_eq!(picker.selected, expected);
+            let command = picker.quick_action_command(&project, &source).unwrap();
+            if expected == 8 {
+                assert!(
+                    matches!(command, Vim9Command::WorkbenchQuery { query, .. } if query == "%config")
+                );
+            } else {
+                assert!(matches!(command, Vim9Command::WorkbenchPick { .. }));
+            }
+        }
+        for input in ["%", "=", "%missing", "@main"] {
+            picker.query = input.into();
+            picker.refresh_simple_query(&source);
+            assert_eq!(picker.simple_rows.len(), 1);
+            assert_eq!(picker.selected, 0);
+            assert!(matches!(picker.quick_action_command(&project, &source),
+                Ok(Vim9Command::WorkbenchQuery { query, .. }) if query == input));
+        }
+    }
+
+    #[test]
+    fn simple_result_click_opens_the_painted_diagnostic() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut source = simple_results_snapshot();
+        let mut picker = EditorDialog::new(DialogKind::QuickOpen);
+        picker.query = "=unused".into();
+        picker.refresh_simple_query(&source);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            assert!(picker.show_simple_results(ui, &source, "click"));
+        });
+        output.textures_delta.clear();
+        let chosen = &picker.simple_rows[1];
+        let label = chosen.title();
+        let command = chosen.command(&source).unwrap();
+        let target_node = output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find_map(|(id, node)| {
+                (node.label() == Some(label.as_str())
+                    && node.supports_action(egui::accesskit::Action::Click))
+                .then_some(*id)
+            })
+            .expect("the second diagnostic has a click action");
+        source.diagnostics.reverse();
+        picker.refresh_simple_query(&source);
+        ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::AccessKitActionRequest(
+                    egui::accesskit::ActionRequest {
+                        action: egui::accesskit::Action::Click,
+                        target_tree: egui::accesskit::TreeId::ROOT,
+                        target_node,
+                        data: None,
+                    },
+                )],
+                ..Default::default()
+            },
+            |ui| {
+                assert!(picker.show_simple_results(ui, &source, "click"));
+            },
+        )
+        .drop_without_applying_deltas();
+        assert!(picker.confirm_requested);
+        assert_eq!(picker.selected, 1);
+        let action = picker.quick_action_command(&Vim9ProjectSnapshot::default(), &source);
+        assert_eq!(
+            serde_json::to_value(action.unwrap()).unwrap(),
+            serde_json::to_value(command).unwrap()
+        );
+    }
+
+    #[test]
+    fn simple_results_do_not_retarget_or_fall_back_after_snapshot_changes() {
+        let project = Vim9ProjectSnapshot::default();
+        for input in ["%config", "=unused"] {
+            let mut source = simple_results_snapshot();
+            let mut picker = EditorDialog::new(DialogKind::QuickOpen);
+            picker.query = input.into();
+            picker.refresh_simple_query(&source);
+            picker.move_selection(1);
+            let painted = picker.simple_rows.clone();
+            let chosen = painted[1].command(&source).unwrap();
+            assert!(matches!(chosen, Vim9Command::WorkbenchPick { .. }));
+            source.buffers.reverse();
+            source.diagnostics.reverse();
+            picker.refresh_simple_query(&source);
+            assert_eq!(picker.simple_rows, painted);
+            assert_eq!(
+                serde_json::to_value(picker.quick_action_command(&project, &source).unwrap())
+                    .unwrap(),
+                serde_json::to_value(chosen).unwrap(),
+            );
+
+            // Leave other matching results available in the new snapshot.
+            for buffer in &mut source.buffers {
+                buffer.id += 100;
+            }
+            for diagnostic in &mut source.diagnostics {
+                diagnostic.text.push('!');
+            }
+            picker.refresh_simple_query(&source);
+            assert_eq!(picker.selected, 1);
+            assert_eq!(picker.simple_rows, painted);
+            assert!(picker.quick_action_command(&project, &source).is_err());
+            picker.selected = picker.simple_rows.len();
+            assert!(picker.quick_action_command(&project, &source).is_err());
+        }
+    }
+
     #[test]
     fn simple_queries_keep_their_painted_source_and_never_fall_back_to_files() {
         let project = Vim9ProjectSnapshot {
@@ -3098,10 +3351,7 @@ mod tests {
         picker.refresh_simple_query(&source);
         assert!(picker.matches.is_empty());
         assert_eq!(picker.selection_delta, 0);
-        assert_eq!(
-            picker.simple_query.as_ref().unwrap().title(),
-            "Document symbols · main"
-        );
+        assert_eq!(picker.simple_rows[0].title(), "Document symbols · main");
         for change in [
             |s: &mut Vim9Snapshot| s.column += 1,
             |s: &mut Vim9Snapshot| s.changedtick += 1,
