@@ -865,3 +865,23 @@ separately from native end-of-line text.
 `inline_hints_shift_source_and_ime_then_clear_in_both_paint_paths` checks the
 actual egui painter in both rendering paths, including multiple font geometries,
 source-byte identity, caret/IME placement and removal without a source edit.
+
+## File inspector navigation
+
+With the matching JVide runtime and shared core, Quick Open accepts `[` to
+search the current file's cached diagnostics, tests, Git hunks and symbols.
+Try `[test login`, `[git`, `[symbol` or `[error`. Native matches navigate to
+source positions. The final row opens the full picker in Vim. Tests run through
+the existing test actions.
+
+With the matching JVide preview capability, press **Ctrl+Enter** on a
+current-file or symbol result to inspect the exact item without moving the
+source cursor. **Space vf** in Vim opens the same picker. **Esc** returns,
+**Ctrl+V** splits, and **Ctrl+D** previews a selected Git hunk. For a trusted
+project, **Ctrl+T** selects a session runner. **Ctrl+R** runs only the selected
+test, **Ctrl+E** visits its failure and **Ctrl+L** opens that run's log.
+
+Use `>inspector` in the command palette to show or hide the file sidebar.
+The picker retains the source and selected target until its query changes.
+If the source or target changes, reopen the picker or edit its query.
+These entries appear when the connected runtime advertises their capabilities.

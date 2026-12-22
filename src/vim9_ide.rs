@@ -42,6 +42,10 @@ fn simple_picker_help(snapshot: &Vim9Snapshot) -> String {
     {
         help.push_str("\n>tests · run tests, view results or jump to failures");
     }
+    if Vim9SimpleQuery::parse("[", snapshot).is_some() {
+        help.push_str("\n[ file inspector · try [test login, [git or [error");
+        help.push_str("\n>inspector · show or hide the file sidebar");
+    }
     help
 }
 
@@ -49,6 +53,8 @@ fn simple_result_scope(query: &str) -> &'static str {
     match query.as_bytes().first() {
         Some(b'%') => "Open buffers",
         Some(b'&') => "Quickfix results",
+        Some(b'[') => "File inspector",
+        Some(b'@') => "Document symbols",
         Some(b'=') => "Problems in this file",
         _ => "Quick Open",
     }
@@ -199,6 +205,7 @@ struct EditorDialog {
     page_rows: usize,
     query_widget: Option<egui::Id>,
     confirm_requested: bool,
+    peek_requested: bool,
     error: Option<String>,
 }
 
@@ -222,6 +229,7 @@ impl EditorDialog {
             page_rows: 8,
             query_widget: None,
             confirm_requested: false,
+            peek_requested: false,
             error: None,
         }
     }
@@ -234,6 +242,7 @@ impl EditorDialog {
         self.simple_rows.clear();
         self.activated_command = None;
         self.confirm_requested = false;
+        self.peek_requested = false;
         self.selected = 0;
         self.selection_delta = 0;
         self.page_delta = 0;
@@ -342,6 +351,7 @@ impl EditorDialog {
         snapshot: &Vim9Snapshot,
     ) -> Result<Vim9Command, &'static str> {
         let activated = self.activated_command.take();
+        let peek = std::mem::take(&mut self.peek_requested);
         if activated
             .as_ref()
             .is_some_and(|(query, _)| query != &self.query)
@@ -352,6 +362,17 @@ impl EditorDialog {
         // before file lookup, without replacing an already displayed row.
         if self.simple_rows.is_empty() && self.ranked_query != self.query {
             self.refresh_simple_query(snapshot);
+        }
+        if peek {
+            // Preview is not an alias for Enter. Missing or expired rows must
+            // never run a palette command or open a matching filename.
+            return self
+                .simple_rows
+                .get(self.selected)
+                .filter(|_| activated.is_none() && self.ranked_query == self.query)
+                .and_then(|row| row.peek(snapshot))
+                .ok_or("Select a current file item to preview.")?
+                .command(snapshot);
         }
         if !self.simple_rows.is_empty() {
             if activated.is_some() || self.ranked_query != self.query {
@@ -533,6 +554,22 @@ fn route_dialog_events(
         };
         if *key == egui::Key::Tab {
             focus_may_have_moved = true;
+        }
+        if *key == egui::Key::Enter
+            && modifiers.ctrl
+            && !modifiers.shift
+            && !modifiers.alt
+            && !modifiers.mac_cmd
+            && query_owns_keyboard
+            && !focus_may_have_moved
+            && dialog.kind == DialogKind::QuickOpen
+        {
+            if !*repeat {
+                dialog.peek_requested = true;
+                dialog.confirm_requested = true;
+                claimed_suffix = true;
+            }
+            return false;
         }
         if modifiers.any() {
             return true;
@@ -1549,6 +1586,7 @@ impl Workbench {
                         .id(query_id)
                         .desired_width(f32::INFINITY)
                         .hint_text(match dialog.kind {
+                            DialogKind::QuickOpen if Vim9SimpleQuery::parse("[", &self.snapshot).is_some() => "File:line, >command, [test, [git, [error, @symbol…",
                             DialogKind::QuickOpen if Vim9SimpleQuery::extended(&self.snapshot) => "File:line, :line, >command, @symbol, !text, $commit, &quickfix…",
                             DialogKind::QuickOpen if simple_enabled => "File[:line[:column]], :line, >command, %buffer, =problem, @symbol, #workspace or !text",
                             DialogKind::QuickOpen => "File[:line[:column]], :line, or >command…",
@@ -1583,7 +1621,7 @@ impl Workbench {
                         shortcut_height = strip.response.rect.height() + ui.spacing().item_spacing.y;
                     }
                     let sections = self.snapshot.workbench.sections();
-                    if !sections.is_empty() {
+                    if !sections.is_empty() && !dialog.query.starts_with(['[', '@']) {
                         ui.horizontal_wrapped(|ui| {
                             for section in &sections {
                                 let active = section.matches_query(&dialog.query);
@@ -1758,6 +1796,15 @@ impl Workbench {
                         }
                         dialog.confirm_requested = true;
                     }
+                    if dialog.simple_rows.get(dialog.selected)
+                        .and_then(|item| item.peek(&self.snapshot)).is_some()
+                        && ui.push_id(("peek", &dialog.query, dialog.selected), |ui|
+                            ui.button("Preview · Ctrl+Enter").on_hover_text("Inspect this item in JVide without moving the cursor")
+                        ).inner.clicked()
+                    {
+                        dialog.peek_requested = true;
+                        dialog.confirm_requested = true;
+                    }
                     cancel = ui.button("Cancel").clicked();
                 });
             });
@@ -1768,6 +1815,7 @@ impl Workbench {
         if refresh {
             self.project_index = Some(Vim9ProjectIndex::start(self.session.root()));
             dialog.confirm_requested = false;
+            dialog.peek_requested = false;
             dialog.needs_focus = true;
         }
         if std::mem::take(&mut dialog.confirm_requested) {
@@ -1777,6 +1825,10 @@ impl Workbench {
                 DialogKind::QuickOpen => {
                     let snapshot = self.session.snapshot();
                     match shortcut {
+                        Some(_) if dialog.peek_requested => {
+                            dialog.peek_requested = false;
+                            Err("The selection changed. Choose an item again.")
+                        }
                         Some(item) => item.command(&dialog, &snapshot),
                         None => dialog.quick_action_command(&project, &snapshot),
                     }
@@ -2703,6 +2755,49 @@ fn shell_exit_status(code: Option<i32>) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn source_preview_is_bound_to_the_displayed_item_and_optional_protocol() {
+        let mut state: Vim9Snapshot = serde_json::from_value(serde_json::json!({
+            "connected": true, "mode":"n", "file":"/src/test.py", "root":"/src",
+            "window":1001, "buffer":4, "line":1, "column":2, "changedtick":5, "line_count":24,
+            "capabilities":["simple_quick_query","simple_quick_query_v3","simple_inspector",
+                "simple_file_results","simple_file_items","simple_file_peek"],
+            "file_items":[{"label":"test_login","detail":"test failed","kind":"test",
+                "line":14,"column":5,"fingerprint":"a".repeat(64)}]
+        }))
+        .unwrap();
+        let query = Vim9SimpleQuery::parse("[test", &state).unwrap();
+        let rows = query.rows(&state, 9);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].peek(&state).is_none());
+        let preview = rows[0].peek(&state).unwrap();
+        let mut picker = EditorDialog::new(DialogKind::QuickOpen);
+        picker.query = "[test".into();
+        picker.refresh_simple_query(&state);
+        picker.peek_requested = true;
+        let command = picker
+            .quick_action_command(&Vim9ProjectSnapshot::default(), &state)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(command).unwrap()["action"],
+            "workbench_peek"
+        );
+        let wire = serde_json::to_value(preview.command(&state).unwrap()).unwrap();
+        assert_eq!(wire["action"], "workbench_peek");
+        assert_eq!(wire["file_item"]["fingerprint"], "a".repeat(64));
+        state.capabilities.retain(|id| id != "simple_file_peek");
+        assert!(preview.command(&state).is_err());
+        assert!(rows[0].peek(&state).is_none());
+        assert!(rows[0].command(&state).is_ok());
+    }
+
+    #[test]
+    fn file_inspector_scope_and_help_are_explicit() {
+        assert_eq!(simple_result_scope("[test login"), "File inspector");
+        assert_eq!(simple_result_scope("@login"), "Document symbols");
+        assert!(!simple_picker_help(&Vim9Snapshot::default()).contains("[ file inspector"));
+    }
+
     use super::*;
     use crate::keybindings::Command;
 
@@ -2871,6 +2966,28 @@ mod tests {
             .drop_without_applying_deltas();
             assert_eq!(submitted, expected);
         }
+    }
+
+    #[test]
+    fn dialog_peek_claims_only_the_focused_chord_and_never_runs_a_command() {
+        let mut dialog = EditorDialog::new(DialogKind::QuickOpen);
+        let mut chord = key(egui::Key::Enter);
+        if let egui::Event::Key { modifiers, .. } = &mut chord {
+            modifiers.ctrl = true;
+            modifiers.command = true;
+        }
+        let mut events = vec![chord.clone()];
+        assert!(!route_dialog_events(&mut dialog, false, &mut events));
+        assert_eq!(events.len(), 1);
+        let mut events = vec![chord, key(egui::Key::Enter)];
+        assert!(!route_dialog_events(&mut dialog, true, &mut events));
+        assert!(events.is_empty() && dialog.confirm_requested && dialog.peek_requested);
+        dialog.query = ">save".into();
+        let snapshot = simple_results_snapshot();
+        assert!(dialog
+            .quick_action_command(&Vim9ProjectSnapshot::default(), &snapshot)
+            .is_err());
+        assert!(!dialog.peek_requested);
     }
 
     #[test]
@@ -3282,7 +3399,10 @@ mod tests {
         picker.select_workbench_section(">tests");
         picker.refresh_command_matches(&source);
         let commands = picker.command_matches.clone();
-        assert_eq!(commands.len(), 7);
+        let has_setup = Vim9WorkbenchAction::ALL
+            .iter()
+            .any(|action| action.capability() == "simple_test_setup");
+        assert_eq!(commands.len(), if has_setup { 8 } else { 7 });
         for (index, command) in commands.into_iter().enumerate() {
             let Vim9PaletteCommand::Workbench(action) = command else {
                 panic!("unexpected test command");
