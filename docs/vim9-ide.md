@@ -9,6 +9,28 @@ rename, code actions, Git status/diff/current hunk, Markdown preview, key help,
 or the Simple workbench. Availability follows the plugins and current buffer;
 an unavailable action explains what it needs.
 
+With the v14 Vimrc bridge, press **Ctrl+Shift+P** in Normal mode, type
+`@main`, then press **Enter** or click the result. The document symbol
+picker opens in Vim with `main` already entered. Keep typing to narrow
+the results, or press **Esc** to dismiss the picker. Each prefix also
+works on its own.
+
+| Example | Simple picker | Example | Simple picker |
+| --- | --- | --- | --- |
+| `@main` | Document symbols | `#Client` | Workspace symbols |
+| `!retry` | Project text | `=error` | Problems |
+| `~tests` | Windows across tabs | `%config` | Open buffers |
+| `^FIXME` | Project TODOs | `,parser` | Recent edits |
+| `;failed` | Task output | `*test` | Related files |
+
+These searches accept up to 256 Unicode characters including the prefix.
+The picker checks the original Vim window, buffer, edit revision and cursor
+again on confirmation. If they changed, reopen Quick Open. Vimrc checks
+the provider before opening it. Use `./@main` for a literal file name.
+Paths such as `~/src/main.rs`, `:42:8` locations and `>save` commands keep
+their usual interpretation. Without the v14 capability, the new prefixes
+remain ordinary file searches.
+
 With the search field empty, click **Quick Open** for Simple's combined
 file, symbol and line picker, **Actions** for its command list, **Problems**
 for workspace diagnostics, **Windows** to switch across tabs, or **Changes**
@@ -280,7 +302,7 @@ explicit command opens the temporary tool row.
 | Control | Behavior |
 | --- | --- |
 | Files / Open | Opens a local file. Relative paths resolve in the project root. |
-| Quick Open | Finds project files with fuzzy path matching in an asynchronous index. |
+| Quick Open | Finds project files in an asynchronous index, runs editor commands and opens [Simple pickers](#simple-plugin-workbench). |
 | Go to line | Jumps to a positive line number or `line:column`. |
 | Back / Forward | Moves through the active Vim window's real jump list. |
 | Buffer strip | Switches by real buffer ID; a dot marks modifications. |
