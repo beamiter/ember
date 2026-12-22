@@ -16,11 +16,11 @@ native-rich-pango = ["dep:pango", "dep:pangocairo", "dep:cairo-rs"]
 
 [dependencies]
 # The Git declarations are the published baseline for the local family candidate.
-jterm_engine = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "92f573faaa73245e58c8a98e897be20104457e38" }
+jterm_engine = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "824117f6f42d5111d31db9a900dd60e6145ab21b" }
 companion-host = { version = "0.1.0", path = "vendor/companion-host" }
 libc = "0.2"
-jterm_core = { version = "0.2.0", features = ["terminal-session-actor", "image-viewer"], git = "https://github.com/beamiter/jterm_core.git", rev = "92f573faaa73245e58c8a98e897be20104457e38" }
-jterm_protocol = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "92f573faaa73245e58c8a98e897be20104457e38" }
+jterm_core = { version = "0.2.0", features = ["terminal-session-actor", "image-viewer"], git = "https://github.com/beamiter/jterm_core.git", rev = "824117f6f42d5111d31db9a900dd60e6145ab21b" }
+jterm_protocol = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "824117f6f42d5111d31db9a900dd60e6145ab21b" }
 log = "0.4"
 env_logger = "0.11"
 crossbeam-channel = "0.5"
@@ -64,7 +64,7 @@ unicode-normalization = "=0.1.26"
 sha2 = "0.10"
 # Test-only lossless original-production oracle transport.
 flate2 = "=1.1.9"
-jterm_core = { version = "0.2.0", features = ["session-parity-tests", "terminal-session-actor-test-hooks"], git = "https://github.com/beamiter/jterm_core.git", rev = "92f573faaa73245e58c8a98e897be20104457e38" }
+jterm_core = { version = "0.2.0", features = ["session-parity-tests", "terminal-session-actor-test-hooks"], git = "https://github.com/beamiter/jterm_core.git", rev = "824117f6f42d5111d31db9a900dd60e6145ab21b" }
 criterion = { version = "0.8", features = ["html_reports"] }
 
 [[bench]]

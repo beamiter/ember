@@ -42,6 +42,9 @@ fn simple_picker_help(snapshot: &Vim9Snapshot) -> String {
     {
         help.push_str("\n>tests · run tests, view results or jump to failures");
     }
+    if snapshot.workbench.debug_epoch != 0 {
+        help.push_str("\n>debug · breakpoints, Python, pytest, variables and stepping");
+    }
     if Vim9SimpleQuery::parse("[", snapshot).is_some() {
         help.push_str("\n[ file inspector · try [test login, [git or [error");
         help.push_str("\n>inspector · show or hide the file sidebar");
@@ -137,7 +140,7 @@ fn workspace_focus_restore_never_targets_hidden_tools() {
 
 // Bind both Quick Open rows and shortcuts to the source the user saw.
 // A delayed click or Enter must never run a different nearest test.
-type WorkbenchSource = (i64, i64, u64, u64, u64);
+type WorkbenchSource = (i64, i64, u64, u64, u64, u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WorkbenchShortcut {
@@ -153,6 +156,7 @@ impl WorkbenchShortcut {
             snapshot.changedtick,
             snapshot.line,
             snapshot.column,
+            snapshot.workbench.debug_epoch,
         )
     }
 
@@ -3389,6 +3393,28 @@ mod tests {
             picker.quick_action_command(&project, &source),
             Ok(Vim9Command::WorkbenchQuery { .. })
         ));
+    }
+
+    #[test]
+    fn debug_menu_does_not_retarget_a_new_stop_on_the_same_source_line() {
+        let mut source = simple_results_snapshot();
+        let project = Vim9ProjectSnapshot::default();
+        let mut picker = EditorDialog::new(DialogKind::QuickOpen);
+        source.capabilities.push("simple_debug_next".into());
+        source.workbench.debug_epoch = 17;
+        assert!(simple_picker_help(&source).contains(">debug"));
+        picker.select_workbench_section(">debug next");
+        picker.refresh_command_matches(&source);
+        assert!(matches!(
+            picker.quick_action_command(&project, &source),
+            Ok(Vim9Command::WorkbenchDebug {
+                debug_epoch: 17,
+                ..
+            })
+        ));
+        source.workbench.debug_epoch += 1;
+        picker.refresh_command_matches(&source);
+        assert!(picker.quick_action_command(&project, &source).is_err());
     }
 
     #[test]
