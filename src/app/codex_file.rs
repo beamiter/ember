@@ -240,6 +240,18 @@ pub(crate) fn route(
             Action::Click { row, col, double }
         }
     };
+    // Most keys in Command Center belong to Codex. Avoid projecting and
+    // flattening the grid unless the first row can be a closable file tab.
+    if !terminal
+        .vt
+        .screen
+        .grid
+        .row_slice(0)?
+        .iter()
+        .any(|c| c.character == '×')
+    {
+        return None;
+    }
     let (text, frame) = screen(&mut terminal)?;
     drop(terminal);
     let foreground = session.shell.foreground_pgid()?;

@@ -14,7 +14,7 @@ use jterm_core::agent_sessions::{
 use jterm_core::agent_task::{
     AgentRuntimeManager, AgentTask, DashboardActivity, TaskId, TaskManager,
 };
-use jterm_core::agent_workspace::{ConversationId, WorkspaceRow};
+use jterm_core::agent_workspace::{ConversationId, ConversationKind, WorkspaceRow};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -75,6 +75,13 @@ struct VisibleRows {
     rows: Rc<[usize]>,
     fingerprint: u64,
     query_error: Option<String>,
+}
+
+/// The sidebar also reflects the shared runtime, unlike the organizer's
+/// metadata-only VisibleRows. Cache indices, never launch targets or actions.
+struct WorkspaceRows {
+    key: FilterKey,
+    rows: Rc<[usize]>,
 }
 
 /// Overview counts, computed once per catalog rather than on every frame.
@@ -314,6 +321,9 @@ pub(crate) struct AgentSessionsState {
     catalog_stats: CatalogStats,
     index: SessionSearchIndex,
     cached_visible: RefCell<Option<VisibleRows>>,
+    cached_workspace: Option<WorkspaceRows>,
+    codex_only: bool,
+    focus_workspace_search: bool,
     query: String,
     scope: ConversationScope,
     provider: Option<SessionProvider>,
@@ -384,10 +394,20 @@ impl AgentSessionsState {
         updates
     }
 
+    // An override keeps the user's previous type and organizer provider intact.
+    fn workspace_sources(&self) -> (ConversationScope, Option<SessionProvider>) {
+        if self.codex_only {
+            (ConversationScope::Cli, Some(SessionProvider::Codex))
+        } else {
+            (self.scope, self.provider)
+        }
+    }
+
     fn workspace_filter(&self) -> jterm_core::agent_workspace::WorkspaceFilter {
+        let (scope, provider) = self.workspace_sources();
         let mut query = self.query.clone();
-        self.scope.qualify(&mut query);
-        if let Some(provider) = self.provider {
+        scope.qualify(&mut query);
+        if let Some(provider) = provider {
             query.push_str(&format!(
                 " provider:{}",
                 provider.label().to_ascii_lowercase()
@@ -426,7 +446,8 @@ impl AgentSessionsState {
     }
 
     fn narrows_library(&self) -> bool {
-        self.scope != ConversationScope::All
+        self.codex_only
+            || self.scope != ConversationScope::All
             || !self.query.trim().is_empty()
             || self.provider.is_some()
             || self.pinned_only
@@ -454,13 +475,28 @@ impl AgentSessionsState {
         self.workspace_visible_by(|session| self.workspace.row(session))
     }
 
+    fn sidebar_cli_rows(&mut self) -> Rc<[usize]> {
+        if let Some(cached) = &self.cached_workspace {
+            if self.filter_matches(&cached.key) {
+                return cached.rows.clone();
+            }
+        }
+        let rows: Rc<[usize]> = self.workspace_visible().into();
+        self.cached_workspace = Some(WorkspaceRows {
+            key: self.filter_key(),
+            rows: rows.clone(),
+        });
+        rows
+    }
+
     fn workspace_candidates<'a>(
         &'a self,
         row_for: impl Fn(&AgentSession) -> Option<&'a jterm_core::agent_workspace::WorkspaceRow> + 'a,
         candidate: impl Fn(&AgentSession) -> bool + 'a,
     ) -> Option<impl Iterator<Item = (usize, bool)> + 'a> {
-        use jterm_core::agent_workspace::{ConversationKind, WorkspaceQuery};
-        if !self.scope.includes(ConversationKind::Cli) {
+        use jterm_core::agent_workspace::WorkspaceQuery;
+        let (scope, provider) = self.workspace_sources();
+        if !scope.includes(ConversationKind::Cli) {
             return None;
         }
         let filter = self.workspace_filter();
@@ -477,9 +513,7 @@ impl AgentSessionsState {
                     if !candidate(session) {
                         return None;
                     }
-                    if self
-                        .provider
-                        .is_some_and(|provider| provider != session.provider)
+                    if provider.is_some_and(|provider| provider != session.provider)
                         || project.is_some_and(|project| !session.cwd.starts_with(project))
                     {
                         return None;
@@ -561,10 +595,11 @@ impl AgentSessionsState {
     }
 
     fn filter_key(&self) -> FilterKey {
+        let (scope, provider) = self.workspace_sources();
         FilterKey {
             text: self.query.clone(),
-            scope: self.scope,
-            provider: self.provider,
+            scope,
+            provider,
             status: self.status,
             live_only: self.live_only,
             pinned_only: self.pinned_only,
@@ -578,8 +613,7 @@ impl AgentSessionsState {
     /// Compare the current filters without copying the query or project.
     fn filter_matches(&self, key: &FilterKey) -> bool {
         key.text == self.query
-            && key.scope == self.scope
-            && key.provider == self.provider
+            && (key.scope, key.provider) == self.workspace_sources()
             && key.status == self.status
             && key.live_only == self.live_only
             && key.pinned_only == self.pinned_only
@@ -663,6 +697,7 @@ impl AgentSessionsState {
         self.catalog_stats = CatalogStats::of(&catalog);
         self.catalog = catalog;
         self.cached_visible.get_mut().take();
+        self.cached_workspace = None;
         self.restore_anchor = self.scroll_anchor.is_some();
         self.reconcile_selection();
         true
@@ -1059,6 +1094,7 @@ impl AgentSessionsState {
 
     fn clear_filters(&mut self) {
         self.query.clear();
+        self.codex_only = false;
         self.scope = ConversationScope::All;
         self.provider = None;
         self.status = None;
@@ -1467,6 +1503,25 @@ fn session_archive_button(
     .inner
 }
 
+fn codex_scope_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
+    let id = ui.id().with("workspace-codex-icon");
+    let size = ui.text_style_height(&egui::TextStyle::Button).max(16.0);
+    let button = egui::Button::selectable(
+        active,
+        (egui::Atom::custom(id, egui::Vec2::splat(size)), "Codex CLI"),
+    )
+    .atom_ui(ui);
+    if let Some(rect) = button.rect(id) {
+        crate::reference_conversation_ui::icon(
+            ui,
+            rect,
+            jterm_core::reference_icons::Icon::Terminal,
+            ui.visuals().text_color(),
+        );
+    }
+    button.response
+}
+
 fn session_row_button(
     ui: &mut egui::Ui,
     selected: bool,
@@ -1853,7 +1908,16 @@ fn show_session_manager(
             ui.horizontal_wrapped(|ui| {
                 ui.label("Provider");
                 for (label, value) in [("All", None), ("Codex", Some(SessionProvider::Codex)), ("Claude", Some(SessionProvider::Claude))] {
-                    ui.selectable_value(&mut state.provider, value, label);
+                    let selected = state.workspace_sources().1 == value;
+                    let choice = if value == Some(SessionProvider::Codex) {
+                        codex_scope_button(ui, selected).on_hover_text("Show Codex CLI conversations")
+                    } else {
+                        ui.selectable_label(selected, label)
+                    };
+                    if choice.clicked() && !selected {
+                        state.codex_only = false;
+                        state.provider = value;
+                    }
                 }
                 ui.separator();
                 egui::ComboBox::from_id_salt("agent_session_status_filter")
@@ -2313,6 +2377,33 @@ impl TerminalApp {
         self.agent_sessions.tools.close_document();
     }
 
+    pub(crate) fn show_codex_cli(&mut self, ctx: &egui::Context) {
+        if !self.config.agent_workspace_enabled {
+            self.set_status_for(
+                "Expand Agent Workspace in the sidebar to browse Codex CLI conversations.",
+                Duration::from_secs(6),
+            );
+            return;
+        }
+        if !self.reference_navigation_visible(ctx) {
+            self.toggle_reference_navigation_drawer(ctx);
+        }
+        // The Files view already has a separate left navigation surface.
+        // Keep its inspector and any in-progress file selection intact.
+        if self.sidebar.view == crate::sidebar::SidebarView::Commands {
+            self.reference_request_sidebar_view(crate::sidebar::SidebarView::Sessions, ctx);
+        } else if !self.reference_navigation_is_compact(ctx) && !self.sidebar.visible {
+            self.sidebar.visible = true;
+            self.force_resize_session = true;
+        }
+        if !self.agent_sessions.codex_only {
+            self.agent_sessions.codex_only = true;
+            self.agent_sessions.filters_changed();
+        }
+        self.agent_sessions.focus_workspace_search = true;
+        ctx.request_repaint();
+    }
+
     /// Constant navigation backed by provider history, live terminals, API chats and tasks.
     /// A row captures its source and catalog epoch; a refresh cannot retarget a release.
     pub(crate) fn render_workspace_sessions(&mut self, ui: &mut egui::Ui) {
@@ -2329,6 +2420,9 @@ impl TerminalApp {
                     .workspace
                     .sync(&state.catalog, state.library.snapshot())
             {
+                // Runtime, attention and indexed-source changes can happen
+                // without changing any of the organizer's durable metadata.
+                state.cached_workspace = None;
                 state.replace_library(
                     state
                         .workspace
@@ -2355,17 +2449,11 @@ impl TerminalApp {
             self.render_sidebar_sessions(ui);
             return;
         }
-        let reveal_active_terminal = self.sidebar_follow_active_session(ui);
-
-        let chats = self
-            .ai_chat_panel
-            .workspace_summaries(self.config.ai_redact_secrets);
+        let focus_search = std::mem::take(&mut self.agent_sessions.focus_workspace_search);
+        let previous_codex_only = self.agent_sessions.codex_only;
+        self.ai_chat_panel
+            .sync_workspace(self.config.ai_redact_secrets);
         self.agent_sessions.review.start();
-        let task_rows = if self.config.experimental_task_sidebar {
-            self.workspace_tasks().projections()
-        } else {
-            Vec::new()
-        };
         let old_filter = self.agent_sessions.filter_key();
         let search = ui.add(
             egui::TextEdit::singleline(&mut self.agent_sessions.query)
@@ -2383,20 +2471,16 @@ impl TerminalApp {
         let project_menu = ui.menu_button(format!("{selected_project} ▾"), |ui| {
             // Keep task projects discoverable when task rows are hidden,
             // without projecting tasks or sorting project paths every frame.
-            let hidden_tasks;
-            let project_tasks = if self.config.experimental_task_sidebar {
-                &task_rows
-            } else {
-                hidden_tasks = self.workspace_tasks().projections();
-                &hidden_tasks
-            };
+            let project_tasks = self.workspace_tasks().projections();
             let projects = project_choices(
                 self.agent_sessions
                     .projects
                     .iter()
                     .map(|project| project.root.clone())
                     .chain(
-                        chats
+                        self.ai_chat_panel
+                            .workspace
+                            .rows
                             .iter()
                             .chain(project_tasks.iter())
                             .map(|row| PathBuf::from(&row.cwd)),
@@ -2435,12 +2519,24 @@ impl TerminalApp {
         });
         let mut filter_popups = vec![egui::Popup::default_response_id(&project_menu.response)];
         ui.horizontal_wrapped(|ui| {
-            let kind = ui.menu_button(format!("{} ▾", self.agent_sessions.scope.label()), |ui| {
+            let codex = codex_scope_button(ui, self.agent_sessions.codex_only);
+            let hint = if self.agent_sessions.codex_only {
+                "Restore the previous conversation type and provider"
+            } else {
+                "Show only Codex CLI conversations. Keep project, search and activity filters."
+            };
+            if codex.on_hover_text(hint).clicked() {
+                self.agent_sessions.codex_only = !self.agent_sessions.codex_only;
+            }
+            let active = self.agent_sessions.workspace_sources().0;
+            let kind = ui.menu_button(format!("{} ▾", active.label()), |ui| {
                 for scope in ConversationScope::ALL {
                     if ui
-                        .selectable_value(&mut self.agent_sessions.scope, scope, scope.label())
+                        .selectable_label(active == scope, scope.label())
                         .clicked()
                     {
+                        self.agent_sessions.codex_only = false;
+                        self.agent_sessions.scope = scope;
                         ui.close();
                     }
                 }
@@ -2553,9 +2649,17 @@ impl TerminalApp {
             && ui.small_button("Clear filters").clicked();
         if cleared {
             self.agent_sessions.clear_filters();
-            search.request_focus();
         } else if !self.agent_sessions.filter_matches(&old_filter) {
             self.agent_sessions.filters_changed();
+        }
+        if focus_search || cleared {
+            search.request_focus();
+        }
+        let reveal_filters =
+            focus_search || cleared || self.agent_sessions.codex_only != previous_codex_only;
+        let reveal_active_terminal = self.sidebar_follow_active_session(ui) && !reveal_filters;
+        if reveal_filters {
+            ui.scroll_to_rect(ui.min_rect(), Some(egui::Align::Min));
         }
         let filter = self.agent_sessions.workspace_filter();
         let search_query = self.agent_sessions.workspace_search_query();
@@ -2565,11 +2669,21 @@ impl TerminalApp {
         if self.agent_sessions.tools.searching() || self.agent_sessions.tools.document_loading {
             ctx.request_repaint_after(Duration::from_millis(180));
         }
-        let cli_rows = self.agent_sessions.workspace_visible();
-        let api_rows = self.agent_sessions.project_workspace_rows(&filter, &chats);
-        let projected_tasks = self
-            .agent_sessions
-            .project_workspace_rows(&filter, &task_rows);
+        let scope = self.agent_sessions.workspace_sources().0;
+        let cli_rows = self.agent_sessions.sidebar_cli_rows();
+        let api_rows = if scope.includes(ConversationKind::Api) {
+            self.agent_sessions
+                .project_workspace_rows(&filter, &self.ai_chat_panel.workspace.rows)
+        } else {
+            Vec::new()
+        };
+        let projected_tasks =
+            if self.config.experimental_task_sidebar && scope.includes(ConversationKind::Task) {
+                self.agent_sessions
+                    .project_workspace_rows(&filter, &self.workspace_tasks().projections())
+            } else {
+                Vec::new()
+            };
         if let Some(error) = filter.query_error() {
             ui.colored_label(ui.visuals().error_fg_color, error);
         } else {
@@ -2580,10 +2694,7 @@ impl TerminalApp {
             ui.weak(conversation_summary(
                 cli_rows.len() + api_rows.len() + task_count,
                 self.agent_sessions.has_workspace_filters(),
-                self.agent_sessions
-                    .scope
-                    .includes(jterm_core::agent_workspace::ConversationKind::Cli)
-                    && self.agent_sessions.scanner.is_scanning(),
+                scope.includes(ConversationKind::Cli) && self.agent_sessions.scanner.is_scanning(),
             ));
         }
         if let Some(error) = self.agent_sessions.error.as_ref().or(self
@@ -2669,7 +2780,7 @@ impl TerminalApp {
         let mut chosen = None;
         let mut pin = None;
         let mut group = None;
-        for &index in &cli_rows {
+        for &index in cli_rows.iter() {
             let session = &self.agent_sessions.catalog.sessions[index];
             let row = self.agent_sessions.workspace.row(session);
             let title = row.map_or(session.title.as_str(), |row| row.title.as_str());
@@ -2725,12 +2836,14 @@ impl TerminalApp {
                             ))
                             .selected(selected),
                         )
-                        .on_hover_text(format!(
-                            "{}\n{}\n{}",
-                            session.cwd.display(),
-                            session.source.display(),
-                            session.preview
-                        ));
+                        .on_hover_ui(|ui| {
+                            ui.label(format!(
+                                "{}\n{}\n{}",
+                                session.cwd.display(),
+                                session.source.display(),
+                                session.preview
+                            ));
+                        });
                     if selected
                         && reveal_active_terminal
                         && !ui.clip_rect().contains_rect(response.rect)
@@ -3580,6 +3693,119 @@ mod tests {
             ..Default::default()
         });
         assert!(!workspace_reference_current(&state, &reference));
+    }
+
+    #[test]
+    fn codex_cli_sidebar_keeps_filters_and_restores_previous_sources() {
+        let target = session(SessionProvider::Codex, "same-id", "Renderer");
+        let other = session(SessionProvider::Claude, "same-id", "Renderer");
+        let mut outside = session(SessionProvider::Codex, "outside", "Renderer");
+        outside.cwd = "/tmp/project-other".into();
+        let mut state = state_with(vec![
+            target,
+            other.clone(),
+            outside,
+            session(SessionProvider::Codex, "inside", "Different"),
+        ]);
+        state.provider = Some(SessionProvider::Claude);
+        state.query = "Renderer".into();
+        state.project_filter = Some("/tmp/project".into());
+        let previous = state.filter_key();
+        assert_eq!(state.sidebar_cli_rows().as_ref(), &[1]);
+        let reference = WorkspaceSessionRef {
+            epoch: state.catalog_epoch,
+            session: other,
+        };
+        assert!(workspace_reference_current(&state, &reference));
+
+        state.codex_only = true;
+        assert_eq!(state.sidebar_cli_rows().as_ref(), &[0]);
+        // A live-process conflict opens the organizer for this exact source.
+        assert_eq!(state.visible().as_ref(), &[0]);
+        assert!(!workspace_reference_current(&state, &reference));
+        let query = state.workspace_search_query();
+        assert!(query.contains("kind:cli provider:codex"));
+        assert!(query.contains("project:\"/tmp/project\""));
+        assert!(!query.contains("provider:claude"));
+        state.live_only = true;
+        assert!(state.sidebar_cli_rows().is_empty());
+        assert!(state.workspace_search_query().ends_with(" is:live"));
+        state.live_only = false;
+        state.codex_only = false;
+        assert!(state.filter_matches(&previous));
+        assert_eq!(state.sidebar_cli_rows().as_ref(), &[1]);
+
+        state.scope = ConversationScope::Api;
+        state.codex_only = true;
+        assert_eq!(state.sidebar_cli_rows().as_ref(), &[0]);
+        state.codex_only = false;
+        assert_eq!(state.workspace_sources().0, ConversationScope::Api);
+        assert!(state.sidebar_cli_rows().is_empty());
+        state.codex_only = true;
+        state.clear_filters();
+        assert!(!state.has_workspace_filters());
+        assert_eq!(state.sidebar_cli_rows().len(), 4);
+        assert!(state.pending_resume.is_none());
+    }
+
+    #[test]
+    fn codex_cli_sidebar_reuses_indices_until_filters_or_catalog_change() {
+        let mut state = state_with(vec![session(SessionProvider::Codex, "first", "First")]);
+        state.codex_only = true;
+        let first = state.sidebar_cli_rows();
+        assert!(Rc::ptr_eq(&first, &state.sidebar_cli_rows()));
+        state.query = "missing".into();
+        assert!(state.sidebar_cli_rows().is_empty());
+        state.query.clear();
+        assert_eq!(state.sidebar_cli_rows().as_ref(), &[0]);
+        state.replace_catalog(SessionCatalog {
+            sessions: vec![session(SessionProvider::Claude, "first", "Replacement")],
+            ..Default::default()
+        });
+        assert!(state.sidebar_cli_rows().is_empty());
+    }
+
+    #[test]
+    fn codex_cli_chip_fits_a_narrow_sidebar_and_accepts_primary_click() {
+        let ctx = egui::Context::default();
+        let frame = |active, events| {
+            let mut response = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(150.0, 100.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let button = codex_scope_button(ui, active);
+                        assert!(ui.clip_rect().contains_rect(button.rect));
+                        response = Some(button);
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            response.unwrap()
+        };
+        for active in [false, true] {
+            let pos = frame(active, vec![]).rect.center();
+            let pointer = |pressed| {
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            };
+            assert!(!frame(active, pointer(true)).clicked());
+            assert!(frame(active, pointer(false)).clicked());
+        }
     }
 
     #[test]

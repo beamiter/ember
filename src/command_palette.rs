@@ -184,6 +184,12 @@ impl CommandPalette {
     fn build_commands() -> Vec<CommandInfo> {
         let mut commands = vec![
             CommandInfo::new(
+                "Show Codex CLI conversations",
+                CommandCategory::Session,
+                "Focus sidebar search in Agent Workspace without resuming a session",
+                crate::keybindings::Command::ShowCodexCli,
+            ),
+            CommandInfo::new(
                 "Agent Sessions",
                 CommandCategory::Session,
                 "Find Codex and Claude conversations, inspect activity and resume in a new tab",
@@ -1945,6 +1951,7 @@ mod tests {
             Command::DebugToggle,
             Command::SidebarToggle,
             Command::AgentWorkspaceToggle,
+            Command::ShowCodexCli,
             Command::AgentToggle,
             Command::AgentSessions,
             Command::TaskToggle,
@@ -1958,6 +1965,19 @@ mod tests {
         }
         for index in 0..8 {
             assert!(represented(&Command::SessionJump(index)));
+        }
+    }
+
+    #[test]
+    fn codex_cli_palette_opens_the_sidebar_before_generic_agent_sessions() {
+        let mut palette = CommandPalette::new();
+        for query in ["codex", "codex cli", "codex sidebar"] {
+            palette.set_query(query);
+            assert_eq!(
+                palette.get_selected_command(),
+                Some(crate::keybindings::Command::ShowCodexCli),
+                "{query}"
+            );
         }
     }
 

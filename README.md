@@ -31,6 +31,11 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 
 ## Agent Workspace
 
+展开左侧 **Agent Workspace**，点带终端图标的 **Codex CLI**，即可只看 Codex CLI 会话。
+也可按 `Ctrl+Shift+P`，输入 `codex cli`，选择 **Show Codex CLI conversations**，直接定位到侧栏搜索框。
+项目、搜索词、置顶和活动筛选会保留。再点一次 **Codex CLI**，恢复之前的会话类型和提供方。
+筛选不会启动或恢复会话。要自定义快捷键，绑定 `agent_workspace:codex`。
+
 左侧常驻会话导航统一列出 CLI 会话、共享 API 对话、任务和普通终端。点击后在中央打开对应的真实终端或原生对话；API 草稿、历史、置顶和阅读位置由共享存储管理。CLI 会话可用 **Ctrl+]** 脱离，并在另一终端界面重新连接同一受管 PTY。任务视图默认开启，显式关闭配置仍保留。
 
 侧栏顶部的 **Agent Workspace** 开关可切回精简终端标签列表，并记住选择；也可在 **Settings → Advanced**、命令面板 **Toggle Agent Workspace** 或配置 `agent_workspace_enabled = false` 中切换。收起整个左侧栏仍使用左侧首个图标或 **Ctrl+\\**。
@@ -2002,6 +2007,8 @@ Agent and Tasks surfaces remain available.
 滚动范围受终端的 scrollback 容量限制。
 新会话、任务终端和恢复的会话采用相同设置，不改写 CLI 配置文件。
 
+在 Codex CLI 0.179.0 的输入框中执行 `/agents` 可打开 Command Center。聚焦文件预览时，按 `Ctrl+X` 再按 `c` 可回到输入框。
+
 本地全屏 Codex 支持 Command Center、对话和文件预览分别滚动。将鼠标移到要阅读的栏上滚动，分隔线和其他栏保持原位。连续滚动和反向滚动会缩短过渡时间，避免画面落后于滚轮。每格滚动的距离仍由 Codex 决定。切换文件、调整窗口或多栏同时变化时，如果无法确认哪个区域在滚动，终端直接显示最新画面。
 
 在本地全屏 Codex CLI 会话中，可以直接操作回复和侧栏里的图片。
@@ -2030,7 +2037,7 @@ Agent and Tasks surfaces remain available.
 
 | 操作 | 效果 |
 | --- | --- |
-| `h` | 临时显示侧栏快捷键，不切换视图。 |
+| `h` | 按页查看文件、摘录、工具和导航快捷键。8 秒内再按一次翻页，停顿 8 秒后从第一页开始。 |
 | `o` 或双击标签上的文件名 | 源码、Markdown 和配置文件用 Vim9 打开。HTML、TSX、图片、音视频、PDF 和办公文档交给系统默认应用。 |
 | `e` | 用 Vim9 编辑源码，包括 HTML、TSX 和 SVG。其他媒体仍用系统应用打开。 |
 | 双击可见行号 | 用 Vim9 直接编辑该行。单击保留原本的预览操作。 |

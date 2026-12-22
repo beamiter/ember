@@ -179,6 +179,8 @@ pub enum Command {
     SidebarToggle,
     /// Switch the sidebar between Agent Workspace and terminal tabs.
     AgentWorkspaceToggle,
+    /// Reveal Codex CLI history in Agent Workspace without resuming a session.
+    ShowCodexCli,
     /// Agent 面板（按命令逐条批准后才执行）。默认 `ctrl+alt+g`——与
     /// anvil/forge/frost 的 `OpenAgent` 同键位。此前 ember 把它放在
     /// Ctrl+Shift+Alt+A 上，而那个键位在其余三个终端都是 AI 聊天面板：
@@ -326,6 +328,7 @@ impl std::fmt::Display for Command {
             Command::DebugToggle => write!(f, "debug:toggle"),
             Command::SidebarToggle => write!(f, "sidebar:toggle"),
             Command::AgentWorkspaceToggle => write!(f, "agent_workspace:toggle"),
+            Command::ShowCodexCli => write!(f, "agent_workspace:codex"),
             Command::AgentToggle => write!(f, "agent:toggle"),
             Command::AgentSessions => write!(f, "agent:sessions"),
             Command::TaskToggle => write!(f, "task:toggle"),
@@ -453,6 +456,7 @@ impl std::str::FromStr for Command {
             "debug:toggle" => Ok(Command::DebugToggle),
             "sidebar:toggle" => Ok(Command::SidebarToggle),
             "agent_workspace:toggle" => Ok(Command::AgentWorkspaceToggle),
+            "agent_workspace:codex" => Ok(Command::ShowCodexCli),
             "agent:toggle" => Ok(Command::AgentToggle),
             "agent:sessions" => Ok(Command::AgentSessions),
             "task:toggle" => Ok(Command::TaskToggle),
@@ -1271,6 +1275,7 @@ mod tests {
             Command::AiChatToggle,
             Command::TaskToggle,
             Command::AgentWorkspaceToggle,
+            Command::ShowCodexCli,
         ] {
             assert_eq!(command.to_string().parse::<Command>().unwrap(), command);
         }

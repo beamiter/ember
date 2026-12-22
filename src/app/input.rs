@@ -2564,6 +2564,7 @@ impl TerminalApp {
             keybindings::Command::AgentWorkspaceToggle => {
                 self.set_agent_workspace_enabled(ctx, !self.config.agent_workspace_enabled);
             }
+            keybindings::Command::ShowCodexCli => self.show_codex_cli(ctx),
             keybindings::Command::JshInstall => {
                 self.install_or_update_jsh();
             }

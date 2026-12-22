@@ -692,10 +692,7 @@ impl AiChatPanel {
         self.workspace.id_for(self.store.active_id()).cloned()
     }
 
-    pub(crate) fn workspace_summaries(
-        &mut self,
-        redact: bool,
-    ) -> Vec<jterm_core::agent_workspace::WorkspaceRow> {
+    pub(crate) fn sync_workspace(&mut self, redact: bool) {
         self.restore_once();
         self.redact_secrets = redact;
         self.workspace.start(
@@ -709,7 +706,6 @@ impl AiChatPanel {
             self.redact_secrets,
             self.is_open,
         );
-        self.workspace.rows.clone()
     }
 
     pub(crate) fn open_workspace_chat(
@@ -724,13 +720,13 @@ impl AiChatPanel {
             Some(id) => self.workspace.open(id),
             None => self.workspace.create(),
         }
-        self.workspace_summaries(config.ai_redact_secrets);
+        self.sync_workspace(config.ai_redact_secrets);
     }
 
     pub(crate) fn open_workspace_draft(&mut self, config: &Config, title: String, body: String) {
         self.open(config);
         self.workspace.create_with_draft(title, body);
-        self.workspace_summaries(config.ai_redact_secrets);
+        self.sync_workspace(config.ai_redact_secrets);
     }
 
     pub(crate) fn drive_workspace(&mut self, ctx: &egui::Context, config: &Config) {
