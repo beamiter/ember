@@ -1600,6 +1600,70 @@ fn osc8_marks_both_cells_of_a_wide_masked_label() {
 }
 
 #[test]
+fn inline_media_split_osc_plays_gif_and_scrolls_at_the_bottom() {
+    use base64::Engine;
+    use std::time::{Duration, Instant};
+
+    let gif = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../jterm_core/crates/jterm_media/tests/data/colors.gif"
+    ));
+    let body = base64::engine::general_purpose::STANDARD.encode(gif);
+    let mut terminal = TerminalState::new_native_session(16, 4);
+    terminal.process_input(b"\x1b[4;2H");
+    let packet =
+        format!("\x1b]1337;File=inline=1;width=4;height=2;preserveAspectRatio=0:{body}\x1b\\");
+    for fragment in packet.as_bytes().chunks(7) {
+        terminal.process_input(fragment);
+    }
+    let placed = terminal.kitty_graphics.get_placements();
+    assert_eq!(placed.len(), 1);
+    let p = &placed[0];
+    assert_eq!((p.x, p.y, p.width, p.height), (1, 2, 4, 2));
+    let image = terminal.kitty_graphics.get_image(p.image_id).unwrap();
+    let playback = image.playback.as_ref().unwrap();
+    let now = Instant::now();
+    let first = playback.sample(now);
+    let second = playback.sample(now + Duration::from_millis(500));
+    assert_eq!((first.index, second.index), (0, 1));
+    assert!(first.rgba[0] > 200 && second.rgba[2] > 200);
+    assert_eq!(
+        (terminal.vt.screen.cursor_col, terminal.vt.screen.cursor_row),
+        (5, 3)
+    );
+    // The storage ID of an OSC placement is private. A later named
+    // Kitty upload must leave the placement pointing at its animation.
+    let id = p.image_id;
+    let kitty = format!("\x1b_Ga=t,f=32,s=1,v=1,i={id};AQIDBA==\x1b\\");
+    terminal.process_input(kitty.as_bytes());
+    let moved = terminal.kitty_graphics.get_placements()[0].image_id;
+    assert_ne!(moved, id);
+    assert!(terminal
+        .kitty_graphics
+        .get_image(moved)
+        .unwrap()
+        .playback
+        .is_some());
+    assert!(terminal
+        .kitty_graphics
+        .get_image(id)
+        .unwrap()
+        .playback
+        .is_none());
+    terminal.process_input(b"X");
+    assert_eq!(terminal.vt.screen.grid[3][5].character, 'X');
+}
+
+#[test]
+fn inline_media_rejects_downloads_and_corruption_without_cursor_or_grid_damage() {
+    let mut terminal = TerminalState::new(16, 4);
+    terminal.process_input(b"\x1b]1337;File=inline=0:AA==\x07\x1b]1337;File=inline=1:bogus!\x07X");
+    assert_eq!(terminal.kitty_graphics.image_count(), 0);
+    assert_eq!(terminal.vt.screen.grid[0][0].character, 'X');
+    assert_eq!(terminal.vt.screen.cursor_col, 1);
+}
+
+#[test]
 fn kitty_graphics_routes_only_standard_g_apc() {
     let mut terminal = TerminalState::new(8, 2);
 

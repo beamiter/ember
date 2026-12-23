@@ -807,7 +807,7 @@ impl SessionManager {
     }
 
     fn new_terminal_state(&self, cols: usize, rows: usize) -> TerminalState {
-        let mut terminal = TerminalState::new(cols, rows);
+        let mut terminal = TerminalState::new_native_session(cols, rows);
         terminal.enable_pixel_mouse();
         terminal.set_inline_cli_launch(
             self.configured_shell

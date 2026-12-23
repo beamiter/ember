@@ -20,6 +20,7 @@ struct Key {
 }
 
 struct Entry {
+    frame: usize,
     source: Weak<Vec<u8>>,
     texture: TextureHandle,
 }
@@ -68,7 +69,7 @@ impl Key {
 
 // Average premultiplied samples, so transparent pixels do not tint the
 // thumbnail. The source remains borrowed, even for long, high-DPI images.
-struct Source<'a>(&'a KittyImage);
+struct Source<'a>(&'a KittyImage, &'a [u8]);
 
 impl GenericImageView for Source<'_> {
     type Pixel = Rgba<u8>;
@@ -79,7 +80,7 @@ impl GenericImageView for Source<'_> {
 
     fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
         let offset = ((y * self.0.width + x) * 4) as usize;
-        let rgba = &self.0.data[offset..offset + 4];
+        let rgba = &self.1[offset..offset + 4];
         Rgba(Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]).to_array())
     }
 }
@@ -122,25 +123,42 @@ impl Cache {
         let expected = (image.width as usize)
             .checked_mul(image.height as usize)?
             .checked_mul(4)?;
-        if expected != image.data.len() || expected > MAX_BYTES {
+        if expected > MAX_BYTES {
             return None;
         }
         let key = Key::for_scale(image, scale, ctx.input(|i| i.max_texture_side))?;
-        if let Some(entry) = self.entries.get(&key) {
+        let (frame, data) = if let Some(playback) = &image.playback {
+            let sample = playback.sample(std::time::Instant::now());
+            if let Some(delay) = sample.next_in {
+                ctx.request_repaint_after(delay);
+            }
+            (sample.index, sample.rgba)
+        } else {
+            (0, image.data.as_slice())
+        };
+        if expected != data.len() {
+            return None;
+        }
+        if let Some(entry) = self.entries.get(&key).filter(|entry| entry.frame == frame) {
             return Some(entry.texture.clone());
         }
-
+        let size = [key.width as usize, key.height as usize];
+        let color_image = if (key.width, key.height) == (image.width, image.height) {
+            ColorImage::from_rgba_unmultiplied(size, data)
+        } else {
+            let small = image::imageops::thumbnail(&Source(image, data), key.width, key.height);
+            ColorImage::from_rgba_premultiplied(size, small.as_raw())
+        };
+        // One texture per scale, even for indefinitely looping animations.
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.frame = frame;
+            entry.texture.set(color_image, egui::TextureOptions::LINEAR);
+            return Some(entry.texture.clone());
+        }
         while self.bytes + key.bytes() > MAX_BYTES || self.entries.len() >= MAX_ENTRIES {
             let (evicted, _) = self.entries.pop_lru()?;
             self.bytes -= evicted.bytes();
         }
-        let size = [key.width as usize, key.height as usize];
-        let color_image = if (key.width, key.height) == (image.width, image.height) {
-            ColorImage::from_rgba_unmultiplied(size, &image.data)
-        } else {
-            let small = image::imageops::thumbnail(&Source(image), key.width, key.height);
-            ColorImage::from_rgba_premultiplied(size, small.as_raw())
-        };
         let texture = ctx.load_texture(
             format!(
                 "kitty_{}_{}_{}x{}",
@@ -152,6 +170,7 @@ impl Cache {
         self.entries.put(
             key,
             Entry {
+                frame,
                 source: Arc::downgrade(&image.data),
                 texture: texture.clone(),
             },
@@ -167,6 +186,7 @@ mod tests {
 
     fn image(revision: u64, width: u32, height: u32) -> KittyImage {
         KittyImage {
+            playback: None,
             id: 49408,
             protocol_id: 49408,
             image_number: None,

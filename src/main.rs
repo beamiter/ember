@@ -3533,7 +3533,7 @@ impl TerminalApp {
             .map(|snapshot| snapshot.tabs.clone())
             .unwrap_or_default();
         let saved_active_tab = saved_snapshot.as_ref().and_then(|s| s.active_tab);
-        let terminal = TerminalState::new(cols, rows);
+        let terminal = TerminalState::new_native_session(cols, rows);
 
         let configured_shell = std::env::var("EMBER_SHELL").ok().or(cfg.shell.clone());
 

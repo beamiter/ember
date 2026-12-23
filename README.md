@@ -367,6 +367,23 @@ saved session untouched.
 See [Chat mode usage and acceptance checks](docs/chat-mode.md) for fallback details
 and the explicit real-PTY test.
 
+### Inline media
+
+The terminal renders OSC 1337 `File=inline=1` in the active pane, including
+GIF, animated WebP, APNG, VP8 WebM and short clips such as H.264/MP4 and
+AV1/WebM with Linux FFmpeg installed. The decoder accepts only inline data,
+up to 4 MiB encoded file bytes. The per-terminal decoded budget is 32 MiB
+including audio. Set `JTERM_MEDIA_AUDIO=1` before starting Ember to allow
+audio via ffplay. Hardware acceleration is automatic when available and
+`JTERM_MEDIA_HWACCEL=off` requests software decoding. The terminal
+reuses its texture cache and requests a redraw at each visible frame deadline.
+
+```bash
+printf '\033]1337;File=inline=1;width=20:%s\007' "$(base64 -w0 clip.mp4)"
+python3 ../jterm_core/scripts/native-media-smoke.py target/debug/ember --out evidence
+python3 ../jterm_core/scripts/native-media-smoke.py target/debug/ember --out evidence --wgpu
+```
+
 ### Kitty graphics compatibility
 
 ember implements the core 7-bit Kitty graphics APC path for direct RGB,
@@ -407,7 +424,8 @@ sudo apt-get install --no-install-recommends \
   pkg-config libfontconfig1-dev libwayland-dev libx11-dev libx11-xcb-dev \
   libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
   libxcursor-dev libxi-dev libxrandr-dev libxkbcommon-dev \
-  libegl1-mesa-dev libgl1-mesa-dev
+  libegl1-mesa-dev libgl1-mesa-dev libpango1.0-dev libcairo2-dev \
+  fonts-noto-color-emoji ffmpeg
 ```
 
 On a minimal Ubuntu 24.04 or 26.04 X11 installation, ember loads
@@ -437,8 +455,9 @@ offers an explicit continuation through the ordinary terminal CLI fallback.
 
 ## Build and run
 
-The Cargo lock resolves the engine and session core at
-`902a84287aab38bee2d6e8baaac924101f1127cc`. Ember uses the shared session
+Build this native-media checkout alongside the matching `../jterm_core`
+tree. The manifests resolve the engine, protocol and session core through
+that single sibling checkout. Ember uses the shared session
 actor for terminal input and PTY output. Its native PTY adapter handles launch,
 and egui applies output to Ember's terminal state.
 The history byte allowance scales with the configured scrollback row limit
@@ -566,10 +585,11 @@ Ctrl+mousewheel adjusts only the group under the pointer, regardless of keyboard
 focus. Floating windows and popups block zoom into the workspace beneath them.
 The existing font keyboard shortcuts continue to adjust main content.
 
-With GPU rendering enabled, both font backends can use the system's
-**Noto Color Emoji** font for double-width emoji missing from the chosen
-font. Restart Ember after installing the font. This covers individual
-bitmap glyphs. Joined emoji sequences may still appear as separate symbols.
+On Linux the default build preserves grapheme clusters and uses Pango and
+**Noto Color Emoji** for color glyphs, including supported ZWJ sequences,
+skin tones and flags. The installed font determines glyph coverage. Restart
+Ember after installing fonts. `EMBER_EXPERIMENTAL_NATIVE_GRAPHEMES=0` opts
+out of cluster capture for compatibility.
 Both the GPU and CPU grids support single, double, curly, dotted and dashed
 underlines (SGR `4:1` through `4:5`).
 

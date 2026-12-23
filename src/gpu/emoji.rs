@@ -17,7 +17,7 @@ pub fn register(path: PathBuf) {
 }
 
 fn emoji_presentation(ch: char) -> bool {
-    matches!(ch as u32, 0x2300..=0x2bff | 0x1f000..=0x1faff) && ch.width() == Some(2)
+    ch.width() == Some(2) && jterm_engine::native_graphemes::prefers_emoji_font(ch, None, true)
 }
 
 pub(super) struct Bitmap {

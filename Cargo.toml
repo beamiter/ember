@@ -10,17 +10,17 @@ keywords = ["terminal", "terminal-emulator", "egui", "wgpu"]
 categories = ["command-line-utilities", "gui"]
 
 [features]
-default = ["eva-handoff-recovery"]
+default = ["eva-handoff-recovery", "native-rich-pango"]
 eva-handoff-recovery = []
 native-rich-pango = ["dep:pango", "dep:pangocairo", "dep:cairo-rs"]
 
 [dependencies]
-# The Git declarations are the published baseline for the local family candidate.
-jterm_engine = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "02830da6752ae2a5fefcfbee17b9364929465af1" }
+# The local sibling supplies a single type identity for media and terminal state.
+jterm_engine = { version = "0.1.0", path = "../jterm_core/crates/jterm_engine" }
 companion-host = { version = "0.1.0", path = "vendor/companion-host" }
 libc = "0.2"
-jterm_core = { version = "0.2.0", features = ["terminal-session-actor", "image-viewer"], git = "https://github.com/beamiter/jterm_core.git", rev = "02830da6752ae2a5fefcfbee17b9364929465af1" }
-jterm_protocol = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "02830da6752ae2a5fefcfbee17b9364929465af1" }
+jterm_core = { version = "0.2.0", features = ["terminal-session-actor", "image-viewer", "inline-media-ffmpeg"], path = "../jterm_core" }
+jterm_protocol = { version = "0.1.0", path = "../jterm_core/crates/jterm_protocol" }
 log = "0.4"
 env_logger = "0.11"
 crossbeam-channel = "0.5"
@@ -64,7 +64,7 @@ unicode-normalization = "=0.1.26"
 sha2 = "0.10"
 # Test-only lossless original-production oracle transport.
 flate2 = "=1.1.9"
-jterm_core = { version = "0.2.0", features = ["session-parity-tests", "terminal-session-actor-test-hooks"], git = "https://github.com/beamiter/jterm_core.git", rev = "02830da6752ae2a5fefcfbee17b9364929465af1" }
+jterm_core = { version = "0.2.0", features = ["session-parity-tests", "terminal-session-actor-test-hooks"], path = "../jterm_core" }
 criterion = { version = "0.8", features = ["html_reports"] }
 
 [[bench]]
