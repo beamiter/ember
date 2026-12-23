@@ -19,9 +19,15 @@ pub(crate) struct State {
     first_click: Option<CellClick>,
     pending: Option<Pending>,
     held: Vec<Key>,
+    held_view: Option<Attachment>,
 }
 
 impl State {
+    fn remember_keys(&mut self, held: Vec<Key>, session: &Session) {
+        self.held_view = (!held.is_empty()).then(|| session.shell.view_ticket());
+        self.held = held;
+    }
+
     pub(crate) fn tracking(&self) -> bool {
         self.pending.is_some()
             || self
@@ -62,26 +68,16 @@ enum Request {
     Local(Feedback),
 }
 
-// Only consecutive Adds on the just-restored selection are idempotent.
-// The first different action ends the run, including Clear and Undo.
-fn next_queued(queue: &mut Queue, collected: bool) -> Option<Action> {
-    loop {
-        let action = queue.pop()?;
-        if !collected || action != Action::Add {
-            return Some(action);
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Gesture {
     Key(Action),
+    Held,
     Click(Pos2),
 }
 
 // An egui frame may contain several physical key/text pairs. Claim the
 // whole frame only when every pair is a compatible shortcut. Keep unrelated
-// Kitty releases, modified input, repeat, paste and IME on the normal route.
+// Kitty releases, modified input, unowned repeats, paste and IME on the normal route.
 struct Batch {
     first: Gesture,
     tail: Queue,
@@ -100,13 +96,14 @@ fn batch(events: &[Event], mut held: Vec<Key>) -> Option<Batch> {
                 key,
                 modifiers,
                 pressed: true,
-                repeat: false,
+                repeat,
                 ..
             } if modifiers.is_none()
                 && pressed.is_none()
+                && (!repeat || held.contains(key))
                 && !matches!(first, Some(Gesture::Click(_))) =>
             {
-                pressed = Some(*key);
+                pressed = Some((*key, *repeat));
             }
             Event::Key {
                 key,
@@ -117,13 +114,22 @@ fn batch(events: &[Event], mut held: Vec<Key>) -> Option<Batch> {
                 held.swap_remove(index);
             }
             Event::Text(text) if text.len() == 1 => {
-                let key = pressed.take()?;
+                let (key, repeat) = pressed.take()?;
                 if Key::from_name(text) != Some(key) {
                     return None;
                 }
                 let action = Action::key(text.chars().next()?)?;
+                if repeat {
+                    // A held Undo or Clear must never advance the queue.
+                    // Only consume repeats paired with our own down event.
+                    if !held.contains(&key) {
+                        return None;
+                    }
+                    first.get_or_insert(Gesture::Held);
+                    continue;
+                }
                 match first {
-                    None => first = Some(Gesture::Key(action)),
+                    None | Some(Gesture::Held) => first = Some(Gesture::Key(action)),
                     Some(Gesture::Key(start)) if start.queueable() && action.queueable() => {
                         overflow |= !tail.push(action);
                     }
@@ -276,6 +282,13 @@ pub(crate) fn route(
     // An unrelated gesture, focus change or replacement PTY cancels the
     // entire transaction. Never replay unverified bytes from a later frame.
     let pending = state.pending.take();
+    if state
+        .held_view
+        .take()
+        .is_some_and(|view| view != session.shell.view_ticket())
+    {
+        state.held.clear();
+    }
     let Batch {
         first: gesture,
         mut tail,
@@ -288,6 +301,11 @@ pub(crate) fn route(
     let mut terminal = session.terminal.lock();
     if !preview_context(&terminal) {
         return None;
+    }
+    if gesture == Gesture::Held {
+        state.remember_keys(held, session);
+        state.pending = pending;
+        return Some(gesture);
     }
     let holding = session
         .terminal_presentation
@@ -325,7 +343,7 @@ pub(crate) fn route(
         while let Some(next) = tail.pop() {
             pending.overflow |= !pending.queue.push(next);
         }
-        state.held = held;
+        state.remember_keys(held, session);
         state.pending = Some(pending);
         return Some(gesture);
     }
@@ -333,6 +351,7 @@ pub(crate) fn route(
         return None;
     }
     let action = match gesture {
+        Gesture::Held => unreachable!(),
         Gesture::Key(action) => action,
         Gesture::Click(point) => {
             let renderer = pointer?;
@@ -392,7 +411,7 @@ pub(crate) fn route(
         return None;
     };
     state.first_click = None;
-    state.held = held;
+    state.remember_keys(held, session);
     state.pending = Some(Pending {
         view: session.shell.view_ticket(),
         foreground,
@@ -550,7 +569,9 @@ impl TerminalApp {
                     message = None;
                 }
             }
-            let Some(action) = next_queued(&mut pending.queue, std::mem::take(&mut collected))
+            let Some(action) = pending
+                .queue
+                .pop_after_capture(std::mem::take(&mut collected))
             else {
                 break;
             };
@@ -625,13 +646,13 @@ mod tests {
         for ch in "aawzaauaa".chars() {
             assert!(queue.push(Action::key(ch).unwrap()));
         }
-        assert_eq!(next_queued(&mut queue, true), Some(Action::Bundle));
-        assert_eq!(next_queued(&mut queue, false), Some(Action::Clear));
-        assert_eq!(next_queued(&mut queue, false), Some(Action::Add));
-        assert_eq!(next_queued(&mut queue, true), Some(Action::Undo));
-        assert_eq!(next_queued(&mut queue, false), Some(Action::Add));
+        assert_eq!(queue.pop_after_capture(true), Some(Action::Bundle));
+        assert_eq!(queue.pop_after_capture(false), Some(Action::Clear));
+        assert_eq!(queue.pop_after_capture(false), Some(Action::Add));
+        assert_eq!(queue.pop_after_capture(true), Some(Action::Undo));
+        assert_eq!(queue.pop_after_capture(false), Some(Action::Add));
         // A failed capture must leave the following Add eligible for retry.
-        assert_eq!(next_queued(&mut queue, false), Some(Action::Add));
+        assert_eq!(queue.pop_after_capture(false), Some(Action::Add));
         assert!(queue.is_empty());
     }
 
@@ -669,6 +690,38 @@ mod tests {
         let full = batch(&sequence(&"a".repeat(Queue::LIMIT + 2)), Vec::new()).unwrap();
         assert!(full.overflow);
         assert_eq!(full.tail.len(), Queue::LIMIT);
+    }
+
+    #[test]
+    fn held_preview_key_cannot_repeat_undo_or_cancel_the_following_copy() {
+        let key = |key, pressed, repeat| Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat,
+            modifiers: Modifiers::NONE,
+        };
+        let repeated = [key(Key::U, true, true), Event::Text("u".into())];
+        assert!(batch(&repeated, Vec::new()).is_none());
+        let hold = batch(&repeated, vec![Key::U]).unwrap();
+        assert_eq!(hold.first, Gesture::Held);
+        assert!(hold.tail.is_empty());
+        let mut events = repeated.to_vec();
+        events.extend([
+            key(Key::U, false, false),
+            key(Key::W, true, false),
+            Event::Text("w".into()),
+            key(Key::W, false, false),
+        ]);
+        let copy = batch(&events, hold.held).unwrap();
+        assert_eq!(copy.first, Gesture::Key(Action::Bundle));
+        assert!(copy.held.is_empty() && copy.tail.is_empty());
+        let mut same = vec![key(Key::U, true, false), Event::Text("u".into())];
+        same.extend(events);
+        let mut undo = batch(&same, Vec::new()).unwrap();
+        assert_eq!(undo.first, Gesture::Key(Action::Undo));
+        assert_eq!(undo.tail.pop(), Some(Action::Bundle));
+        assert!(undo.tail.is_empty());
     }
 
     #[test]

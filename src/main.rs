@@ -7978,7 +7978,10 @@ impl eframe::App for TerminalApp {
                 self.codex_file = Default::default();
                 None
             };
-            if matches!(codex_gesture, Some(app::codex_file::Gesture::Key(_))) {
+            if matches!(
+                codex_gesture,
+                Some(app::codex_file::Gesture::Key(_) | app::codex_file::Gesture::Held)
+            ) {
                 // Only a fully matched batch is claimed. Leave unrelated
                 // held Kitty keys intact and withhold the paired text too.
                 frame_keyboard = Default::default();
