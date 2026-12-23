@@ -939,6 +939,10 @@ mod tests {
         assert_eq!(labels(""), [both, mark, draft, "@reviewed"]);
         assert_eq!(labels(" @ReView "), [both, mark]);
         assert_eq!(labels("@DRAFT"), [both, draft]);
+        assert_eq!(labels(" @WORK "), [both, mark, draft]);
+        assert_eq!(labels("@work 33"), [draft]);
+        assert_eq!(labels("@both"), [both]);
+        assert_eq!(labels("@BoTh　SEARCH"), [both]);
         assert_eq!(labels("  @draft  修复 SEARCH panel "), [both]);
         assert_eq!(labels("@review\t  MARK-32"), [mark]);
         assert_eq!(labels("@draft 33"), [draft]);
@@ -950,6 +954,11 @@ mod tests {
         for query in [
             "@review private-note",
             "@draft private-draft",
+            "@both private-note",
+            "@work private-text",
+            "@both 33",
+            "@@work",
+            "@@both",
             "private-text",
             "@review 33",
             "@draft 32",

@@ -9,8 +9,11 @@ use std::path::Path;
 
 #[path = "codex_ide_notes.rs"]
 mod notes;
+#[path = "codex_ide_timeline.rs"]
+mod timeline;
 
 const CAPACITY: usize = 128;
+const TIMELINE_PAGE_SIZE: usize = 24;
 const MAX_PICKS: usize = 32;
 const REVIEW: &str = "请只读审查以下位置涉及的改动，重点检查正确性、回归风险和缺失的测试。按严重程度列出有依据的问题，注明文件、行号和触发条件。若未发现问题，请说明剩余风险。不要修改文件。";
 
@@ -159,6 +162,7 @@ enum ChangeAction {
     View,
     Toggle,
     NextUnread,
+    MarkAndAdvance,
     ToggleCurrent,
     EditCurrent(egui::Id),
 }
@@ -247,6 +251,61 @@ enum Scope {
     Unread,
     Picked,
     Notes,
+    Timeline,
+}
+
+#[derive(Debug)]
+struct TimelineTarget {
+    question: u64,
+    path: Option<String>,
+    entry: u64,
+}
+
+impl TimelineTarget {
+    // While reading the transcript, observe only the selected question and
+    // entry. Streaming deltas must not re-index every question's full text.
+    fn source_number(&self, state: &Snapshot, files: &[Reference]) -> Option<usize> {
+        let mut number = 0;
+        let mut question = None;
+        for entry in &state.entries {
+            if is_question(entry) {
+                number += 1;
+                question = Some(entry.id);
+            }
+            if entry.id == self.entry {
+                let present = self.path.as_ref().is_none_or(|path| {
+                    entry.kind == "activity"
+                        && entry.item_type == "fileChange"
+                        && files.iter().any(|f| {
+                            &f.path == path && f.mentions.iter().any(|m| m.id == self.entry)
+                        })
+                });
+                return (question == Some(self.question) && present).then_some(number);
+            }
+        }
+        None
+    }
+
+    fn number(&self, index: &Index) -> Option<usize> {
+        index
+            .timeline
+            .as_ref()?
+            .page(
+                &index.timeline_filter,
+                index.timeline_page,
+                TIMELINE_PAGE_SIZE,
+            )
+            .groups
+            .into_iter()
+            .find(|group| {
+                group.question_id == self.question
+                    && match &self.path {
+                        Some(path) => group.files.contains(&(path.as_str(), self.entry)),
+                        None => self.entry == self.question,
+                    }
+            })
+            .map(|group| group.number)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -256,6 +315,12 @@ pub(super) struct Index {
     truncated: bool,
     filter: String,
     scope: Scope,
+    timeline: Option<timeline::Timeline>,
+    timeline_filter: String,
+    timeline_page: usize,
+    // Historical changes can differ from the current version of a path.
+    // Keep their return link separate from every read mark and annotation.
+    timeline_target: Option<(TimelineTarget, usize)>,
     // Scoped to the panel's project and thread alongside the file index.
     reviewed: HashMap<String, Change>,
     // One change message can cover several paths. Follow the path as well
@@ -454,6 +519,12 @@ impl Index {
                 }
             }
         }
+        self.timeline = None;
+        if let Some((target, _)) = self.timeline_target.take() {
+            self.timeline_target = target
+                .source_number(state, &self.files)
+                .map(|number| (target, number));
+        }
         for file in &mut self.files {
             // History pages are prepended and can have larger IDs than newer turns.
             file.mentions.reverse();
@@ -504,12 +575,190 @@ impl Index {
                     Scope::Unread => {
                         file.change.is_some() && !self.reviewed.contains_key(&file.path)
                     }
-                    Scope::Picked | Scope::Notes => unreachable!(),
+                    Scope::Picked | Scope::Notes | Scope::Timeline => unreachable!(),
                 };
                 (matches && (query.is_empty() || file.path.to_lowercase().contains(&query)))
                     .then_some(i)
             })
             .collect()
+    }
+
+    fn ensure_timeline(&mut self, state: &Snapshot) {
+        self.timeline.get_or_insert_with(|| {
+            let root = Path::new(&state.root);
+            let indexed: std::collections::HashSet<_> =
+                self.files.iter().map(|f| f.path.as_str()).collect();
+            timeline::Timeline::collect(
+                state.entries.iter().map(|e| timeline::Row {
+                    id: e.id,
+                    kind: &e.kind,
+                    item_type: &e.item_type,
+                    text: &e.text,
+                    paths: &e.paths,
+                }),
+                |raw| {
+                    let target = local_target(root, raw)?;
+                    let path = strip_line_col(&target).0;
+                    indexed.contains(path).then(|| path.to_owned())
+                },
+            )
+        });
+    }
+
+    fn timeline_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: egui::Id,
+        focus: bool,
+    ) -> Option<TimelineTarget> {
+        let edit = ui.add(
+            egui::TextEdit::singleline(&mut self.timeline_filter)
+                .id(id.with("timeline-filter"))
+                .desired_width(f32::INFINITY)
+                .char_limit(256)
+                .return_key(None)
+                .hint_text("筛选提问或项目路径"),
+        );
+        if focus {
+            edit.request_focus();
+        }
+        if edit.changed() {
+            self.timeline_page = 0;
+        }
+        let page = self.timeline.as_ref()?.page(
+            &self.timeline_filter,
+            self.timeline_page,
+            TIMELINE_PAGE_SIZE,
+        );
+        self.timeline_page = page.index;
+        let summary = if self.truncated {
+            "最近 128 个路径"
+        } else {
+            "已加载的变更"
+        };
+        ui.weak(format!(
+            "{} 问 · {} 项 · {summary}",
+            page.questions, page.locations
+        ));
+        if page.pages > 1 {
+            ui.push_id(("timeline-page", page.index), |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(page.index > 0, egui::Button::new("上一页").small())
+                        .clicked()
+                    {
+                        self.timeline_page -= 1;
+                    }
+                    ui.label(format!("{} / {}", page.index + 1, page.pages));
+                    if ui
+                        .add_enabled(
+                            page.index + 1 < page.pages,
+                            egui::Button::new("下一页").small(),
+                        )
+                        .clicked()
+                    {
+                        self.timeline_page += 1;
+                    }
+                });
+            });
+        }
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt(id.with(("timeline-list", page.index)))
+            .max_height((ui.ctx().content_rect().height() - 192.0).clamp(64.0, 340.0));
+        if edit.changed() {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        let mut selected = None;
+        scroll.show(ui, |ui| {
+            if page.groups.is_empty() {
+                ui.weak(if self.timeline_filter.trim().is_empty() {
+                    "已加载的提问中暂无文件变更记录。"
+                } else {
+                    "没有匹配的提问或路径。"
+                });
+            }
+            for group in page.groups {
+                let count = if group.matches == group.total {
+                    group.total.to_string()
+                } else {
+                    format!("{} / {}", group.matches, group.total)
+                };
+                ui.push_id(("question", group.question_id), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(format!("第 {} 问 · {count} 个文件", group.number));
+                        if ui.small_button("看提问").clicked() {
+                            selected = Some(TimelineTarget {
+                                question: group.question_id,
+                                entry: group.question_id,
+                                path: None,
+                            });
+                        }
+                    });
+                });
+                ui.add(egui::Label::new(group.preview).truncate())
+                    .on_hover_text(group.preview);
+                for (path, entry) in group.files {
+                    ui.push_id((group.question_id, path, entry), |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .small_button("定位变更")
+                                .on_hover_text("展开此文件在该提问下的最后一次变更，不改变已阅标记")
+                                .clicked()
+                            {
+                                selected = Some(TimelineTarget {
+                                    question: group.question_id,
+                                    path: Some(path.to_owned()),
+                                    entry,
+                                });
+                            }
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(path).monospace()).truncate(),
+                            )
+                            .on_hover_text(path);
+                        });
+                    });
+                }
+                ui.separator();
+            }
+        });
+        selected
+    }
+
+    fn locate_timeline(
+        &mut self,
+        target: TimelineTarget,
+        shown: &Snapshot,
+        latest: &Snapshot,
+    ) -> Result<Action, String> {
+        let stale = "提问或变更已更新，请重新选择。";
+        if self.scope != Scope::Timeline
+            || shown.root != latest.root
+            || shown.thread_id != latest.thread_id
+        {
+            return Err(stale.into());
+        }
+        let number = target.number(self).ok_or(stale)?;
+        if shown.revision != latest.revision {
+            let mut fresh = Self {
+                timeline_filter: self.timeline_filter.clone(),
+                timeline_page: self.timeline_page,
+                ..Default::default()
+            };
+            fresh.refresh(latest);
+            fresh.ensure_timeline(latest);
+            if target.number(&fresh).is_none()
+                || [target.question, target.entry].iter().any(|&id| {
+                    shown.entries.iter().find(|e| e.id == id)
+                        != latest.entries.iter().find(|e| e.id == id)
+                })
+            {
+                return Err(stale.into());
+            }
+        }
+        let entry = target.entry;
+        self.reviewing = None;
+        self.timeline_target = Some((target, number));
+        Ok(Action::Locate(entry))
     }
 
     fn next_unread(&self) -> Option<usize> {
@@ -522,6 +771,14 @@ impl Index {
             let file = &self.files[i];
             file.change.is_some() && !self.reviewed.contains_key(&file.path)
         })
+    }
+
+    // Compute the destination before changing any mark. The unread cycle
+    // can otherwise wrap back to the last unread file being reviewed.
+    fn next_after_mark(&self) -> Option<(&str, Change)> {
+        let (path, _) = self.reviewing.as_ref()?;
+        let next = &self.files[self.next_unread()?];
+        (next.path != *path).then_some((next.path.as_str(), next.change?))
     }
 
     fn change_action(
@@ -537,7 +794,9 @@ impl Index {
         if (action == ChangeAction::NextUnread && self.next_unread() != Some(index))
             || (matches!(
                 action,
-                ChangeAction::ToggleCurrent | ChangeAction::EditCurrent(_)
+                ChangeAction::ToggleCurrent
+                    | ChangeAction::EditCurrent(_)
+                    | ChangeAction::MarkAndAdvance
             ) && !self
                 .reviewing
                 .as_ref()
@@ -568,6 +827,10 @@ impl Index {
                 ChangeAction::ToggleCurrent | ChangeAction::EditCurrent(_) => {
                     fresh.reviewing == self.reviewing
                 }
+                ChangeAction::MarkAndAdvance => {
+                    fresh.reviewing == self.reviewing
+                        && fresh.next_after_mark() == self.next_after_mark()
+                }
                 _ => fresh.files.iter().any(|new| {
                     new.path == file.path
                         && new.change == Some(change)
@@ -580,8 +843,24 @@ impl Index {
         }
         match action {
             ChangeAction::NextUnread | ChangeAction::View => {
+                self.timeline_target = None;
                 self.reviewing = Some((file.path.clone(), change));
                 Ok(Some(Action::Locate(change.id)))
+            }
+            ChangeAction::MarkAndAdvance => {
+                if self.reviewed.contains_key(&file.path) {
+                    return Err(stale.into());
+                }
+                let next = self
+                    .next_after_mark()
+                    .map(|(path, change)| (path.to_owned(), change));
+                self.reviewed.insert(file.path.clone(), change);
+                if let Some((path, next)) = next {
+                    self.reviewing = Some((path, next));
+                    Ok(Some(Action::Locate(next.id)))
+                } else {
+                    Ok(None)
+                }
             }
             ChangeAction::EditCurrent(button) => {
                 self.notes.open(&file.path, file.change);
@@ -859,6 +1138,19 @@ impl Index {
             ui.add(egui::Label::new(egui::RichText::new(path).monospace()).truncate())
                 .on_hover_text(path);
             ui.horizontal_wrapped(|ui| {
+                if !read {
+                    if let Some(target) = self.next_after_mark() {
+                        ui.push_id(("mark-and-advance", target), |ui| {
+                            if ui
+                                .small_button("已阅并下一项")
+                                .on_hover_text("将当前文件标为已阅，展开全索引中下一个未阅变更")
+                                .clicked()
+                            {
+                                action = Some((i, ChangeAction::MarkAndAdvance));
+                            }
+                        });
+                    }
+                }
                 if ui
                     .small_button(if read { "撤销已阅" } else { "标为已阅" })
                     .on_hover_text("仅切换当前文件最新变更的已阅标记，不会批准操作")
@@ -885,6 +1177,18 @@ impl Index {
 
     pub(super) fn stop_review(&mut self) {
         self.reviewing = None;
+        self.timeline_target = None;
+    }
+
+    pub(super) fn showing_history_target(&self) -> bool {
+        self.timeline_target.is_some()
+    }
+
+    pub(super) fn return_to_timeline(&mut self, ctx: &egui::Context, popup_id: egui::Id) {
+        self.scope = Scope::Timeline;
+        self.timeline_target = None;
+        egui::Popup::open_id(ctx, popup_id);
+        ctx.request_repaint();
     }
 
     fn review_controls(
@@ -916,6 +1220,7 @@ impl Index {
         // invalidate notes and read marks. Keep indexing on demand until
         // there is evidence to protect, then refresh once per revision.
         if self.reviewing.is_some()
+            || self.timeline_target.is_some()
             || !self.reviewed.is_empty()
             || self.notes.count() > 0
             || self.notes.editing().is_some()
@@ -937,6 +1242,21 @@ impl Index {
         let width = (button.ctx.content_rect().width() - 28.0).clamp(120.0, 440.0);
         let mut selected = None;
         let mut change_action = None;
+        let mut timeline_selection = None;
+        let mut return_to_timeline = false;
+        if let Some((target, number)) = &self.timeline_target {
+            let label = target.path.as_deref().unwrap_or("提问原文");
+            ui.horizontal(|ui| {
+                return_to_timeline = ui
+                    .add_enabled(
+                        !egui::Popup::is_any_open(ui.ctx()) && !button.clicked(),
+                        egui::Button::new("返回时间线").small(),
+                    )
+                    .clicked();
+                ui.add(egui::Label::new(format!("第 {number} 问 · {label}")).truncate())
+                    .on_hover_text(label);
+            });
+        }
         if self.reviewing.is_some() {
             let enabled = !egui::Popup::is_any_open(ui.ctx()) && !button.clicked();
             change_action = ui
@@ -978,7 +1298,21 @@ impl Index {
                         format!("有批注 {}", self.notes.count()),
                     )
                     .on_hover_text("查看全部批注，包括需要重新核对的变更");
+                    ui.selectable_value(&mut self.scope, Scope::Timeline, "按提问")
+                        .on_hover_text("按提问回看各文件当时的变更");
                 });
+                if self.scope == Scope::Timeline {
+                    self.ensure_timeline(state);
+                    timeline_selection = self.timeline_view(
+                        ui,
+                        popup_id,
+                        button.clicked() || old_scope != self.scope,
+                    );
+                    if timeline_selection.is_some() {
+                        ui.close();
+                    }
+                    return;
+                }
                 let total_changes = self.changes().count();
                 if self.scope == Scope::Notes {
                     if let Some(index) = self.notes.list(
@@ -1165,6 +1499,13 @@ impl Index {
                     ui.close();
                 }
             });
+        if return_to_timeline {
+            self.return_to_timeline(ui.ctx(), popup_id);
+            return Ok(None);
+        }
+        if let Some(target) = timeline_selection {
+            return self.locate_timeline(target, state, &latest()).map(Some);
+        }
         if copy_checklist {
             button.ctx.copy_text(self.checklist(state, &latest())?);
             return Ok(None);
@@ -1861,12 +2202,139 @@ mod tests {
     }
 
     #[test]
+    fn timeline_locates_the_historical_change_and_rejects_retargeting() {
+        let question = |id, text: &str| Entry {
+            kind: "user".into(),
+            item_type: "userMessage".into(),
+            text: text.into(),
+            paths: vec![],
+            ..reference(id, "")
+        };
+        let shown = Snapshot {
+            root: "/work".into(),
+            thread_id: Some("one".into()),
+            entries: vec![
+                question(91, "Early Fix"),
+                reference(92, "./src/a.rs:3"),
+                reference(93, "../other.rs"),
+                reference(94, "/work/src/a.rs:8"),
+                question(2, "Later Fix"),
+                reference(3, "src/a.rs:22"),
+                question(0, "pending"),
+            ],
+            ..Default::default()
+        };
+        let mut index = Index {
+            scope: Scope::Timeline,
+            timeline_filter: "EARLY".into(),
+            filter: "preserved".into(),
+            ..Default::default()
+        };
+        index.refresh(&shown);
+        assert!(index.timeline.is_none());
+        index.ensure_timeline(&shown);
+        assert_eq!(
+            index.timeline.as_ref().unwrap().filter("early")[0].files,
+            [("src/a.rs", 94)]
+        );
+        index.add_visible(&[0]);
+        index
+            .change_action(0, ChangeAction::View, &shown, &shown)
+            .unwrap();
+        index
+            .change_action(0, ChangeAction::ToggleCurrent, &shown, &shown)
+            .unwrap();
+        let target = || TimelineTarget {
+            question: 91,
+            path: Some("src/a.rs".into()),
+            entry: 94,
+        };
+        let mut latest = shown.clone();
+        latest.revision += 1;
+        latest.entries.insert(4, reference(95, "src/a.rs"));
+        assert!(index.locate_timeline(target(), &shown, &latest).is_err());
+        latest.entries.remove(4);
+        latest.thread_id = Some("other".into());
+        assert!(index.locate_timeline(target(), &shown, &latest).is_err());
+        latest.thread_id = shown.thread_id.clone();
+        latest.entries.insert(0, question(100, "Prepended"));
+        assert!(matches!(
+            index.locate_timeline(target(), &shown, &latest),
+            Ok(Action::Locate(94))
+        ));
+        assert!(index.reviewing.is_none());
+        index.observe_tracked(&latest);
+        assert!(index.timeline.is_none());
+        assert_eq!(index.timeline_target.as_ref().unwrap().1, 2);
+        latest.entries.remove(4);
+        latest.revision += 1;
+        index.observe_tracked(&latest);
+        assert!(index.timeline_target.is_none());
+        assert_eq!(index.reviewed["src/a.rs"].id, 3);
+        assert_eq!(index.picks[0].target, "src/a.rs:22");
+        assert_eq!(index.filter, "preserved");
+    }
+
+    #[test]
+    fn mark_and_advance_keeps_the_current_and_next_evidence_together() {
+        let shown = Snapshot {
+            root: "/work".into(),
+            entries: vec![reference(4, "a.rs"), reference(2, "b.rs")],
+            ..Default::default()
+        };
+        let mut index = Index::default();
+        index.refresh(&shown);
+        index
+            .change_action(0, ChangeAction::NextUnread, &shown, &shown)
+            .unwrap();
+        for i in 0..2 {
+            let mut latest = shown.clone();
+            latest.revision += 1;
+            latest.entries[i].details.push('+');
+            assert!(index
+                .change_action(0, ChangeAction::MarkAndAdvance, &shown, &latest)
+                .is_err());
+            assert!(index.reviewed.is_empty());
+        }
+        assert!(matches!(
+            index.change_action(0, ChangeAction::MarkAndAdvance, &shown, &shown),
+            Ok(Some(Action::Locate(4)))
+        ));
+        assert!(index
+            .change_action(0, ChangeAction::MarkAndAdvance, &shown, &shown)
+            .is_err());
+        assert_eq!(index.reviewed.len(), 1);
+        assert_eq!(index.reviewed["b.rs"].id, 2);
+        assert!(index.next_after_mark().is_none());
+        assert!(index
+            .change_action(1, ChangeAction::MarkAndAdvance, &shown, &shown)
+            .unwrap()
+            .is_none());
+        assert_eq!(index.next_unread(), None);
+        assert_eq!(index.reviewing.as_ref().unwrap().0, "a.rs");
+    }
+
+    #[test]
     fn narrow_popup_navigates_without_closing_and_routes_the_selected_message() {
         let state = Snapshot {
             root: "/work".into(),
             entries: vec![
+                Entry {
+                    kind: "user".into(),
+                    item_type: "userMessage".into(),
+                    text: "修复".into(),
+                    paths: vec![],
+                    ..reference(56, "")
+                },
                 reference(41, "/work/src/demo.rs:18:4"),
                 reference(2, "./src/demo.rs:6"),
+                Entry {
+                    kind: "user".into(),
+                    item_type: "userMessage".into(),
+                    text: "本轮无变更".into(),
+                    paths: vec![],
+                    ..reference(3, "")
+                },
             ],
             ..Default::default()
         };
@@ -1895,7 +2363,7 @@ mod tests {
             (action, output)
         };
         let mut click_after = |label, count, paste: Option<&str>| {
-            if !matches!(label, "标为已阅" | "撤销已阅" | "退出审查")
+            if !matches!(label, "标为已阅" | "撤销已阅" | "退出审查" | "返回时间线")
                 && !egui::Popup::is_id_open(&ctx, id)
             {
                 egui::Popup::open_id(&ctx, id);
@@ -1934,6 +2402,12 @@ mod tests {
             };
             frame(event(true));
             let (action, output) = frame(event(false));
+            if label == "返回时间线" {
+                // The return link reopens the popup after this frame's popup
+                // pass. Allow the same initial sizing pass as open_id above.
+                assert!(egui::Popup::is_id_open(&ctx, id));
+                frame(vec![]);
+            }
             if label == "复制审查清单" {
                 assert!(output.platform_output.commands.iter().any(|command| matches!(
                     command, egui::OutputCommand::CopyText(text)
@@ -2018,6 +2492,16 @@ mod tests {
             click("定位原文", "2 / 2"),
             Some(Action::Locate(2))
         ));
+        assert!(click("按提问", "仅变更").is_none());
+        assert!(matches!(
+            click("定位变更", "第 1 问 · 1 个文件"),
+            Some(Action::Locate(2))
+        ));
+        assert!(!egui::Popup::is_id_open(&ctx, id));
+        assert!(click("返回时间线", "第 1 问 · src/demo.rs").is_none());
+        assert!(egui::Popup::is_id_open(&ctx, id));
+        assert!(matches!(click("看提问", "修复"), Some(Action::Locate(56))));
+        assert!(click("返回时间线", "第 1 问 · 提问原文").is_none());
         assert!(index.reviewing.is_none());
     }
 

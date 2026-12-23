@@ -31,6 +31,12 @@ claimed.
 
 Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取路径和行号、网址、命令参数或中文词段。按住第二次点击向两侧拖动，可以整词扩展或缩回选区。
 
+## Codex IDE
+
+点击左侧搜索下方的 [Codex IDE 对话图标](docs/codex-conversation.md#native-codex-ide)，确认项目并启动会话。
+在 **会话文件 → 按提问** 中搜索提问或路径，打开当时的变更，按 `Esc` 返回。
+要连续审查最新变更，选择 **仅变更 → 下一未阅**，然后点 **已阅并下一项**。
+
 ## Agent Workspace
 
 展开左侧 **Agent Workspace**，点带终端图标的 **Codex CLI**，即可只看 Codex CLI 会话。

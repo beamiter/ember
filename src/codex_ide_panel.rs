@@ -1253,6 +1253,8 @@ enum HistoryFilter {
     Any(String),
     Draft(String),
     Review(String),
+    Work(String),
+    Both(String),
 }
 
 impl HistoryFilter {
@@ -1264,7 +1266,9 @@ impl HistoryFilter {
         match first {
             "@draft" => Self::Draft(rest.trim_start().to_owned()),
             "@review" => Self::Review(rest.trim_start().to_owned()),
-            "@@draft" | "@@review" => Self::Any(query[1..].to_owned()),
+            "@work" => Self::Work(rest.trim_start().to_owned()),
+            "@both" => Self::Both(rest.trim_start().to_owned()),
+            "@@draft" | "@@review" | "@@work" | "@@both" => Self::Any(query[1..].to_owned()),
             _ => Self::Any(query),
         }
     }
@@ -1274,7 +1278,9 @@ impl HistoryFilter {
         let query = match self {
             Self::Draft(_) if !draft => return None,
             Self::Review(_) if !review => return None,
-            Self::Any(q) | Self::Review(q) | Self::Draft(q) => q,
+            Self::Work(_) if !draft && !review => return None,
+            Self::Both(_) if !draft || !review => return None,
+            Self::Any(q) | Self::Review(q) | Self::Draft(q) | Self::Work(q) | Self::Both(q) => q,
         };
         if !query.is_empty()
             && !thread.title.to_lowercase().contains(query)
@@ -1694,6 +1700,12 @@ impl Panel {
         if command == Some(egui::Key::Escape) {
             if !self.search.query.is_empty() || ui.memory(|m| m.had_focus_last_frame(find_id)) {
                 self.search = ConversationSearch::default();
+            } else if self.files.showing_history_target() {
+                // The same key must not close the newly reopened popup or
+                // interrupt a turn that is still streaming in the background.
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                self.files
+                    .return_to_timeline(ui.ctx(), editor_id.with("files-popup"));
             } else if state.running {
                 self.steering.interrupt();
                 request = Some(client.interrupt());
@@ -1716,7 +1728,7 @@ impl Panel {
                             .desired_width(140.0)
                             .hint_text("筛选历史…"),
                     ).on_hover_text(
-                        "按标题或 ID 筛选，输入 @review 找审查、@draft 找草稿，可接空格和关键词。\n用 @@review 或 @@draft 搜索字面内容。不会搜索批注或草稿正文。",
+                        "按标题或 ID 筛选。@draft 找草稿，@review 找审查记录，@work 找任一标记，@both 找同时带两种标记的会话。\n可加空格和关键词。用双 @ 搜索字面内容。不会搜索批注或草稿正文。",
                     );
                     let selected = state
                         .threads
