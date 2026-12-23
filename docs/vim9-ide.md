@@ -325,6 +325,13 @@ of starting a second animation. Vim's file boundaries retire excess movement.
 The renderer reads the frame and command completion set atomically, including
 when an acknowledgement arrives between input handling and painting.
 
+Precision samples keep the device's timing. On X11 an integer line sample
+within 90 ms of a fractional sample in the same split stays in that gesture.
+After a pause the next wheel notch uses the normal easing setting. A Normal
+mode key pressed at a resting fraction brings the caret and text back to the
+row grid together. Insert mode, composition and large jumps position the
+caret immediately.
+
 Small trackpad deltas move content by pixels, including fractional pixels in
 layout, without waiting for a whole line. When input reaches the prefetched
 row limit, an acknowledgement preserves the position already shown and the
@@ -349,15 +356,26 @@ clicks keep Vim's normal mouse behavior. Modified clicks, unsupported pointer
 semantics, or a second nearby click on a fractional image first settle the
 image and consume that press and its release. Retry after it settles. A native
 first click is not part of Vim's legacy multi-click history; fractional
-double/triple-click parity is not claimed. Dragging outside a supported split
-retains the last valid source position; edge autoscroll and cross-split source
-selection are not implemented.
+double/triple-click parity is not claimed.
+
+A held drag on moving text stays in its original split. Dragging into the
+gutter or trailing space selects the nearest valid source endpoint. Beyond
+the top or bottom edge, the cursor can advance through one to four real
+margin rows at a time as Vim updates its view. Dragging farther increases
+the step. Missing rows, a release or an invalidated source stop extension.
 
 Keyboard input, preedit, edits, zoom, layout changes, unsupported views, focus
 or editor changes cancel the local fraction and any queued pointer target.
 A cancelled native press still owns its physical release, so it cannot become
 an unrelated terminal mouse report. Once a replacement frame has been drawn,
 hidden editors and removed panes stop owning new clicks in their old area.
+
+When Vim publishes an interactive completion list, a single click selects a
+candidate. Double-click the same item to accept it, or scroll over the menu
+to browse one candidate at a time. The scrollbar accepts wheel input.
+Clicks on the track are consumed. A menu change cannot turn a click into an
+edit at the source position behind the list. Older menus, custom mappings
+and other popups keep Vim's compatible input path.
 
 After Vim confirms a short Normal-mode move, the block cursor glides to its
 new position in about 60 ms. Small keyboard scrolls take about 100 ms when

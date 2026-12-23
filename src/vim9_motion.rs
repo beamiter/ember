@@ -30,6 +30,35 @@ impl Navigation {
         self.resume = Some(Instant::now() + std::time::Duration::from_millis(150));
     }
 
+    /// When keys take over from a resting sub-row gesture, ease the text
+    /// and its caret home together, starting at the last submitted pixels.
+    pub fn resume_keyboard(
+        &mut self,
+        frame: &Arc<Vim9RenderFrame>,
+        metrics: Vim9RenderMetrics,
+        offset: f32,
+        now: Instant,
+    ) {
+        if !frame.supported
+            || frame.mode != "n"
+            || frame.has_overlays()
+            || offset == 0.0
+            || offset.abs() >= metrics.line_height
+            || Vim9Viewport::new(frame, frame.window, metrics, offset).is_none()
+        {
+            return;
+        }
+        self.last = Some((Arc::clone(frame), metrics));
+        self.resume = None;
+        self.start = Some(now);
+        self.from = Shift {
+            viewport: offset,
+            x: 0.0,
+            y: offset,
+        };
+        self.displayed = self.from;
+    }
+
     /// Sample once before both the OS input-method request and painting.
     /// The result remains frozen through the recording of pointer geometry.
     pub fn sample(
@@ -281,6 +310,25 @@ mod tests {
         Arc::make_mut(&mut missing).windows[0].overscan.clear();
         assert!(!m.sample(&missing, metrics(), start + Duration::from_millis(60), true));
         assert_eq!(m.offset(&missing, 1), 0.0);
+    }
+
+    #[test]
+    fn keyboard_handoff_keeps_the_visible_fraction_under_the_caret() {
+        let start = Instant::now();
+        let mut m = Navigation::default();
+        let old = frame(1, 10, 2);
+        m.resume_keyboard(&old, metrics(), -7.25, start);
+        assert_eq!(m.offset(&old, 1), -7.25);
+        assert_eq!(m.caret(&old).unwrap().y, 32.75);
+        let right = frame(2, 10, 3);
+        assert!(m.sample(&right, metrics(), start, true));
+        assert_eq!(m.caret(&right).unwrap().y, 32.75);
+        assert_eq!(m.caret(&right).unwrap().x, 16.0);
+        assert!(!m.sample(&right, metrics(), start + Duration::from_millis(105), true));
+        assert_eq!(m.offset(&right, 1), 0.0);
+        m.resume_keyboard(&right, metrics(), 3.5, start);
+        assert!(!m.sample(&right, metrics(), start, false));
+        assert!(m.caret(&right).is_none());
     }
 
     #[test]

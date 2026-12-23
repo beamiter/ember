@@ -7597,6 +7597,20 @@ impl eframe::App for TerminalApp {
                     .position(|pane| pane.id == self.layout().focused_pane_id)
             });
             let active_pane_renderer_idx = active_pane_renderer_idx.flatten();
+            // A native Vim gesture suppresses the terminal's mouse handler.
+            // The resulting hover-only egui widget loses its keyboard lock.
+            // Reclaim it on the next interactive paint, before repeated Tab
+            // presses can walk the sidebar while browsing completion items.
+            if native_vim9_pointer_claimed && pointer_targets_terminal {
+                if let Some(index) = active_pane_renderer_idx {
+                    if let Some(renderer) = self.pane_renderers.get_mut(index) {
+                        renderer.request_keyboard_focus();
+                    }
+                } else {
+                    self.renderer.request_keyboard_focus();
+                }
+                ctx.request_repaint();
+            }
             let active_terminal_content_rect = if let Some(index) = active_pane_renderer_idx {
                 self.pane_renderers
                     .get(index)

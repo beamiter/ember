@@ -16,6 +16,9 @@ use std::sync::Arc;
 
 #[path = "vim9_motion.rs"]
 mod motion;
+#[path = "vim9_pointer.rs"]
+mod pointer;
+use pointer::{Hit, MenuInput};
 
 #[cfg(all(test, unix))]
 #[path = "vim9_native_input_tests.rs"]
@@ -26,6 +29,8 @@ mod native_input_tests;
 #[derive(Default)]
 pub struct DirectInput {
     navigation: motion::Navigation,
+    completion: pointer::Completion,
+    precision: pointer::Precision,
     scrolls: HashMap<i64, Vim9PixelScroll>,
     instant_wheel: bool,
     pointer: Option<NativePointer>,
@@ -45,6 +50,7 @@ struct PresentedFrame {
 }
 
 struct NativePointer {
+    drag: pointer::Drag,
     gesture: u64,
     target: Vim9BufferPosition,
     metrics: Vim9RenderMetrics,
@@ -66,6 +72,7 @@ impl DirectInput {
     /// of a semantic drag into an orphan legacy mouse report after Escape.
     pub fn cancel(&mut self) {
         self.scrolls.clear();
+        self.precision = pointer::Precision::default();
         // Keep the visible image's ownership until its replacement is painted.
         // A key/toolbar action may cancel before this frame's pointer admission.
         self.presentation_retired = true;
@@ -73,6 +80,107 @@ impl DirectInput {
             pointer.cancelled = true;
             pointer.queued = None;
         }
+    }
+
+    pub fn keyboard_handoff(&mut self) {
+        if let Some(image) = self
+            .presented
+            .as_ref()
+            .filter(|_| !self.presentation_retired)
+        {
+            let id = image.frame.window;
+            if self
+                .scrolls
+                .get(&id)
+                .is_some_and(|scroll| scroll.request_id().is_none())
+            {
+                self.navigation.resume_keyboard(
+                    &image.frame,
+                    image.metrics,
+                    image.offsets.get(&id).copied().unwrap_or_default(),
+                    std::time::Instant::now(),
+                );
+            }
+        }
+        self.completion = pointer::Completion::default();
+    }
+
+    /// Old menu cells are never reinterpreted as a buffer target before
+    /// the next paint. A failed command similarly consumes its own event.
+    pub fn menu_hit(&self, point: egui::Pos2) -> bool {
+        self.presented
+            .as_ref()
+            .is_some_and(|image| Hit::at(&image.frame, image.metrics, point.x, point.y).is_some())
+    }
+
+    /// A slow refresh may collect both clicks, or a release followed by
+    /// the next click. Egui's per-frame button booleans lose that ordering.
+    pub fn menu_buttons(
+        &mut self,
+        frame: &Vim9RenderFrame,
+        geometry: Vim9RenderMetrics,
+        events: &[egui::Event],
+        session: &Vim9Session,
+    ) -> bool {
+        if self.pointer.is_some() {
+            return false;
+        }
+        let mut held = self.discarded_pointer;
+        let mut claimed = held;
+        for event in events {
+            let egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers,
+            } = event
+            else {
+                continue;
+            };
+            if !pressed {
+                held = false;
+            } else if !held {
+                if !modifiers.is_none() || !self.menu_input(frame, geometry, *pos, None, session) {
+                    break;
+                }
+                claimed = true;
+                held = true;
+            }
+        }
+        if claimed {
+            self.discard_press();
+        }
+        claimed
+    }
+
+    pub fn menu_input(
+        &mut self,
+        frame: &Vim9RenderFrame,
+        geometry: Vim9RenderMetrics,
+        point: egui::Pos2,
+        wheel: Option<f64>,
+        session: &Vim9Session,
+    ) -> bool {
+        let Some(image) = &self.presented else {
+            return false;
+        };
+        let Some(hit) = Hit::at(&image.frame, image.metrics, point.x, point.y) else {
+            self.completion = pointer::Completion::default();
+            return false;
+        };
+        if image.metrics == geometry && hit.current(frame) {
+            let now = std::time::Instant::now();
+            let action = match wheel {
+                Some(delta) => self.completion.wheel(&image.frame, hit, delta, now),
+                None => self
+                    .completion
+                    .press(&image.frame, hit, point.x, point.y, now),
+            };
+            if let MenuInput::Send(command) = action {
+                let _ = session.send(command);
+            }
+        }
+        true
     }
 
     pub fn pointer_captured(&self) -> bool {
@@ -170,7 +278,9 @@ impl DirectInput {
             .any(|scroll| scroll.request_id().is_some() || scroll.is_animating())
             || self.pointer.as_ref().is_some_and(|pointer| {
                 !pointer.cancelled
-                    && (pointer.queued.is_some() || session.command_pending(pointer.request))
+                    && (pointer.queued.is_some()
+                        || session.command_pending(pointer.request)
+                        || (!pointer.released && pointer.drag.extending()))
             })
     }
 
@@ -240,7 +350,11 @@ impl DirectInput {
             .scrolls
             .get_mut(&window)
             .expect("bound window inserted above");
-        if discrete && !self.instant_wheel {
+        if self
+            .precision
+            .eased(window, discrete, std::time::Instant::now())
+            && !self.instant_wheel
+        {
             scroll.push_wheel(delta);
         } else {
             scroll.push(delta);
@@ -262,7 +376,13 @@ impl DirectInput {
             return 0.0;
         }
         self.scrolls.get(&window).map_or_else(
-            || self.navigation.offset(frame, window),
+            || {
+                self.pointer
+                    .as_ref()
+                    .filter(|p| !p.cancelled)
+                    .and_then(|p| p.drag.offset(frame, window, geometry))
+                    .unwrap_or_else(|| self.navigation.offset(frame, window))
+            },
             |scroll| scroll.offset(frame, geometry),
         )
     }
@@ -481,7 +601,14 @@ impl DirectInput {
         for scroll in self.scrolls.values_mut() {
             scroll.stop_animation();
         }
+        let image = self.presented.as_ref().expect("presented anchor");
+        let dy = image
+            .offsets
+            .get(&anchor.position.window)
+            .copied()
+            .unwrap_or_default();
         self.pointer = Some(NativePointer {
+            drag: pointer::Drag::begin(&image.frame, anchor.position.window, dy),
             gesture,
             target: anchor.position,
             metrics: geometry,
@@ -505,20 +632,28 @@ impl DirectInput {
             return false;
         };
         if !pointer.cancelled && !pointer.released {
-            let target = point.and_then(|point| self.presented_anchor(frame, geometry, point));
-            let target = target
-                .filter(|anchor| {
-                    (
-                        anchor.position.window,
-                        anchor.position.buffer,
-                        anchor.position.changedtick,
-                    ) == (
-                        pointer.target.window,
-                        pointer.target.buffer,
-                        pointer.target.changedtick,
-                    )
-                })
-                .map(|anchor| anchor.position);
+            let target = point.and_then(|point| {
+                let image = self.presented.as_ref()?;
+                if self.presentation_retired || !same_layout(image, frame, geometry) {
+                    return None;
+                }
+                let offset = image
+                    .offsets
+                    .get(&pointer.target.window)
+                    .copied()
+                    .unwrap_or_default();
+                pointer.drag.target(
+                    &image.frame,
+                    frame,
+                    geometry,
+                    offset,
+                    pointer.target,
+                    point.x,
+                    point.y,
+                    released,
+                    std::time::Instant::now(),
+                )
+            });
             if released {
                 pointer.queued =
                     Some((target.unwrap_or(pointer.target), Vim9PointerPhase::Release));
@@ -956,6 +1091,18 @@ pub(crate) fn paint(
         || font_size <= 0.0
     {
         return;
+    }
+    if frame.completion.is_some()
+        && painter.ctx().input(|i| {
+            i.pointer.hover_pos().is_some_and(|p| {
+                Hit::at(frame, metrics(content, cell_width, line_height), p.x, p.y)
+                    .is_some_and(|hit| hit.selectable())
+            })
+        })
+    {
+        painter
+            .ctx()
+            .set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let cursor_on = if frame.cursor.appearance.is_some() {
         let mut blink = scroll.cursor_blink.borrow_mut();
@@ -3444,6 +3591,63 @@ mod tests {
     }
 
     #[test]
+    fn drag_tracks_original_split_including_edges_and_never_retargets_an_edit() {
+        let frame = direct_frame(10);
+        let m = Vim9RenderMetrics {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            cell_width: 8.0,
+            line_height: 20.0,
+        };
+        let id = 1;
+        let now = std::time::Instant::now();
+        let mut drag = pointer::Drag::begin(&frame, id, -5.0);
+        let view = Vim9Viewport::new(&frame, id, m, -5.0).unwrap();
+        let x = view.clip().x + 10.0;
+        let y = view.clip().y + 4.0;
+        let from = view.anchor_at(x, y).unwrap().position;
+        assert_eq!(drag.offset(&frame, id, m), Some(-5.0));
+        let left = drag
+            .target(&frame, &frame, m, -5.0, from, -30.0, y, false, now)
+            .unwrap();
+        assert_eq!(
+            (left.window, left.line, left.byte_column),
+            (id, from.line, 0)
+        );
+        let right = drag
+            .target(&frame, &frame, m, -5.0, left, 900.0, y, false, now)
+            .unwrap();
+        assert_eq!(
+            (right.window, right.line, right.byte_column),
+            (id, from.line, 4)
+        );
+        let beyond = view.clip().y + view.clip().height + 10.0;
+        let edge = drag
+            .target(&frame, &frame, m, 0.0, right, x, beyond, false, now)
+            .unwrap();
+        assert_eq!(edge.line, from.line + view.clip().height as u64 / 20);
+        assert!(drag.extending());
+        assert!(drag
+            .target(&frame, &frame, m, 0.0, edge, x, beyond, false, now)
+            .is_none());
+        assert_eq!(
+            drag.target(&frame, &frame, m, 0.0, edge, x, beyond, true, now),
+            Some(edge)
+        );
+        assert!(!drag.extending());
+        let mut replacement: Vim9RenderFrame = (*frame).clone();
+        replacement
+            .windows
+            .iter_mut()
+            .find(|w| w.window == id)
+            .unwrap()
+            .changedtick += 1;
+        assert!(drag
+            .target(&frame, &replacement, m, 0.0, edge, x, y, false, now)
+            .is_none());
+    }
+
+    #[test]
     fn keyboard_caret_and_ime_use_the_same_display_sample() {
         let mut source = direct_frame(10);
         Arc::make_mut(&mut source).mode = "n".into();
@@ -3779,6 +3983,7 @@ mod tests {
     fn cancelled_native_drag_owns_its_release_without_replaying_a_target() {
         let mut direct = DirectInput {
             pointer: Some(NativePointer {
+                drag: pointer::Drag::default(),
                 gesture: 1,
                 request: 7,
                 target: Vim9BufferPosition {

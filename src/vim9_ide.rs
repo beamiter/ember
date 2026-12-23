@@ -2080,6 +2080,25 @@ impl TerminalApp {
                     input.viewport().focused.unwrap_or(true),
                 )
             });
+        // A press and a long drag may arrive before the same refresh. Use
+        // the actual press coordinates for acquisition, then follow the
+        // latest pointer when emitting a coalesced drag/release.
+        let press_point = if pressed {
+            ctx.input(|input| {
+                input.events.iter().find_map(|e| match e {
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        ..
+                    } => Some(*pos),
+                    _ => None,
+                })
+            })
+            .or(point)
+        } else {
+            point
+        };
         let active_id = self
             .session_manager
             .get_active_session_mut()
@@ -2092,7 +2111,19 @@ impl TerminalApp {
             let mut input = editor.native_input.lock();
             input.retire_unpainted(ctx);
             if blocked || id != &active_id {
-                if any_pressed && point.is_some_and(|point| input.presented_fraction_at(point)) {
+                if keyboard
+                    && id == &active_id
+                    && enabled
+                    && focused
+                    && self.config.vim9.smooth_scroll
+                {
+                    input.keyboard_handoff();
+                }
+                if any_pressed
+                    && press_point.is_some_and(|point| {
+                        input.presented_fraction_at(point) || input.menu_hit(point)
+                    })
+                {
                     input.discard_press();
                 }
                 input.cancel();
@@ -2142,7 +2173,8 @@ impl TerminalApp {
         };
         let mut direct = editor.native_input.lock();
         let fractional_press =
-            any_pressed && point.is_some_and(|point| direct.presented_fraction_at(point));
+            any_pressed && press_point.is_some_and(|point| direct.presented_fraction_at(point));
+        let menu_point = press_point.filter(|p| direct.menu_hit(*p));
         let snapshot = editor.session.input_snapshot();
         let Some(frame) = snapshot.frame.as_ref().filter(|frame| {
             owns_native
@@ -2151,21 +2183,73 @@ impl TerminalApp {
                 && renderer.native_vim9_identity == Some(editor.session.entry_id())
                 && crate::vim9_buffer::usable(frame, rows, columns)
         }) else {
-            if fractional_press {
+            if fractional_press || (menu_point.is_some() && any_pressed) {
                 direct.discard_press();
             }
             direct.cancel();
             return claimed | direct.finish_cancelled_pointer(any_down);
         };
+        let plain = !modifiers.ctrl && !modifiers.command && !modifiers.shift && !modifiers.alt;
+        if pressed
+            && menu_point.is_some()
+            && self.terminal_mouse_capture.is_none()
+            && direct.menu_buttons(frame, geometry, &self.frame_events, &editor.session)
+        {
+            ctx.request_repaint();
+            return claimed | direct.finish_cancelled_pointer(any_down);
+        }
+        if let Some(p) = menu_point
+            .filter(|_| self.terminal_mouse_capture.is_none() && !direct.pointer_captured())
+        {
+            if !any_down
+                && !any_pressed
+                && plain
+                && self.alternate_scroll_wheel.native_wheel_available()
+            {
+                let wheel = |event: &egui::Event| {
+                    let delta = crate::vim9_buffer::wheel_lines(event, geometry.line_height, 1)?;
+                    Some(
+                        if matches!(
+                            event,
+                            egui::Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Line,
+                                ..
+                            }
+                        ) {
+                            delta / 3.0
+                        } else {
+                            delta
+                        },
+                    )
+                };
+                let mut deltas = self.frame_events.iter().filter_map(wheel);
+                if let Some(first) = deltas.next() {
+                    direct.menu_input(
+                        frame,
+                        geometry,
+                        p,
+                        Some(deltas.fold(first, |a, b| a + b)),
+                        &editor.session,
+                    );
+                    self.alternate_scroll_wheel
+                        .claim_native_wheel(|event| wheel(event).is_some());
+                    self.frame_events.retain(|event| wheel(event).is_none());
+                    ctx.input_mut(|input| {
+                        input.events.retain(|event| wheel(event).is_none());
+                        input.smooth_scroll_delta.y = 0.0;
+                    });
+                    ctx.request_repaint();
+                    return true;
+                }
+            }
+        }
         if frame.has_overlays() {
-            // Vim owns popup/completion mouse selection and wheel behavior. Stop
-            // obsolete buffer motion before allowing its original PTY input.
+            // All other popup input stays on Vim's compatibility path.
             direct.cancel();
             return claimed | direct.finish_cancelled_pointer(any_down);
         }
         direct.set_smooth(self.config.vim9.smooth_scroll);
         direct.reconcile(&snapshot, geometry);
-        let plain = !modifiers.ctrl && !modifiers.command && !modifiers.shift && !modifiers.alt;
         if !plain || (any_pressed && !pressed) {
             if fractional_press {
                 direct.discard_press();
@@ -2175,7 +2259,8 @@ impl TerminalApp {
         }
         // Reconciliation can invalidate the image's source or geometry before
         // the press is dispatched. Swallow that old-image gesture as a whole.
-        if fractional_press && point.is_some_and(|point| !direct.presented_fraction_at(point)) {
+        if fractional_press && press_point.is_some_and(|point| !direct.presented_fraction_at(point))
+        {
             direct.discard_press();
         }
         if direct.discarding_pointer() {
@@ -2185,7 +2270,7 @@ impl TerminalApp {
             direct.cancel();
         }
         if pressed && !direct.pointer_captured() && self.terminal_mouse_capture.is_none() {
-            if let Some(point) = point.filter(|point| content.contains(*point)) {
+            if let Some(point) = press_point.filter(|point| content.contains(*point)) {
                 claimed |= direct.press(frame, geometry, point, now, &editor.session);
             }
         }
