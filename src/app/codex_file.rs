@@ -153,11 +153,17 @@ fn batch(events: &[Event], mut held: Vec<Key>) -> Option<Batch> {
     })
 }
 
+// A synchronized redraw can show the cursor partway through the frame.
+// Ownership survives that redraw, but only a complete frame with the cursor
+// hidden can start or complete an action.
+fn preview_context(terminal: &TerminalState) -> bool {
+    terminal.host_window_focused()
+        && terminal.is_alt_buffer_active()
+        && terminal.preedit_text.is_empty()
+}
+
 fn screen(terminal: &mut TerminalState) -> Option<(String, ProjectedViewport)> {
-    if !terminal.host_window_focused()
-        || !terminal.is_alt_buffer_active()
-        || terminal.is_cursor_visible()
-        || terminal.vt.sync_output.active
+    if !preview_context(terminal) || terminal.vt.sync_output.active || terminal.is_cursor_visible()
     {
         return None;
     }
@@ -257,9 +263,12 @@ pub(crate) fn route(
         return None;
     }
     let mut terminal = session.terminal.lock();
-    if !terminal.is_alt_buffer_active() {
+    if !preview_context(&terminal) {
         return None;
     }
+    let holding = session
+        .terminal_presentation
+        .holding_frame(&terminal, Instant::now());
     if let Some(mut pending) = pending {
         let Gesture::Key(action) = gesture else {
             return None;
@@ -271,22 +280,14 @@ pub(crate) fn route(
             return None;
         }
         let pid = session.get_shell_pid();
-        let valid = if terminal.vt.sync_output.active {
-            // Hold only for an existing transaction. Never inspect a partial
-            // grid or issue an action before poll_codex_file rechecks focus.
+        let valid = if holding {
+            // Buffer behind an existing transaction during either a sync
+            // redraw or a retained resize frame. poll_codex_file will check
+            // the published panel before performing any action.
             pending.preview.queueable()
                 && !pending.preview.action_timed_out()
-                && terminal.host_window_focused()
-                && !terminal.is_cursor_visible()
-                && terminal.preedit_text.is_empty()
                 && foreground_codex(pid) == Some(pending.foreground)
         } else {
-            if session
-                .terminal_presentation
-                .holding_frame(&terminal, Instant::now())
-            {
-                return None;
-            }
             let (text, _) = screen(&mut terminal)?;
             pending.preview.can_enqueue(&text, pid)
         };
@@ -302,11 +303,7 @@ pub(crate) fn route(
         state.pending = Some(pending);
         return Some(gesture);
     }
-    if terminal.vt.sync_output.active
-        || session
-            .terminal_presentation
-            .holding_frame(&terminal, Instant::now())
-    {
+    if holding {
         return None;
     }
     let action = match gesture {
@@ -413,7 +410,8 @@ impl TerminalApp {
         }
         let index = self.session_manager.active_index();
         let session = &self.session_manager.sessions()[index];
-        if session.shell.view_ticket() != pending.view
+        if !session.shell.view_attached()
+            || session.shell.view_ticket() != pending.view
             || session.shell.output_finished()
             || session.shell.foreground_pgid() != Some(pending.foreground)
         {
@@ -422,10 +420,12 @@ impl TerminalApp {
         let pid = session.get_shell_pid();
         let (text, frame) = {
             let mut terminal = session.terminal.lock();
-            if terminal.vt.sync_output.active
-                || session
-                    .terminal_presentation
-                    .holding_frame(&terminal, Instant::now())
+            if !preview_context(&terminal) {
+                return;
+            }
+            if session
+                .terminal_presentation
+                .holding_frame(&terminal, Instant::now())
             {
                 drop(terminal);
                 return self.wait_for_preview(ctx, pending);
@@ -690,6 +690,23 @@ mod tests {
         ] {
             assert_eq!(gesture(&events), None, "{events:?}");
         }
+    }
+
+    #[test]
+    fn synchronized_cursor_changes_keep_ownership_but_never_authorize_an_action() {
+        let mut t = TerminalState::new(12, 4);
+        t.set_host_window_focused(true);
+        t.process_input(b"\x1b[?1049h\x1b[?25h\x1b[?2026h");
+        assert!(crate::session::TerminalPresentation::default().holding_frame(&t, Instant::now()));
+        assert!(preview_context(&t));
+        assert!(screen(&mut t).is_none());
+        t.set_host_window_focused(false);
+        assert!(!preview_context(&t));
+        t.set_host_window_focused(true);
+        t.process_input(b"\x1b[?2026l");
+        assert!(screen(&mut t).is_none());
+        t.process_input(b"\x1b[?25l");
+        assert!(screen(&mut t).is_some());
     }
 
     #[test]
