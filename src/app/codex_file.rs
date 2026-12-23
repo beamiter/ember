@@ -414,8 +414,8 @@ mod tests {
     }
 
     #[test]
-    fn key_actions_require_matching_lowercase_text() {
-        for ch in "oefvtsbdyxrhawlinguz".chars() {
+    fn key_actions_require_matching_plain_text() {
+        for ch in "oefvtsbdyxrhawlinguz012345678".chars() {
             let action = Action::key(ch).expect("known preview shortcut");
             let text = ch.to_string();
             let key = Key::from_name(&text).unwrap();
@@ -430,10 +430,12 @@ mod tests {
                 gesture(&[press.clone(), Event::Text(text.clone())]),
                 Some(Gesture::Key(action))
             );
-            assert_eq!(
-                gesture(&[press.clone(), Event::Text(text.to_uppercase())]),
-                None
-            );
+            if ch.is_ascii_alphabetic() {
+                assert_eq!(
+                    gesture(&[press.clone(), Event::Text(text.to_uppercase())]),
+                    None
+                );
+            }
             assert_eq!(gesture(&[press.clone(), Event::Text(text.repeat(2))]), None);
             let mismatch = if key == Key::E { "f" } else { "e" };
             assert_eq!(gesture(&[press, Event::Text(mismatch.into())]), None);
