@@ -228,6 +228,18 @@ fn toggle(
         })
 }
 
+// The runtime probes tcgetpgrp with a try_lock. A transient miss while
+// applying PTY output is not evidence of a new job. Only an existing
+// transaction may wait; it must pass the native check again before acting.
+fn pending_owner(native: Option<i32>, codex: Option<i32>, expected: i32) -> Resume {
+    match native {
+        _ if codex != Some(expected) => Resume::Cancel,
+        Some(group) if group == expected => Resume::Ready,
+        Some(_) => Resume::Cancel,
+        None => Resume::Waiting,
+    }
+}
+
 pub(crate) fn route(
     state: &mut State,
     events: &[Event],
@@ -284,20 +296,23 @@ pub(crate) fn route(
         let Gesture::Key(action) = gesture else {
             return None;
         };
-        if !action.queueable()
-            || pending.view != session.shell.view_ticket()
-            || session.shell.foreground_pgid() != Some(pending.foreground)
-        {
+        if !action.queueable() || pending.view != session.shell.view_ticket() {
             return None;
         }
         let pid = session.get_shell_pid();
+        if pending_owner(
+            session.shell.foreground_pgid(),
+            foreground_codex(pid),
+            pending.foreground,
+        ) == Resume::Cancel
+        {
+            return None;
+        }
         let valid = if holding {
             // Buffer behind an existing transaction during either a sync
             // redraw or a retained resize frame. poll_codex_file will check
             // the published panel before performing any action.
-            pending.preview.queueable()
-                && !pending.preview.action_timed_out()
-                && foreground_codex(pid) == Some(pending.foreground)
+            pending.preview.queueable() && !pending.preview.action_timed_out()
         } else {
             let (text, _) = screen(&mut terminal)?;
             pending.preview.can_enqueue(&text, pid)
@@ -424,24 +439,38 @@ impl TerminalApp {
         if !session.shell.view_attached()
             || session.shell.view_ticket() != pending.view
             || session.shell.output_finished()
-            || session.shell.foreground_pgid() != Some(pending.foreground)
         {
             return;
         }
         let pid = session.get_shell_pid();
+        let owner = pending_owner(
+            session.shell.foreground_pgid(),
+            foreground_codex(pid),
+            pending.foreground,
+        );
+        if owner == Resume::Cancel {
+            return;
+        }
         let (text, frame) = {
             let mut terminal = session.terminal.lock();
             if !preview_context(&terminal) {
                 return;
             }
-            if session
-                .terminal_presentation
-                .holding_frame(&terminal, Instant::now())
+            if owner == Resume::Waiting
+                || session
+                    .terminal_presentation
+                    .holding_frame(&terminal, Instant::now())
             {
                 drop(terminal);
                 return self.wait_for_preview(ctx, pending);
             }
             let Some(frame) = screen(&mut terminal) else {
+                // The cursor or projection can change during the first
+                // toggle. Only wait for the matching path acknowledgement.
+                if matches!(pending.request, Request::Path) && pending.preview.queueable() {
+                    drop(terminal);
+                    return self.wait_for_preview(ctx, pending);
+                }
                 return;
             };
             frame
@@ -573,6 +602,21 @@ mod tests {
 
     fn gesture(events: &[Event]) -> Option<Gesture> {
         batch(events, Vec::new()).map(|batch| batch.first)
+    }
+
+    #[test]
+    fn busy_pty_may_wait_but_can_never_authorize_a_pending_action() {
+        assert_eq!(pending_owner(None, Some(42), 42), Resume::Waiting);
+        assert_eq!(pending_owner(Some(42), Some(42), 42), Resume::Ready);
+        for (native, procfs) in [
+            (None, None),
+            (None, Some(41)),
+            (Some(41), Some(42)),
+            (Some(42), None),
+            (Some(42), Some(41)),
+        ] {
+            assert_eq!(pending_owner(native, procfs, 42), Resume::Cancel);
+        }
     }
 
     #[test]
