@@ -15,6 +15,7 @@ use jterm_engine::input::{
     KittyEventType, KittyKeyReport, Modifiers as WireModifiers, KITTY_DISAMBIGUATE,
     KITTY_REPORT_ALL_KEYS, KITTY_REPORT_ALTERNATE_KEYS, KITTY_REPORT_EVENT_TYPES,
 };
+pub use kitty_textures::{VideoTextureFrame, VideoTextureProvider};
 use smallvec::SmallVec;
 use std::borrow::Cow;
 
@@ -2136,6 +2137,12 @@ pub struct TerminalRenderer {
 }
 
 impl TerminalRenderer {
+    /// Install an optional GPU-resident video source before playback starts.
+    /// The callback is local to this renderer and only runs on the WGPU path.
+    pub fn set_video_texture_provider(&mut self, provider: Option<VideoTextureProvider>) {
+        self.texture_cache.provider = provider;
+    }
+
     const SCROLLBAR_WIDTH: f32 = 6.0;
     const SCROLLBAR_GAP: f32 = 2.0;
     const MIN_THUMB_HEIGHT: f32 = 24.0;
@@ -3232,10 +3239,14 @@ impl TerminalRenderer {
             let scale = (display_width / placement.source_width as f32)
                 .max(full_display_height / placement.source_height as f32)
                 * pixels_per_point;
-            let Some(texture) =
-                self.texture_cache
-                    .get(ctx, image, image_rect, painter.clip_rect(), scale)
-            else {
+            let Some(texture) = self.texture_cache.for_paint(
+                ctx,
+                image,
+                image_rect,
+                painter.clip_rect(),
+                scale,
+                self.wgpu_render_state.as_ref(),
+            ) else {
                 continue;
             };
             let u0 = placement.source_x as f32 / image.width as f32;
@@ -3270,7 +3281,7 @@ impl TerminalRenderer {
                         color: Color32::WHITE,
                     },
                 ],
-                texture_id: texture.id(),
+                texture_id: texture.id,
             };
             painter.add(egui::Shape::mesh(mesh));
             // Only a successfully painted foreground placement can be clicked.
@@ -3279,7 +3290,7 @@ impl TerminalRenderer {
             if let Some(point) = pointer {
                 let visible = image_rect.intersect(painter.clip_rect());
                 if visible.is_positive() && visible.contains(point) {
-                    hit = Some((image.clone(), visible));
+                    hit = texture.source(image).map(|source| (source, visible));
                 }
             }
         }

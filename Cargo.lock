@@ -1277,6 +1277,7 @@ dependencies = [
  "pango",
  "pangocairo",
  "parking_lot",
+ "pollster",
  "regex",
  "serde",
  "serde_json",

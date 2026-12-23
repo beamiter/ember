@@ -58,9 +58,6 @@ impl super::TerminalState {
 
     fn display_inline_media(&mut self, file: &[u8]) -> Option<()> {
         let screen = &self.vt.screen;
-        if screen.pending_wrap {
-            return None;
-        }
         let col = screen.cursor_col;
         let viewport = (screen.grid.row_len(), screen.grid.rows());
         let (width, height) = self.kitty_graphics.cell_size_pixels();
@@ -68,9 +65,9 @@ impl super::TerminalState {
             width.clamp(1, u16::MAX.into()) as u16,
             height.clamp(1, u16::MAX.into()) as u16,
         );
-        let media = self
-            .kitty_graphics
-            .decode_media(file, cell, viewport, col)?;
+        let media =
+            self.kitty_graphics
+                .decode_media(file, cell, viewport, col, !screen.pending_wrap)?;
         let rows = usize::from(media.rows);
         let cols = usize::from(media.cols);
         // Anchor after any bottom-margin scroll so the placement has the

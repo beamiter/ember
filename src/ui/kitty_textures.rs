@@ -1,7 +1,8 @@
 //! Per-renderer Kitty textures. Placements still use the original image's
 //! coordinate system; only the pixels uploaded to egui change resolution.
 use crate::kitty_graphics::KittyImage;
-use egui::{Color32, ColorImage, Rect, TextureHandle};
+use egui::{Color32, ColorImage, Rect, TextureHandle, TextureId};
+use egui_wgpu::RenderState;
 use image::{GenericImageView, Rgba};
 use lru::LruCache;
 use std::num::NonZeroUsize;
@@ -22,17 +23,158 @@ struct Key {
 struct Entry {
     frame: usize,
     source: Weak<Vec<u8>>,
-    texture: TextureHandle,
+    texture: Texture,
+}
+
+enum Texture {
+    Managed(TextureHandle),
+    Native(Native),
+}
+
+// Registered native views bypass ColorImage conversion, thumbnail filtering
+// and egui's texture delta queue. The renderer owns the corresponding binding.
+struct Native {
+    renderer: Weak<egui::epaint::mutex::RwLock<egui_wgpu::Renderer>>,
+    id: TextureId,
+    texture: wgpu::Texture,
+    imported: bool,
+}
+
+impl Drop for Native {
+    fn drop(&mut self) {
+        if let Some(renderer) = self.renderer.upgrade() {
+            renderer.write().free_texture(&self.id);
+        }
+    }
+}
+
+impl Native {
+    fn belongs_to(&self, state: &RenderState) -> bool {
+        self.renderer.ptr_eq(&Arc::downgrade(&state.renderer))
+    }
+
+    fn allocate(state: &RenderState, key: Key, pixels: &[u8]) -> Self {
+        let texture = state.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("inline video"),
+            size: key.extent(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        Self::upload(state, &texture, pixels);
+        Self::bind(state, texture, false)
+    }
+
+    fn bind(state: &RenderState, texture: wgpu::Texture, imported: bool) -> Self {
+        let id = state.renderer.write().register_native_texture(
+            &state.device,
+            &texture.create_view(&Default::default()),
+            wgpu::FilterMode::Linear,
+        );
+        Self {
+            renderer: Arc::downgrade(&state.renderer),
+            id,
+            texture,
+            imported,
+        }
+    }
+
+    fn upload(state: &RenderState, texture: &wgpu::Texture, pixels: &[u8]) {
+        state.queue.write_texture(
+            texture.as_image_copy(),
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * texture.width()),
+                rows_per_image: None,
+            },
+            texture.size(),
+        );
+    }
+}
+
+/// A frame ready for sampling on this renderer's WGPU queue. The texture
+/// must be a full-size, single-sampled, opaque Rgba8Unorm 2D texture with
+/// TEXTURE_BINDING usage on the supplied device. Producer ownership is
+/// shared via WGPU's refcounted handle. No CPU copy or readback is needed.
+pub struct VideoTextureFrame {
+    pub texture: wgpu::Texture,
+    pub next_in: Option<std::time::Duration>,
+}
+
+/// Called before starting the built-in player, only for visible streams.
+/// A trusted host can claim `take_stream_input` on first use and decode on
+/// a worker. Return a valid frame (or poster) on every subsequent call, or
+/// return None *without* claiming the stream to use the built-in decoder.
+/// PTY bytes cannot register this callback. Never block the UI thread.
+pub type VideoTextureProvider = Arc<
+    dyn Fn(
+            &RenderState,
+            &jterm_core::inline_media::InlineRaster,
+            std::time::Instant,
+        ) -> Option<VideoTextureFrame>
+        + Send
+        + Sync,
+>;
+
+impl Key {
+    fn extent(self) -> wgpu::Extent3d {
+        wgpu::Extent3d {
+            width: self.width,
+            height: self.height,
+            depth_or_array_layers: 1,
+        }
+    }
+
+    fn accepts(self, texture: &wgpu::Texture) -> bool {
+        texture.size() == self.extent()
+            && texture.dimension() == wgpu::TextureDimension::D2
+            && texture.sample_count() == 1
+            && texture.format() == wgpu::TextureFormat::Rgba8Unorm
+            && texture
+                .usage()
+                .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+    }
+}
+
+pub(super) struct Painted {
+    pub(super) id: TextureId,
+    stream_pixels: Option<Arc<Vec<u8>>>,
+}
+
+impl Painted {
+    /// Keep the exact frame the user saw alive for image open/copy jobs.
+    /// GPU-only hosts never incur a readback or export a blank poster.
+    pub(super) fn source(self, image: &KittyImage) -> Option<KittyImage> {
+        let mut source = image.clone();
+        if image
+            .playback
+            .as_ref()
+            .is_some_and(|p| p.raster().is_stream())
+        {
+            source.data = self.stream_pixels?;
+            source.playback = None;
+        }
+        Some(source)
+    }
 }
 
 pub(super) struct Cache {
     entries: LruCache<Key, Entry>,
+    // An evicted view may still be referenced by this pass's mesh.
+    retired: Vec<Native>,
+    pub(super) provider: Option<VideoTextureProvider>,
     bytes: usize,
 }
 
 impl Default for Cache {
     fn default() -> Self {
         Self {
+            retired: Vec::new(),
+            provider: None,
             entries: LruCache::new(NonZeroUsize::new(MAX_ENTRIES).unwrap()),
             bytes: 0,
         }
@@ -97,6 +239,7 @@ impl Cache {
     // Do not evict imagery owned by another tab or a held presentation
     // frame. A delete can release all sizes once the last source is gone.
     pub(super) fn prune(&mut self) {
+        self.retired.clear();
         let stale: Vec<_> = self
             .entries
             .iter()
@@ -109,7 +252,81 @@ impl Cache {
         }
     }
 
-    pub(super) fn get(
+    fn evict(&mut self, key: Key) {
+        if let Some(entry) = self.entries.pop(&key) {
+            self.bytes -= key.bytes();
+            if let Texture::Native(view) = entry.texture {
+                self.retired.push(view);
+            }
+        }
+    }
+
+    fn insert(&mut self, image: &KittyImage, key: Key, frame: usize, texture: Texture) {
+        while self.bytes + key.bytes() > MAX_BYTES || self.entries.len() >= MAX_ENTRIES {
+            let (old, _) = self.entries.peek_lru().expect("the new texture fits alone");
+            self.evict(*old);
+        }
+        self.entries.put(
+            key,
+            Entry {
+                frame,
+                source: Arc::downgrade(&image.data),
+                texture,
+            },
+        );
+        self.bytes += key.bytes();
+    }
+
+    fn imported(
+        &mut self,
+        image: &KittyImage,
+        key: Key,
+        state: &RenderState,
+        texture: wgpu::Texture,
+    ) -> TextureId {
+        if let Some(entry) = self.entries.get(&key) {
+            if let Texture::Native(view) = &entry.texture {
+                if view.belongs_to(state) && view.imported && view.texture == texture {
+                    return view.id;
+                }
+            }
+        }
+        self.evict(key);
+        let view = Native::bind(state, texture, true);
+        let id = view.id;
+        self.insert(image, key, 0, Texture::Native(view));
+        id
+    }
+
+    fn upload(
+        &mut self,
+        image: &KittyImage,
+        key: Key,
+        state: &RenderState,
+        frame: usize,
+        data: &[u8],
+    ) -> TextureId {
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if let Texture::Native(view) = &entry.texture {
+                if view.belongs_to(state) && !view.imported {
+                    if entry.frame != frame {
+                        Native::upload(state, &view.texture, data);
+                        entry.frame = frame;
+                    }
+                    return view.id;
+                }
+            }
+        }
+        // Never upload fallback bytes into a producer-owned texture.
+        self.evict(key);
+        let view = Native::allocate(state, key, data);
+        let id = view.id;
+        self.insert(image, key, frame, Texture::Native(view));
+        id
+    }
+
+    #[cfg(test)]
+    fn get(
         &mut self,
         ctx: &egui::Context,
         image: &KittyImage,
@@ -117,6 +334,22 @@ impl Cache {
         clip: Rect,
         scale: f32,
     ) -> Option<TextureHandle> {
+        let id = self.for_paint(ctx, image, rect, clip, scale, None)?.id;
+        match &self.entries.peek_mru()?.1.texture {
+            Texture::Managed(handle) if handle.id() == id => Some(handle.clone()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn for_paint(
+        &mut self,
+        ctx: &egui::Context,
+        image: &KittyImage,
+        rect: Rect,
+        clip: Rect,
+        scale: f32,
+        gpu: Option<&RenderState>,
+    ) -> Option<Painted> {
         if !rect.intersect(clip).is_positive() {
             return None;
         }
@@ -126,39 +359,94 @@ impl Cache {
         if expected > MAX_BYTES {
             return None;
         }
-        let key = Key::for_scale(image, scale, ctx.input(|i| i.max_texture_side))?;
-        let (frame, data) = if let Some(playback) = &image.playback {
-            let sample = playback.sample(std::time::Instant::now());
-            if let Some(delay) = sample.next_in {
-                ctx.request_repaint_after(delay);
+        let max_side = ctx.input(|i| i.max_texture_side);
+        let mut key = Key::for_scale(image, scale, max_side)?;
+        let now = std::time::Instant::now();
+        let stream_raster = image
+            .playback
+            .as_deref()
+            .map(|p| p.raster())
+            .filter(|r| r.is_stream());
+        // Stream frames are opaque (or a zero-filled transparent poster).
+        // Keep one native view at decoder resolution even across zooms.
+        let native = stream_raster.and(gpu).filter(|state| {
+            image.width.max(image.height) <= state.device.limits().max_texture_dimension_2d
+        });
+        if let (Some(state), Some(raster)) = (native, stream_raster) {
+            key.width = image.width;
+            key.height = image.height;
+            if let Some(frame) = self
+                .provider
+                .as_ref()
+                .and_then(|provider| provider(state, raster, now))
+                .filter(|frame| key.accepts(&frame.texture))
+            {
+                if let Some(delay) = frame.next_in {
+                    ctx.request_repaint_after(delay.saturating_sub(now.elapsed()));
+                }
+                return Some(Painted {
+                    id: self.imported(image, key, state, frame.texture),
+                    stream_pixels: None,
+                });
             }
-            (sample.index, sample.rgba)
+        }
+        // Glow still needs a managed ColorImage. For streams, skip CPU
+        // resampling and let the backend's linear sampler handle zooms.
+        if stream_raster.is_some() && image.width.max(image.height) as usize <= max_side {
+            key.width = image.width;
+            key.height = image.height;
+        }
+        let stream = stream_raster
+            .and_then(|raster| jterm_core::inline_media::sample_stream(raster, now, true));
+        let (frame, data, next) = if let Some(sample) = &stream {
+            (sample.index, sample.rgba.as_slice(), sample.next_in)
+        } else if let Some(playback) = &image.playback {
+            let sample = playback.sample(now);
+            (sample.index, sample.rgba, sample.next_in)
         } else {
-            (0, image.data.as_slice())
+            (0, image.data.as_slice(), None)
         };
+        if let Some(delay) = next {
+            ctx.request_repaint_after(delay.saturating_sub(now.elapsed()));
+        }
         if expected != data.len() {
             return None;
         }
+        let painted = |id| {
+            Some(Painted {
+                id,
+                stream_pixels: stream.as_ref().map(|frame| frame.rgba.clone()),
+            })
+        };
+        if let (Some(state), Some(_)) = (native, stream.as_ref()) {
+            return painted(self.upload(image, key, state, frame, data));
+        }
         if let Some(entry) = self.entries.get(&key).filter(|entry| entry.frame == frame) {
-            return Some(entry.texture.clone());
+            if let Texture::Managed(handle) = &entry.texture {
+                return painted(handle.id());
+            }
         }
         let size = [key.width as usize, key.height as usize];
         let color_image = if (key.width, key.height) == (image.width, image.height) {
-            ColorImage::from_rgba_unmultiplied(size, data)
+            if stream.is_some() {
+                ColorImage::new(size, bytemuck::cast_slice(data).to_vec())
+            } else {
+                ColorImage::from_rgba_unmultiplied(size, data)
+            }
         } else {
             let small = image::imageops::thumbnail(&Source(image, data), key.width, key.height);
             ColorImage::from_rgba_premultiplied(size, small.as_raw())
         };
-        // One texture per scale, even for indefinitely looping animations.
+        // A full update reallocates on egui-wgpu. At a fixed scale all
+        // frames have the same dimensions, so update the current texture.
         if let Some(entry) = self.entries.get_mut(&key) {
-            entry.frame = frame;
-            entry.texture.set(color_image, egui::TextureOptions::LINEAR);
-            return Some(entry.texture.clone());
+            if let Texture::Managed(handle) = &mut entry.texture {
+                entry.frame = frame;
+                handle.set_partial([0, 0], color_image, egui::TextureOptions::LINEAR);
+                return painted(handle.id());
+            }
         }
-        while self.bytes + key.bytes() > MAX_BYTES || self.entries.len() >= MAX_ENTRIES {
-            let (evicted, _) = self.entries.pop_lru()?;
-            self.bytes -= evicted.bytes();
-        }
+        self.evict(key);
         let texture = ctx.load_texture(
             format!(
                 "kitty_{}_{}_{}x{}",
@@ -167,16 +455,9 @@ impl Cache {
             color_image,
             egui::TextureOptions::LINEAR,
         );
-        self.entries.put(
-            key,
-            Entry {
-                frame,
-                source: Arc::downgrade(&image.data),
-                texture: texture.clone(),
-            },
-        );
-        self.bytes += key.bytes();
-        Some(texture)
+        let id = texture.id();
+        self.insert(image, key, frame, Texture::Managed(texture));
+        painted(id)
     }
 }
 
@@ -307,5 +588,137 @@ mod tests {
         drop(other_tab);
         cache.prune();
         assert_eq!((cache.len(), cache.bytes()), (0, 0));
+    }
+
+    /// Reproducible adapter test and upload microbenchmark. Explicitly opt
+    /// in so a headless builder without a graphics adapter still runs tests.
+    #[test]
+    #[ignore = "requires a WGPU adapter"]
+    fn stream_native_import_and_frame_upload() {
+        use jterm_core::inline_media::{decode_extended, Playback, MAX_MEDIA_PIXELS_BYTES};
+        use std::time::{Duration, Instant};
+        let state = pollster::block_on(RenderState::create(
+            &Default::default(),
+            &wgpu::Instance::default(),
+            None,
+            Default::default(),
+        ))
+        .expect("select a WGPU adapter");
+        let ctx = egui::Context::default();
+        let mut cache = Cache::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 180.));
+        let mut image = image(3, 640, 360);
+        let key = Key::for_scale(&image, 1., 2048).unwrap();
+        let mut packet = jterm_engine::terminal::STREAM_MAGIC.to_vec();
+        packet.extend_from_slice(&1u64.to_be_bytes());
+        packet.extend_from_slice(&0u32.to_be_bytes());
+        packet.extend_from_slice(&640u16.to_be_bytes());
+        packet.extend_from_slice(&360u16.to_be_bytes());
+        packet.extend_from_slice(&[24, 0]);
+        let raster = Arc::new(decode_extended(&packet, MAX_MEDIA_PIXELS_BYTES).unwrap());
+        image.playback = Some(Arc::new(Playback::new(raster.clone())));
+        // Deliberately omit COPY_DST. An accidental upload into this producer
+        // texture is a WGPU validation error.
+        let texture = state.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("imported test video"),
+            size: key.extent(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let imported = texture.clone();
+        cache.provider = Some(Arc::new(move |_, _, _| {
+            Some(VideoTextureFrame {
+                texture: imported.clone(),
+                next_in: None,
+            })
+        }));
+        let painted = cache
+            .for_paint(&ctx, &image, rect, rect, 0.5, Some(&state))
+            .unwrap();
+        let id = painted.id;
+        assert!(painted.source(&image).is_none());
+        assert!(matches!(id, TextureId::User(_)));
+        assert_eq!(
+            cache
+                .for_paint(&ctx, &image, rect, rect, 1., Some(&state))
+                .map(|t| t.id),
+            Some(id)
+        );
+        assert!(jterm_core::inline_media::take_stream_input(&raster).is_some());
+        assert!(state.renderer.read().texture(&id).is_some());
+        let Texture::Native(view) = &cache.entries.peek(&key).unwrap().texture else {
+            panic!()
+        };
+        assert_eq!(view.texture, texture);
+        let pixels = image.data.clone();
+        let source = Painted {
+            id,
+            stream_pixels: Some(pixels.clone()),
+        }
+        .source(&image)
+        .unwrap();
+        assert!(source.playback.is_none() && Arc::ptr_eq(&source.data, &pixels));
+        drop((pixels, source));
+        let handle = cache.upload(&image, key, &state, 0, &image.data);
+        assert_ne!(handle, id);
+        cache.prune();
+        assert!(state.renderer.read().texture(&id).is_none());
+        let fence = || {
+            let submission = state.queue.submit([]);
+            state
+                .device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: Some(Duration::from_secs(10)),
+                })
+                .unwrap();
+        };
+        fence();
+        let mut old = vec![];
+        let mut new = vec![];
+        let mut reuse = vec![];
+        let mut pixels = image.data.as_ref().clone();
+        for index in 1..=34 {
+            pixels[0] = index as u8;
+            let started = Instant::now();
+            let delta = egui::epaint::ImageDelta::full(
+                ColorImage::from_rgba_unmultiplied([640, 360], &pixels),
+                egui::TextureOptions::LINEAR,
+            );
+            state.renderer.write().update_texture(
+                &state.device,
+                &state.queue,
+                TextureId::Managed(13),
+                &delta,
+            );
+            fence();
+            let baseline = started.elapsed();
+            let started = Instant::now();
+            assert_eq!(cache.upload(&image, key, &state, index, &pixels), handle);
+            fence();
+            let updated = started.elapsed();
+            let started = Instant::now();
+            assert_eq!(cache.upload(&image, key, &state, index, &pixels), handle);
+            let hit = started.elapsed();
+            if index > 4 {
+                old.push(baseline.as_micros());
+                new.push(updated.as_micros());
+                reuse.push(hit.as_nanos());
+            }
+        }
+        let report = |values: &mut [u128]| {
+            values.sort_unstable();
+            (values[14], values[28])
+        };
+        eprintln!("WGPU {:?} 640x360, n=30 (median,p95): egui full+fence {:?} us, native upload+fence {:?} us, cached id without submission {:?} ns", state.adapter.get_info().name, report(&mut old), report(&mut new), report(&mut reuse));
+        state.renderer.write().free_texture(&TextureId::Managed(13));
+        drop(image);
+        cache.prune();
+        assert_eq!((cache.len(), cache.bytes()), (0, 0));
+        assert!(state.renderer.read().texture(&handle).is_none());
     }
 }

@@ -244,17 +244,22 @@ impl KittyGraphicsState {
         cell: (u16, u16),
         viewport: (usize, usize),
         col: usize,
+        allow_placement: bool,
     ) -> Option<jterm_engine::terminal::InlineMediaPlacement> {
-        if self.placements.len() >= MAX_KITTY_PLACEMENTS {
-            return None;
-        }
         self.release_detached_media();
+        let allow_placement = allow_placement && self.placements.len() < MAX_KITTY_PLACEMENTS;
         self.media.decode_file(
             file,
             cell,
             viewport,
             col,
-            jterm_core::inline_media::decode_extended,
+            // Continuation packets do not need a new placement. Route them
+            // while a pending text wrap prevents opening another image.
+            if allow_placement {
+                jterm_core::inline_media::decode_extended
+            } else {
+                |_, _| None
+            },
         )
     }
 

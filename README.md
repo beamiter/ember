@@ -378,7 +378,32 @@ audio via ffplay. Hardware acceleration is automatic when available and
 `JTERM_MEDIA_HWACCEL=off` requests software decoding. The terminal
 reuses its texture cache and requests a redraw at each visible frame deadline.
 
+For a longer video, run the matching `stream_media.py` sender **inside Ember**.
+It sends a sequence of bounded JTS packets to a single cell placement. The
+receiver decodes in the background, samples the audio clock and drops late
+frames. A hidden stream loses its audio lease. For video without sound pass
+`--mute`. The sender uses FFmpeg and ffprobe on the machine holding the file.
+
+On WGPU, a visible stream uses one persistent texture and one upload for each
+new software-decoded frame. Repaints reuse the binding. The Glow fallback
+keeps a managed texture and updates its pixels in place. Embedded hosts can
+install `TerminalRenderer::set_video_texture_provider` before playback, claim
+`jterm_core::inline_media::take_stream_input` in the callback, and return a
+`VideoTextureFrame` from a trusted producer on the same WGPU device. The view
+samples that GPU texture directly. The bundled FFmpeg decoder emits CPU pixels.
+
 ```bash
+python3 ../jterm_core/scripts/stream_media.py --width 42 movie.mp4
+python3 ../jterm_core/scripts/stream_media.py --width 42 --av1 movie.webm
+```
+
+Run the following checks from the Ember repository. The optional GPU benchmark
+reports the previous full egui upload and the persistent texture upload including
+a WGPU completion fence. The cached-id timing excludes queue submission.
+
+```bash
+cargo test --locked --lib stream_native_import_and_frame_upload -- --ignored --nocapture
+python3 ../jterm_core/scripts/native-media-smoke.py target/debug/ember --out evidence --wgpu --stream 34
 printf '\033]1337;File=inline=1;width=20:%s\007' "$(base64 -w0 clip.mp4)"
 python3 ../jterm_core/scripts/native-media-smoke.py target/debug/ember --out evidence
 python3 ../jterm_core/scripts/native-media-smoke.py target/debug/ember --out evidence --wgpu
