@@ -7,7 +7,7 @@ use std::time::Duration;
 use tracing::warn;
 
 use sctk::reexports::client::delegate_dispatch;
-use sctk::reexports::client::protocol::wl_pointer::WlPointer;
+use sctk::reexports::client::protocol::wl_pointer::{AxisSource, WlPointer};
 use sctk::reexports::client::protocol::wl_seat::WlSeat;
 use sctk::reexports::client::protocol::wl_surface::WlSurface;
 use sctk::reexports::client::{Connection, Proxy, QueueHandle, Dispatch};
@@ -142,7 +142,9 @@ impl PointerHandler for WinitState {
                     window.pointer_left(Arc::downgrade(themed_pointer));
 
                     // Remove the active surface.
-                    pointer.winit_data().inner.lock().unwrap().surface = None;
+                    let mut data = pointer.winit_data().inner.lock().unwrap();
+                    data.surface = None;
+                    data.vertical_finger = false;
 
                     self.events_sink
                         .push_window_event(WindowEvent::CursorLeft { device_id }, window_id);
@@ -169,11 +171,19 @@ impl PointerHandler for WinitState {
                         window_id,
                     );
                 },
-                PointerEventKind::Axis { horizontal, vertical, .. } => {
+                PointerEventKind::Axis { horizontal, vertical, source, .. } => {
                     // Get the current phase.
                     let mut pointer_data = pointer.winit_data().inner.lock().unwrap();
 
                     let has_discrete_scroll = horizontal.discrete != 0 || vertical.discrete != 0;
+
+                    let released = vertical_release(
+                        &mut pointer_data.vertical_finger,
+                        source,
+                        has_discrete_scroll,
+                        vertical.absolute,
+                        vertical.stop,
+                    );
 
                     // Figure out what to do about start/ended phases here.
                     //
@@ -209,10 +219,23 @@ impl PointerHandler for WinitState {
                         )
                     };
 
-                    self.events_sink.push_window_event(
-                        WindowEvent::MouseWheel { device_id, delta, phase },
-                        window_id,
-                    )
+                    if has_discrete_scroll || horizontal.absolute != 0.0 || vertical.absolute != 0.0 {
+                        let phase = if released { TouchPhase::Moved } else { phase };
+                        self.events_sink.push_window_event(
+                            WindowEvent::MouseWheel { device_id, delta, phase },
+                            window_id,
+                        );
+                    }
+                    if released {
+                        self.events_sink.push_window_event(
+                            WindowEvent::MouseWheel {
+                                device_id,
+                                delta: MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 0.0)),
+                                phase: TouchPhase::Ended,
+                            },
+                            window_id,
+                        );
+                    }
                 },
             }
         }
@@ -353,6 +376,7 @@ pub struct WinitPointerDataInner {
 
     /// Current axis phase.
     phase: TouchPhase,
+    vertical_finger: bool,
 }
 
 impl Drop for WinitPointerDataInner {
@@ -375,8 +399,42 @@ impl Default for WinitPointerDataInner {
             confined_pointer: None,
             latest_button_serial: 0,
             phase: TouchPhase::Ended,
+            vertical_finger: false,
         }
     }
+}
+
+/// Preserve the last nonzero delta, then emit a zero-pixel End only on a
+/// vertical finger stop. Consumers that only retain distances (Iced) can
+/// still distinguish finger release from a pause or a horizontal stop.
+/// Some compositors omit the axis source in the final frame.
+fn vertical_release(
+    finger: &mut bool,
+    source: Option<AxisSource>,
+    discrete: bool,
+    distance: f64,
+    stopped: bool,
+) -> bool {
+    if discrete || source.is_some_and(|s| s != AxisSource::Finger) {
+        *finger = false;
+    } else if source == Some(AxisSource::Finger) && distance != 0.0 {
+        *finger = true;
+    }
+    stopped && std::mem::take(finger)
+}
+
+#[test]
+fn finger_release_excludes_wheels_and_consumes_each_stop_once() {
+    let mut active = false;
+    let touch = Some(AxisSource::Finger);
+    assert!(!vertical_release(&mut active, touch, false, 1.5, false));
+    assert!(!vertical_release(&mut active, touch, false, 0.0, false));
+    assert!(vertical_release(&mut active, None, false, 0.0, true));
+    assert!(!vertical_release(&mut active, touch, false, 0.0, true));
+    assert!(!vertical_release(&mut active, touch, false, 7.0, false));
+    assert!(!vertical_release(&mut active, Some(AxisSource::Wheel), true, 1.0, true));
+    assert!(!vertical_release(&mut active, Some(AxisSource::Continuous), false, 5.0, true));
+    assert!(vertical_release(&mut active, touch, false, 0.5, true));
 }
 
 /// Convert the Wayland button into winit.

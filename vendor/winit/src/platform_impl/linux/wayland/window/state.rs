@@ -109,6 +109,10 @@ pub struct WindowState {
     /// Whether the IME input is allowed for that window.
     ime_allowed: bool,
 
+    /// Last surface-local rectangle, even before the compositor enters
+    /// the seat. A text-input-v3 leave/enter resets its double-buffered state.
+    ime_cursor_area: Option<(i32, i32, i32, i32)>,
+
     /// The current IME purpose.
     ime_purpose: ImePurpose,
 
@@ -199,6 +203,7 @@ impl WindowState {
             seat_focus: Default::default(),
             has_pending_move: None,
             ime_allowed: false,
+            ime_cursor_area: None,
             ime_purpose: ImePurpose::Normal,
             last_configure: None,
             max_inner_size: None,
@@ -1018,6 +1023,9 @@ impl WindowState {
     /// Returns `true` if the requested state was applied.
     pub fn set_ime_allowed(&mut self, allowed: bool) -> bool {
         self.ime_allowed = allowed;
+        if !allowed {
+            self.ime_cursor_area = None;
+        }
 
         let mut applied = false;
         for text_input in &self.text_inputs {
@@ -1034,13 +1042,20 @@ impl WindowState {
         applied
     }
 
+    pub fn restore_ime_cursor_area(&self, text_input: &ZwpTextInputV3) {
+        if let Some((x, y, width, height)) = self.ime_cursor_area {
+            text_input.set_cursor_rectangle(x, y, width, height);
+        }
+    }
+
     /// Set the IME position.
-    pub fn set_ime_cursor_area(&self, position: LogicalPosition<u32>, size: LogicalSize<u32>) {
+    pub fn set_ime_cursor_area(&mut self, position: LogicalPosition<u32>, size: LogicalSize<u32>) {
         // FIXME: This won't fly unless user will have a way to request IME window per seat, since
         // the ime windows will be overlapping, but winit doesn't expose API to specify for
         // which seat we're setting IME position.
         let (x, y) = (position.x as i32, position.y as i32);
-        let (width, height) = (size.width as i32, size.height as i32);
+        let (width, height) = ((size.width as i32).max(1), (size.height as i32).max(1));
+        self.ime_cursor_area = Some((x, y, width, height));
         for text_input in self.text_inputs.iter() {
             text_input.set_cursor_rectangle(x, y, width, height);
             text_input.commit();

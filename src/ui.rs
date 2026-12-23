@@ -340,6 +340,7 @@ impl PreeditPaint {
         let painter = painter.with_clip_rect(self.clip);
         painter.rect_filled(self.chip, 3, Color32::from_rgb(231, 237, 253));
         painter.galley(self.origin, self.galley, Color32::WHITE);
+        painter.rect_filled(self.candidate, 0.0, Color32::from_rgb(40, 52, 76));
     }
 }
 
@@ -1973,6 +1974,7 @@ pub struct TerminalRenderer {
     requested_initial_focus: bool,
     ime_enabled: bool,
     last_ime_rect: Option<egui::Rect>,
+    last_ime_scale: f32,
     // Kitty graphics texture cache with count and byte-budget eviction.
     texture_cache: kitty_textures::Cache,
     // Globally unique content revision, not the reusable wire image ID.
@@ -2198,6 +2200,7 @@ impl TerminalRenderer {
             companion_body_eligible: false,
             companion_mouse_follow: false,
             last_ime_rect: None,
+            last_ime_scale: 0.0,
             opacity: 1.0,
             font_ligatures: true,
             click_moves_cursor: jterm_core::click_cursor::ENABLED_BY_DEFAULT,
@@ -5906,7 +5909,10 @@ impl TerminalRenderer {
                 let visible = self
                     .canvas_row_painter(&painter, content_rect, cursor_pos.0)
                     .clip_rect();
-                let clip = if self.chat_mode {
+                let clip = if let Some(frame) = &native_buffer {
+                    crate::vim9_buffer::preedit_clip(frame, content_rect, char_width, line_height)
+                        .map(|split| visible.intersect(split))
+                } else if self.chat_mode {
                     self.chat_preedit_clip(
                         terminal,
                         &viewport,
@@ -5967,9 +5973,11 @@ impl TerminalRenderer {
 
         if focus_enabled {
             if let Some(ime_rect) = ime_rect {
-                if self.last_ime_rect != Some(ime_rect) {
+                let scale = ctx.pixels_per_point();
+                if self.last_ime_rect != Some(ime_rect) || self.last_ime_scale != scale {
                     ctx.send_viewport_cmd(egui::ViewportCommand::IMERect(ime_rect));
                     self.last_ime_rect = Some(ime_rect);
+                    self.last_ime_scale = scale;
                 }
             } else {
                 // A native caret clipped outside its split has no candidate

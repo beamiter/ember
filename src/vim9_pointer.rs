@@ -147,6 +147,7 @@ impl Completion {
 #[derive(Default, Clone, Debug)]
 pub(super) struct Drag {
     next: Option<Instant>,
+    awaiting_view: Option<(u64, Instant)>,
     pinned: Option<(i64, u64, usize, f32)>,
 }
 
@@ -159,7 +160,10 @@ impl Drag {
             .iter()
             .find(|w| w.window == window)
             .map(|w| (window, w.topline, w.skipcol, offset));
-        Self { next: None, pinned }
+        Self {
+            pinned,
+            ..Self::default()
+        }
     }
 
     pub fn offset(
@@ -195,6 +199,7 @@ impl Drag {
         now: Instant,
     ) -> Option<Vim9BufferPosition> {
         let next = self.next.take();
+        let awaiting = self.awaiting_view.take();
         if !x.is_finite() || !y.is_finite() || frame.has_overlays() || current.has_overlays() {
             return None;
         }
@@ -225,10 +230,12 @@ impl Drag {
                 // A newly published viewport may not have been presented yet.
                 // A repeat must wait for its real pixels and source rows.
                 if !old.same_first_row(new) {
+                    self.awaiting_view = awaiting;
                     self.next = Some(now + Duration::from_millis(16));
                     return None;
                 }
                 if next.is_some_and(|deadline| now < deadline) {
+                    self.awaiting_view = awaiting;
                     self.next = next;
                     return None;
                 }
@@ -244,6 +251,17 @@ impl Drag {
                     {
                         if anchor.position != last {
                             self.next = Some(now + Duration::from_millis(65));
+                            self.awaiting_view =
+                                Some((frame.revision, now + Duration::from_millis(500)));
+                        } else if awaiting.is_some_and(|(revision, deadline)| {
+                            revision == frame.revision && now < deadline
+                        }) {
+                            // A slow acknowledgement can leave the same margin
+                            // under a stationary pointer for multiple frames.
+                            // Poll for its replacement without resending a drag.
+                            self.awaiting_view = awaiting;
+                            self.next = Some(now + Duration::from_millis(16));
+                            return None;
                         }
                         return Some(anchor.position);
                     }

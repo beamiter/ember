@@ -301,37 +301,17 @@ impl DirectInput {
         });
     }
 
+    /// Plain line distances are immediate. The native event path also
+    /// supplies device and gesture information for the current frame.
     pub fn wheel(
         &mut self,
         frame: &Vim9RenderFrame,
         window: i64,
         geometry: Vim9RenderMetrics,
-        delta: f64,
+        delta: impl Into<WheelBatch>,
         session: &Vim9Session,
     ) -> bool {
-        self.wheel_with(frame, window, geometry, delta, session, false)
-    }
-
-    pub fn wheel_discrete(
-        &mut self,
-        frame: &Vim9RenderFrame,
-        window: i64,
-        geometry: Vim9RenderMetrics,
-        delta: f64,
-        session: &Vim9Session,
-    ) -> bool {
-        self.wheel_with(frame, window, geometry, delta, session, true)
-    }
-
-    fn wheel_with(
-        &mut self,
-        frame: &Vim9RenderFrame,
-        window: i64,
-        geometry: Vim9RenderMetrics,
-        delta: f64,
-        session: &Vim9Session,
-        discrete: bool,
-    ) -> bool {
+        let batch = delta.into();
         if frame.has_overlays() {
             self.cancel();
             return false;
@@ -339,6 +319,15 @@ impl DirectInput {
         let Some(view) = frame.windows.iter().find(|view| view.window == window) else {
             return false;
         };
+        for (&id, scroll) in &mut self.scrolls {
+            if id != window {
+                scroll.cancel_touchpad();
+            }
+        }
+        if batch.lines == 0.0 && !self.scrolls.contains_key(&window) {
+            // A late axis stop cannot acquire a different split.
+            return true;
+        }
         self.navigation.reset();
         if let std::collections::hash_map::Entry::Vacant(entry) = self.scrolls.entry(window) {
             let Some(scroll) = Vim9PixelScroll::new(view, geometry) else {
@@ -350,15 +339,9 @@ impl DirectInput {
             .scrolls
             .get_mut(&window)
             .expect("bound window inserted above");
-        if self
-            .precision
-            .eased(window, discrete, std::time::Instant::now())
-            && !self.instant_wheel
-        {
-            scroll.push_wheel(delta);
-        } else {
-            scroll.push(delta);
-        }
+        let now = std::time::Instant::now();
+        let ease = self.precision.eased(window, batch.discrete, now);
+        batch.apply(scroll, !self.instant_wheel, ease, now);
         if let Some(command) = scroll.command() {
             match session.send(command) {
                 Ok(id) => scroll.submitted(id),
@@ -375,14 +358,18 @@ impl DirectInput {
         if frame.has_overlays() {
             return 0.0;
         }
+        // The pointer owns the submitted image until Vim changes its first
+        // row. Reconciliation may already have sampled the next display tick.
+        if let Some(offset) = self
+            .pointer
+            .as_ref()
+            .filter(|p| !p.cancelled)
+            .and_then(|p| p.drag.offset(frame, window, geometry))
+        {
+            return offset;
+        }
         self.scrolls.get(&window).map_or_else(
-            || {
-                self.pointer
-                    .as_ref()
-                    .filter(|p| !p.cancelled)
-                    .and_then(|p| p.drag.offset(frame, window, geometry))
-                    .unwrap_or_else(|| self.navigation.offset(frame, window))
-            },
+            || self.navigation.offset(frame, window),
             |scroll| scroll.offset(frame, geometry),
         )
     }
@@ -559,6 +546,29 @@ impl DirectInput {
         })
     }
 
+    pub fn freeze_wheel(&mut self) {
+        for scroll in self.scrolls.values_mut() {
+            scroll.stop_animation();
+        }
+    }
+
+    /// A sideways swipe belongs to the horizontal input path. Its contact
+    /// still breaks a vertical fling, even if no new vertical delta follows.
+    pub fn observe_touchpad(&mut self, events: &[egui::Event]) {
+        if cfg!(target_os = "linux")
+            && events.iter().any(|event| {
+                matches!(event, egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point, delta, phase, ..
+                } if *phase == egui::TouchPhase::Cancel
+                    || (delta.is_finite() && delta.x.abs() > delta.y.abs()))
+            })
+        {
+            for scroll in self.scrolls.values_mut() {
+                scroll.cancel_touchpad();
+            }
+        }
+    }
+
     pub fn press(
         &mut self,
         frame: &Vim9RenderFrame,
@@ -598,9 +608,7 @@ impl DirectInput {
             self.discard_press();
             return true;
         };
-        for scroll in self.scrolls.values_mut() {
-            scroll.stop_animation();
-        }
+        self.freeze_wheel();
         let image = self.presented.as_ref().expect("presented anchor");
         let dy = image
             .offsets
@@ -961,6 +969,78 @@ fn metrics(content: Rect, cell_width: f32, line_height: f32) -> Vim9RenderMetric
     }
 }
 
+/// One egui refresh can contain the final movement and a separate axis stop.
+/// Only the Wayland backend emits the zero-pixel End used here.
+#[derive(Default, Clone, Copy)]
+pub struct WheelBatch {
+    lines: f64,
+    discrete: bool,
+    touchpad: bool,
+    start: bool,
+    end: bool,
+}
+
+impl From<f64> for WheelBatch {
+    fn from(lines: f64) -> Self {
+        Self {
+            lines,
+            ..Default::default()
+        }
+    }
+}
+
+impl WheelBatch {
+    #[allow(dead_code)] // The application consumes input, the library exposes the painter.
+    pub(crate) fn from_events(events: &[egui::Event], height: f32, rows: usize) -> Option<Self> {
+        let mut batch = Self {
+            discrete: true,
+            touchpad: cfg!(target_os = "linux"),
+            ..Default::default()
+        };
+        let mut found = false;
+        for event in events {
+            let Some(lines) = wheel_lines(event, height, rows) else {
+                continue;
+            };
+            let egui::Event::MouseWheel { unit, phase, .. } = event else {
+                continue;
+            };
+            found = true;
+            batch.lines = (batch.lines + lines).clamp(-120.0, 120.0);
+            batch.discrete &= wheel_is_discrete(event);
+            batch.touchpad &=
+                *unit == egui::MouseWheelUnit::Point && *phase != egui::TouchPhase::Cancel;
+            batch.start |= batch.end || *phase == egui::TouchPhase::Start;
+            batch.end = lines == 0.0 && *phase == egui::TouchPhase::End;
+        }
+        found.then_some(batch)
+    }
+
+    fn apply(
+        self,
+        scroll: &mut Vim9PixelScroll,
+        smooth: bool,
+        ease: bool,
+        now: std::time::Instant,
+    ) {
+        if self.touchpad && smooth {
+            if self.start {
+                scroll.cancel_touchpad();
+            }
+            if self.lines != 0.0 {
+                scroll.push_touchpad(self.lines, now);
+            }
+            if self.end {
+                scroll.release_touchpad(now);
+            }
+        } else if ease && smooth {
+            scroll.push_wheel(self.lines);
+        } else {
+            scroll.push(self.lines);
+        }
+    }
+}
+
 /// Egui reports movement of the content, while Vim expects positive lines
 /// towards the end of the file. Precision devices keep their pixel distance.
 #[allow(dead_code)] // The application binary admits events; the library exposes the painter.
@@ -969,17 +1049,21 @@ pub(crate) fn wheel_lines(event: &egui::Event, line_height: f32, rows: usize) ->
         unit,
         delta,
         modifiers,
-        ..
+        phase,
     } = event
     else {
         return None;
     };
+    let release = cfg!(target_os = "linux")
+        && *unit == egui::MouseWheelUnit::Point
+        && *phase == egui::TouchPhase::End
+        && *delta == egui::Vec2::ZERO;
     if modifiers.ctrl
         || modifiers.command
         || modifiers.shift
         || modifiers.alt
-        || !delta.y.is_finite()
-        || delta.y == 0.0
+        || !delta.is_finite()
+        || (delta.y == 0.0 && !release)
         || delta.x.abs() > delta.y.abs()
         || !line_height.is_finite()
         || line_height <= 0.0
@@ -1014,6 +1098,21 @@ pub(crate) fn wheel_is_discrete(event: &egui::Event) -> bool {
     }
 }
 
+/// A long preedit may extend beyond the insertion cell, but must remain
+/// inside the split that owns the GUI cursor.
+pub(crate) fn preedit_clip(
+    frame: &Vim9RenderFrame,
+    content: Rect,
+    cell_width: f32,
+    line_height: f32,
+) -> Option<Rect> {
+    let view = frame
+        .paint_views()
+        .find(|view| view.contains(frame.cursor.row, frame.cursor.column))?;
+    let split = gui_rect(metrics(content, cell_width, line_height).rect(view)?).intersect(content);
+    split.is_positive().then_some(split)
+}
+
 /// The native caret and the OS IME candidate window share the same fractional
 /// coordinates. Terminal-grid rounding must not move a GUI overlay by a cell.
 pub(crate) fn cursor_rect(
@@ -1024,10 +1123,7 @@ pub(crate) fn cursor_rect(
     offset_y: f32,
 ) -> Option<Rect> {
     let rect = metrics(content, cell_width, line_height).cursor_rect(&frame.cursor)?;
-    let view = frame
-        .paint_views()
-        .find(|view| view.contains(frame.cursor.row, frame.cursor.column))?;
-    let clip = gui_rect(metrics(content, cell_width, line_height).rect(view)?).intersect(content);
+    let clip = preedit_clip(frame, content, cell_width, line_height)?;
     let rect = gui_rect(rect)
         .translate(egui::vec2(0.0, offset_y))
         .intersect(clip);
@@ -3630,8 +3726,16 @@ mod tests {
         assert!(drag
             .target(&frame, &frame, m, 0.0, edge, x, beyond, false, now)
             .is_none());
+        let delayed = now + std::time::Duration::from_millis(100);
+        assert!(drag
+            .target(&frame, &frame, m, 0.0, edge, x, beyond, false, delayed)
+            .is_none());
+        assert!(
+            drag.extending(),
+            "wait for the new margin without a second drag"
+        );
         assert_eq!(
-            drag.target(&frame, &frame, m, 0.0, edge, x, beyond, true, now),
+            drag.target(&frame, &frame, m, 0.0, edge, x, beyond, true, delayed),
             Some(edge)
         );
         assert!(!drag.extending());
@@ -4352,6 +4456,84 @@ mod tests {
             presentation.windows[&1].sources.front().unwrap().1 > 1,
             "outgoing source follows a long gesture instead of keeping its first frame"
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn wayland_finger_release_is_required_for_kinetic_frames() {
+        use egui::TouchPhase::{Cancel, End, Move, Start};
+        let event = |phase, y| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, y),
+            modifiers: egui::Modifiers::NONE,
+            phase,
+        };
+        let frame = direct_frame(10);
+        let geometry = metrics(
+            Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(220., 120.)),
+            8.5,
+            20.25,
+        );
+        let batch = |events: &[egui::Event]| {
+            WheelBatch::from_events(events, geometry.line_height, frame.rows)
+        };
+        assert!(batch(&[event(Move, 0.0)]).is_none());
+        assert!(batch(&[event(Cancel, 0.0)]).is_none());
+        for smooth in [true, false] {
+            let mut scroll = Vim9PixelScroll::new(&frame.windows[0], geometry).unwrap();
+            let start = std::time::Instant::now();
+            let at = |ms| start + std::time::Duration::from_millis(ms);
+            for (time, phase) in [(0, Start), (10, Move), (20, Move)] {
+                batch(&[event(phase, -3.0)])
+                    .unwrap()
+                    .apply(&mut scroll, smooth, false, at(time));
+                assert!(!scroll.is_animating());
+            }
+            assert_eq!(scroll.offset(&frame, geometry), -9.0);
+            batch(&[event(Move, -3.0), event(End, 0.0)]).unwrap().apply(
+                &mut scroll,
+                smooth,
+                false,
+                at(30),
+            );
+            assert_eq!(scroll.is_animating(), smooth);
+            let mut direct = DirectInput::default();
+            direct
+                .scrolls
+                .insert(frame.windows[0].window, scroll.clone());
+            let horizontal = egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(3.0, -0.5),
+                modifiers: egui::Modifiers::NONE,
+                phase: Start,
+            };
+            assert!(batch(std::slice::from_ref(&horizontal)).is_none());
+            direct.observe_touchpad(&[horizontal]);
+            assert!(!direct.animating());
+            assert_eq!(
+                direct.offset(&frame, frame.windows[0].window, geometry),
+                -12.0
+            );
+            batch(&[event(Start, 1.0)])
+                .unwrap()
+                .apply(&mut scroll, smooth, false, at(31));
+            assert!(!scroll.is_animating());
+            assert!((scroll.offset(&frame, geometry) + 11.0).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn preedit_stays_inside_the_active_fractional_split() {
+        let frame = direct_frame(10);
+        let content = Rect::from_min_size(egui::pos2(2.25, 7.5), egui::vec2(320., 180.));
+        let geometry = metrics(content, 8.25, 20.5);
+        let clip = preedit_clip(&frame, content, 8.25, 20.5).unwrap();
+        assert_eq!(
+            clip,
+            gui_rect(geometry.rect(&frame.windows[0].view).unwrap())
+        );
+        assert!(clip.right() < content.right());
+        assert!(clip.bottom() < content.bottom());
     }
 
     #[test]
