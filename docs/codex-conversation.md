@@ -17,10 +17,11 @@ On opening, the project directory field accepts keyboard input. Click
 the composer takes focus unless you have already selected another control.
 
 Use **筛选历史** to find a loaded conversation by title or ID. Start with
-`@review` for **[审查]** or `@draft` for **[草稿]**. Add a space and a search
+`@review` for **[审查]** or `@draft` for **[草稿]**. Use `@work` for either
+marker and `@both` for conversations with both. Add a space and a search
 term to narrow the results, as in `@review search`. The filter ignores case
 and surrounding whitespace. It reads only one complete prefix. Type
-`@@review` or `@@draft` to find the literal text. Filtering keeps **新对话**
+a second `@` to find literal text, as in `@@work`. Filtering keeps **新对话**
 available and leaves the current conversation and draft in place. It never
 searches draft or note text.
 
@@ -95,6 +96,24 @@ read the file at that message's line and column when available. Project
 previews reject symbolic links and paths outside the project. **插入路径**
 appends only the relative path to the draft, without a line number or attachment.
 
+### Trace a file change back to a question
+
+In **会话文件**, choose **按提问**. Each numbered group lists the indexed
+files Codex reported changing after that question, newest question first.
+The numbers follow **提问目录** and can change when you load older history.
+Questions without recorded changes and pending messages are omitted.
+
+Search by question or project-relative path, ignoring case. A match anywhere
+in a question shows all its files. A path match shows the matching files and
+their count out of the group total. The timeline remembers its own filter.
+Use **上一页** and **下一页** for more than 24 matches. A large group
+can span pages. **看提问** opens the full question.
+
+Choose **定位变更** to expand the last recorded change for that file within
+the selected question, even if a later question changed it again. Use
+**返回时间线** or **Esc** to return to the filtered list. Historical jumps preserve
+reading marks, notes, selections and drafts. They read no files.
+
 ### Track unread changes
 
 Choose **待审查** to see files with unread changes across all loaded
@@ -108,8 +127,11 @@ the latest change for each path. If a single change covers several files,
 check the relative path above the conversation to see which one is active.
 
 Use **标为已阅** or **撤销已阅** for the displayed file. **下一未阅** moves
-on without marking anything and wraps to the first unread path. It becomes
-unavailable when all changes are marked. **退出审查** hides the controls.
+on without marking anything and wraps to the first unread path. To mark
+the current file and open the next unread change in one click, choose
+**已阅并下一项**. This follows the full index, including filtered-out files.
+For the last unread file, choose **标为已阅** to finish and stay on its
+change. **退出审查** hides the controls.
 The controls also close if the active change is revised or removed, or if
 you search the conversation or jump to another message. Your file filters,
 chosen mentions, selections, notes and draft stay in place.
