@@ -8,6 +8,7 @@ struct Shift {
     viewport: f32,
     x: f32,
     y: f32,
+    width: f32,
 }
 
 #[derive(Default)]
@@ -55,6 +56,7 @@ impl Navigation {
             viewport: offset,
             x: 0.0,
             y: offset,
+            width: 0.0,
         };
         self.displayed = self.from;
     }
@@ -118,6 +120,7 @@ impl Navigation {
             viewport: self.from.viewport * weight,
             x: self.from.x * weight,
             y: self.from.y * weight,
+            width: self.from.width * weight,
         };
         if t >= 1.0 {
             self.start = None;
@@ -145,7 +148,8 @@ impl Navigation {
                 .iter()
                 .zip(&new.windows)
                 .any(|(a, b)| a.window != b.window || a.buffer != b.buffer || a.view != b.view)
-            || a.width != b.width
+            || !(1..=2).contains(&a.width)
+            || !(1..=2).contains(&b.width)
             || a.appearance != b.appearance
             || a.row.abs_diff(b.row) > 3
             || a.column.abs_diff(b.column) > 12
@@ -168,6 +172,8 @@ impl Navigation {
             viewport: self.displayed.viewport + rows as f32 * metrics.line_height,
             x: self.displayed.x + (a.column as f32 - b.column as f32) * metrics.cell_width,
             y: self.displayed.y + (a.row as f32 - b.row as f32) * metrics.line_height,
+            // Preserve both painted edges when a repeat crosses a CJK cell.
+            width: self.displayed.width + (a.width as f32 - b.width as f32) * metrics.cell_width,
         };
         if shift.viewport != 0.0 {
             // As for touchpad pixels, custom mouse bindings do not affect
@@ -216,6 +222,7 @@ impl Navigation {
         let mut cell = self.last.as_ref()?.1.cursor_rect(&frame.cursor)?;
         cell.x += self.displayed.x;
         cell.y += self.displayed.y;
+        cell.width += self.displayed.width;
         Some(cell)
     }
 }
@@ -269,6 +276,30 @@ mod tests {
         assert!(m.sample(&refresh, metrics(), half + Duration::from_millis(25), true));
         assert!(!m.sample(&refresh, metrics(), half + Duration::from_millis(61), true));
         assert!(m.caret(&refresh).is_none());
+    }
+
+    #[test]
+    fn wide_glyph_retarget_keeps_both_caret_edges_at_fractional_scale() {
+        let mut nav = Navigation::default();
+        let mut geometry = metrics();
+        geometry.origin_x = 1.25;
+        geometry.cell_width = 8.5;
+        let now = Instant::now();
+        let narrow = frame(1, 10, 1);
+        let mut wide = frame(2, 10, 2);
+        Arc::make_mut(&mut wide).cursor.width = 2;
+        nav.sample(&narrow, geometry, now, true);
+        assert!(nav.sample(&wide, geometry, now, true));
+        assert_eq!(nav.caret(&wide).unwrap().width, 8.5);
+        let mid = now + Duration::from_millis(30);
+        nav.sample(&wide, geometry, mid, true);
+        let painted = nav.caret(&wide).unwrap();
+        assert!(painted.width > 8.5 && painted.width < 17.0);
+        let next = frame(3, 10, 4);
+        assert!(nav.sample(&next, geometry, mid, true));
+        let retarget = nav.caret(&next).unwrap();
+        assert_eq!((retarget.x, retarget.width), (painted.x, painted.width));
+        assert!(!nav.sample(&next, geometry, mid + Duration::from_millis(65), true));
     }
 
     #[test]

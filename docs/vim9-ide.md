@@ -338,7 +338,15 @@ row limit, an acknowledgement preserves the position already shown and the
 remaining movement catches up on display frames. Pending acknowledgements also
 use the display frame clock, so high-refresh displays are not limited by the
 16 ms background snapshot poll. This frame loop stops after the request and
-remaining motion settle or are cancelled; it adds no second touchpad momentum.
+remaining motion settle or are cancelled.
+
+On Wayland a quick two-finger flick continues to glide after the compositor
+reports a vertical finger stop. Slow releases keep their exact fractional row.
+A new gesture, mouse press, edit, preedit or focus change stops the glide.
+Wheel notches, horizontal stops and unphased pixel streams never start it.
+The renderer uses logical pixels throughout, including at fractional scales.
+Set `smooth_scroll = false` under `[vim9]` to disable inertia, keyboard
+transitions and wheel easing while retaining direct trackpad movement.
 
 The text, clipped edge rows, selection highlights, caret and IME candidate
 anchor use the same viewport translation. A pointer hit uses the frame,
@@ -362,7 +370,9 @@ A held drag on moving text stays in its original split. Dragging into the
 gutter or trailing space selects the nearest valid source endpoint. Beyond
 the top or bottom edge, the cursor can advance through one to four real
 margin rows at a time as Vim updates its view. Dragging farther increases
-the step. Missing rows, a release or an invalidated source stop extension.
+the step. When the next frame is late, the selection waits for a fresh margin
+without sending duplicate drags. Missing rows, release or an invalidated source
+stop extension.
 
 Keyboard input, preedit, edits, zoom, layout changes, unsupported views, focus
 or editor changes cancel the local fraction and any queued pointer target.
@@ -382,8 +392,10 @@ After Vim confirms a short Normal-mode move, the block cursor glides to its
 new position in about 60 ms. Small keyboard scrolls take about 100 ms when
 Vim supplies the extra rows. Large jumps, split changes, edits and completion
 position the cursor immediately. Insert mode uses a narrow caret and Replace
-mode an underline. Set `[vim9] smooth_scroll = false` to disable keyboard and
-discrete wheel animations. Precision devices still move the buffer by pixels.
+mode an underline. Crossing between Latin and wide CJK characters moves both
+edges of the block cursor together. The preedit and its candidate anchor stay
+inside the active split, including after a scale change. Wayland restores
+the candidate rectangle when the input method re-enters the window.
 
 Undercurls use a continuous antialiased wave with physical-pixel sampling and
 shared phase across adjoining syntax runs. Decoration thickness follows display

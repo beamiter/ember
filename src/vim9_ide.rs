@@ -533,6 +533,18 @@ fn visible_result_rows(view_height: f32, content_height: f32, count: usize) -> u
         .clamp(1.0, count as f32) as usize
 }
 
+fn interrupts_native_motion(event: &egui::Event) -> bool {
+    match event {
+        egui::Event::Key { pressed, .. } => *pressed,
+        egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => !text.is_empty(),
+        egui::Event::Ime(event) => matches!(
+            event,
+            egui::ImeEvent::Commit(_) | egui::ImeEvent::DeleteSurrounding { .. }
+        ),
+        _ => is_keyboard_event(event),
+    }
+}
+
 fn is_keyboard_event(event: &egui::Event) -> bool {
     matches!(
         event,
@@ -2064,8 +2076,8 @@ impl TerminalApp {
     /// Every split keeps a single scroll transaction; native pointer ownership
     /// suppresses the parallel PTY/local-selection path for its entire gesture.
     pub(crate) fn handle_vim9_input(&mut self, ctx: &egui::Context, enabled: bool) -> bool {
-        let keyboard = self.frame_events.iter().any(is_keyboard_event)
-            || ctx.input(|input| input.events.iter().any(is_keyboard_event));
+        let keyboard = self.frame_events.iter().any(interrupts_native_motion)
+            || ctx.input(|input| input.events.iter().any(interrupts_native_motion));
         let (point, down, pressed, released, any_down, any_pressed, now, modifiers, focused) = ctx
             .input(|input| {
                 (
@@ -2249,6 +2261,11 @@ impl TerminalApp {
             return claimed | direct.finish_cancelled_pointer(any_down);
         }
         direct.set_smooth(self.config.vim9.smooth_scroll);
+        if any_pressed {
+            direct.freeze_wheel();
+        } else {
+            direct.observe_touchpad(&self.frame_events);
+        }
         direct.reconcile(&snapshot, geometry);
         if !plain || (any_pressed && !pressed) {
             if fractional_press {
@@ -2301,43 +2318,20 @@ impl TerminalApp {
                 let rows = window
                     .map_or(frame.view.rows, |window| window.view.rows)
                     .max(1);
-                let (count, delta, discrete) = self
-                    .frame_events
-                    .iter()
-                    .filter_map(|event| {
-                        crate::vim9_buffer::wheel_lines(event, geometry.line_height, rows)
-                            .map(|delta| (delta, crate::vim9_buffer::wheel_is_discrete(event)))
-                    })
-                    .fold(
-                        (0usize, 0.0f64, true),
-                        |(count, total, discrete), (delta, notch)| {
-                            (
-                                count + 1,
-                                (total + delta).clamp(-120.0, 120.0),
-                                discrete && notch,
-                            )
-                        },
-                    );
-                let accepted = if count == 0 {
-                    false
-                } else if direct.stale_presentation_at(frame, geometry, point) {
-                    direct.cancel();
-                    true
-                } else {
+                let batch = crate::vim9_buffer::WheelBatch::from_events(
+                    &self.frame_events,
+                    geometry.line_height,
+                    rows,
+                );
+                let accepted = batch.is_some_and(|batch| {
+                    if direct.stale_presentation_at(frame, geometry, point) {
+                        direct.cancel();
+                        return true;
+                    }
                     window.is_some_and(|window| {
-                        if discrete {
-                            direct.wheel_discrete(
-                                frame,
-                                window.window,
-                                geometry,
-                                delta,
-                                &editor.session,
-                            )
-                        } else {
-                            direct.wheel(frame, window.window, geometry, delta, &editor.session)
-                        }
+                        direct.wheel(frame, window.window, geometry, batch, &editor.session)
                     })
-                };
+                });
                 if accepted {
                     self.alternate_scroll_wheel.claim_native_wheel(|event| {
                         crate::vim9_buffer::wheel_lines(event, geometry.line_height, rows).is_some()
@@ -2915,6 +2909,27 @@ fn shell_exit_status(code: Option<i32>) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vim_motion_stops_on_composition_and_commit_but_not_empty_ime_notifications() {
+        let preedit = |text: &str| {
+            egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: text.to_owned(),
+                active_range_chars: None,
+            })
+        };
+        assert!(!interrupts_native_motion(&preedit("")));
+        assert!(interrupts_native_motion(&preedit("zhong")));
+        assert!(interrupts_native_motion(&egui::Event::Ime(
+            egui::ImeEvent::Commit("中".into())
+        )));
+        let mut event = key(egui::Key::J);
+        assert!(interrupts_native_motion(&event));
+        if let egui::Event::Key { pressed, .. } = &mut event {
+            *pressed = false;
+        }
+        assert!(!interrupts_native_motion(&event));
+    }
+
     #[test]
     fn file_action_chord_binds_the_displayed_row_and_rejects_selection_change() {
         let state: Vim9Snapshot = serde_json::from_value(serde_json::json!({
