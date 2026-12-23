@@ -779,6 +779,34 @@ fn gui_rect(rect: Vim9PixelRect) -> Rect {
     )
 }
 
+// The release pin predates indent guides. With the sibling core its inherent
+// method wins over this fallback. Remove after the next core pin update.
+#[allow(dead_code)]
+trait IndentGuideCompat {
+    fn indent_guide_rects(
+        &self,
+        _metrics: Vim9RenderMetrics,
+        _offset_y: f32,
+        _scale: f32,
+    ) -> impl Iterator<Item = (Vim9PixelRect, u32)> + '_ {
+        std::iter::empty()
+    }
+}
+
+impl IndentGuideCompat for Vim9RenderWindow {}
+
+fn paint_indent_guides(
+    painter: &egui::Painter,
+    window: &Vim9RenderWindow,
+    geometry: Vim9RenderMetrics,
+    offset_y: f32,
+) {
+    let scale = painter.ctx().pixels_per_point();
+    for (rect, color) in window.indent_guide_rects(geometry, offset_y, scale) {
+        painter.rect_filled(gui_rect(rect), 0.0, rgb(color));
+    }
+}
+
 fn metrics(content: Rect, cell_width: f32, line_height: f32) -> Vim9RenderMetrics {
     Vim9RenderMetrics {
         origin_x: content.left(),
@@ -1237,12 +1265,8 @@ fn paint_direct(
     for window in &frame.windows {
         let normal = window_normal(frame, window);
         let (normal_fg, normal_bg, _) = colors(normal, normal);
-        let Some(viewport) = Vim9Viewport::new(
-            frame,
-            window.window,
-            geometry,
-            direct.offset(frame, window.window, geometry),
-        ) else {
+        let offset_y = direct.offset(frame, window.window, geometry);
+        let Some(viewport) = Vim9Viewport::new(frame, window.window, geometry, offset_y) else {
             continue;
         };
         let view = gui_rect(viewport.clip()).intersect(content);
@@ -1261,6 +1285,7 @@ fn paint_direct(
                 painter.rect_filled(gui_rect(projected.rect), 0.0, bg);
             }
         }
+        paint_indent_guides(&painter, window, geometry, offset_y);
         for projected in viewport.runs() {
             paint_run(
                 &painter,
@@ -1277,12 +1302,9 @@ fn paint_direct(
             // Visibility is clipped, but caret geometry must retain the full
             // cell. Rebuilding a bar from a partial cell moves it at the edge.
             if let Some(cursor) = viewport.cursor_rect().and_then(|_| {
-                geometry.cursor_rect(&window.cursor).map(|rect| {
-                    gui_rect(rect).translate(egui::vec2(
-                        0.0,
-                        direct.offset(frame, window.window, geometry),
-                    ))
-                })
+                geometry
+                    .cursor_rect(&window.cursor)
+                    .map(|rect| gui_rect(rect).translate(egui::vec2(0.0, offset_y)))
             }) {
                 if !paint_native_cursor(
                     &painter,
@@ -1409,23 +1431,25 @@ fn paint_view(
     offset_y: f32,
     draw_cursor: bool,
 ) {
-    let mut geometry = metrics(content, cell_width, line_height);
-    let Some(view) = geometry.rect(logical_view).map(gui_rect) else {
+    let base = metrics(content, cell_width, line_height);
+    let Some(split) = base.rect(logical_view).map(gui_rect) else {
         return;
     };
-    let view = view.intersect(content);
+    let view = split.intersect(content);
     if !view.is_positive() {
         return;
     }
     let painter = painter.with_clip_rect(view);
+    let mut geometry = base;
     geometry.origin_y += offset_y;
-    let normal = frame
+    let window = frame
         .windows
         .iter()
-        .find(|window| &window.view == logical_view)
-        .map_or(&frame.default_style, |window| window_normal(frame, window));
+        .find(|window| &window.view == logical_view);
+    let normal = window.map_or(&frame.default_style, |window| window_normal(frame, window));
     let (normal_fg, normal_bg, _) = colors(normal, normal);
-    painter.rect_filled(view.translate(egui::vec2(0.0, offset_y)), 0.0, normal_bg);
+    let surface = split.translate(egui::vec2(0.0, offset_y));
+    painter.rect_filled(surface, 0.0, normal_bg);
     // Backgrounds precede every glyph so a later style run cannot erase the
     // preceding italic glyph's natural overhang.
     let mut backgrounds = BackgroundRows::new(normal_bg);
@@ -1438,6 +1462,11 @@ fn paint_view(
                 }
             }
         }
+    }
+    if let Some(window) = window {
+        // Legacy animation paints the outgoing and incoming images separately.
+        // Never draw overscan guides over the other image's exposed strip.
+        paint_indent_guides(&painter.with_clip_rect(surface), window, base, offset_y);
     }
     for run in &frame.runs {
         if !logical_view.contains(run.row, run.column) || run.cells == 0 {
@@ -3205,6 +3234,78 @@ mod tests {
             assert!(text
                 .iter()
                 .all(|shape| shape.fallback_color == rgb(0x19c3a7)));
+        }
+    }
+
+    #[test]
+    fn indent_guides_follow_fractional_rows_without_overpainting_other_frames() {
+        let mut frame = direct_frame(10);
+        let window = &mut Arc::make_mut(&mut frame).windows[0];
+        let mut json = serde_json::to_value(&*window).unwrap();
+        json["indent_guides"] = serde_json::json!([
+            {"row": 2, "rows": 3, "column": 6, "color": 0x5097ab, "active": false}
+        ]);
+        *window = serde_json::from_value(json).unwrap();
+        if serde_json::to_value(&*window)
+            .unwrap()
+            .get("indent_guides")
+            .is_none()
+        {
+            return; // Release pin without guide metadata.
+        }
+        let content = Rect::from_min_size(egui::pos2(7.25, 12.5), egui::vec2(220.0, 120.0));
+        let geometry = metrics(content, 10.0, 20.0);
+        let split = gui_rect(geometry.rect(&window.view).unwrap());
+        let direct = direct_fixture(&frame, geometry, 0.3125);
+        for legacy in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(2.0);
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let painter = ui.ctx().layer_painter(egui::LayerId::background());
+                if legacy {
+                    paint_view(
+                        &painter,
+                        &frame,
+                        &frame.view,
+                        content,
+                        10.0,
+                        20.0,
+                        14.0,
+                        true,
+                        false,
+                        -6.25,
+                        false,
+                    );
+                } else {
+                    paint_direct(
+                        &painter, &frame, content, 10.0, 20.0, 14.0, true, false, &direct,
+                    );
+                }
+            });
+            output.textures_delta.clear();
+            let (index, rect, clip) = output
+                .shapes
+                .iter()
+                .enumerate()
+                .find_map(|(i, s)| match &s.shape {
+                    egui::Shape::Rect(r) if r.fill == rgb(0x5097ab) => {
+                        Some((i, r.rect, s.clip_rect))
+                    }
+                    _ => None,
+                })
+                .expect("guide missing");
+            assert_eq!(rect.width(), 0.5);
+            assert_eq!(rect.top(), split.top() + 40.0 - 6.25);
+            assert_eq!(
+                clip.bottom(),
+                split.bottom() - if legacy { 6.25 } else { 0.0 }
+            );
+            assert!(split.contains_rect(clip));
+            assert!(output.shapes[..index].iter().any(|s| matches!(&s.shape,
+                egui::Shape::Rect(r) if r.fill == rgb(0x101820))));
+            assert!(!output.shapes[..index]
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(_))));
         }
     }
 
