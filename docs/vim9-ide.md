@@ -173,17 +173,17 @@ clicks in a folded split use Vim's own mouse handling. Soft-wrapped lines are
 native rows too (render protocol 9): continuation rows, `showbreak`/`breakindent`
 and `smoothscroll` partial lines keep Vim's exact layout, and touchpad/wheel
 scrolling moves one wrapped row at a time. Complex views (diff,
-blockwise selections over folds, virtual text on wrapped lines, complex/scrolling completion,
+blockwise selections over folds, virtual text on wrapped lines, unsupported completion styles,
 conceal and unsupported shaping) temporarily use **Compatible view**; hover
 the label for the runtime's reason. A disconnected bridge or a resized frame
 never leaves an old native frame over the terminal. The logical cell geometry
 is retained for correct Vim mouse/IME positions; proportional text layout,
-arbitrary line heights are not yet implemented. Ordinary fully visible
-completion menus use native GUI paint; complex lists retain compatibility.
+arbitrary line heights are not yet implemented.
 
-Native completion menus have a subtle shadow and an inside border that stays
-one physical pixel wide when zoomed. Their Vim-owned position, row backgrounds
-and text colors remain exact, including when a menu crosses editor splits.
+Native completion menus include scrolling lists. Vim selects the visible
+items, colors and scrollbar position. Ember draws the selected row and
+scrollbar with rounded edges, a subtle shadow around the menu and a one-pixel
+inside border. Text and mouse targets stay on Vim's grid across splits.
 Decoration colors inherit `Normal.guisp` when no explicit special color is set.
 
 Native paint rectangles, wide-character carets and the OS IME candidate anchor
@@ -358,10 +358,13 @@ or editor changes cancel the local fraction and any queued pointer target.
 A cancelled native press still owns its physical release, so it cannot become
 an unrelated terminal mouse report. Once a replacement frame has been drawn,
 hidden editors and removed panes stop owning new clicks in their old area.
-Set `[vim9] smooth_scroll = false` to disable discrete wheel easing. Precision
-devices still move the buffer by pixels. Insert
-mode uses a narrow caret, Replace mode an underline, and Normal mode the block
-caret.
+
+After Vim confirms a short Normal-mode move, the block cursor glides to its
+new position in about 60 ms. Small keyboard scrolls take about 100 ms when
+Vim supplies the extra rows. Large jumps, split changes, edits and completion
+position the cursor immediately. Insert mode uses a narrow caret and Replace
+mode an underline. Set `[vim9] smooth_scroll = false` to disable keyboard and
+discrete wheel animations. Precision devices still move the buffer by pixels.
 
 Undercurls use a continuous antialiased wave with physical-pixel sampling and
 shared phase across adjoining syntax runs. Decoration thickness follows display

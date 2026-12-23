@@ -11,8 +11,8 @@ egui = "=0.36.1"
 path = "lib.rs"
 
 [dev-dependencies]
-jterm_engine = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "a6673ffb2cf8dfb97abeee0a983ab8816e7c54e7" }
-shared_core = { package = "jterm_core", version = "0.2.0", git = "https://github.com/beamiter/jterm_core.git", rev = "a6673ffb2cf8dfb97abeee0a983ab8816e7c54e7" }
+jterm_engine = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "690713576ae164ad49042036053a6b44f9f10528" }
+shared_core = { package = "jterm_core", version = "0.2.0", git = "https://github.com/beamiter/jterm_core.git", rev = "690713576ae164ad49042036053a6b44f9f10528" }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 toml = "=1.1.4"

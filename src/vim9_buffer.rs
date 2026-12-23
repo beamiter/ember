@@ -14,6 +14,9 @@ use jterm_core::vim9::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+#[path = "vim9_motion.rs"]
+mod motion;
+
 #[cfg(all(test, unix))]
 #[path = "vim9_native_input_tests.rs"]
 mod native_input_tests;
@@ -22,6 +25,7 @@ mod native_input_tests;
 /// application owns admission; the painter only samples these bounded offsets.
 #[derive(Default)]
 pub struct DirectInput {
+    navigation: motion::Navigation,
     scrolls: HashMap<i64, Vim9PixelScroll>,
     instant_wheel: bool,
     pointer: Option<NativePointer>,
@@ -225,6 +229,7 @@ impl DirectInput {
         let Some(view) = frame.windows.iter().find(|view| view.window == window) else {
             return false;
         };
+        self.navigation.reset();
         if let std::collections::hash_map::Entry::Vacant(entry) = self.scrolls.entry(window) {
             let Some(scroll) = Vim9PixelScroll::new(view, geometry) else {
                 return false;
@@ -256,9 +261,29 @@ impl DirectInput {
         if frame.has_overlays() {
             return 0.0;
         }
-        self.scrolls
-            .get(&window)
-            .map_or(0.0, |scroll| scroll.offset(frame, geometry))
+        self.scrolls.get(&window).map_or_else(
+            || self.navigation.offset(frame, window),
+            |scroll| scroll.offset(frame, geometry),
+        )
+    }
+
+    pub(crate) fn sample_navigation(
+        &mut self,
+        frame: &Arc<Vim9RenderFrame>,
+        geometry: Vim9RenderMetrics,
+        enabled: bool,
+        ctx: &egui::Context,
+    ) {
+        if ctx.input(|input| input.pointer.any_down() || input.pointer.any_pressed()) {
+            self.navigation.interrupt();
+        }
+        let enabled = enabled && self.scrolls.is_empty() && !self.pointer_captured();
+        if self
+            .navigation
+            .sample(frame, geometry, std::time::Instant::now(), enabled)
+        {
+            ctx.request_repaint();
+        }
     }
 
     pub fn remember_presentation(
@@ -283,6 +308,7 @@ impl DirectInput {
     }
 
     pub fn forget_presentation(&mut self) {
+        self.navigation.reset();
         self.presented = None;
         self.presentation_retired = false;
     }
@@ -1115,6 +1141,30 @@ fn paint_completion(
     );
 }
 
+// The bridge appends one background cell per visible row for a scrolling
+// completion. Recognize only the complete right-hand strip. An ordinary
+// label ending in a blank must never be mistaken for the scrollbar.
+fn completion_layers<'a>(
+    bounds: &Vim9RenderRect,
+    runs: &'a [Vim9RenderRun],
+    completion: bool,
+) -> (&'a [Vim9RenderRun], &'a [Vim9RenderRun]) {
+    if !completion || bounds.rows == 0 || bounds.columns < 2 || runs.len() <= bounds.rows {
+        return (runs, &[]);
+    }
+    let (body, strip) = runs.split_at(runs.len() - bounds.rows);
+    if strip.iter().enumerate().all(|(i, run)| {
+        run.column == bounds.column + bounds.columns - 1
+            && run.row == bounds.row + i
+            && run.cells == 1
+            && run.text == " "
+    }) {
+        (body, strip)
+    } else {
+        (runs, &[])
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_overlay(
     painter: &egui::Painter,
@@ -1139,10 +1189,12 @@ fn paint_overlay(
     // Keep Vim's menu rectangle unchanged; its opaque fill masks the shadow's
     // interior while the editor clip contains the four-point outer falloff.
     let overlay = painter.with_clip_rect(content);
+    let rounded = card || outline;
+    let (runs, strip) = completion_layers(bounds, runs, outline);
     for (spread, alpha) in [(4.0, 4), (3.0, 5), (2.0, 7), (1.0, 10)] {
         overlay.rect_filled(
             view.expand(spread),
-            if card { 6.0 + spread } else { 0.0 },
+            if rounded { 6.0 + spread } else { 0.0 },
             Color32::from_black_alpha(alpha),
         );
     }
@@ -1150,11 +1202,29 @@ fn paint_overlay(
     let (foreground, background, _) = colors(normal, frame_style);
     // Tagged providers reserve at least one padding cell on every edge.
     // Keep that space transparent to the shell so row fills cannot square it.
-    painter.rect_filled(view, if card { 6.0 } else { 0.0 }, background);
+    painter.rect_filled(view, if rounded { 6.0 } else { 0.0 }, background);
+    let mut row_fill = None;
     for run in runs {
         if let Some(rect) = geometry.cell_rect(run.row, run.column, run.cells) {
             let (_, run_background, _) = colors(&run.style, normal);
-            if !card || run_background != background {
+            if outline
+                && run.column == bounds.column
+                && run.cells == bounds.columns
+                && run.text.bytes().all(|b| b == b' ')
+            {
+                // Keep the selection within Vim's row. Label runs repeat the
+                // same fill and would otherwise flatten the rounded corners.
+                row_fill = Some((run.row, run_background));
+                if run_background != background {
+                    let mut band = gui_rect(rect);
+                    if !strip.is_empty() {
+                        band.max.x -= geometry.cell_width;
+                    }
+                    painter.rect_filled(band.shrink2(egui::vec2(1.5, 0.75)), 4.0, run_background);
+                }
+            } else if !(rounded && run_background == background
+                || row_fill == Some((run.row, run_background)))
+            {
                 painter.rect_filled(gui_rect(rect), 0.0, run_background);
             }
         }
@@ -1173,13 +1243,26 @@ fn paint_overlay(
             );
         }
     }
+    for segment in strip.chunk_by(|a, b| a.style == b.style) {
+        let (_, color, _) = colors(&segment[0].style, normal);
+        let width = (geometry.cell_width * 0.45)
+            .clamp(2.0, 5.0)
+            .min(geometry.cell_width);
+        let y = view.top() + (segment[0].row - bounds.row) as f32 * geometry.line_height;
+        let height = geometry.line_height * segment.len() as f32;
+        let bar = Rect::from_min_size(
+            egui::pos2(view.right() - (geometry.cell_width + width) * 0.5, y + 1.0),
+            egui::vec2(width, (height - 2.0).max(0.0)),
+        );
+        painter.rect_filled(bar, width * 0.5, color);
+    }
     // Generic popup borders retain Vim's GUI glyphs and colors. Tagged
     // documentation cards and completion use a native outline at the same view.
     if outline || card {
         let pixel = painter.ctx().pixels_per_point().max(0.1).recip();
         painter.rect_stroke(
             view,
-            if card { 6.0 } else { 0.0 },
+            6.0,
             Stroke::new(pixel, foreground.gamma_multiply(0.20)),
             egui::StrokeKind::Inside,
         );
@@ -1195,6 +1278,11 @@ pub(crate) fn direct_cursor_rect(
     direct: &DirectInput,
 ) -> Option<Rect> {
     let geometry = metrics(content, cell_width, line_height);
+    if let Some(cell) = direct.navigation.caret(frame) {
+        let clip = gui_rect(geometry.rect(&frame.view)?).intersect(content);
+        let caret = gui_rect(cell).intersect(clip);
+        return caret.is_positive().then_some(caret);
+    }
     Vim9Viewport::new(
         frame,
         frame.window,
@@ -1285,11 +1373,14 @@ fn paint_direct(
         if window.window == frame.window && (!focused || cursor_on) {
             // Visibility is clipped, but caret geometry must retain the full
             // cell. Rebuilding a bar from a partial cell moves it at the edge.
-            if let Some(cursor) = viewport.cursor_rect().and_then(|_| {
-                geometry
-                    .cursor_rect(&window.cursor)
-                    .map(|rect| gui_rect(rect).translate(egui::vec2(0.0, offset_y)))
-            }) {
+            let cursor = direct.navigation.caret(frame).map(gui_rect).or_else(|| {
+                viewport.cursor_rect().and_then(|_| {
+                    geometry
+                        .cursor_rect(&window.cursor)
+                        .map(|rect| gui_rect(rect).translate(egui::vec2(0.0, offset_y)))
+                })
+            });
+            if let Some(cursor) = cursor {
                 if !paint_native_cursor(
                     &painter,
                     frame,
@@ -3142,6 +3233,68 @@ mod tests {
     }
 
     #[test]
+    fn completion_selection_and_scrollbar_preserve_label_grid() {
+        let menu: jterm_core::vim9::Vim9RenderCompletion =
+            serde_json::from_value(serde_json::json!({
+                "view":{"row":1,"column":2,"rows":3,"columns":8},
+                "default_style":{"foreground":0xfefefe,"background":0x101112},
+                "runs":[
+                    {"row":1,"column":2,"cells":8,"text":"        ","style":{"background":0x314159}},
+                    {"row":1,"column":3,"cells":2,"text":"界","style":{"background":0x314159}},
+                    {"row":2,"column":2,"cells":8,"text":"        "},
+                    {"row":3,"column":2,"cells":8,"text":"        "},
+                    {"row":1,"column":9,"cells":1,"text":" ","style":{"background":0x512334}},
+                    {"row":2,"column":9,"cells":1,"text":" ","style":{"background":0x512334}},
+                    {"row":3,"column":9,"cells":1,"text":" ","style":{"background":0x654321}}
+                ]
+            })).unwrap();
+        assert_eq!(completion_layers(&menu.view, &menu.runs, true).1.len(), 3);
+        assert!(completion_layers(&menu.view, &menu.runs[..6], true)
+            .1
+            .is_empty());
+        assert!(completion_layers(&menu.view, &menu.runs, false)
+            .1
+            .is_empty());
+
+        let mut frame = direct_frame(10);
+        Arc::make_mut(&mut frame).completion = Some(menu);
+        let clip = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(180., 120.));
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            paint_completion(
+                &ui.ctx().layer_painter(egui::LayerId::background()),
+                &frame,
+                clip,
+                8.,
+                20.,
+                14.,
+            );
+        });
+        output.textures_delta.clear();
+        let rectangles = |color| {
+            output
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Rect(r) if r.fill == rgb(color) => Some(r),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let bands = rectangles(0x314159);
+        assert_eq!(bands.len(), 1);
+        assert_eq!(bands[0].corner_radius.nw, 4);
+        let thumb = rectangles(0x512334);
+        assert_eq!(thumb.len(), 1);
+        assert!(thumb[0].rect.width() < 8.0);
+        assert_eq!(thumb[0].rect.height(), 38.);
+        assert!(bands[0].rect.right() < thumb[0].rect.left());
+        assert!(output.shapes.iter().any(
+            |c| matches!(&c.shape, egui::Shape::Text(t) if t.galley.text()=="界" && t.pos.x==24.0)
+        ));
+    }
+
+    #[test]
     fn completion_elevation_preserves_clipped_menu_geometry_at_high_dpi() {
         for scale in [1.0, 1.25, 2.0] {
             let mut frame = (*direct_frame(10)).clone();
@@ -3288,6 +3441,31 @@ mod tests {
                 .iter()
                 .any(|s| matches!(&s.shape, egui::Shape::Text(_))));
         }
+    }
+
+    #[test]
+    fn keyboard_caret_and_ime_use_the_same_display_sample() {
+        let mut source = direct_frame(10);
+        Arc::make_mut(&mut source).mode = "n".into();
+        let mut target = (*source).clone();
+        target.revision += 1;
+        target.cursor.column += 2;
+        target.windows[0].cursor = target.cursor.clone();
+        let target = Arc::new(target);
+        let mut direct = DirectInput::default();
+        let content = Rect::from_min_size(egui::pos2(7.25, 12.5), egui::vec2(220.0, 120.0));
+        let m = metrics(content, 10.0, 20.0);
+        let start = std::time::Instant::now();
+        direct.navigation.sample(&source, m, start, true);
+        direct.navigation.sample(&target, m, start, true);
+        let half = start + std::time::Duration::from_millis(30);
+        assert!(direct.navigation.sample(&target, m, half, true));
+        let ime = direct_cursor_rect(&target, content, 10., 20., &direct).unwrap();
+        assert_eq!(ime.min, content.min + egui::vec2(27.5, 20.0));
+        assert_eq!(ime, gui_rect(direct.navigation.caret(&target).unwrap()));
+        direct.navigation.reset();
+        let ime = direct_cursor_rect(&target, content, 10., 20., &direct).unwrap();
+        assert_eq!(ime.min, content.min + egui::vec2(30.0, 20.0));
     }
 
     #[test]

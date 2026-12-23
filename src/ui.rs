@@ -5766,19 +5766,24 @@ impl TerminalRenderer {
         } else {
             painter.clone()
         };
-        if let (Some(_), Some(input), Some(snapshot)) = (
+        if let (Some(frame), Some(input), Some(snapshot)) = (
             &native_buffer,
             &self.native_vim9_input,
             &self.native_vim9_input_snapshot,
         ) {
-            input.lock().reconcile(
-                snapshot,
-                jterm_core::vim9::Vim9RenderMetrics {
-                    origin_x: content_rect.left(),
-                    origin_y: content_rect.top(),
-                    cell_width: char_width,
-                    line_height,
-                },
+            let geometry = jterm_core::vim9::Vim9RenderMetrics {
+                origin_x: content_rect.left(),
+                origin_y: content_rect.top(),
+                cell_width: char_width,
+                line_height,
+            };
+            let mut input = input.lock();
+            input.reconcile(snapshot, geometry);
+            input.sample_navigation(
+                frame,
+                geometry,
+                self.native_vim9_smooth_scroll && focus_enabled && terminal.preedit_text.is_empty(),
+                ui.ctx(),
             );
         }
         // Owned per-frame snapshot of visible command blocks, shared by the
