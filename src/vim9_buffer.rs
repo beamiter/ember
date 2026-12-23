@@ -779,22 +779,6 @@ fn gui_rect(rect: Vim9PixelRect) -> Rect {
     )
 }
 
-// The release pin predates indent guides. With the sibling core its inherent
-// method wins over this fallback. Remove after the next core pin update.
-#[allow(dead_code)]
-trait IndentGuideCompat {
-    fn indent_guide_rects(
-        &self,
-        _metrics: Vim9RenderMetrics,
-        _offset_y: f32,
-        _scale: f32,
-    ) -> impl Iterator<Item = (Vim9PixelRect, u32)> + '_ {
-        std::iter::empty()
-    }
-}
-
-impl IndentGuideCompat for Vim9RenderWindow {}
-
 fn paint_indent_guides(
     painter: &egui::Painter,
     window: &Vim9RenderWindow,
@@ -3241,18 +3225,15 @@ mod tests {
     fn indent_guides_follow_fractional_rows_without_overpainting_other_frames() {
         let mut frame = direct_frame(10);
         let window = &mut Arc::make_mut(&mut frame).windows[0];
-        let mut json = serde_json::to_value(&*window).unwrap();
-        json["indent_guides"] = serde_json::json!([
-            {"row": 2, "rows": 3, "column": 6, "color": 0x5097ab, "active": false}
-        ]);
-        *window = serde_json::from_value(json).unwrap();
-        if serde_json::to_value(&*window)
-            .unwrap()
-            .get("indent_guides")
-            .is_none()
-        {
-            return; // Release pin without guide metadata.
-        }
+        window
+            .indent_guides
+            .push(jterm_core::vim9::Vim9IndentGuide {
+                row: 2,
+                rows: 3,
+                column: 6,
+                color: 0x5097ab,
+                active: false,
+            });
         let content = Rect::from_min_size(egui::pos2(7.25, 12.5), egui::vec2(220.0, 120.0));
         let geometry = metrics(content, 10.0, 20.0);
         let split = gui_rect(geometry.rect(&window.view).unwrap());
