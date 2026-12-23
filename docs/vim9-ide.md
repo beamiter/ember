@@ -372,7 +372,8 @@ hidden editors and removed panes stop owning new clicks in their old area.
 
 When Vim publishes an interactive completion list, a single click selects a
 candidate. Double-click the same item to accept it, or scroll over the menu
-to browse one candidate at a time. The scrollbar accepts wheel input.
+to browse one candidate at a time. The scrollbar follows Vim's visible page
+and accepts wheel input. Ctrl-E cancels browsing at the original insert point.
 Clicks on the track are consumed. A menu change cannot turn a click into an
 edit at the source position behind the list. Older menus, custom mappings
 and other popups keep Vim's compatible input path.
@@ -753,12 +754,14 @@ transforms, and completion mouse/wheel input bypasses semantic buffer actions.
 Previously captured native gestures retain their cancelled physical tails.
 Closing the menu clears the overlay and restores the same source buffer.
 
-The list must fit fully without a scrollbar, use default column order and
-contain unclipped ordinary labels. Long/filtered/fuzzy menus, separate info
-popups, borders, opacity, custom `pumopt` and distinct `PmenuMatch[Sel]` styles
-retain explicit compatibility reasons. Available per-item highlight metadata
-is applied, but older Vim builds (including this host's 9.2.0858) omit those
-fields from `complete_info()` and expose only standard menu highlight groups.
+In protocol 5 the list had to fit fully without a scrollbar, use default
+column order and contain unclipped ordinary labels. Protocol 9 adds native
+scrolling lists and filtered results when Vim can identify the visible page.
+Fuzzy menus, unregistered info popups, borders, opacity, custom `pumopt`
+and distinct `PmenuMatch[Sel]` styles retain explicit compatibility reasons.
+Ember uses per-item highlights when available. Older Vim builds (including
+this host's 9.2.0858) omit those fields from `complete_info()` and expose
+only standard menu highlight groups.
 Hosts using render protocols 1–4 always retain their live compatibility menu.
 
 Shared validation: 82 focused core Rust checks and the explicit real-PTY round

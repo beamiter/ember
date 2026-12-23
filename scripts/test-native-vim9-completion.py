@@ -29,6 +29,24 @@ class CompletionProbeTests(unittest.TestCase):
                 self.assertIs(result, good if value is good else None)
                 read.assert_called_once_with()
 
+    def test_scroll_page_requires_native_scrollbar_and_unchanged_insert_point(self):
+        menu = dict(menu_id=7, first=1, scrollbar=True, view=dict(rows=2))
+        value = receipt(line=2, column=1, completion=dict(pum_visible=1, selected=2),
+                        render=dict(supported=True, completion=menu))
+        probe = smoke.CompletionProbe(lambda: value, {})
+        self.assertEqual(probe.page(2, 1), 7)
+        self.assertIsNone(probe.page(2, 0))
+        self.assertIsNone(probe.page(1, 1))
+        for change in (dict(scrollbar=False), dict(menu_id=0), dict(view=dict(rows=3))):
+            with self.subTest(change=change):
+                value['render']['completion'] = dict(menu, **change)
+                self.assertIsNone(probe.page(2, 1))
+        value['render']['completion'] = menu
+        for change in (dict(line=3), dict(column=2), dict(mode='n'), dict(text='bravo')):
+            with self.subTest(change=change):
+                updated = dict(value, **change)
+                self.assertIsNone(smoke.CompletionProbe(lambda: updated, {}).page(2, 1))
+
     def test_modified_function_key_is_diagnostic_not_accepted(self):
         report = {}
         value = receipt(text='<M-F5>', completion=dict(pum_visible=0, selected=-1),

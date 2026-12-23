@@ -127,6 +127,18 @@ class CompletionProbe:
                 and completion.get("selected") == selected
                 and render.get("supported") and render.get("completion") else None)
 
+    def page(self, selected, first):
+        """The two-row fixture must stay at its original insertion point."""
+        current = self(selected)
+        if not current or any(current.get(k) != expected for k, expected in
+                              (("mode", "i"), ("line", 2), ("column", 1), ("text", ""))):
+            return None
+        menu = current["render"]["completion"]
+        if (menu.get("scrollbar") and menu.get("menu_id", 0) > 0
+                and menu.get("first") == first and menu.get("view", {}).get("rows") == 2):
+            return menu["menu_id"]
+        return None
+
 
 def fractional_wheel_positions(trace, start_y, end_y, row_height):
     """Keep the existing 0.08-row rejection band around integral positions."""
@@ -673,7 +685,7 @@ def main():
         command("let g:saved_gui_cursor = &guicursor | enew | call setline(1, ['M' . nr2char(30028) . 'e' . nr2char(769), ''])")
         command("highlight GuiTestCursor guifg=#102030 guibg=#e1a273 gui=NONE | highlight GuiTestInsert guifg=#102030 guibg=#73a2e1 gui=NONE | highlight GuiTestReplace guifg=#102030 guibg=#aa44dd gui=NONE")
         command("set guicursor=n-v:block-GuiTestCursor,i:ver25-GuiTestInsert,r:hor30-GuiTestReplace,a:blinkon0 | normal! gg0")
-        def cursor_region(name, rgb):
+        def paint_region(name, rgb):
             image = capture(name)
             pixels = image.getdata()
             spots = [(i % image.width, i // image.width) for i, color in enumerate(pixels) if color == rgb]
@@ -685,20 +697,20 @@ def main():
         def cursor_shape(shape):
             return state().get("render", {}).get("cursor", {}).get("appearance", {}).get("shape") == shape
         block_rgb, insert_rgb, replace_rgb = (0xe1, 0xa2, 0x73), (0x73, 0xa2, 0xe1), (0xaa, 0x44, 0xdd)
-        block_cursor = wait_for(lambda: cursor_shape("block") and cursor_region("cursor-block", block_rgb), "native block cursor RGB", app)
+        block_cursor = wait_for(lambda: cursor_shape("block") and paint_region("cursor-block", block_rgb), "native block cursor RGB", app)
         report["cursor_foreground_pixels"] = color_count("cursor-readable-ink", (0x10, 0x20, 0x30))
         assert report["cursor_foreground_pixels"] > 0, "solid block must repaint its glyph in the cursor foreground"
         xdo("key", "Right")
         wide = wait_for(lambda: painted_wide_cursor(
-            state(), block_cursor, lambda: cursor_region("cursor-wide", block_rgb)),
+            state(), block_cursor, lambda: paint_region("cursor-wide", block_rgb)),
             "wide native cursor", app)
         assert wide["width"] >= block_cursor["width"] * 1.8, (block_cursor, wide)
         xdo("key", "Left", "i")
-        insert_cursor = wait_for(lambda: cursor_shape("vertical") and cursor_region("cursor-insert", insert_rgb), "native insertion bar RGB", app)
+        insert_cursor = wait_for(lambda: cursor_shape("vertical") and paint_region("cursor-insert", insert_rgb), "native insertion bar RGB", app)
         assert insert_cursor["width"] < block_cursor["width"] * 0.6, (block_cursor, insert_cursor)
         assert abs(insert_cursor["height"] - block_cursor["height"]) <= 1, (block_cursor, insert_cursor)
         xdo("key", "Escape", "R")
-        replace_cursor = wait_for(lambda: cursor_shape("horizontal") and cursor_region("cursor-replace", replace_rgb), "native replacement underline RGB", app)
+        replace_cursor = wait_for(lambda: cursor_shape("horizontal") and paint_region("cursor-replace", replace_rgb), "native replacement underline RGB", app)
         assert replace_cursor["height"] <= block_cursor["height"] * 0.5, (block_cursor, replace_cursor)
         report["native_cursor"] = {"block": block_cursor, "wide": wide, "insert": insert_cursor, "replace": replace_cursor}
         command("set guicursor=a:block-GuiTestCursor-blinkwait250-blinkoff180-blinkon180")
@@ -754,18 +766,45 @@ def main():
         wait_for(lambda: color_count("completion-closed", menu_bg) == 0
                  and color_count("completion-selection-closed", selected_bg) == 0,
                  "completion pixels disappear after cancellation", app)
+        # The short popup must keep the native buffer and Vim's real page.
+        command("highlight PmenuSbar guibg=#223344 | highlight PmenuThumb guibg=#facade")
         command("set pumheight=2 | normal! 2G0")
         xdo("key", "A", "F5")
-        wait_for(lambda: state().get("completion", {}).get("pum_visible")
-                 and not state().get("render", {}).get("supported", True),
-                 "scrolling completion menu explicitly uses compatibility", app)
-        assert color_count("completion-scrolling-fallback", menu_bg) == 0
-        assert color_count("completion-buffer-fallback") == 0
+        menu_id = wait_for(lambda: native_completion.page(-1, 0), "native completion scrollbar", app)
+        menu = wait_for(lambda: paint_region("completion-scrolling", menu_bg),
+                        "native scrolling menu GUI background", app)
+        assert menu["pixels"] > 100 and color_count("completion-scrolling-buffer") > 30
+        thumb_rgb = (0xfa, 0xca, 0xde)
+        thumb = wait_for(lambda: paint_region("completion-thumb", thumb_rgb),
+                         "painted scrollbar thumb", app)
+        # Click the second visible row, then scroll one more item. Neither
+        # action may insert text, dismiss completion or move the source.
+        xdo("mousemove", "--window", window,
+            menu["x"] + menu["width"] // 2, menu["y"] + 3 * menu["height"] // 4)
+        xdo("click", 1)
+        wait_for(lambda: native_completion.page(1, 0) == menu_id, "click selects without inserting", app)
+        wait_for(lambda: color_count("completion-scrolling-selection", selected_bg) > 100,
+                 "native selection after click", app)
+        xdo("click", 5)
+        wait_for(lambda: native_completion.page(2, 1) == menu_id, "wheel selects the next page", app)
+        def moved_thumb():
+            region = paint_region("completion-thumb-shifted", thumb_rgb)
+            return region if region and region["y"] > thumb["y"] else None
+        shifted = wait_for(moved_thumb, "scrollbar follows completion selection", app)
+        report["completion_scrollbar"] = {"menu_id": menu_id, "before": thumb, "after": shifted}
         xdo("key", "ctrl+e")
+        def scrolling_menu_closed():
+            current = state()
+            return (current.get("text") == "" and current.get("mode") == "i"
+                    and current.get("line") == 2 and current.get("column") == 1
+                    and not current.get("completion", {}).get("pum_visible")
+                    and current.get("render", {}).get("supported")
+                    and not current["render"].get("completion"))
+        wait_for(scrolling_menu_closed, "Ctrl-E cancels scrolling completion without edits", app)
+        wait_for(lambda: color_count("completion-thumb-closed", thumb_rgb) == 0
+                 and color_count("completion-scrolling-closed") > 30,
+                 "native source remains visible after menu cancellation", app)
         command("set pumheight=20")
-        wait_for(lambda: state().get("render", {}).get("supported")
-                 and color_count("completion-fallback-recovered") > 30,
-                 "native buffers recover after unsupported completion closes", app)
         # The menu can cover a sibling split and its separator without being
         # clipped to the source window's native buffer rectangle.
         command("vsplit | wincmd h | call setline(2, repeat(' ', max([1, winwidth(0)-8]))) | normal! 2G$")
