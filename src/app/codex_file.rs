@@ -62,6 +62,17 @@ enum Request {
     Local(Feedback),
 }
 
+// Only consecutive Adds on the just-restored selection are idempotent.
+// The first different action ends the run, including Clear and Undo.
+fn next_queued(queue: &mut Queue, collected: bool) -> Option<Action> {
+    loop {
+        let action = queue.pop()?;
+        if !collected || action != Action::Add {
+            return Some(action);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Gesture {
     Key(Action),
@@ -465,6 +476,7 @@ impl TerminalApp {
         }
 
         ctx.request_repaint();
+        let mut collected = false;
         let mut feedback = match pending.request {
             Request::Path => unreachable!(),
             Request::Local(feedback) => feedback,
@@ -485,6 +497,7 @@ impl TerminalApp {
                 Some(Target::Notice(message)) => Feedback::Notice(message),
                 Some(Target::Collect(excerpt)) => {
                     let session = self.session_manager.get_active_session_mut();
+                    collected = true;
                     Feedback::Notice(session.codex_collection.add(excerpt))
                 }
                 Some(Target::Copy { text, message }) => Feedback::Copy { text, message },
@@ -508,7 +521,8 @@ impl TerminalApp {
                     message = None;
                 }
             }
-            let Some(action) = pending.queue.pop() else {
+            let Some(action) = next_queued(&mut pending.queue, std::mem::take(&mut collected))
+            else {
                 break;
             };
             let Some(mut preview) = Preview::begin(&text, pid, action) else {
@@ -559,6 +573,22 @@ mod tests {
 
     fn gesture(events: &[Event]) -> Option<Gesture> {
         batch(events, Vec::new()).map(|batch| batch.first)
+    }
+
+    #[test]
+    fn only_adjacent_adds_after_a_restored_collection_share_the_capture() {
+        let mut queue = Queue::default();
+        for ch in "aawzaauaa".chars() {
+            assert!(queue.push(Action::key(ch).unwrap()));
+        }
+        assert_eq!(next_queued(&mut queue, true), Some(Action::Bundle));
+        assert_eq!(next_queued(&mut queue, false), Some(Action::Clear));
+        assert_eq!(next_queued(&mut queue, false), Some(Action::Add));
+        assert_eq!(next_queued(&mut queue, true), Some(Action::Undo));
+        assert_eq!(next_queued(&mut queue, false), Some(Action::Add));
+        // A failed capture must leave the following Add eligible for retry.
+        assert_eq!(next_queued(&mut queue, false), Some(Action::Add));
+        assert!(queue.is_empty());
     }
 
     #[test]
