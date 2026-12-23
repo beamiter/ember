@@ -1,7 +1,9 @@
 //! An explicit sidebar action owns one short-lived request on the current
 //! local PTY. Never infer an open from output, a title, or a remembered tab.
 use crate::{
-    codex_preview::{open_system, Action, Feedback, Poll, Preview, Target},
+    codex_preview::{
+        foreground_codex, open_system, Action, Feedback, Poll, Preview, Queue, Resume, Target,
+    },
     session::Session,
     session_manager::{ProtocolResponseSender, SessionInputBarriers},
     terminal::{Color, HistoryProjection, ProjectedViewport, TerminalState},
@@ -16,6 +18,7 @@ use std::time::{Duration, Instant};
 pub(crate) struct State {
     first_click: Option<CellClick>,
     pending: Option<Pending>,
+    held: Vec<Key>,
 }
 
 impl State {
@@ -47,11 +50,15 @@ impl CellClick {
 struct Pending {
     view: Attachment,
     foreground: i32,
+    preview: Preview,
     request: Request,
+    queue: Queue,
+    overflow: bool,
 }
 
 enum Request {
-    Path(Preview),
+    Path,
+    Restoring(Option<Target>),
     Local(Feedback),
 }
 
@@ -61,12 +68,21 @@ pub(crate) enum Gesture {
     Click(Pos2),
 }
 
-// Only claim an isolated physical key paired with the lowercase text. A
-// paste, IME commit, modified key or type-ahead batch keeps its normal route.
-fn gesture(events: &[Event]) -> Option<Gesture> {
-    let mut pressed_key = None;
-    let mut text = None;
-    let mut click = None;
+// An egui frame may contain several physical key/text pairs. Claim the
+// whole frame only when every pair is a compatible shortcut. Keep unrelated
+// Kitty releases, modified input, repeat, paste and IME on the normal route.
+struct Batch {
+    first: Gesture,
+    tail: Queue,
+    overflow: bool,
+    held: Vec<Key>,
+}
+
+fn batch(events: &[Event], mut held: Vec<Key>) -> Option<Batch> {
+    let mut first = None;
+    let mut pressed = None;
+    let mut tail = Queue::default();
+    let mut overflow = false;
     for event in events {
         match event {
             Event::Key {
@@ -75,41 +91,66 @@ fn gesture(events: &[Event]) -> Option<Gesture> {
                 pressed: true,
                 repeat: false,
                 ..
-            } if modifiers.is_none() && pressed_key.is_none() && click.is_none() => {
-                pressed_key = Some(*key)
+            } if modifiers.is_none()
+                && pressed.is_none()
+                && !matches!(first, Some(Gesture::Click(_))) =>
+            {
+                pressed = Some(*key);
             }
             Event::Key {
                 key,
                 pressed: false,
                 ..
-            } if pressed_key == Some(*key) => {}
-            Event::Text(s) if text.is_none() && s.len() == 1 => text = Some(s.as_str()),
+            } => {
+                let index = held.iter().position(|down| down == key)?;
+                held.swap_remove(index);
+            }
+            Event::Text(text) if text.len() == 1 => {
+                let key = pressed.take()?;
+                if Key::from_name(text) != Some(key) {
+                    return None;
+                }
+                let action = Action::key(text.chars().next()?)?;
+                match first {
+                    None => first = Some(Gesture::Key(action)),
+                    Some(Gesture::Key(start)) if start.queueable() && action.queueable() => {
+                        overflow |= !tail.push(action);
+                    }
+                    _ => return None,
+                }
+                if !held.contains(&key) {
+                    held.push(key);
+                }
+            }
             Event::PointerButton {
                 pos,
                 button: PointerButton::Primary,
                 pressed: true,
                 modifiers,
-            } if modifiers.is_none() && pressed_key.is_none() && click.is_none() => {
-                click = Some(*pos)
+            } if modifiers.is_none() && pressed.is_none() && first.is_none() => {
+                first = Some(Gesture::Click(*pos));
             }
             Event::Key { .. }
             | Event::Text(_)
             | Event::PointerButton { pressed: true, .. }
             | Event::Ime(_)
             | Event::Paste(_)
+            | Event::Copy
+            | Event::Cut
             | Event::MouseWheel { .. }
             | Event::WindowFocused(false) => return None,
             _ => {}
         }
     }
-    if let Some(position) = click {
-        return text.is_none().then_some(Gesture::Click(position));
-    }
-    let text = text?;
-    if pressed_key? != Key::from_name(text)? {
+    if pressed.is_some() {
         return None;
     }
-    Action::key(text.chars().next()?).map(Gesture::Key)
+    Some(Batch {
+        first: first?,
+        tail,
+        overflow,
+        held,
+    })
 }
 
 fn screen(terminal: &mut TerminalState) -> Option<(String, ProjectedViewport)> {
@@ -190,17 +231,78 @@ pub(crate) fn route(
                 | Event::WindowFocused(false)
         )
     }) {
+        for event in events {
+            if let Event::Key {
+                key,
+                pressed: false,
+                ..
+            } = event
+            {
+                state.held.retain(|down| down != key);
+            }
+        }
         return None;
     }
     let first = state.first_click.take();
-    if state.pending.take().is_some() {
-        // A later gesture supersedes the earlier open. Do not send a stale
-        // path toggle after an Escape, a tab change or new composer input.
+    // An unrelated gesture, focus change or replacement PTY cancels the
+    // entire transaction. Never replay unverified bytes from a later frame.
+    let pending = state.pending.take();
+    let Batch {
+        first: gesture,
+        mut tail,
+        held,
+        overflow,
+    } = batch(events, std::mem::take(&mut state.held))?;
+    if !session.shell.view_attached() || session.shell.output_finished() {
         return None;
     }
-    let gesture = gesture(events)?;
     let mut terminal = session.terminal.lock();
-    if !terminal.is_alt_buffer_active()
+    if !terminal.is_alt_buffer_active() {
+        return None;
+    }
+    if let Some(mut pending) = pending {
+        let Gesture::Key(action) = gesture else {
+            return None;
+        };
+        if !action.queueable()
+            || pending.view != session.shell.view_ticket()
+            || session.shell.foreground_pgid() != Some(pending.foreground)
+        {
+            return None;
+        }
+        let pid = session.get_shell_pid();
+        let valid = if terminal.vt.sync_output.active {
+            // Hold only for an existing transaction. Never inspect a partial
+            // grid or issue an action before poll_codex_file rechecks focus.
+            pending.preview.queueable()
+                && !pending.preview.action_timed_out()
+                && terminal.host_window_focused()
+                && !terminal.is_cursor_visible()
+                && terminal.preedit_text.is_empty()
+                && foreground_codex(pid) == Some(pending.foreground)
+        } else {
+            if session
+                .terminal_presentation
+                .holding_frame(&terminal, Instant::now())
+            {
+                return None;
+            }
+            let (text, _) = screen(&mut terminal)?;
+            pending.preview.can_enqueue(&text, pid)
+        };
+        if !valid {
+            return None;
+        }
+        pending.overflow |= overflow;
+        pending.overflow |= !pending.queue.push(action);
+        while let Some(next) = tail.pop() {
+            pending.overflow |= !pending.queue.push(next);
+        }
+        state.held = held;
+        state.pending = Some(pending);
+        return Some(gesture);
+    }
+    if terminal.vt.sync_output.active
         || session
             .terminal_presentation
             .holding_frame(&terminal, Instant::now())
@@ -259,21 +361,22 @@ pub(crate) fn route(
     if !preview.capture(|row, col| cell_style(&frame, row, col)) {
         return None;
     }
-    if !session.shell.view_attached() || session.shell.output_finished() {
-        return None;
-    }
     let request = if let Some(feedback) = session.codex_collection.local(&preview) {
         Request::Local(feedback)
     } else if toggle(session, foreground, barriers, responses) {
-        Request::Path(preview)
+        Request::Path
     } else {
         return None;
     };
     state.first_click = None;
+    state.held = held;
     state.pending = Some(Pending {
         view: session.shell.view_ticket(),
         foreground,
+        preview,
         request,
+        queue: tail,
+        overflow,
     });
     Some(gesture)
 }
@@ -291,98 +394,161 @@ impl TerminalApp {
         }
     }
 
-    // Poll after the active PTY has been drained and the frame has finished
-    // handling focus, pane changes and exits. Background output cannot open Vim.
+    fn wait_for_preview(&mut self, ctx: &egui::Context, pending: Pending) {
+        self.codex_file.pending = Some(pending);
+        ctx.request_repaint_after(Duration::from_millis(32));
+    }
+
+    // Poll after PTY output and focus transitions. Keep the attachment
+    // until the second p has actually restored the focused source panel.
     pub(crate) fn poll_codex_file(&mut self, ctx: &egui::Context) {
-        let Some(pending) = self.codex_file.pending.take() else {
+        let Some(mut pending) = self.codex_file.pending.take() else {
             return;
         };
-        if self.terminal_input_blocked(ctx) || self.active_terminal_is_read_only() {
+        if self.terminal_input_blocked(ctx)
+            || self.active_terminal_is_read_only()
+            || pending.preview.expired()
+        {
             return;
         }
         let index = self.session_manager.active_index();
         let session = &self.session_manager.sessions()[index];
-        if session.shell.view_ticket() != pending.view || session.shell.output_finished() {
+        if session.shell.view_ticket() != pending.view
+            || session.shell.output_finished()
+            || session.shell.foreground_pgid() != Some(pending.foreground)
+        {
             return;
         }
-        // The same frame can close or switch panes after the key was admitted.
-        // Never publish a collection to the clipboard on a replacement view.
-        let preview = match pending.request {
-            Request::Local(feedback) => {
-                if session.shell.foreground_pgid() != Some(pending.foreground)
-                    || !session.terminal.lock().host_window_focused()
-                {
-                    return;
-                }
-                match feedback {
-                    // The status bar sanitizes control characters, including
-                    // line breaks in the grouped sidebar shortcut guide.
-                    Feedback::Notice(message) => {
-                        self.set_status_for(message.replace('\n', "  |  "), Duration::from_secs(8))
-                    }
-                    Feedback::Copy { text, message } => self.copy_codex_text(&text, message),
-                }
-                ctx.request_repaint();
-                return;
-            }
-            Request::Path(ref preview) => preview,
-        };
-        let result = {
+        let pid = session.get_shell_pid();
+        let (text, frame) = {
             let mut terminal = session.terminal.lock();
-            if session
-                .terminal_presentation
-                .holding_frame(&terminal, Instant::now())
+            if terminal.vt.sync_output.active
+                || session
+                    .terminal_presentation
+                    .holding_frame(&terminal, Instant::now())
             {
-                Poll::Waiting
-            } else if let Some((text, _)) = screen(&mut terminal) {
                 drop(terminal);
-                preview.poll(&text, session.get_shell_pid())
-            } else {
-                return;
+                return self.wait_for_preview(ctx, pending);
             }
+            let Some(frame) = screen(&mut terminal) else {
+                return;
+            };
+            frame
         };
-        match result {
-            Poll::Waiting => {}
-            Poll::Cancel => return,
-            Poll::Restore(target) => {
-                let Some(responses) = self.session_manager.protocol_response_sender(index) else {
-                    return;
-                };
-                if toggle(
-                    session,
-                    pending.foreground,
-                    &self.osc_paste_input_barriers,
-                    &responses,
-                ) {
-                    match target {
-                        Some(Target::Vim(path, start)) => self.open_vim9_from_terminal(
-                            jterm_core::vim9::Vim9EntryRequest::user_action(path),
-                            None,
-                            start,
-                        ),
-                        Some(Target::System(path)) => {
-                            if let Err(error) = open_system(&path) {
-                                self.set_status(format!("Could not open Codex preview: {error}"));
-                            }
-                        }
-                        Some(Target::Notice(message)) => self.set_status(message),
-                        Some(Target::Collect(excerpt)) => {
-                            let session = self.session_manager.get_active_session_mut();
-                            let message = session.codex_collection.add(excerpt);
-                            self.set_status(message);
-                        }
-                        Some(Target::Copy { text, message }) => {
-                            self.copy_codex_text(&text, message)
-                        }
-                        None => self.set_status("Codex did not display a complete local file path"),
-                    }
-                    ctx.request_repaint();
-                    return;
-                }
+        if matches!(pending.request, Request::Path) {
+            let target = match pending.preview.poll(&text, pid) {
+                Poll::Waiting => return self.wait_for_preview(ctx, pending),
+                Poll::Cancel => return,
+                Poll::Restore(target) => target,
+            };
+            let Some(responses) = self.session_manager.protocol_response_sender(index) else {
+                return;
+            };
+            if !toggle(
+                session,
+                pending.foreground,
+                &self.osc_paste_input_barriers,
+                &responses,
+            ) {
+                return self.wait_for_preview(ctx, pending);
+            }
+            pending.request = Request::Restoring(target);
+            if pending.preview.queueable() {
+                return self.wait_for_preview(ctx, pending);
+            }
+        } else {
+            match pending.preview.restored(&text, pid) {
+                Resume::Waiting => return self.wait_for_preview(ctx, pending),
+                Resume::Cancel => return,
+                Resume::Ready => {}
             }
         }
-        self.codex_file.pending = Some(pending);
-        ctx.request_repaint_after(Duration::from_millis(32));
+
+        ctx.request_repaint();
+        let mut feedback = match pending.request {
+            Request::Path => unreachable!(),
+            Request::Local(feedback) => feedback,
+            Request::Restoring(target) => match target {
+                Some(Target::Vim(path, start)) => {
+                    return self.open_vim9_from_terminal(
+                        jterm_core::vim9::Vim9EntryRequest::user_action(path),
+                        None,
+                        start,
+                    );
+                }
+                Some(Target::System(path)) => {
+                    if let Err(error) = open_system(&path) {
+                        self.set_status(format!("Could not open Codex preview: {error}"));
+                    }
+                    return;
+                }
+                Some(Target::Notice(message)) => Feedback::Notice(message),
+                Some(Target::Collect(excerpt)) => {
+                    let session = self.session_manager.get_active_session_mut();
+                    Feedback::Notice(session.codex_collection.add(excerpt))
+                }
+                Some(Target::Copy { text, message }) => Feedback::Copy { text, message },
+                None => Feedback::Notice("Codex did not display a complete local file path"),
+            },
+        };
+
+        // Re-capture each selection on the restored grid. A later notice
+        // (for example Clear) must not discard the previous clipboard write.
+        let mut copy = None;
+        let mut message;
+        let overflow = pending.overflow;
+        loop {
+            match feedback {
+                Feedback::Notice(status) => message = Some(status),
+                Feedback::Copy {
+                    text,
+                    message: status,
+                } => {
+                    copy = Some((text, status));
+                    message = None;
+                }
+            }
+            let Some(action) = pending.queue.pop() else {
+                break;
+            };
+            let Some(mut preview) = Preview::begin(&text, pid, action) else {
+                break;
+            };
+            if !preview.capture(|row, col| cell_style(&frame, row, col)) {
+                break;
+            }
+            let session = self.session_manager.get_active_session_mut();
+            if let Some(local) = session.codex_collection.local(&preview) {
+                feedback = local;
+                continue;
+            }
+            let Some(responses) = self.session_manager.protocol_response_sender(index) else {
+                break;
+            };
+            let session = &self.session_manager.sessions()[index];
+            if toggle(
+                session,
+                pending.foreground,
+                &self.osc_paste_input_barriers,
+                &responses,
+            ) {
+                pending.request = Request::Path;
+                pending.preview = preview;
+                pending.overflow = false;
+                self.wait_for_preview(ctx, pending);
+            } else {
+                message = Some("Codex is busy. Try again.");
+            }
+            break;
+        }
+        if let Some((text, status)) = copy {
+            self.copy_codex_text(&text, status);
+        }
+        if overflow {
+            self.set_status("Codex preview queue full. Try again.");
+        } else if let Some(status) = message {
+            self.set_status_for(status.replace('\n', "  |  "), Duration::from_secs(8));
+        }
     }
 }
 
@@ -390,6 +556,46 @@ impl TerminalApp {
 mod tests {
     use super::*;
     use egui::{ImeEvent, Modifiers};
+
+    fn gesture(events: &[Event]) -> Option<Gesture> {
+        batch(events, Vec::new()).map(|batch| batch.first)
+    }
+
+    #[test]
+    fn paired_shortcuts_keep_order_across_frames_and_reject_mixed_batches() {
+        let key = |key, pressed| Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let sequence = |keys: &str| {
+            keys.chars()
+                .flat_map(|ch| {
+                    let text = ch.to_string();
+                    let k = Key::from_name(&text).unwrap();
+                    [key(k, true), Event::Text(text), key(k, false)]
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = batch(&sequence("a")[..2], Vec::new()).unwrap();
+        let mut next = vec![key(Key::A, false)];
+        next.extend(sequence("azl0auwaa"));
+        let mut parsed = batch(&next, first.held).unwrap();
+        assert_eq!(parsed.first, Gesture::Key(Action::Add));
+        for ch in "zl0auwaa".chars() {
+            assert_eq!(parsed.tail.pop(), Action::key(ch));
+        }
+        assert!(parsed.tail.is_empty() && !parsed.overflow && parsed.held.is_empty());
+        for mixed in ["ao", "ea", "ap", "az9"] {
+            assert!(batch(&sequence(mixed), Vec::new()).is_none());
+        }
+        assert!(batch(&next, Vec::new()).is_none());
+        let full = batch(&sequence(&"a".repeat(Queue::LIMIT + 2)), Vec::new()).unwrap();
+        assert!(full.overflow);
+        assert_eq!(full.tail.len(), Queue::LIMIT);
+    }
 
     #[test]
     fn double_click_requires_same_cell_and_live_view() {
@@ -443,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_single_plain_action_can_claim_the_input_batch() {
+    fn only_complete_plain_actions_can_claim_the_input_batch() {
         let key = |modifiers, pressed, repeat| Event::Key {
             key: Key::O,
             physical_key: Some(Key::O),

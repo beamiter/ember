@@ -7979,8 +7979,8 @@ impl eframe::App for TerminalApp {
                 None
             };
             if matches!(codex_gesture, Some(app::codex_file::Gesture::Key(_))) {
-                // This was an isolated key. Leave unrelated held Kitty keys
-                // intact while withholding both its native and text events.
+                // Only a fully matched batch is claimed. Leave unrelated
+                // held Kitty keys intact and withhold the paired text too.
                 frame_keyboard = Default::default();
                 terminal_keyboard_events.clear();
             }
