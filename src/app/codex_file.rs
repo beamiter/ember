@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 pub(crate) struct State {
     first_click: Option<CellClick>,
     pending: Option<Pending>,
+    recent: Option<RecentPanel>,
     held: Vec<Key>,
     held_view: Option<Attachment>,
 }
@@ -35,6 +36,22 @@ impl State {
                 .as_ref()
                 .is_some_and(|click| click.at.elapsed() <= CellClick::INTERVAL)
     }
+}
+
+// A recent, verified panel can keep one Clear in order across a DEC 2026
+// repaint. It cannot authorize a clipboard operation or a file read.
+struct RecentPanel {
+    view: Attachment,
+    foreground: i32,
+    panel: Preview,
+    at: Instant,
+}
+
+fn may_wait_for_clear(gesture: Gesture, synchronized: bool, age: Duration, owner: Resume) -> bool {
+    synchronized
+        && gesture == Gesture::Key(Action::Clear)
+        && age < Duration::from_millis(500)
+        && owner != Resume::Cancel
 }
 
 struct CellClick {
@@ -66,6 +83,7 @@ enum Request {
     Path,
     Restoring(Option<Target>),
     Local(Feedback),
+    ClearAfterRedraw(Instant),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -282,6 +300,7 @@ pub(crate) fn route(
     // An unrelated gesture, focus change or replacement PTY cancels the
     // entire transaction. Never replay unverified bytes from a later frame.
     let pending = state.pending.take();
+    let recent = state.recent.take();
     if state
         .held_view
         .take()
@@ -305,6 +324,7 @@ pub(crate) fn route(
     if gesture == Gesture::Held {
         state.remember_keys(held, session);
         state.pending = pending;
+        state.recent = recent;
         return Some(gesture);
     }
     let holding = session
@@ -348,7 +368,34 @@ pub(crate) fn route(
         return Some(gesture);
     }
     if holding {
-        return None;
+        let prior = recent?;
+        if prior.view != session.shell.view_ticket()
+            || !may_wait_for_clear(
+                gesture,
+                terminal.vt.sync_output.active,
+                prior.at.elapsed(),
+                pending_owner(
+                    session.shell.foreground_pgid(),
+                    foreground_codex(session.get_shell_pid()),
+                    prior.foreground,
+                ),
+            )
+        {
+            return None;
+        }
+        drop(terminal);
+        // No incomplete row is examined. Later exports wait behind Clear
+        // in exactly the same FIFO as a pending path request.
+        state.remember_keys(held, session);
+        state.pending = Some(Pending {
+            view: prior.view,
+            foreground: prior.foreground,
+            preview: prior.panel,
+            request: Request::ClearAfterRedraw(Instant::now()),
+            queue: tail,
+            overflow,
+        });
+        return Some(gesture);
     }
     let action = match gesture {
         Gesture::Held => unreachable!(),
@@ -444,12 +491,22 @@ impl TerminalApp {
     // Poll after PTY output and focus transitions. Keep the attachment
     // until the second p has actually restored the focused source panel.
     pub(crate) fn poll_codex_file(&mut self, ctx: &egui::Context) {
+        if self
+            .codex_file
+            .recent
+            .as_ref()
+            .is_some_and(|prior| prior.at.elapsed() >= Duration::from_millis(500))
+        {
+            self.codex_file.recent = None;
+        }
         let Some(mut pending) = self.codex_file.pending.take() else {
             return;
         };
         if self.terminal_input_blocked(ctx)
             || self.active_terminal_is_read_only()
             || pending.preview.expired()
+            || matches!(pending.request, Request::ClearAfterRedraw(since)
+                if since.elapsed() >= Duration::from_millis(275))
         {
             return;
         }
@@ -527,6 +584,21 @@ impl TerminalApp {
         let mut collected = false;
         let mut feedback = match pending.request {
             Request::Path => unreachable!(),
+            Request::ClearAfterRedraw(_) => {
+                // restored() just verified the same panel and foreground
+                // on the current complete frame. Capture Clear afresh.
+                let Some(mut clear) = Preview::begin(&text, pid, Action::Clear) else {
+                    return;
+                };
+                if !clear.capture(|row, col| cell_style(&frame, row, col)) {
+                    return;
+                }
+                let session = self.session_manager.get_active_session_mut();
+                let Some(feedback) = session.codex_collection.local(&clear) else {
+                    return;
+                };
+                feedback
+            }
             Request::Local(feedback) => feedback,
             Request::Restoring(target) => match target {
                 Some(Target::Vim(path, start)) => {
@@ -553,6 +625,17 @@ impl TerminalApp {
             },
         };
 
+        // A local-only preview stores the panel identity without retaining
+        // the selected rows, resolved path or clipboard payload.
+        if pending.preview.queueable() {
+            self.codex_file.recent =
+                Preview::begin(&text, pid, Action::Clear).map(|panel| RecentPanel {
+                    view: pending.view.clone(),
+                    foreground: pending.foreground,
+                    at: Instant::now(),
+                    panel,
+                });
+        }
         // Re-capture each selection on the restored grid. A later notice
         // (for example Clear) must not discard the previous clipboard write.
         let mut copy = None;
@@ -599,6 +682,7 @@ impl TerminalApp {
                 pending.request = Request::Path;
                 pending.preview = preview;
                 pending.overflow = false;
+                self.codex_file.recent = None;
                 self.wait_for_preview(ctx, pending);
             } else {
                 message = Some("Codex is busy. Try again.");
@@ -620,6 +704,31 @@ impl TerminalApp {
 mod tests {
     use super::*;
     use egui::{ImeEvent, Modifiers};
+
+    #[test]
+    fn only_clear_can_wait_on_a_recent_panel_during_synchronized_output() {
+        let clear = Gesture::Key(Action::Clear);
+        let current = Duration::from_millis(42);
+        for owner in [Resume::Ready, Resume::Waiting] {
+            assert!(may_wait_for_clear(clear, true, current, owner));
+            assert!(!may_wait_for_clear(clear, false, current, owner));
+            assert!(!may_wait_for_clear(
+                clear,
+                true,
+                Duration::from_millis(500),
+                owner
+            ));
+            for action in [Action::Add, Action::Links, Action::Bundle, Action::Undo] {
+                assert!(!may_wait_for_clear(
+                    Gesture::Key(action),
+                    true,
+                    current,
+                    owner
+                ));
+            }
+        }
+        assert!(!may_wait_for_clear(clear, true, current, Resume::Cancel));
+    }
 
     fn gesture(events: &[Event]) -> Option<Gesture> {
         batch(events, Vec::new()).map(|batch| batch.first)
