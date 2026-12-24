@@ -1487,7 +1487,7 @@ fn decode_bounded_snapshot_details(
             session_fields: budget.session_fields,
             invalid_cwds: budget.invalid_cwds,
             layout_adjusted: budget.layout_repaired
-                || budget.repaired_fields > budget.session_fields.iter().sum(),
+                || budget.repaired_fields > budget.session_fields.iter().sum::<usize>(),
             selection_adjusted: budget.active_tab_repaired,
             retained_sessions: sessions_len,
         },
