@@ -6,7 +6,7 @@ use crate::{
     },
     session::Session,
     session_manager::{ProtocolResponseSender, SessionInputBarriers},
-    terminal::{Color, HistoryProjection, ProjectedViewport, TerminalState},
+    terminal::{Color, HistoryProjection, ProjectedViewport, ProjectionCacheKey, TerminalState},
     ui::TerminalRenderer,
     TerminalApp,
 };
@@ -44,13 +44,37 @@ struct RecentPanel {
     view: Attachment,
     foreground: i32,
     panel: Preview,
+    verified_grid: ProjectionCacheKey,
     at: Instant,
 }
 
-fn may_wait_for_clear(gesture: Gesture, synchronized: bool, age: Duration, owner: Resume) -> bool {
+// The sync marker can invalidate a published viewport even when it
+// changed no cells. Never read that stale viewport. Compare only counters
+// captured from the verified complete grid. This may queue a Clear, but
+// executing it still requires a fresh, fully restored panel.
+fn unchanged_grid(key: ProjectionCacheKey, terminal: &TerminalState) -> bool {
+    key.alt_screen
+        && terminal.is_alt_buffer_active()
+        && key.scroll_offset == 0
+        && terminal.scroll_offset == 0
+        && terminal.get_dimensions() == (key.columns, key.rows)
+        && terminal.total_lines_scrolled == key.total_lines_scrolled
+        && terminal.scrollback.len() == key.scrollback_len
+        && terminal.row_versions.len() == key.rows
+        && terminal.grid_version >= key.grid_version
+        && terminal.row_versions.iter().all(|v| *v <= key.grid_version)
+}
+
+fn may_wait_for_clear(
+    gesture: Gesture,
+    synchronized: bool,
+    age: Duration,
+    retained: bool,
+    owner: Resume,
+) -> bool {
     synchronized
         && gesture == Gesture::Key(Action::Clear)
-        && age < Duration::from_millis(500)
+        && (age < Duration::from_millis(500) || retained)
         && owner != Resume::Cancel
 }
 
@@ -370,10 +394,12 @@ pub(crate) fn route(
     if holding {
         let prior = recent?;
         if prior.view != session.shell.view_ticket()
+            || prior.panel.action_timed_out()
             || !may_wait_for_clear(
                 gesture,
                 terminal.vt.sync_output.active,
                 prior.at.elapsed(),
+                unchanged_grid(prior.verified_grid, &terminal),
                 pending_owner(
                     session.shell.foreground_pgid(),
                     foreground_codex(session.get_shell_pid()),
@@ -495,7 +521,7 @@ impl TerminalApp {
             .codex_file
             .recent
             .as_ref()
-            .is_some_and(|prior| prior.at.elapsed() >= Duration::from_millis(500))
+            .is_some_and(|prior| prior.panel.action_timed_out())
         {
             self.codex_file.recent = None;
         }
@@ -635,6 +661,7 @@ impl TerminalApp {
                 Preview::begin(&text, pid, Action::Clear).map(|panel| RecentPanel {
                     view: pending.view.clone(),
                     foreground: pending.foreground,
+                    verified_grid: frame.key(),
                     at: Instant::now(),
                     panel,
                 });
@@ -713,12 +740,20 @@ mod tests {
         let clear = Gesture::Key(Action::Clear);
         let current = Duration::from_millis(42);
         for owner in [Resume::Ready, Resume::Waiting] {
-            assert!(may_wait_for_clear(clear, true, current, owner));
-            assert!(!may_wait_for_clear(clear, false, current, owner));
+            assert!(may_wait_for_clear(clear, true, current, false, owner));
+            assert!(!may_wait_for_clear(clear, false, current, true, owner));
             assert!(!may_wait_for_clear(
                 clear,
                 true,
                 Duration::from_millis(500),
+                false,
+                owner
+            ));
+            assert!(may_wait_for_clear(
+                clear,
+                true,
+                Duration::from_millis(650),
+                true,
                 owner
             ));
             for action in [Action::Add, Action::Links, Action::Bundle, Action::Undo] {
@@ -726,11 +761,36 @@ mod tests {
                     Gesture::Key(action),
                     true,
                     current,
+                    true,
                     owner
                 ));
             }
         }
-        assert!(!may_wait_for_clear(clear, true, current, Resume::Cancel));
+        assert!(!may_wait_for_clear(
+            clear,
+            true,
+            current,
+            true,
+            Resume::Cancel
+        ));
+    }
+
+    #[test]
+    fn older_clear_accepts_a_sync_marker_but_never_an_intervening_edit() {
+        let mut t = TerminalState::new(12, 4);
+        t.set_host_window_focused(true);
+        t.process_batch(b"\x1b[?1049h\x1b[?25lpreview");
+        let key = screen(&mut t).unwrap().1.key();
+        t.process_batch(b"\x1b[?2026h");
+        assert!(unchanged_grid(key, &t));
+        let mut different = key;
+        different.columns += 1;
+        assert!(!unchanged_grid(different, &t));
+        different = key;
+        different.alt_screen = false;
+        assert!(!unchanged_grid(different, &t));
+        t.process_batch(b"\rchanged");
+        assert!(!unchanged_grid(key, &t));
     }
 
     fn gesture(events: &[Event]) -> Option<Gesture> {
