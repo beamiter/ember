@@ -22,6 +22,10 @@ eva_companion_enabled = true
 # Optional keybinding IDs: session:new_shell, session:new_block,
 # session:new_unified, session:new_chat (no default shortcuts).
 
+# Choose a welcome wallpaper here or on the welcome page. Shell colors are unchanged.
+# welcome_theme = "winter"  # aura | winter | christmas
+# show_welcome_on_startup = true
+
 # Drag the navigation/inspector edge grips to resize; double-click resets the
 # adaptive default. Widths use logical points and are saved when a drag ends.
 # sidebar_width = 312.0   # 180..480; omitted keeps responsive 220/232/252 defaults

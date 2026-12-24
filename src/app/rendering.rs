@@ -3903,6 +3903,7 @@ impl TerminalApp {
                             self.config.effective_ui_font_size() / crate::config::DEFAULT_FONT_SIZE,
                             terminal_interaction_enabled,
                             self.config.show_welcome_on_startup,
+                            self.config.welcome_theme,
                             reduced_motion,
                         );
                         if let Some(action) = action {
@@ -3930,6 +3931,11 @@ impl TerminalApp {
                                     self.config.show_welcome_on_startup = enabled;
                                     self.config_panel.sync_from_config(&self.config);
                                     let _ = self.save_config_now();
+                                }
+                                crate::terminal_entry::Action::SetWelcomeTheme(theme) => {
+                                    self.config.welcome_theme = theme;
+                                    let _ = self.save_config_now();
+                                    self.return_focus_to_terminal(ctx);
                                 }
                             }
                             ctx.request_repaint();

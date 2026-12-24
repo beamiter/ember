@@ -4,6 +4,10 @@ use std::path::PathBuf;
 
 use crate::persistence_file::FileRevision;
 
+#[path = "../vendor/welcome_scene.rs"]
+pub mod welcome_scene;
+pub use welcome_scene::WelcomeTheme;
+
 pub const DEFAULT_FONT_SIZE: f32 = 14.0;
 
 /// Upper bound for `config.toml`. A hand-written terminal config is a few
@@ -430,6 +434,10 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub show_welcome_on_startup: bool,
 
+    /// Wallpaper on the welcome screen only. Independent of the terminal palette.
+    #[serde(default)]
+    pub welcome_theme: WelcomeTheme,
+
     /// 把 OSC 133 上报的已完成命令追加到家族共享的 JSONL 历史索引（与
     /// anvil/forge/frost 同名配置键、同文件格式），供 Ctrl+Shift+H 选择器
     /// 跨重启召回。只记录命令行、cwd、exit code 与结束时间——绝不记录输出。
@@ -779,6 +787,7 @@ impl Default for Config {
             active_tab_mode: None,
             block_compact: false,
             show_welcome_on_startup: true,
+            welcome_theme: WelcomeTheme::default(),
             command_history_enabled: default_command_history_enabled(),
             command_history_path: None,
             command_history_max_entries: default_command_history_max_entries(),
@@ -1575,6 +1584,21 @@ fn valid_config_path(path: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn welcome_theme_defaults_to_winter_and_round_trips_independently() {
+        let mut config: Config = toml::from_str("show_welcome_on_startup = false").unwrap();
+        assert_eq!(config.welcome_theme, WelcomeTheme::Winter);
+        assert_eq!(config.welcome_theme, Config::default().welcome_theme);
+        for choice in WelcomeTheme::ALL {
+            config.welcome_theme = choice;
+            let encoded = toml::to_string(&config).unwrap();
+            let restored: Config = toml::from_str(&encoded).unwrap();
+            assert_eq!(restored.welcome_theme, choice);
+            assert_eq!(restored.theme, config.theme);
+            assert!(!restored.show_welcome_on_startup);
+        }
+    }
 
     #[test]
     fn sidebar_width_preferences_round_trip_and_legacy_defaults_remain_adaptive() {

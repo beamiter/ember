@@ -1,9 +1,12 @@
 //! Startup welcome overlay in the unused portion of a live Block terminal.
 //!
-//! Renders a Gemini-inspired multi-lobe breathing glow aura, sweeping halo
-//! ring, starlight sparkles, frosted hero card, and a live-persisted
-//! "Show welcome page on startup" toggle.
-use crate::{keybindings::KeyBindings, session::EntryPhase};
+//! Wallpapers share the history clip and animation clock. Only the picker and
+//! welcome card own input, so the live shell remains usable.
+use crate::{
+    config::{welcome_scene, WelcomeTheme},
+    keybindings::KeyBindings,
+    session::EntryPhase,
+};
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, StrokeKind,
 };
@@ -22,6 +25,7 @@ pub(crate) enum Action {
     Remote,
     New,
     ToggleWelcomeOnStartup(bool),
+    SetWelcomeTheme(WelcomeTheme),
 }
 
 fn expanded(area: Rect, phase: EntryPhase, scale: f32) -> bool {
@@ -224,6 +228,122 @@ fn paint_gemini_aura(painter: &egui::Painter, area: Rect, phase: f32, scale: f32
     }
 }
 
+fn paint_wallpaper(
+    painter: &egui::Painter,
+    area: Rect,
+    theme: WelcomeTheme,
+    phase: f32,
+    scale: f32,
+) {
+    use welcome_scene::Shape;
+    if theme == WelcomeTheme::Aura {
+        paint_gemini_aura(painter, area, phase, scale);
+        return;
+    }
+    let pos = |[x, y]: [f32; 2]| area.min + vec2(x, y);
+    let color = |[r, g, b, a]: [u8; 4]| Color32::from_rgba_unmultiplied(r, g, b, a);
+    welcome_scene::draw(
+        theme,
+        area.width(),
+        area.height(),
+        phase,
+        |shape| match shape {
+            Shape::Circle(p, radius, rgba) => {
+                painter.circle_filled(pos(p), radius, color(rgba));
+            }
+            Shape::Glow(p, radius, [r, g, b, a]) => {
+                paint_radial_orb(painter, pos(p), radius, radius, (r, g, b), a);
+            }
+            Shape::Triangle(points, rgba) => {
+                painter.add(egui::Shape::convex_polygon(
+                    points.map(pos).to_vec(),
+                    color(rgba),
+                    Stroke::NONE,
+                ));
+            }
+            Shape::Line(points, width, rgba) => {
+                let ends = points.map(pos);
+                painter.line_segment(ends, Stroke::new(width, color(rgba)));
+                // The reindeer's body and joints use round caps. Leave
+                // translucent snowflake strokes alone to avoid bright seams.
+                if rgba[3] == 255 {
+                    for end in ends {
+                        painter.circle_filled(end, width * 0.5, color(rgba));
+                    }
+                }
+            }
+        },
+    );
+}
+
+fn theme_colors(theme: WelcomeTheme) -> (Color32, Color32) {
+    match theme {
+        WelcomeTheme::Aura => (VIOLET, Color32::from_rgb(51, 44, 88)),
+        WelcomeTheme::Winter => (
+            Color32::from_rgb(175, 231, 255),
+            Color32::from_rgb(27, 66, 96),
+        ),
+        WelcomeTheme::Christmas => (
+            Color32::from_rgb(255, 222, 156),
+            Color32::from_rgb(84, 48, 52),
+        ),
+    }
+}
+
+fn theme_picker(
+    ui: &mut egui::Ui,
+    area: Rect,
+    current: WelcomeTheme,
+    scale: f32,
+) -> Option<Action> {
+    let size = vec2(84.0, 26.0) * scale;
+    let width = (size.x + 2.0 * scale) * WelcomeTheme::ALL.len() as f32 + 6.0 * scale;
+    let strip = Rect::from_min_size(
+        area.right_top() + vec2(-width - 14.0 * scale, 12.0 * scale),
+        vec2(width, size.y + 8.0 * scale),
+    );
+    ui.painter().rect(
+        strip,
+        12.0 * scale,
+        Color32::from_rgba_unmultiplied(14, 24, 41, 238),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(164, 202, 245, 68)),
+        StrokeKind::Inside,
+    );
+    let mut selection = None;
+    for (index, theme) in WelcomeTheme::ALL.into_iter().enumerate() {
+        let x = index as f32 * (size.x + 2.0 * scale);
+        let rect = Rect::from_min_size(strip.min + vec2(x, 0.0) + vec2(4.0, 4.0) * scale, size);
+        let selected = current == theme;
+        let (tint, background) = theme_colors(theme);
+        let button = egui::Button::new(
+            RichText::new(theme.label())
+                .size(12.0 * scale)
+                .color(if selected { tint } else { MUTED }),
+        )
+        .min_size(size)
+        .selected(selected)
+        .fill(if selected {
+            background
+        } else if ui.rect_contains_pointer(rect) {
+            Color32::from_rgb(34, 49, 72)
+        } else {
+            Color32::TRANSPARENT
+        })
+        .stroke(if selected {
+            Stroke::new(1.0, tint.gamma_multiply(0.5))
+        } else {
+            Stroke::NONE
+        })
+        .corner_radius(8.0 * scale);
+        let response = ui.put(rect, button).on_hover_text("Welcome theme");
+        if response.clicked() {
+            response.surrender_focus();
+            selection = (!selected).then_some(Action::SetWelcomeTheme(theme));
+        }
+    }
+    selection
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn show(
     ui: &mut egui::Ui,
@@ -234,6 +354,7 @@ pub(crate) fn show(
     scale: f32,
     enabled: bool,
     show_welcome_on_startup: bool,
+    theme: WelcomeTheme,
     reduced_motion: bool,
 ) -> Option<Action> {
     if phase == EntryPhase::Dismissed {
@@ -292,21 +413,46 @@ pub(crate) fn show(
     let anim_phase = if reduced_motion {
         0.85_f32
     } else {
-        ui.ctx().request_repaint_after(Duration::from_millis(16));
+        let interval = if theme == WelcomeTheme::Aura { 16 } else { 33 };
+        ui.ctx()
+            .request_repaint_after(Duration::from_millis(interval));
         (ui.ctx().input(|i| i.time) as f32) + 0.85
     };
     let breath = 0.5 + 0.5 * (anim_phase * 0.85).sin();
 
-    paint_gemini_aura(&painter, area, anim_phase, scale);
+    paint_wallpaper(&painter, area, theme, anim_phase, scale);
+
+    entry.spacing_mut().interact_size.y = 24.0 * scale;
+    entry.spacing_mut().button_padding = vec2(5.0, 2.0) * scale;
+    let selection = theme_picker(&mut entry, area, theme, scale);
 
     let bold = egui::FontFamily::Name("reference-chrome-bold".into());
-    let center = area.center();
-    let at = |dx, dy| center + vec2(dx, dy) * scale;
 
-    // Frosted dark glass hero card
+    // Reserve the top strip for the theme picker. Short panes shed decorative
+    // rows before they would clip the startup toggle or block the walking path.
+    let height = area.height() / scale;
+    let emblem = height >= 475.0;
+    let shortcuts = height >= 395.0;
+    let kicker = height >= 338.0;
+    let above = if emblem {
+        171.0
+    } else if kicker {
+        100.0
+    } else {
+        66.0
+    };
+    let below = if shortcuts { 171.0 } else { 124.0 };
+    let lift = if theme == WelcomeTheme::Christmas {
+        28.0
+    } else {
+        0.0
+    };
+    let card_h = (above + below) * scale;
+    let top = (area.center().y - card_h * 0.5 - lift * scale).max(area.top() + 58.0 * scale);
+    let at = |dx, dy| pos2(x + dx * scale, top + (above + dy) * scale);
     let card_w = (540.0 * scale).min((area.width() - 28.0 * scale).max(440.0 * scale));
-    let card_h = 342.0 * scale;
-    let card_rect = Rect::from_center_size(center, vec2(card_w, card_h));
+    let (tint, background) = theme_colors(theme);
+    let card_rect = Rect::from_min_size(pos2(x - card_w * 0.5, top), vec2(card_w, card_h));
     painter.rect(
         card_rect.expand(1.5 * scale),
         23.0 * scale,
@@ -321,63 +467,75 @@ pub(crate) fn show(
         card_rect,
         22.0 * scale,
         Color32::from_rgba_unmultiplied(16, 24, 41, 224),
-        Stroke::new(
-            1.0,
-            Color32::from_rgba_unmultiplied(155, 114, 203, ((0.28 + 0.14 * breath) * 255.0) as u8),
-        ),
+        Stroke::new(1.0, tint.gamma_multiply(0.22 + 0.12 * breath)),
         StrokeKind::Inside,
     );
 
     // Emblem badge with breathing halo bloom + corner sparkle
-    let symbol = Rect::from_center_size(at(0.0, -118.0), egui::Vec2::splat(62.0 * scale));
-    paint_radial_orb(
-        &painter,
-        symbol.center(),
-        52.0 * scale * (0.94 + 0.12 * breath),
-        52.0 * scale * (0.94 + 0.12 * breath),
-        (100, 150, 250),
-        ((0.24 + 0.12 * breath) * 255.0) as u8,
-    );
-    painter.rect(
-        symbol,
-        17.0 * scale,
-        Color32::from_rgb(31, 46, 82),
-        Stroke::new(
-            1.2,
-            Color32::from_rgba_unmultiplied(168, 199, 250, ((0.45 + 0.25 * breath) * 255.0) as u8),
-        ),
-        StrokeKind::Inside,
-    );
-    painter.text(
-        symbol.center(),
-        Align2::CENTER_CENTER,
-        ">_",
-        FontId::monospace(22.0 * scale),
-        ACCENT,
-    );
-    paint_sparkle(
-        &painter,
-        pos2(symbol.right() - 10.0 * scale, symbol.top() + 10.0 * scale),
-        4.6 * scale * (0.85 + 0.25 * breath),
-        Color32::from_rgba_unmultiplied(196, 181, 253, ((0.65 + 0.35 * breath) * 255.0) as u8),
-    );
+    if emblem {
+        let symbol = Rect::from_center_size(at(0.0, -118.0), egui::Vec2::splat(62.0 * scale));
+        paint_radial_orb(
+            &painter,
+            symbol.center(),
+            52.0 * scale * (0.94 + 0.12 * breath),
+            52.0 * scale * (0.94 + 0.12 * breath),
+            (100, 150, 250),
+            ((0.24 + 0.12 * breath) * 255.0) as u8,
+        );
+        painter.rect(
+            symbol,
+            17.0 * scale,
+            Color32::from_rgb(31, 46, 82),
+            Stroke::new(
+                1.2,
+                Color32::from_rgba_unmultiplied(
+                    168,
+                    199,
+                    250,
+                    ((0.45 + 0.25 * breath) * 255.0) as u8,
+                ),
+            ),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            symbol.center(),
+            Align2::CENTER_CENTER,
+            ">_",
+            FontId::monospace(22.0 * scale),
+            ACCENT,
+        );
+        paint_sparkle(
+            &painter,
+            pos2(symbol.right() - 10.0 * scale, symbol.top() + 10.0 * scale),
+            4.6 * scale * (0.85 + 0.25 * breath),
+            tint.gamma_multiply(0.65 + 0.35 * breath),
+        );
+    }
 
     // Kicker pill
-    let kicker_rect = Rect::from_center_size(at(0.0, -72.0), vec2(150.0, 20.0) * scale);
-    painter.rect(
-        kicker_rect,
-        10.0 * scale,
-        Color32::from_rgba_unmultiplied(66, 133, 244, 34),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(138, 180, 248, 72)),
-        StrokeKind::Inside,
-    );
-    painter.text(
-        kicker_rect.center(),
-        Align2::CENTER_CENTER,
-        "✦  EMBER TERMINAL",
-        FontId::new(10.0 * scale, bold.clone()),
-        VIOLET,
-    );
+    if kicker {
+        let kicker_rect = Rect::from_center_size(at(0.0, -72.0), vec2(150.0, 20.0) * scale);
+        painter.rect(
+            kicker_rect,
+            10.0 * scale,
+            background.gamma_multiply(0.60),
+            Stroke::new(1.0, tint.gamma_multiply(0.28)),
+            StrokeKind::Inside,
+        );
+        let label = painter.text(
+            kicker_rect.center() + vec2(6.0 * scale, 0.0),
+            Align2::CENTER_CENTER,
+            "EMBER TERMINAL",
+            FontId::new(10.0 * scale, bold.clone()),
+            tint,
+        );
+        paint_sparkle(
+            &painter,
+            label.left_center() - vec2(9.0 * scale, 0.0),
+            4.3 * scale,
+            tint,
+        );
+    }
 
     // Title & subtitle
     painter.text(
@@ -463,7 +621,7 @@ pub(crate) fn show(
     }
     let gap = 16.0 * scale;
     total += gap * hints.len().saturating_sub(1) as f32;
-    if !hints.is_empty() && total + 24.0 <= card_rect.width() {
+    if shortcuts && !hints.is_empty() && total + 24.0 <= card_rect.width() {
         let mut left = x - total / 2.0;
         painter.hline(
             left..=left + total,
@@ -495,7 +653,7 @@ pub(crate) fn show(
     }
 
     // Live-persisted "Show welcome page on startup" toggle pill
-    let toggle_pill = Rect::from_center_size(at(0.0, 144.0), vec2(236.0, 28.0) * scale);
+    let toggle_pill = Rect::from_center_size(at(0.0, below - 27.0), vec2(236.0, 28.0) * scale);
     painter.rect(
         toggle_pill,
         14.0 * scale,
@@ -516,12 +674,76 @@ pub(crate) fn show(
     {
         return Some(Action::ToggleWelcomeOnStartup(show_default));
     }
-    None
+    selection
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_switch_is_available_at_minimum_size_and_respects_disabled_input() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.families.insert(
+            egui::FontFamily::Name("reference-chrome-bold".into()),
+            fonts.families[&egui::FontFamily::Proportional].clone(),
+        );
+        ctx.set_fonts(fonts);
+        let area = Rect::from_min_size(pos2(60.0, 40.0), vec2(500.0, 300.0));
+        let keys = KeyBindings::default();
+        let frame = |events, enabled| {
+            let mut action = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    action = show(
+                        ui,
+                        area,
+                        "test",
+                        EntryPhase::Welcome,
+                        &keys,
+                        1.0,
+                        enabled,
+                        true,
+                        WelcomeTheme::Winter,
+                        true,
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            action
+        };
+        let click = |pos, enabled| {
+            frame(vec![], enabled);
+            let pointer = |pressed| {
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            };
+            frame(pointer(true), enabled);
+            frame(pointer(false), enabled)
+        };
+        let christmas = area.right_top() + vec2(-60.0, 29.0);
+        assert_eq!(click(christmas, false), None);
+        assert_eq!(
+            click(christmas, true),
+            Some(Action::SetWelcomeTheme(WelcomeTheme::Christmas))
+        );
+        assert_eq!(
+            click(area.center_bottom() - vec2(0.0, 79.0), true),
+            Some(Action::ToggleWelcomeOnStartup(false))
+        );
+    }
 
     #[test]
     fn welcome_respects_pane_size_ui_zoom_and_explicit_collapse() {
