@@ -117,7 +117,7 @@ impl<'de> Deserialize<'de> for OrganismMotion {
     }
 }
 
-/// Explicit presentation mode; an absent key preserves the legacy block_mode switch.
+/// Explicit presentation mode; an absent key selects Unified.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminalMode {
@@ -698,7 +698,8 @@ fn default_font_ligatures() -> bool {
 impl Config {
     pub fn default_terminal_mode(&self) -> TerminalMode {
         match self.terminal_mode {
-            Some(TerminalMode::Normal) | None => TerminalMode::Block,
+            Some(TerminalMode::Normal) => TerminalMode::Block,
+            None => TerminalMode::Unified,
             Some(mode) => mode,
         }
     }
@@ -2574,11 +2575,16 @@ mod chat_mode_config_tests {
     fn chat_is_opt_in_and_explicit_mode_overrides_legacy_boolean() {
         let default: Config = toml::from_str("").unwrap();
         assert_eq!(default.terminal_mode, None);
-        assert_eq!(default.effective_terminal_mode(), TerminalMode::Block);
+        assert_eq!(default.effective_terminal_mode(), TerminalMode::Unified);
+        assert_eq!(
+            Config::default().default_terminal_mode(),
+            TerminalMode::Unified
+        );
         assert!(default.block_mode);
         for legacy in [false, true] {
             let old: Config = toml::from_str(&format!("block_mode = {legacy}\n")).unwrap();
-            assert_eq!(old.effective_terminal_mode(), TerminalMode::Block);
+            assert_eq!(old.effective_terminal_mode(), TerminalMode::Unified);
+            assert_eq!(old.block_mode, legacy);
             assert_eq!(old.terminal_mode, None);
             for (value, expected) in [
                 ("normal", TerminalMode::Normal),
@@ -2613,6 +2619,10 @@ mod chat_mode_config_tests {
         }
         let saved = toml::to_string(&default).unwrap();
         assert!(!saved.contains("terminal_mode"));
+        assert_eq!(
+            toml::from_str::<Config>(&saved).unwrap().effective_terminal_mode(),
+            TerminalMode::Unified
+        );
     }
 
     #[test]

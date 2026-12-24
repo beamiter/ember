@@ -1770,7 +1770,8 @@ impl ConfigPanel {
         ui.separator();
         use crate::config::TerminalMode;
         let mut mode = match self.edit_terminal_mode {
-            Some(TerminalMode::Normal) | None => TerminalMode::Block,
+            Some(TerminalMode::Normal) => TerminalMode::Block,
+            None => TerminalMode::Unified,
             Some(mode) => mode,
         };
         let old_mode = mode;

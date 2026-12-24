@@ -4,7 +4,7 @@ Block and Chat now share a session-owned, continuous pixel canvas. Precision
 scrolling, animated wheel movement, fixed composer geometry, and anchored
 streaming updates are described in [Continuous transcript canvas](transcript-canvas.md).
 
-Chat is an opt-in terminal presentation alongside Normal and Block. It uses the
+Chat is an opt-in terminal presentation alongside Shell, Block and Unified. It uses the
 same shell session and raw terminal cells. It does not add an AI conversation or
 a separate command executor.
 
@@ -16,8 +16,9 @@ Choose **Settings → Terminal mode → Chat**, or set:
 terminal_mode = "chat"
 ```
 
-Choose `normal` or `block` to switch back. An explicit `terminal_mode` overrides
-`block_mode`; omitting it preserves the previous `block_mode` setting and default.
+Choose `unified`, `shell`, or `block` to switch back. An omitted `terminal_mode`
+selects Unified; explicit modes are preserved (legacy `normal` maps to Block).
+The legacy `block_mode` chrome preference is not rewritten.
 This is a whole-window preference shared by all its panes. Switching layouts
 does not restart the existing PTYs or discard queued native input. Independent
 per-pane mode choices are not currently provided.
