@@ -392,6 +392,28 @@ install `TerminalRenderer::set_video_texture_provider` before playback, claim
 `VideoTextureFrame` from a trusted producer on the same WGPU device. The view
 samples that GPU texture directly. The bundled FFmpeg decoder emits CPU pixels.
 
+Linux builds can opt into VA decoding and Vulkan DMA-BUF import for long
+H.264 and AV1 streams. Build with GStreamer 1.24 or newer and the development
+packages for app, video and allocators. Install the VA, parsing and Matroska
+plugins, set `app_renderer = "wgpu"` in Ember's config, then run
+
+```bash
+cargo build --locked --features vaapi-dmabuf --bin ember
+JTERM_MEDIA_EMBER=vaapi RUST_LOG=info target/debug/ember
+```
+
+The VA decoder and postprocessor must share the Vulkan render node and
+export a single linear AR24 DMA-BUF. The postprocessor converts the color
+format on the GPU. A successful import logs `VA Vulkan DMA-BUF import active`.
+Ember retains each surface until the queue releases ownership. The optional
+audio branch uses GStreamer's audio sink on the same clock when
+`JTERM_MEDIA_AUDIO=1`. Software adapters, missing plugins and incompatible
+devices use the regular player. Set `JTERM_MEDIA_HWACCEL=off` to disable VA.
+If negotiation fails after the compressed stream has been claimed, playback
+stops because consumed packets cannot be replayed.
+
+Run these sender commands inside Ember.
+
 ```bash
 python3 ../jterm_core/scripts/stream_media.py --width 42 movie.mp4
 python3 ../jterm_core/scripts/stream_media.py --width 42 --av1 movie.webm

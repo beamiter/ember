@@ -8,6 +8,9 @@ use lru::LruCache;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Weak};
 
+#[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+pub(crate) mod vaapi;
+
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ENTRIES: usize = 100;
 
@@ -38,6 +41,8 @@ struct Native {
     id: TextureId,
     texture: wgpu::Texture,
     imported: bool,
+    #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+    lease: Option<vaapi::Lease>,
 }
 
 impl Drop for Native {
@@ -79,6 +84,8 @@ impl Native {
             id,
             texture,
             imported,
+            #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+            lease: None,
         }
     }
 
@@ -167,6 +174,8 @@ pub(super) struct Cache {
     // An evicted view may still be referenced by this pass's mesh.
     retired: Vec<Native>,
     pub(super) provider: Option<VideoTextureProvider>,
+    #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+    vaapi: vaapi::Streams,
     bytes: usize,
 }
 
@@ -175,6 +184,8 @@ impl Default for Cache {
         Self {
             retired: Vec::new(),
             provider: None,
+            #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+            vaapi: Default::default(),
             entries: LruCache::new(NonZeroUsize::new(MAX_ENTRIES).unwrap()),
             bytes: 0,
         }
@@ -240,6 +251,8 @@ impl Cache {
     // frame. A delete can release all sizes once the last source is gone.
     pub(super) fn prune(&mut self) {
         self.retired.clear();
+        #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+        self.vaapi.prune();
         let stale: Vec<_> = self
             .entries
             .iter()
@@ -375,6 +388,33 @@ impl Cache {
         if let (Some(state), Some(raster)) = (native, stream_raster) {
             key.width = image.width;
             key.height = image.height;
+            #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+            if self.provider.is_none() {
+                if let Some(frame) = self.vaapi.poll(image, state, ctx) {
+                    // A worker owns this stream. While waiting, retain the last
+                    // image, including the final frame after pipeline shutdown.
+                    if let Some(lease) = frame {
+                        self.evict(key);
+                        let mut view = Native::bind(state, lease.texture.clone(), true);
+                        view.lease = Some(lease);
+                        self.insert(image, key, 0, Texture::Native(view));
+                    }
+                    return self
+                        .entries
+                        .get(&key)
+                        .and_then(|entry| match &entry.texture {
+                            Texture::Native(view)
+                                if view.belongs_to(state) && view.lease.is_some() =>
+                            {
+                                Some(Painted {
+                                    id: view.id,
+                                    stream_pixels: None,
+                                })
+                            }
+                            _ => None,
+                        });
+                }
+            }
             if let Some(frame) = self
                 .provider
                 .as_ref()

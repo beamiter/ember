@@ -15,6 +15,8 @@ use jterm_engine::input::{
     KittyEventType, KittyKeyReport, Modifiers as WireModifiers, KITTY_DISAMBIGUATE,
     KITTY_REPORT_ALL_KEYS, KITTY_REPORT_ALTERNATE_KEYS, KITTY_REPORT_EVENT_TYPES,
 };
+#[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+pub(crate) use kitty_textures::vaapi::setup as vaapi_setup;
 pub use kitty_textures::{VideoTextureFrame, VideoTextureProvider};
 use smallvec::SmallVec;
 use std::borrow::Cow;

@@ -882,11 +882,18 @@ fn main() -> Result<(), eframe::Error> {
         descriptor
     });
 
+    let wgpu_setup = egui_wgpu::WgpuSetup::CreateNew(wgpu_setup);
+    #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+    let wgpu_setup = if matches!(renderer, eframe::Renderer::Wgpu) {
+        ui::vaapi_setup(&wgpu_setup).unwrap_or(wgpu_setup)
+    } else {
+        wgpu_setup
+    };
     let options = eframe::NativeOptions {
         viewport,
         renderer,
         wgpu_options: egui_wgpu::WgpuConfiguration {
-            wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(wgpu_setup),
+            wgpu_setup,
             ..Default::default()
         },
         ..Default::default()
