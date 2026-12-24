@@ -18,9 +18,24 @@ use jterm_engine::input::{
 };
 #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
 pub(crate) use kitty_textures::vaapi::setup as vaapi_setup;
-pub use kitty_textures::{VideoTextureFrame, VideoTextureProvider};
+pub use kitty_textures::VideoTextureFrame;
 use smallvec::SmallVec;
 use std::borrow::Cow;
+
+/// Called before starting the built-in player, only for visible streams.
+/// A trusted host can claim `take_stream_input` on first use and decode on
+/// a worker. Return a valid frame (or poster) on every subsequent call, or
+/// return None *without* claiming the stream to use the built-in decoder.
+/// PTY bytes cannot register this callback. Never block the UI thread.
+pub type VideoTextureProvider = std::sync::Arc<
+    dyn Fn(
+            &egui_wgpu::RenderState,
+            &jterm_core::inline_media::InlineRaster,
+            std::time::Instant,
+        ) -> Option<VideoTextureFrame>
+        + Send
+        + Sync,
+>;
 
 /// Kitty reserves the lower half of the i32 z-index range for images that
 /// must sit beneath non-default cell backgrounds. Other negative values sit
@@ -2169,12 +2184,32 @@ impl TerminalRenderer {
         scrollbar_visibility: crate::config::ScrollbarVisibility,
         theme: crate::theme::Theme,
     ) -> Self {
+        Self::new_with_video_texture_provider(
+            font_size,
+            padding,
+            line_spacing,
+            scrollbar_visibility,
+            theme,
+            None,
+        )
+    }
+
+    /// Construct a renderer with a trusted media provider installed before
+    /// any paint. The ordinary desktop uses the built-in decoder (None).
+    pub fn new_with_video_texture_provider(
+        font_size: f32,
+        padding: f32,
+        line_spacing: f32,
+        scrollbar_visibility: crate::config::ScrollbarVisibility,
+        theme: crate::theme::Theme,
+        provider: Option<VideoTextureProvider>,
+    ) -> Self {
         // For monospace fonts, approximate char_width is around 0.5x font_size
         // This is an initial estimate before sync_font_metrics is called
         let char_width = font_size * 0.5;
         let line_height = font_size * line_spacing;
 
-        TerminalRenderer {
+        let mut renderer = TerminalRenderer {
             #[cfg(all(target_os = "linux", feature = "native-rich-pango"))]
             native_rich_cache: Default::default(),
             #[cfg(all(target_os = "linux", feature = "native-rich-pango"))]
@@ -2290,7 +2325,9 @@ impl TerminalRenderer {
             cached_atlas_w: 1.0,
             cached_atlas_h: 1.0,
             last_rendered_font_generation: (0, 0),
-        }
+        };
+        renderer.set_video_texture_provider(provider);
+        renderer
     }
 
     pub fn select_presentation(&mut self, mode: crate::config::TerminalMode) {
@@ -13912,6 +13949,37 @@ mod tests {
                 rejected.0, rejected.1, rejected.2, rejected.3, rejected.4, rejected.5, rejected.6,
             ));
         }
+    }
+
+    #[test]
+    fn optional_video_provider_is_renderer_local_and_installed_before_paint() {
+        let provider: super::VideoTextureProvider =
+            std::sync::Arc::new(|_, _, _| -> Option<super::VideoTextureFrame> {
+                panic!("construction must not invoke the media callback")
+            });
+        let mut renderer = TerminalRenderer::new_with_video_texture_provider(
+            14.0,
+            4.0,
+            1.0,
+            crate::config::ScrollbarVisibility::Auto,
+            crate::theme::Theme::default(),
+            Some(std::sync::Arc::clone(&provider)),
+        );
+        assert!(std::sync::Arc::ptr_eq(
+            renderer.texture_cache.provider.as_ref().unwrap(),
+            &provider
+        ));
+        let other = TerminalRenderer::new(
+            14.0,
+            4.0,
+            1.0,
+            crate::config::ScrollbarVisibility::Auto,
+            crate::theme::Theme::default(),
+        );
+        assert!(other.texture_cache.provider.is_none());
+        renderer.set_video_texture_provider(None);
+        assert!(renderer.texture_cache.provider.is_none());
+        assert_eq!(std::sync::Arc::strong_count(&provider), 1);
     }
 
     #[test]

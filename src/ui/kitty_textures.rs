@@ -1,5 +1,6 @@
 //! Per-renderer Kitty textures. Placements still use the original image's
 //! coordinate system; only the pixels uploaded to egui change resolution.
+use super::VideoTextureProvider;
 use crate::kitty_graphics::KittyImage;
 use egui::{Color32, ColorImage, Rect, TextureHandle, TextureId};
 use egui_wgpu::RenderState;
@@ -111,21 +112,6 @@ pub struct VideoTextureFrame {
     pub texture: wgpu::Texture,
     pub next_in: Option<std::time::Duration>,
 }
-
-/// Called before starting the built-in player, only for visible streams.
-/// A trusted host can claim `take_stream_input` on first use and decode on
-/// a worker. Return a valid frame (or poster) on every subsequent call, or
-/// return None *without* claiming the stream to use the built-in decoder.
-/// PTY bytes cannot register this callback. Never block the UI thread.
-pub type VideoTextureProvider = Arc<
-    dyn Fn(
-            &RenderState,
-            &jterm_core::inline_media::InlineRaster,
-            std::time::Instant,
-        ) -> Option<VideoTextureFrame>
-        + Send
-        + Sync,
->;
 
 impl Key {
     fn extent(self) -> wgpu::Extent3d {

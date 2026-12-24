@@ -269,7 +269,9 @@ mod tests {
         // yellow/brown pixels distinguish color emoji from a text fallback.
         assert!(joined
             .rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|pixel| pixel[3] > 128 && pixel[0].saturating_sub(pixel[2]) > 60));
         assert_ne!(joined.rgba, separate.rgba);
         if let Some(path) = std::env::var_os("EMBER_P06_PIXEL_OUTPUT") {
