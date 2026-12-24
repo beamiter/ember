@@ -5,6 +5,52 @@ use crate::theme::ThemeExt as _;
 use crate::{command_palette, config, config_panel, layout, search_replace_panel, theme};
 use eframe::egui;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BlockSearchHistoryAction {
+    Earlier,
+    Stop,
+    Latest,
+}
+
+/// Draw every control and the status from one immutable operation state.
+/// Applying any transition in the middle of this row can expose, for one
+/// frame, the previous action next to the new status and move the Stop target.
+fn block_search_history_controls(
+    ui: &mut egui::Ui,
+    state: &crate::block_search::BlockSearchState,
+) -> (Option<BlockSearchHistoryAction>, bool) {
+    let mut action = None;
+    let mut focused = false;
+    ui.horizontal_wrapped(|ui| {
+        let earlier = ui.add_enabled(
+            state.can_search_earlier(),
+            egui::Button::new(state.earlier_label()),
+        );
+        focused |= earlier.has_focus();
+        if earlier.clicked() {
+            action = Some(BlockSearchHistoryAction::Earlier);
+        }
+        if state.raw.operation.as_ref().is_some_and(|op| op.active) {
+            let stop = ui.button("Stop search");
+            focused |= stop.has_focus();
+            if stop.clicked() {
+                action = Some(BlockSearchHistoryAction::Stop);
+            }
+        }
+        let latest = ui.add_enabled(
+            state.history_before.is_some() || state.raw.displayed || state.raw.pending.is_some(),
+            egui::Button::new("Latest"),
+        );
+        focused |= latest.has_focus();
+        // Stop takes precedence if two sources activate controls in one frame.
+        if latest.clicked() && action.is_none() {
+            action = Some(BlockSearchHistoryAction::Latest);
+        }
+    });
+    block_search_history_status(ui, &state.history_label());
+    (action, focused)
+}
+
 /// Progress metadata must not move the result the user is about to activate.
 /// Paint one dedicated line; preserve the complete status for hover and AT.
 fn block_search_history_status(ui: &mut egui::Ui, status: &str) -> egui::Response {
@@ -4852,6 +4898,7 @@ impl TerminalApp {
             let picker_rect = history_picker_rect(ctx.content_rect());
             let compact_controls = picker_rect.height() < 340.0;
             let mut intent_control_focused = false;
+            let mut history_action = None;
 
             egui::Window::new("Block Search")
                 .title_bar(false)
@@ -5040,25 +5087,9 @@ impl TerminalApp {
                         }
                     });
 
-                    ui.horizontal_wrapped(|ui| {
-                        let earlier = ui.add_enabled(self.block_search.can_search_earlier(), egui::Button::new(self.block_search.earlier_label()));
-                        intent_control_focused |= earlier.has_focus();
-                        if earlier.clicked() && self.block_search.request_earlier_history() {
-                            self.refresh_block_search_hits();
-                        }
-                        if self.block_search.raw.operation.as_ref().is_some_and(|operation|operation.active) {
-                            let stop=ui.button("Stop search");
-                            intent_control_focused |= stop.has_focus();
-                            if stop.clicked(){self.block_search.stop_raw_operation();}
-                        }
-                        let latest = ui.add_enabled(self.block_search.history_before.is_some() || self.block_search.raw.displayed || self.block_search.raw.pending.is_some(),
-                            egui::Button::new("Latest"));
-                        intent_control_focused |= latest.has_focus();
-                        if latest.clicked() && self.block_search.request_latest_history() {
-                            self.refresh_block_search_hits();
-                        }
-                    });
-                    block_search_history_status(ui, &self.block_search.history_label());
+                    let (action, focused) = block_search_history_controls(ui, &self.block_search);
+                    history_action = action;
+                    intent_control_focused |= focused;
                     ui.separator();
                     let query_error = self.block_search.query_error.clone();
                     if let Some(error) = &query_error {
@@ -5425,6 +5456,29 @@ impl TerminalApp {
             }
             self.block_search.intent_control_focused = intent_control_focused;
             self.block_search.mark_hits_rendered();
+            if let Some(action) = history_action {
+                // Publish the entire old frame before mutating the controller.
+                // Invalidate previously painted hit generations through the
+                // unchanged controller methods; do not act on other old rows.
+                match action {
+                    BlockSearchHistoryAction::Earlier => {
+                        if self.block_search.request_earlier_history() {
+                            self.refresh_block_search_hits();
+                        }
+                    }
+                    BlockSearchHistoryAction::Stop => self.block_search.stop_raw_operation(),
+                    BlockSearchHistoryAction::Latest => {
+                        if self.block_search.request_latest_history() {
+                            self.refresh_block_search_hits();
+                        }
+                    }
+                }
+                clicked_hit_target = None;
+                clicked_bookmark_target = None;
+                hovered_hit_index = None;
+                focused_hit_index = None;
+                ctx.request_repaint();
+            }
         }
 
         if let Some(index) = focused_hit_index {
@@ -6466,6 +6520,83 @@ mod tests {
                 |ui| assert_eq!(ui.input(workspace_primary_press), expected),
             );
         }
+    }
+
+    #[test]
+    fn block_search_history_actions_publish_coherent_frames() {
+        use crate::block_search::{BlockSearchHistoryCursor, BlockSearchState};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut state = BlockSearchState {
+            query: "needle".into(),
+            ..Default::default()
+        };
+        state.raw.eligible.push(BlockSearchHistoryCursor {
+            sequence: 1,
+            record_id: "record".into(),
+        });
+        let frame = |state: &BlockSearchState, events| {
+            let mut action = None;
+            let output = run_frame(
+                &ctx,
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(720.0);
+                    action = block_search_history_controls(ui, state).0;
+                },
+            );
+            (output.platform_output.accesskit_update.unwrap(), action)
+        };
+        let button = |tree: &egui::accesskit::TreeUpdate, label: &str| {
+            tree.nodes
+                .iter()
+                .find_map(|(id, node)| {
+                    (node.role() == egui::accesskit::Role::Button && node.label() == Some(label))
+                        .then_some(*id)
+                })
+                .unwrap()
+        };
+        let click = |target_node| {
+            egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node,
+                data: None,
+            })
+        };
+        let (initial, _) = frame(&state, vec![]);
+        let earlier = button(&initial, "Search this retained output");
+        let (_, action) = frame(&state, vec![click(earlier)]);
+        assert_eq!(action, Some(BlockSearchHistoryAction::Earlier));
+        assert!(
+            state.raw.operation.is_none(),
+            "render must not start an operation"
+        );
+        state.mark_hits_rendered();
+        assert!(state.request_earlier_history());
+        assert!(state.rendered_generation.is_none());
+
+        let (active, _) = frame(&state, vec![]);
+        let stop = button(&active, "Stop search");
+        button(&active, "Searching this output");
+        let (_, action) = frame(&state, vec![click(stop)]);
+        assert_eq!(action, Some(BlockSearchHistoryAction::Stop));
+        assert!(state.raw.operation.as_ref().unwrap().active);
+        assert!(!state.history_label().contains("Search stopped"));
+        state.mark_hits_rendered();
+        state.stop_raw_operation();
+        assert!(state.rendered_generation.is_none());
+
+        let (stopped, _) = frame(&state, vec![]);
+        button(&stopped, "Restart this output");
+        assert!(!stopped
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Stop search")));
+        assert!(state.history_label().contains("Search stopped"));
     }
 
     #[test]
