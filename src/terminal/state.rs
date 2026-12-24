@@ -333,6 +333,18 @@ impl super::TerminalState {
         terminal
     }
 
+    /// Enable original-cluster capture before the native UI launches a PTY.
+    /// Headless library consumers keep their own choice of rendering profile.
+    pub fn new_native_session(cols: usize, rows: usize) -> Self {
+        let mut terminal = Self::new(cols, rows);
+        if cfg!(all(feature = "native-rich-pango", target_os = "linux"))
+            && std::env::var_os("EMBER_EXPERIMENTAL_NATIVE_GRAPHEMES").is_none()
+        {
+            terminal.enable_native_grapheme_model();
+        }
+        terminal
+    }
+
     /// Construct a terminal with explicit host inputs, without resolving any
     /// environment, filesystem or process-global application identity.
     pub fn new_with_host_context(
@@ -375,6 +387,15 @@ impl super::TerminalState {
         let mut kitty_graphics = KittyGraphicsState::new();
         kitty_graphics.resize(cols, rows);
 
+        let mut parser = jterm_engine::parser::Parser::with_bounded_profile(
+            jterm_engine::parser::ParserLimits {
+                pending_bytes: MAX_PENDING_ESCAPE,
+                kitty_recovery_bytes: jterm_core::kitty_graphics::MAX_CONTROL_BYTES + 1,
+            },
+            jterm_engine::parser::ParserProfile::EmberV1,
+        )
+        .expect("fixed Ember parser limits are valid");
+        parser.enable_inline_media_packets();
         TerminalState {
             native_rich: None,
             native_rich_enabled: false,
@@ -384,14 +405,7 @@ impl super::TerminalState {
                 jterm_engine::native_terminal::NativeProfile::Ember,
                 screen,
                 protocol,
-                jterm_engine::parser::Parser::with_bounded_profile(
-                    jterm_engine::parser::ParserLimits {
-                        pending_bytes: MAX_PENDING_ESCAPE,
-                        kitty_recovery_bytes: jterm_core::kitty_graphics::MAX_CONTROL_BYTES + 1,
-                    },
-                    jterm_engine::parser::ParserProfile::EmberV1,
-                )
-                .expect("fixed Ember parser limits are valid"),
+                parser,
             ),
             pty_window_pixels: None,
             host_context,

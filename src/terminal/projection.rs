@@ -2361,6 +2361,11 @@ impl ProjectedViewport {
             .get(&(row, column))
             .map(AsRef::as_ref)
     }
+    pub(crate) fn scalar_only_frame(&self) -> bool {
+        self.native_rich_heads
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.heads.is_empty())
+    }
     pub(super) fn native_rich_ready(&self) -> bool {
         self.native_rich_heads.is_some()
     }

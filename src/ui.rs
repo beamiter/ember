@@ -16,6 +16,9 @@ use jterm_engine::input::{
     KittyEventType, KittyKeyReport, Modifiers as WireModifiers, KITTY_DISAMBIGUATE,
     KITTY_REPORT_ALL_KEYS, KITTY_REPORT_ALTERNATE_KEYS, KITTY_REPORT_EVENT_TYPES,
 };
+#[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+pub(crate) use kitty_textures::vaapi::setup as vaapi_setup;
+pub use kitty_textures::{VideoTextureFrame, VideoTextureProvider};
 use smallvec::SmallVec;
 use std::borrow::Cow;
 
@@ -2139,6 +2142,12 @@ pub struct TerminalRenderer {
 }
 
 impl TerminalRenderer {
+    /// Install an optional GPU-resident video source before playback starts.
+    /// The callback is local to this renderer and only runs on the WGPU path.
+    pub fn set_video_texture_provider(&mut self, provider: Option<VideoTextureProvider>) {
+        self.texture_cache.provider = provider;
+    }
+
     const SCROLLBAR_WIDTH: f32 = 6.0;
     const SCROLLBAR_GAP: f32 = 2.0;
     const MIN_THUMB_HEIGHT: f32 = 24.0;
@@ -3237,10 +3246,14 @@ impl TerminalRenderer {
             let scale = (display_width / placement.source_width as f32)
                 .max(full_display_height / placement.source_height as f32)
                 * pixels_per_point;
-            let Some(texture) =
-                self.texture_cache
-                    .get(ctx, image, image_rect, painter.clip_rect(), scale)
-            else {
+            let Some(texture) = self.texture_cache.for_paint(
+                ctx,
+                image,
+                image_rect,
+                painter.clip_rect(),
+                scale,
+                self.wgpu_render_state.as_ref(),
+            ) else {
                 continue;
             };
             let u0 = placement.source_x as f32 / image.width as f32;
@@ -3275,7 +3288,7 @@ impl TerminalRenderer {
                         color: Color32::WHITE,
                     },
                 ],
-                texture_id: texture.id(),
+                texture_id: texture.id,
             };
             painter.add(egui::Shape::mesh(mesh));
             // Only a successfully painted foreground placement can be clicked.
@@ -3284,7 +3297,7 @@ impl TerminalRenderer {
             if let Some(point) = pointer {
                 let visible = image_rect.intersect(painter.clip_rect());
                 if visible.is_positive() && visible.contains(point) {
-                    hit = Some((image.clone(), visible));
+                    hit = texture.source(image).map(|source| (source, visible));
                 }
             }
         }
@@ -6972,9 +6985,17 @@ impl TerminalRenderer {
                     ImageAction::Copy => jterm_core::image_viewer::copy_rgba,
                     ImageAction::Open => jterm_core::image_viewer::open_rgba,
                 };
-                if let Err(error) = handoff(image.width, image.height, image.data, |pixels| {
-                    pixels.as_slice()
-                }) {
+                // Pin the frame seen on click, even when encoding happens on
+                // a worker after another animation deadline.
+                if let Err(error) = handoff(
+                    image.width,
+                    image.height,
+                    (image, std::time::Instant::now()),
+                    |(image, now)| match &image.playback {
+                        Some(playback) => playback.sample(*now).rgba,
+                        None => image.data.as_slice(),
+                    },
+                ) {
                     log::warn!("Could not {action:?} terminal image: {error}");
                 }
             }
@@ -7396,7 +7417,19 @@ impl TerminalRenderer {
         block_row_backdrops: &[Option<Color32>],
         retained: bool,
     ) -> bool {
-        if terminal.native_grapheme_model_enabled() {
+        // Preserve the GPU instance path for ordinary text. Complex clusters
+        // and intrinsic-color glyphs need Pango's full-run shaper.
+        if terminal.native_grapheme_model_enabled()
+            && (!viewport.scalar_only_frame()
+                || grid.iter().flatten().any(|cell| {
+                    cell.flags.wide()
+                        && jterm_engine::native_graphemes::prefers_emoji_font(
+                            cell.character,
+                            None,
+                            true,
+                        )
+                }))
+        {
             return false;
         }
         let render_state = match &self.wgpu_render_state {
@@ -8277,21 +8310,37 @@ impl TerminalRenderer {
                     #[allow(unused_mut)]
                     let mut complex_painted = false;
                     #[cfg(all(target_os = "linux", feature = "native-rich-pango"))]
-                    if let Some(text) = rich_text {
-                        complex_painted = self.native_rich_cache.paint(
-                            ui.ctx(),
-                            &painter,
-                            text,
-                            &self.native_rich_family,
-                            self.font_size,
-                            bold,
-                            cell.flags.italic(),
-                            fg_color,
-                            egui::Rect::from_min_size(
-                                egui::pos2(cx, y),
-                                egui::vec2(cell_w, snapped_height),
-                            ),
+                    {
+                        let emoji = jterm_engine::native_graphemes::prefers_emoji_font(
+                            cell.character,
+                            rich_text,
+                            is_wide,
                         );
+                        let mut scalar = [0; 4];
+                        let text = match rich_text {
+                            None if emoji => Some(&*cell.character.encode_utf8(&mut scalar)),
+                            other => other,
+                        };
+                        if let Some(text) = text {
+                            complex_painted = self.native_rich_cache.paint(
+                                ui.ctx(),
+                                &painter,
+                                text,
+                                if emoji {
+                                    "Noto Color Emoji"
+                                } else {
+                                    &self.native_rich_family
+                                },
+                                self.font_size,
+                                bold,
+                                cell.flags.italic(),
+                                fg_color,
+                                egui::Rect::from_min_size(
+                                    egui::pos2(cx, y),
+                                    egui::vec2(cell_w, snapped_height),
+                                ),
+                            );
+                        }
                     }
                     if !complex_painted {
                         let mut font_id = FontId::monospace(self.font_size);

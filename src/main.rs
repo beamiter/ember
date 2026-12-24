@@ -882,11 +882,18 @@ fn main() -> Result<(), eframe::Error> {
         descriptor
     });
 
+    let wgpu_setup = egui_wgpu::WgpuSetup::CreateNew(wgpu_setup);
+    #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+    let wgpu_setup = if matches!(renderer, eframe::Renderer::Wgpu) {
+        ui::vaapi_setup(&wgpu_setup).unwrap_or(wgpu_setup)
+    } else {
+        wgpu_setup
+    };
     let options = eframe::NativeOptions {
         viewport,
         renderer,
         wgpu_options: egui_wgpu::WgpuConfiguration {
-            wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(wgpu_setup),
+            wgpu_setup,
             ..Default::default()
         },
         ..Default::default()
@@ -3533,7 +3540,7 @@ impl TerminalApp {
             .map(|snapshot| snapshot.tabs.clone())
             .unwrap_or_default();
         let saved_active_tab = saved_snapshot.as_ref().and_then(|s| s.active_tab);
-        let terminal = TerminalState::new(cols, rows);
+        let terminal = TerminalState::new_native_session(cols, rows);
 
         let configured_shell = std::env::var("EMBER_SHELL").ok().or(cfg.shell.clone());
 

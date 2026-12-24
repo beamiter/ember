@@ -381,6 +381,79 @@ saved session untouched.
 See [Chat mode usage and acceptance checks](docs/chat-mode.md) for fallback details
 and the explicit real-PTY test.
 
+### Inline media
+
+The terminal renders OSC 1337 `File=inline=1` in the active pane, including
+GIF, animated WebP, APNG, VP8 WebM and short clips such as H.264/MP4 and
+AV1/WebM with Linux FFmpeg installed. The decoder accepts only inline data,
+up to 4 MiB encoded file bytes. The per-terminal decoded budget is 32 MiB
+including audio. Set `JTERM_MEDIA_AUDIO=1` before starting Ember to allow
+audio via ffplay. Hardware acceleration is automatic when available and
+`JTERM_MEDIA_HWACCEL=off` requests software decoding. The terminal
+reuses its texture cache and requests a redraw at each visible frame deadline.
+
+For a longer video, run the matching `stream_media.py` sender **inside Ember**.
+It sends a sequence of bounded JTS packets to a single cell placement. The
+receiver decodes in the background, samples the audio clock and drops late
+frames. A hidden stream loses its audio lease. For video without sound pass
+`--mute`. The sender uses FFmpeg and ffprobe on the machine holding the file.
+
+On WGPU, a visible stream uses one persistent texture and one upload for each
+new software-decoded frame. Repaints reuse the binding. The Glow fallback
+keeps a managed texture and updates its pixels in place. Embedded hosts can
+install `TerminalRenderer::set_video_texture_provider` before playback, claim
+`jterm_core::inline_media::take_stream_input` in the callback, and return a
+`VideoTextureFrame` from a trusted producer on the same WGPU device. The view
+samples that GPU texture directly. The bundled FFmpeg decoder emits CPU pixels.
+
+Linux builds can opt into VA decoding and Vulkan DMA-BUF import for long
+H.264 and AV1 streams. Build with GStreamer 1.24 or newer and the development
+packages for app, video and allocators. Install the VA, parsing and Matroska
+plugins, set `app_renderer = "wgpu"` in Ember's config, then run
+
+```bash
+cargo build --locked --features vaapi-dmabuf --bin ember
+JTERM_MEDIA_EMBER=vaapi RUST_LOG=info target/debug/ember
+```
+
+Ember selects a display adapter compatible with the window before requesting
+DMA-BUF features. If the request fails, the normal WGPU device is opened on
+that adapter. The VA decoder and postprocessor must share its Vulkan render
+node and export a single linear AR24 DMA-BUF. The postprocessor converts the color
+format on the GPU. A successful import logs `VA Vulkan DMA-BUF import active`.
+Ember retains each surface until the queue releases ownership. The optional
+audio branch uses GStreamer's audio sink on the same clock when
+`JTERM_MEDIA_AUDIO=1`. Software adapters, missing plugins and incompatible
+devices use the regular player. Set `JTERM_MEDIA_HWACCEL=off` to disable VA.
+If negotiation fails after the compressed stream has been claimed, playback
+stops because consumed packets cannot be replayed. Each renderer limits VA
+probing and playback to four concurrent workers. A completed stream retained
+in scrollback releases its worker slot.
+
+To test device fallback on X11, run
+`cargo test --locked --features vaapi-dmabuf --bin ember native_device_decline_preserves_the_surface_adapter -- --ignored`.
+This test checks the adapter and surface selection. Hardware playback still
+requires a compatible VA device.
+
+Run these sender commands inside Ember.
+
+```bash
+python3 ../jterm_core/scripts/stream_media.py --width 42 movie.mp4
+python3 ../jterm_core/scripts/stream_media.py --width 42 --av1 movie.webm
+```
+
+Run the following checks from the Ember repository. The optional GPU benchmark
+reports the previous full egui upload and the persistent texture upload including
+a WGPU completion fence. The cached-id timing excludes queue submission.
+
+```bash
+cargo test --locked --lib stream_native_import_and_frame_upload -- --ignored --nocapture
+python3 ../jterm_core/scripts/native-media-smoke.py target/debug/ember --out evidence --wgpu --stream 34
+printf '\033]1337;File=inline=1;width=20:%s\007' "$(base64 -w0 clip.mp4)"
+python3 ../jterm_core/scripts/native-media-smoke.py target/debug/ember --out evidence
+python3 ../jterm_core/scripts/native-media-smoke.py target/debug/ember --out evidence --wgpu
+```
+
 ### Kitty graphics compatibility
 
 ember implements the core 7-bit Kitty graphics APC path for direct RGB,
@@ -421,7 +494,8 @@ sudo apt-get install --no-install-recommends \
   pkg-config libfontconfig1-dev libwayland-dev libx11-dev libx11-xcb-dev \
   libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
   libxcursor-dev libxi-dev libxrandr-dev libxkbcommon-dev \
-  libegl1-mesa-dev libgl1-mesa-dev
+  libegl1-mesa-dev libgl1-mesa-dev libpango1.0-dev libcairo2-dev \
+  fonts-noto-color-emoji ffmpeg
 ```
 
 On a minimal Ubuntu 24.04 or 26.04 X11 installation, ember loads
@@ -451,8 +525,10 @@ offers an explicit continuation through the ordinary terminal CLI fallback.
 
 ## Build and run
 
-The Cargo lock resolves the engine and session core at
-`902a84287aab38bee2d6e8baaac924101f1127cc`. Ember uses the shared session
+Cargo resolves the engine, protocol, media and session core from
+`jterm_core` revision `99921f853eb3413ff5f9c43ee6e07636b57326c1`.
+The Python sender and test commands above assume a checkout of that revision
+in `../jterm_core`. Ember uses the shared session
 actor for terminal input and PTY output. Its native PTY adapter handles launch,
 and egui applies output to Ember's terminal state.
 The history byte allowance scales with the configured scrollback row limit
@@ -580,10 +656,11 @@ Ctrl+mousewheel adjusts only the group under the pointer, regardless of keyboard
 focus. Floating windows and popups block zoom into the workspace beneath them.
 The existing font keyboard shortcuts continue to adjust main content.
 
-With GPU rendering enabled, both font backends can use the system's
-**Noto Color Emoji** font for double-width emoji missing from the chosen
-font. Restart Ember after installing the font. This covers individual
-bitmap glyphs. Joined emoji sequences may still appear as separate symbols.
+On Linux the default build preserves grapheme clusters and uses Pango and
+**Noto Color Emoji** for color glyphs, including supported ZWJ sequences,
+skin tones and flags. The installed font determines glyph coverage. Restart
+Ember after installing fonts. `EMBER_EXPERIMENTAL_NATIVE_GRAPHEMES=0` opts
+out of cluster capture for compatibility.
 Both the GPU and CPU grids support single, double, curly, dotted and dashed
 underlines (SGR `4:1` through `4:5`).
 

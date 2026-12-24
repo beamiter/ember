@@ -1,4 +1,4 @@
-//! Pango cluster rasterization for the opt-in Linux terminal renderer.
+//! Pango cluster rasterization for the Linux terminal renderer.
 //! Egui draws the shaped textures through its configured Glow or WGPU backend.
 use egui::{Color32, Context, Painter, Rect, TextureHandle};
 use jterm_engine::retained_bytes::{RetainedBytes, RetainedBytesBudget};
@@ -10,6 +10,7 @@ use std::{
 pub(crate) static CLUSTER_TEXTURE_CACHE_BUDGET: LazyLock<Arc<RetainedBytesBudget>> =
     LazyLock::new(|| Arc::new(RetainedBytesBudget::new(32 * 1024 * 1024)));
 
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub(crate) struct Report {
     pub glyphs: usize,
@@ -19,6 +20,7 @@ pub(crate) struct Report {
 }
 pub(crate) struct Raster {
     pub rgba: Vec<u8>,
+    #[cfg(test)]
     pub report: Report,
 }
 pub(crate) fn raster(
@@ -62,16 +64,20 @@ pub(crate) fn raster(
     layout.set_font_description(Some(&font));
     layout.set_single_paragraph_mode(true);
     layout.set_text(text);
-    let mut glyphs = 0;
-    let mut runs = layout.iter();
-    loop {
-        if let Some(run) = runs.run_readonly() {
-            glyphs += run.glyph_string().num_glyphs() as usize;
+    #[cfg(test)]
+    let glyphs = {
+        let mut glyphs = 0;
+        let mut runs = layout.iter();
+        loop {
+            if let Some(run) = runs.run_readonly() {
+                glyphs += run.glyph_string().num_glyphs() as usize;
+            }
+            if !runs.next_run() {
+                break;
+            }
         }
-        if !runs.next_run() {
-            break;
-        }
-    }
+        glyphs
+    };
     let (_, logical) = layout.pixel_extents();
     let [red, green, blue, _] = fg.to_srgba_unmultiplied();
     context.set_source_rgba(
@@ -86,12 +92,12 @@ pub(crate) fn raster(
     );
     pangocairo::functions::show_layout(&context, &layout);
     drop(layout);
-    drop(runs);
     drop(context);
     surface.flush();
     let stride = surface.stride() as usize;
     let data = surface.data().ok()?;
     let mut rgba = vec![0; width * height * 4];
+    #[cfg(test)]
     let mut ink = 0;
     for y in 0..height {
         for x in 0..width {
@@ -106,6 +112,7 @@ pub(crate) fn raster(
             for i in 0..4 {
                 dst[i] = ((u16::from(pixel[i]) * u16::from(fg.a()) + 127) / 255) as u8;
             }
+            #[cfg(test)]
             if dst[3] != 0 {
                 ink += 1;
             }
@@ -113,6 +120,7 @@ pub(crate) fn raster(
     }
     Some(Raster {
         rgba,
+        #[cfg(test)]
         report: Report {
             glyphs,
             ink_pixels: ink,
@@ -130,6 +138,7 @@ struct Entry {
     fg: Color32,
     size: (usize, usize),
     texture: TextureHandle,
+    #[cfg(test)]
     report: Report,
     _lease: RetainedBytes,
 }
@@ -206,6 +215,7 @@ impl Cache {
                 fg,
                 size,
                 texture,
+                #[cfg(test)]
                 report: bitmap.report,
                 _lease: lease,
             }
@@ -257,6 +267,12 @@ mod tests {
         assert_eq!(joined.report.glyphs, 1);
         assert_eq!(separate.report.glyphs, 2);
         assert!(joined.report.ink_pixels > 100);
+        // A white text mask can have anti-aliased edges too. Intrinsic
+        // yellow/brown pixels distinguish color emoji from a text fallback.
+        assert!(joined
+            .rgba
+            .chunks_exact(4)
+            .any(|pixel| pixel[3] > 128 && pixel[0].saturating_sub(pixel[2]) > 60));
         assert_ne!(joined.rgba, separate.rgba);
         if let Some(path) = std::env::var_os("EMBER_P06_PIXEL_OUTPUT") {
             let path = std::path::Path::new(&path);

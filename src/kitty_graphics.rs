@@ -58,6 +58,7 @@ fn describe(error: kitty::Error) -> String {
 /// Kitty 图像
 #[derive(Debug, Clone)]
 pub struct KittyImage {
+    pub(crate) playback: Option<std::sync::Arc<jterm_core::inline_media::Playback>>,
     /// Renderer-facing storage id. For named images this is the protocol id;
     /// anonymous (`i=0`) images receive an internal non-zero id so multiple
     /// anonymous transmit-and-place commands can coexist.
@@ -165,6 +166,7 @@ impl KittyGraphicsSnapshot {
 
 /// Kitty 图像协议状态管理
 pub struct KittyGraphicsState {
+    media: jterm_engine::terminal::InlineMediaStore,
     images: HashMap<u32, KittyImage>,
     placements: Vec<KittyPlacement>,
     hidden_screen_placements: Vec<KittyPlacement>,
@@ -202,6 +204,7 @@ impl KittyGraphicsState {
             placements: Vec::new(),
             hidden_screen_placements: Vec::new(),
             assembler: Assembler::new(CAPS),
+            media: Default::default(),
             current_transfer: None,
             total_bytes_processed: 0,
             admitted_images: Vec::new(),
@@ -218,6 +221,88 @@ impl KittyGraphicsState {
             screen_rows: 24,
             max_scrollback_rows: 10_000,
         }
+    }
+
+    // Anonymous OSC images cannot be placed again. Drop the playback
+    // owner when its final placement retires, preserving any frame readers.
+    fn release_detached_media(&mut self) {
+        if self.media.retained_bytes() == 0 {
+            return;
+        }
+        let stale: Vec<_> = self
+            .images
+            .iter()
+            .filter(|(_, image)| image.playback.is_some())
+            .map(|(&id, _)| id)
+            .collect();
+        self.reclaim_unplaced_images(stale);
+    }
+
+    pub(crate) fn decode_media(
+        &mut self,
+        file: &[u8],
+        cell: (u16, u16),
+        viewport: (usize, usize),
+        col: usize,
+        allow_placement: bool,
+    ) -> Option<jterm_engine::terminal::InlineMediaPlacement> {
+        self.release_detached_media();
+        let allow_placement = allow_placement && self.placements.len() < MAX_KITTY_PLACEMENTS;
+        self.media.decode_file(
+            file,
+            cell,
+            viewport,
+            col,
+            // Continuation packets do not need a new placement. Route them
+            // while a pending text wrap prevents opening another image.
+            if allow_placement {
+                jterm_core::inline_media::decode_extended
+            } else {
+                |_, _| None
+            },
+        )
+    }
+
+    pub(crate) fn place_media(
+        &mut self,
+        media: jterm_engine::terminal::InlineMediaPlacement,
+        col: u32,
+        row: u32,
+    ) -> Option<()> {
+        let image_id = self.allocate_generated_image_id().ok()?;
+        // OSC placements are anonymous. A later Kitty upload with the same
+        // wire id will relocate this storage id instead of aliasing it.
+        let image = KittyImage {
+            id: image_id,
+            protocol_id: 0,
+            image_number: None,
+            revision: NEXT_IMAGE_REVISION.fetch_add(1, Ordering::Relaxed),
+            width: media.raster.width(),
+            height: media.raster.height(),
+            playback: Some(Arc::new(jterm_core::inline_media::Playback::new(
+                media.raster,
+            ))),
+            // Lifetime token for the texture cache. All actual frames are
+            // borrowed from the raster and charged by InlineMediaStore.
+            data: Arc::default(),
+        };
+        self.images.insert(image_id, image);
+        self.access_order.push_back(image_id);
+        self.handle_placement(
+            KittyGraphicsParams {
+                resolved_storage_id: Some(image_id),
+                // Keep a natural or aspect-preserving axis unconstrained.
+                // The placement adapter rounds its extent for scrolling,
+                // while the painter can still use exact pixel dimensions.
+                display_columns: media.axes.0.then_some(media.cols.into()),
+                display_rows: media.axes.1.then_some(media.rows.into()),
+                cursor_policy: Some(1),
+                ..Default::default()
+            },
+            col,
+            row,
+        )
+        .ok()
     }
 
     /// Drain any protocol responses (query replies) for transmission to the PTY.
@@ -384,6 +469,7 @@ impl KittyGraphicsState {
     /// RIS resets protocol state, but cannot erase still-owned decoded pixels.
     pub(crate) fn inherit_resident_budget(&mut self, previous: &mut Self) {
         self.admitted_images = std::mem::take(&mut previous.admitted_images);
+        self.media = std::mem::take(&mut previous.media);
     }
 
     pub(crate) fn snapshot(&self) -> Arc<KittyGraphicsSnapshot> {
@@ -919,6 +1005,7 @@ impl KittyGraphicsState {
         self.images.insert(
             image_id,
             KittyImage {
+                playback: None,
                 id: image_id,
                 protocol_id,
                 image_number,
@@ -1329,6 +1416,7 @@ impl KittyGraphicsState {
         if release_data {
             self.reclaim_unplaced_images(affected);
         }
+        self.release_detached_media();
         Ok(())
     }
 
@@ -1413,12 +1501,16 @@ impl KittyGraphicsState {
     }
 
     fn prune_scrollback(&mut self) {
+        let before = self.placements.len() + self.hidden_screen_placements.len();
         let first_kept_row = -i64::from(self.max_scrollback_rows);
         Self::prune_placements_to_scrollback(&mut self.placements, first_kept_row);
         // The primary screen can be hidden while an alternate-screen app is
         // active. Its historical placements must obey the same scrollback cap
         // as the text buffer even while they are not being rendered.
         Self::prune_placements_to_scrollback(&mut self.hidden_screen_placements, first_kept_row);
+        if self.placements.len() + self.hidden_screen_placements.len() != before {
+            self.release_detached_media();
+        }
     }
 
     /// Scroll placements with a text region. `preserve_scrollback` is true
@@ -1431,6 +1523,7 @@ impl KittyGraphicsState {
         lines: usize,
         preserve_scrollback: bool,
     ) {
+        let before = self.placements.len();
         let top = i64::try_from(top).unwrap_or(i64::MAX);
         let bottom = i64::try_from(bottom).unwrap_or(i64::MAX);
         let lines = u32::try_from(lines).unwrap_or(u32::MAX);
@@ -1462,9 +1555,13 @@ impl KittyGraphicsState {
         if preserve_scrollback {
             self.prune_scrollback();
         }
+        if self.placements.len() != before {
+            self.release_detached_media();
+        }
     }
 
     pub fn scroll_region_down(&mut self, top: usize, bottom: usize, lines: usize) {
+        let before = self.placements.len();
         let top = i64::try_from(top).unwrap_or(i64::MAX);
         let bottom = i64::try_from(bottom).unwrap_or(i64::MAX);
         let lines = u32::try_from(lines).unwrap_or(u32::MAX);
@@ -1484,6 +1581,9 @@ impl KittyGraphicsState {
             let clipped = u32::try_from(new_bottom - bottom).unwrap_or(u32::MAX);
             Self::clip_bottom_rows(placement, clipped)
         });
+        if self.placements.len() != before {
+            self.release_detached_media();
+        }
     }
 
     #[cfg(test)]
@@ -1498,6 +1598,7 @@ impl KittyGraphicsState {
         let screen_rows = self.screen_rows;
         self.placements
             .retain(|placement| !Self::placement_is_live_visible(placement, screen_rows));
+        self.release_detached_media();
     }
 
     /// Clear every placement belonging to the active screen buffer. Alternate
@@ -1505,6 +1606,7 @@ impl KittyGraphicsState {
     /// entered alternate screen must not retain an old off-screen placement.
     pub fn clear_current_screen_placements(&mut self) {
         self.placements.clear();
+        self.release_detached_media();
     }
 
     pub fn clear_scrollback_placements(&mut self) {
@@ -1519,6 +1621,7 @@ impl KittyGraphicsState {
             }
             true
         });
+        self.release_detached_media();
     }
 
     pub fn switch_screen(&mut self) {
@@ -1532,6 +1635,7 @@ impl KittyGraphicsState {
         Self::clip_placements_to_screen(&mut self.placements, cols, rows);
         Self::clip_placements_to_screen(&mut self.hidden_screen_placements, cols, rows);
         self.prune_scrollback();
+        self.release_detached_media();
     }
 
     fn clip_placements_to_screen(placements: &mut Vec<KittyPlacement>, cols: u32, rows: u32) {
@@ -1579,6 +1683,7 @@ impl KittyGraphicsState {
             .filter_map(Weak::upgrade)
             .map(|data| data.len() as u64)
             .sum::<u64>()
+            .saturating_add(self.media.retained_bytes() as u64)
     }
 
     #[allow(dead_code, reason = "Public library graphics memory metric")]

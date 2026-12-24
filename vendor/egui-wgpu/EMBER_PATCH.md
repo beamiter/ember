@@ -6,7 +6,7 @@ Official crate archive SHA-256:
 Upstream source revision `49682f8baa058bf49e011035cfbd6e825f88a5ef`, `crates/egui-wgpu`.
 MIT and Apache licenses fetched from this exact upstream revision.
 
-Only runtime patch: the winit Painter clears `last_presented_viewport` before
+The winit Painter clears `last_presented_viewport` before
 painting, sets it immediately after `queue.present(output_frame)` and exposes a
 read-only getter. All early-return, invisible, surface-lost and failed paths
 therefore leave no success evidence. The patched eframe calls its default-no-op
@@ -18,3 +18,16 @@ physical monitor visibility, or frozen-window safety on every WM. The shared
 protocol capability is NativePresented, never CompositorPresented. A blocked or
 missing renderer must withhold proof. Rebase this narrow patch when upgrading
 upstream, preserving the early-return invariant and both renderer hooks.
+
+## Optional Linux device creation
+
+With the `vaapi-dmabuf` feature, `WgpuSetupCreateNew::native_device_factory`
+can open a device on the adapter that egui selected for the window surface.
+This lets Ember request the Vulkan extensions needed for DMA-BUF ownership
+transfers while preserving display compatibility on multi-GPU systems.
+An absent factory or a `None` result uses the normal `request_device` path
+with the original descriptor. The field and hook compile only on Linux with
+this feature. Existing devices and adapter selection are unchanged.
+
+On upgrades, exercise the surface-compatible fallback from Ember under X11
+and check the optional hardware path on a matching VA and Vulkan render node.

@@ -29,7 +29,7 @@ def check_split_core_pin(root, cargo, manifest):
     source = f'git+{core_url}?rev={revision}#{revision}'
     locked = tomllib.loads((root/'Cargo.lock').read_text())
     core_packages = [item for item in locked['package'] if item['name'].startswith('jterm_')]
-    expected = {'jterm_core', 'jterm_engine', 'jterm_protocol', 'jterm_remote_client', 'jterm_runtime'}
+    expected = {'jterm_core', 'jterm_engine', 'jterm_media', 'jterm_protocol', 'jterm_remote_client', 'jterm_runtime'}
     assert {item['name'] for item in core_packages} == expected
     assert len(core_packages) == len(expected)
     assert all(item.get('source') == source for item in core_packages)

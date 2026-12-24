@@ -5,7 +5,7 @@
   "files_sha256": {
     "src/eva_native_trace.rs": "6db87b7b2f34de107925a8048184735e14239710093665930dca13008f8c6fc0",
     "src/eva_task_attention.rs": "5f9f1b6c4d45de7c630cc91f22cc83b59a7c569f504f0b5acebf3917ca278bbb",
-    "tools/check-host-bundle.py": "7ceac4227ac5293e60d415da4bc4c79c2744eb6ddbb406a6730b7126276ce27f",
+    "tools/check-host-bundle.py": "f322c3ea0b1092853fd31cabd8ff0c7344371d11b57e78d22e4509389bc99b0e",
     "vendor/companion-client/Cargo.toml": "60e2090413672f4f3330db8a7bbd1d53afc6c47819974676d517756ae1ceebc6",
     "vendor/companion-client/LICENSE": "df864a86870c22b4a37004850372cd147b82495362f64676fecbe28f27f58d42",
     "vendor/companion-client/src/lib.rs": "eb6cc64f5daa2fc95d3fc0d3fe4988087a30a50c988ab58a30206b225da1e52e",
@@ -56,7 +56,7 @@
     "vendor/companion-protocol/src/x11_loss.rs": "2dce7f184a9b8439d188b50d4e76972dcabadfa1fb175fce7a523d99f2e6b1cf",
     "vendor/companion-protocol/upstream-Cargo.toml": "89c06787e200d75685facc835f0bb000186549b1b35eb62768d876e10eea6428"
   },
-  "frontend_core_revision": "6d6df4f5f53dd9bbe9a2910fd5ad71917f148de8",
+  "frontend_core_revision": "99921f853eb3413ff5f9c43ee6e07636b57326c1",
   "memory_report_source_navigation_source": {
     "repository": "https://github.com/beamiter/jcompanion.git",
     "revision": "87d0168edf513591002380cb1c8edaed981b313b"

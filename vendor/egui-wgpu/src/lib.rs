@@ -24,6 +24,8 @@ mod renderer;
 mod setup;
 
 pub use renderer::*;
+#[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+pub use setup::NativeDeviceFactory;
 pub use setup::{
     EguiDisplayHandle, NativeAdapterSelectorMethod, WgpuSetup, WgpuSetupCreateNew,
     WgpuSetupExisting,
@@ -227,6 +229,8 @@ impl RenderState {
                 display_handle: _,
                 power_preference,
                 native_adapter_selector: _native_adapter_selector,
+                #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+                native_device_factory,
                 device_descriptor,
             }) => {
                 let adapter = {
@@ -251,6 +255,15 @@ impl RenderState {
 
                 let (device, queue) = {
                     profiling::scope!("request_device");
+                    #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+                    {
+                        let descriptor = (*device_descriptor)(&adapter);
+                        match native_device_factory.and_then(|open| open(&adapter, &descriptor)) {
+                            Some(pair) => pair,
+                            None => adapter.request_device(&descriptor).await?,
+                        }
+                    }
+                    #[cfg(not(all(target_os = "linux", feature = "vaapi-dmabuf")))]
                     adapter
                         .request_device(&(*device_descriptor)(&adapter))
                         .await?

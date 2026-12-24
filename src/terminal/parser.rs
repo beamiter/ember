@@ -56,6 +56,42 @@ impl super::TerminalState {
         }
     }
 
+    fn display_inline_media(&mut self, file: &[u8]) -> Option<()> {
+        let screen = &self.vt.screen;
+        let col = screen.cursor_col;
+        let viewport = (screen.grid.row_len(), screen.grid.rows());
+        let (width, height) = self.kitty_graphics.cell_size_pixels();
+        let cell = (
+            width.clamp(1, u16::MAX.into()) as u16,
+            height.clamp(1, u16::MAX.into()) as u16,
+        );
+        let media =
+            self.kitty_graphics
+                .decode_media(file, cell, viewport, col, !screen.pending_wrap)?;
+        let rows = usize::from(media.rows);
+        let cols = usize::from(media.cols);
+        // Anchor after any bottom-margin scroll so the placement has the
+        // same lifetime and row identity as the text it accompanies.
+        if screen.cursor_row > screen.scroll_region_bottom {
+            if screen.cursor_row + rows > viewport.1 {
+                return None;
+            }
+        } else if rows
+            > screen.scroll_region_bottom + 1 - screen.cursor_row.min(screen.scroll_region_top)
+        {
+            return None;
+        }
+        for _ in 1..rows {
+            self.line_feed();
+        }
+        let row = (self.vt.screen.cursor_row + 1).checked_sub(rows)?;
+        self.kitty_graphics
+            .place_media(media, col as u32, row as u32)?;
+        self.observe_chat_native_takeover();
+        self.vt.screen.cursor_col = (col + cols).min(viewport.0 - 1);
+        Some(())
+    }
+
     fn handle_osc_payload(
         &mut self,
         payload: &[u8],
@@ -64,6 +100,10 @@ impl super::TerminalState {
     ) {
         use jterm_engine::osc::{NativeOsc, NativeOscProfile, OscPacket};
 
+        if let Some(file) = payload.strip_prefix(b"1337;File=") {
+            self.display_inline_media(file);
+            return;
+        }
         let Some(event) = OscPacket::decode(payload, bel_terminated).native_event(
             NativeOscProfile::Ember,
             &mut self.osc_reply_terminator,
@@ -157,8 +197,7 @@ impl super::TerminalState {
         }
     }
 
-    /// Experimental text-model gate, never enabled by construction or config.
-    /// Rendering, pointer hit testing and Frost are not activated by this call.
+    /// Enable rich grapheme capture before any PTY bytes arrive.
     pub fn enable_native_grapheme_model(&mut self) -> bool {
         if self.native_rich_enabled {
             return self.native_rich.is_some();

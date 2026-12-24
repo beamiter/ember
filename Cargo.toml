@@ -10,17 +10,18 @@ keywords = ["terminal", "terminal-emulator", "egui", "wgpu"]
 categories = ["command-line-utilities", "gui"]
 
 [features]
-default = ["eva-handoff-recovery"]
+default = ["eva-handoff-recovery", "native-rich-pango"]
 eva-handoff-recovery = []
 native-rich-pango = ["dep:pango", "dep:pangocairo", "dep:cairo-rs"]
+vaapi-dmabuf = ["dep:ash", "dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video", "dep:gstreamer-allocators", "egui-wgpu/vaapi-dmabuf"]
 
 [dependencies]
-# The Git declarations are the published baseline for the local family candidate.
-jterm_engine = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "6d6df4f5f53dd9bbe9a2910fd5ad71917f148de8" }
+# Pin the engine, protocol and media-enabled core to the same Git revision.
+jterm_engine = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "99921f853eb3413ff5f9c43ee6e07636b57326c1" }
 companion-host = { version = "0.1.0", path = "vendor/companion-host" }
 libc = "0.2"
-jterm_core = { version = "0.2.0", features = ["terminal-session-actor", "image-viewer"], git = "https://github.com/beamiter/jterm_core.git", rev = "6d6df4f5f53dd9bbe9a2910fd5ad71917f148de8" }
-jterm_protocol = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "6d6df4f5f53dd9bbe9a2910fd5ad71917f148de8" }
+jterm_core = { version = "0.2.0", features = ["terminal-session-actor", "image-viewer", "inline-media-ffmpeg"], git = "https://github.com/beamiter/jterm_core.git", rev = "99921f853eb3413ff5f9c43ee6e07636b57326c1" }
+jterm_protocol = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "99921f853eb3413ff5f9c43ee6e07636b57326c1" }
 log = "0.4"
 env_logger = "0.11"
 crossbeam-channel = "0.5"
@@ -58,13 +59,15 @@ mundy = { version = "=0.2.3", default-features = false, features = ["async-io", 
 harfrust = "0.14.0"
 
 [dev-dependencies]
+# Run the optional native GPU texture test without starting a desktop app.
+pollster = "1"
 # Frozen pre-migration NFC bodies stay independent of shared screen composition.
 unicode-normalization = "=0.1.26"
 # Test-only integrity check for losslessly sharded original-production evidence.
 sha2 = "0.10"
 # Test-only lossless original-production oracle transport.
 flate2 = "=1.1.9"
-jterm_core = { version = "0.2.0", features = ["session-parity-tests", "terminal-session-actor-test-hooks"], git = "https://github.com/beamiter/jterm_core.git", rev = "6d6df4f5f53dd9bbe9a2910fd5ad71917f148de8" }
+jterm_core = { version = "0.2.0", features = ["session-parity-tests", "terminal-session-actor-test-hooks"], git = "https://github.com/beamiter/jterm_core.git", rev = "99921f853eb3413ff5f9c43ee6e07636b57326c1" }
 criterion = { version = "0.8", features = ["html_reports"] }
 
 [[bench]]
@@ -136,6 +139,11 @@ companion-protocol = { path = "vendor/companion-protocol" }
 companion-client = { path = "vendor/companion-client" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ash = { version = "0.38", default-features = false, optional = true }
+gstreamer = { version = "0.25", features = ["v1_24"], optional = true }
+gstreamer-app = { version = "0.25", features = ["v1_24"], optional = true }
+gstreamer-video = { version = "0.25", features = ["v1_24"], optional = true }
+gstreamer-allocators = { version = "0.25", features = ["v1_24"], optional = true }
 pango = { version = "0.22.8", features = ["v1_50"], optional = true }
 pangocairo = { version = "0.22.8", optional = true }
 cairo-rs = { version = "0.22.0", optional = true }
