@@ -83,7 +83,7 @@ enum Request {
     Path,
     Restoring(Option<Target>),
     Local(Feedback),
-    ClearAfterRedraw(Instant),
+    ClearAfterRedraw,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -391,7 +391,7 @@ pub(crate) fn route(
             view: prior.view,
             foreground: prior.foreground,
             preview: prior.panel,
-            request: Request::ClearAfterRedraw(Instant::now()),
+            request: Request::ClearAfterRedraw,
             queue: tail,
             overflow,
         });
@@ -505,8 +505,11 @@ impl TerminalApp {
         if self.terminal_input_blocked(ctx)
             || self.active_terminal_is_read_only()
             || pending.preview.expired()
-            || matches!(pending.request, Request::ClearAfterRedraw(since)
-                if since.elapsed() >= Duration::from_millis(275))
+            // The native sync watchdog can hold a frame for a full second.
+            // Use the same original action deadline as route() and restored().
+            // A later export cannot extend it or outlive the pending Clear.
+            || (matches!(pending.request, Request::ClearAfterRedraw)
+                && pending.preview.action_timed_out())
         {
             return;
         }
@@ -584,7 +587,7 @@ impl TerminalApp {
         let mut collected = false;
         let mut feedback = match pending.request {
             Request::Path => unreachable!(),
-            Request::ClearAfterRedraw(_) => {
+            Request::ClearAfterRedraw => {
                 // restored() just verified the same panel and foreground
                 // on the current complete frame. Capture Clear afresh.
                 let Some(mut clear) = Preview::begin(&text, pid, Action::Clear) else {
