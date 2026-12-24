@@ -2628,7 +2628,9 @@ mod chat_mode_config_tests {
         let saved = toml::to_string(&default).unwrap();
         assert!(!saved.contains("terminal_mode"));
         assert_eq!(
-            toml::from_str::<Config>(&saved).unwrap().effective_terminal_mode(),
+            toml::from_str::<Config>(&saved)
+                .unwrap()
+                .effective_terminal_mode(),
             TerminalMode::Unified
         );
     }

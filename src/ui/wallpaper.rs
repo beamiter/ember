@@ -27,6 +27,10 @@ fn welcome_phase_id() -> egui::Id {
 }
 
 // The single welcome card pulses on the same clock as the wallpaper.
+#[allow(
+    dead_code,
+    reason = "The native binary reads the phase for its welcome card"
+)]
 pub(crate) fn phase(ctx: &egui::Context) -> f64 {
     ctx.data(|d| d.get_temp(welcome_phase_id())).unwrap_or(0.85)
 }
@@ -207,6 +211,7 @@ fn scene_tint(theme: WelcomeTheme, bg: Option<Color32>) -> impl Fn([u8; 4]) -> [
     }
 }
 
+#[allow(dead_code, reason = "The native binary paints the welcome card glow")]
 pub(crate) fn paint_radial_orb(
     painter: &egui::Painter,
     center: Pos2,
@@ -312,6 +317,10 @@ fn layer(
     }
 }
 
+#[allow(
+    dead_code,
+    reason = "The native binary paints the wallpaper picker previews"
+)]
 pub(crate) fn thumbnail(painter: &egui::Painter, area: Rect, theme: WelcomeTheme) {
     let scene = welcome_scene::Scene::new(theme, 2.5, false, None);
     let key = LayerKey {
