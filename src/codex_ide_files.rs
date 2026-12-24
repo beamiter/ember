@@ -316,6 +316,7 @@ pub(super) struct Index {
     filter: String,
     scope: Scope,
     timeline: Option<timeline::Timeline>,
+    timeline_review_ids: HashMap<u64, u64>,
     timeline_filter: String,
     timeline_page: usize,
     // Historical changes can differ from the current version of a path.
@@ -526,6 +527,7 @@ impl Index {
             }
         }
         self.timeline = None;
+        self.timeline_review_ids.clear();
         if let Some((target, _)) = self.timeline_target.take() {
             self.timeline_target = target
                 .source_number(state, &self.files)
@@ -594,7 +596,7 @@ impl Index {
             let root = Path::new(&state.root);
             let indexed: std::collections::HashSet<_> =
                 self.files.iter().map(|f| f.path.as_str()).collect();
-            timeline::Timeline::collect(
+            let timeline = timeline::Timeline::collect(
                 state.entries.iter().map(|e| timeline::Row {
                     id: e.id,
                     kind: &e.kind,
@@ -607,7 +609,47 @@ impl Index {
                     let path = strip_line_col(&target).0;
                     indexed.contains(path).then(|| path.to_owned())
                 },
-            )
+            );
+            // A streaming delta elsewhere must not interrupt a press. Bind
+            // each button to its own question and every indexed source in
+            // that turn, including those hidden by filtering or pagination.
+            // Hash a shared multi-file change only once per open revision.
+            let sources: HashMap<_, _> = state
+                .entries
+                .iter()
+                .filter(|e| is_question(e) || e.kind == "activity" && e.item_type == "fileChange")
+                .map(|e| {
+                    // Keep prompts and patches out of egui's debug id registry.
+                    let mut hash = DefaultHasher::new();
+                    (
+                        &e.kind,
+                        &e.item_type,
+                        &e.text,
+                        &e.status,
+                        &e.details,
+                        &e.paths,
+                    )
+                        .hash(&mut hash);
+                    (e.id, hash.finish())
+                })
+                .collect();
+            for group in timeline.filter("") {
+                let mut key = DefaultHasher::new();
+                (
+                    &state.root,
+                    &state.thread_id,
+                    group.number,
+                    group.question_id,
+                    sources[&group.question_id],
+                )
+                    .hash(&mut key);
+                for (path, source) in group.files {
+                    (path, source, sources[&source]).hash(&mut key);
+                }
+                self.timeline_review_ids
+                    .insert(group.question_id, key.finish());
+            }
+            timeline
         });
     }
 
@@ -617,7 +659,6 @@ impl Index {
         id: egui::Id,
         focus: bool,
         editable: bool,
-        revision: u64,
     ) -> Option<TimelineAction> {
         let edit = ui.add(
             egui::TextEdit::singleline(&mut self.timeline_filter)
@@ -703,7 +744,8 @@ impl Index {
                         }
                         // A press spanning an index refresh must not silently
                         // collect a newly added path hidden by the filter.
-                        ui.push_id(("review", revision), |ui| {
+                        let key = self.timeline_review_ids[&group.question_id];
+                        ui.push_id(("review", key, &self.timeline_filter, page.index, editable), |ui| {
                             if ui.add_enabled(editable,
                                 egui::Button::new(format!("整组审查 {}", group.total)).small())
                                 .on_hover_text("把整组文件加入只读审查草稿，包含其他页和筛选隐藏的路径，不发送")
@@ -993,6 +1035,18 @@ impl Index {
         }
     }
 
+    fn visible_review_id(&self, question: u64) -> Option<(usize, u64)> {
+        let page = self.timeline.as_ref()?.page(
+            &self.timeline_filter,
+            self.timeline_page,
+            TIMELINE_PAGE_SIZE,
+        );
+        page.groups
+            .iter()
+            .any(|g| g.question_id == question)
+            .then(|| (page.index, self.timeline_review_ids[&question]))
+    }
+
     pub(super) fn append_question(
         &self,
         question: u64,
@@ -1005,19 +1059,24 @@ impl Index {
             || self.scope != Scope::Timeline
             || shown.root != latest.root
             || shown.thread_id != latest.thread_id
-            || shown.revision != latest.revision
+            || self.revision != Some(shown.revision)
         {
             return Err(stale.into());
         }
-        let timeline = self.timeline.as_ref().ok_or(stale)?;
-        let page = timeline.page(
-            &self.timeline_filter,
-            self.timeline_page,
-            TIMELINE_PAGE_SIZE,
-        );
-        if !page.groups.iter().any(|g| g.question_id == question) {
-            return Err(stale.into());
+        let id = self.visible_review_id(question).ok_or(stale)?;
+        if shown.revision != latest.revision {
+            let mut fresh = Self {
+                timeline_filter: self.timeline_filter.clone(),
+                timeline_page: self.timeline_page,
+                ..Default::default()
+            };
+            fresh.refresh(latest);
+            fresh.ensure_timeline(latest);
+            if fresh.visible_review_id(question) != Some(id) {
+                return Err(stale.into());
+            }
         }
+        let timeline = self.timeline.as_ref().ok_or(stale)?;
         let body = timeline.review_draft(question, REVIEW, &draft.input)?;
         draft.append_text(&body)
     }
@@ -1355,7 +1414,6 @@ impl Index {
                         popup_id,
                         button.clicked() || old_scope != self.scope,
                         editable,
-                        state.revision,
                     );
                     if timeline_selection.is_some() {
                         ui.close();
@@ -2287,15 +2345,41 @@ mod tests {
             attached_images: vec!["/work/img.png".into()],
             ..Default::default()
         };
-        let mut updated = shown.clone();
-        updated.revision += 1;
-        updated.entries[2].paths = vec!["src/replaced.rs".into()];
-        assert!(index
-            .append_question(56, &mut draft, &shown, &updated)
-            .is_err());
-        assert_eq!(draft.input, "保留");
+        // Even an off-screen change with the same path and source id must
+        // invalidate this request. A later answer streaming into the same
+        // snapshot, however, never changes the draft's review sources.
+        for case in 0..8 {
+            let mut updated = shown.clone();
+            updated.revision += 1;
+            match case {
+                0 => updated.entries[2].paths = vec!["src/replaced.rs".into()],
+                1 => updated.entries[2]
+                    .details
+                    .push_str("+ changed hidden patch"),
+                2 => updated.entries.push(reference(93, "src/b.rs:2")),
+                3 => updated.entries[0].text.push_str(" revised"),
+                4 => updated.entries.push(reference(93, "src/hidden.rs")),
+                5 => updated.thread_id = Some("two".into()),
+                6 => updated.root = "/other".into(),
+                _ => updated.ready = false,
+            }
+            assert!(index
+                .append_question(56, &mut draft, &shown, &updated)
+                .is_err());
+            assert_eq!(draft.input, "保留");
+        }
+        let mut streamed = shown.clone();
+        streamed.revision += 1;
+        streamed.running = true;
+        streamed.entries.push(Entry {
+            kind: "assistant".into(),
+            item_type: "agentMessage".into(),
+            text: "streaming".into(),
+            paths: vec![],
+            ..reference(93, "")
+        });
         index
-            .append_question(56, &mut draft, &shown, &shown)
+            .append_question(56, &mut draft, &shown, &streamed)
             .unwrap();
         assert_eq!(
             draft.input,
@@ -2314,6 +2398,39 @@ mod tests {
         assert_eq!(draft.attached_images, [Attachment::from("/work/img.png")]);
         assert!(draft.pending.is_none() && index.reviewed.is_empty());
         assert_eq!(index.picks.len(), 1);
+    }
+
+    #[test]
+    fn question_review_rejects_a_group_pushed_to_another_page() {
+        let question = |id| Entry {
+            kind: "user".into(),
+            item_type: "userMessage".into(),
+            paths: vec![],
+            ..reference(id, "")
+        };
+        let shown = Snapshot {
+            root: "/work".into(),
+            thread_id: Some("one".into()),
+            ready: true,
+            entries: vec![question(1), reference(2, "first.rs"), question(3)],
+            ..Default::default()
+        };
+        let mut index = Index {
+            scope: Scope::Timeline,
+            ..Default::default()
+        };
+        index.refresh(&shown);
+        index.ensure_timeline(&shown);
+        let mut latest = shown.clone();
+        latest.revision += 1;
+        latest.entries.extend(
+            (0..TIMELINE_PAGE_SIZE).map(|n| reference(n as u64 + 4, &format!("later-{n}.rs"))),
+        );
+        let mut draft = Draft::default();
+        assert!(index
+            .append_question(1, &mut draft, &shown, &latest)
+            .is_err());
+        assert!(draft.input.is_empty());
     }
 
     #[test]
@@ -2456,7 +2573,7 @@ mod tests {
         let ctx = egui::Context::default();
         let id = egui::Id::new("files-test");
         let mut index = Index::default();
-        let mut frame = |events| {
+        let mut frame = |events, current: &Snapshot| {
             let mut action = None;
             let mut output = ctx.run_ui(
                 egui::RawInput {
@@ -2470,7 +2587,7 @@ mod tests {
                 |ui| {
                     let button = ui.button("会话文件");
                     action = index
-                        .show(ui, &button, id, &state, true, || state.clone().into())
+                        .show(ui, &button, id, current, true, || current.clone().into())
                         .unwrap();
                 },
             );
@@ -2482,13 +2599,15 @@ mod tests {
                 && !egui::Popup::is_id_open(&ctx, id)
             {
                 egui::Popup::open_id(&ctx, id);
-                frame(vec![]);
+                frame(vec![], &state);
             }
             if let Some(text) = paste {
-                frame(vec![]);
-                assert!(frame(vec![egui::Event::Paste(text.into())]).0.is_none());
+                frame(vec![], &state);
+                assert!(frame(vec![egui::Event::Paste(text.into())], &state)
+                    .0
+                    .is_none());
             }
-            let (_, out) = frame(vec![]);
+            let (_, out) = frame(vec![], &state);
             let position = |name| {
                 out.shapes
                     .iter()
@@ -2515,13 +2634,32 @@ mod tests {
                     },
                 ]
             };
-            frame(event(true));
-            let (action, output) = frame(event(false));
+            frame(event(true), &state);
+            let mut release = state.clone();
+            if label == "整组审查 1" {
+                // First change the selected patch mid-press, then issue a
+                // new click while only an unrelated response streams in.
+                release.revision += 1;
+                release.entries[2].details.push_str("+ changed patch");
+                assert!(frame(event(false), &release).0.is_none());
+                assert!(egui::Popup::is_id_open(&ctx, id));
+                frame(vec![], &release);
+                frame(event(true), &release);
+                release.revision += 1;
+                release.entries.push(Entry {
+                    kind: "assistant".into(),
+                    item_type: "agentMessage".into(),
+                    text: "streaming".into(),
+                    paths: vec![],
+                    ..reference(99, "")
+                });
+            }
+            let (action, output) = frame(event(false), &release);
             if label == "返回时间线" {
                 // The return link reopens the popup after this frame's popup
                 // pass. Allow the same initial sizing pass as open_id above.
                 assert!(egui::Popup::is_id_open(&ctx, id));
-                frame(vec![]);
+                frame(vec![], &state);
             }
             if label == "复制审查清单" {
                 assert!(output.platform_output.commands.iter().any(|command| matches!(
