@@ -2,6 +2,7 @@
 //!
 //! Wallpapers share the history clip and animation clock. Only the picker and
 //! welcome card own input, so the live shell remains usable.
+use crate::ui::wallpaper::{self, paint_radial_orb};
 use crate::{
     config::{welcome_scene, WelcomeTheme},
     keybindings::KeyBindings,
@@ -10,7 +11,6 @@ use crate::{
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, StrokeKind,
 };
-use std::time::Duration;
 
 const TEXT: Color32 = Color32::from_rgb(241, 245, 255);
 const MUTED: Color32 = Color32::from_rgb(168, 185, 210);
@@ -26,47 +26,11 @@ pub(crate) enum Action {
     New,
     ToggleWelcomeOnStartup(bool),
     SetWelcomeTheme(WelcomeTheme),
+    KeepBackground(bool),
 }
 
 fn expanded(area: Rect, phase: EntryPhase, scale: f32) -> bool {
-    phase == EntryPhase::Welcome && area.width() >= 500.0 * scale && area.height() >= 300.0 * scale
-}
-
-fn paint_radial_orb(
-    painter: &egui::Painter,
-    center: Pos2,
-    radius: f32,
-    rgb: (u8, u8, u8),
-    peak_alpha: u8,
-) {
-    if peak_alpha == 0 || radius <= 1.0 {
-        return;
-    }
-    // Interpolate alpha in one mesh. The radial falloff is flat at both ends
-    // so even the broad, moving highlights fade into the pane without a rim.
-    const SIDES: u32 = 48;
-    let rings = if radius > 120.0 { 10 } else { 4 };
-    let color = |alpha| Color32::from_rgba_unmultiplied(rgb.0, rgb.1, rgb.2, alpha);
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(center, color(peak_alpha));
-    for side in 0..SIDES {
-        let angle = std::f32::consts::TAU * side as f32 / SIDES as f32;
-        let ray = vec2(angle.cos(), angle.sin()) * radius;
-        let a = 1 + side * rings;
-        let b = 1 + (side + 1) % SIDES * rings;
-        mesh.add_triangle(0, a, b);
-        for ring in 0..rings {
-            let t = (ring + 1) as f32 / rings as f32;
-            let alpha = (peak_alpha as f32 * (1.0 - t * t).powi(3)).round() as u8;
-            mesh.colored_vertex(center + ray * t, color(alpha));
-            if ring > 0 {
-                let (i, j) = (a + ring, b + ring);
-                mesh.add_triangle(i - 1, i, j);
-                mesh.add_triangle(i - 1, j, j - 1);
-            }
-        }
-    }
-    painter.add(mesh);
+    phase == EntryPhase::Welcome && wallpaper::fits_welcome(area, scale)
 }
 
 fn paint_sparkle(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32) {
@@ -90,43 +54,6 @@ fn paint_sparkle(painter: &egui::Painter, center: Pos2, radius: f32, color: Colo
         mesh.add_triangle(0, 1 + i, 1 + ((i + 1) % 8));
     }
     painter.add(mesh);
-}
-
-fn paint_wallpaper(painter: &egui::Painter, area: Rect, theme: WelcomeTheme, phase: f32) {
-    use welcome_scene::Shape;
-    let pos = |[x, y]: [f32; 2]| area.min + vec2(x, y);
-    let color = |[r, g, b, a]: [u8; 4]| Color32::from_rgba_unmultiplied(r, g, b, a);
-    let paint = |shape| match shape {
-        Shape::Circle(p, radius, rgba) => {
-            painter.circle_filled(pos(p), radius, color(rgba));
-        }
-        Shape::Glow(p, radius, [r, g, b, a]) => {
-            paint_radial_orb(painter, pos(p), radius, (r, g, b), a);
-        }
-        Shape::Triangle(points, rgba) => {
-            painter.add(egui::Shape::convex_polygon(
-                points.map(pos).to_vec(),
-                color(rgba),
-                Stroke::NONE,
-            ));
-        }
-        Shape::Line(points, width, rgba) => {
-            let ends = points.map(pos);
-            painter.line_segment(ends, Stroke::new(width, color(rgba)));
-            // The reindeer's body and joints use round caps. Leave
-            // translucent snowflake strokes alone to avoid bright seams.
-            if rgba[3] == 255 {
-                for end in ends {
-                    painter.circle_filled(end, width * 0.5, color(rgba));
-                }
-            }
-        }
-    };
-    if theme == WelcomeTheme::Aura {
-        welcome_scene::draw_aura(area.width(), area.height(), phase, paint);
-    } else {
-        welcome_scene::draw(theme, area.width(), area.height(), phase, paint);
-    }
 }
 
 fn theme_colors(theme: WelcomeTheme) -> (Color32, Color32) {
@@ -208,7 +135,7 @@ pub(crate) fn show(
     enabled: bool,
     show_welcome_on_startup: bool,
     theme: WelcomeTheme,
-    reduced_motion: bool,
+    keep_background: bool,
 ) -> Option<Action> {
     if phase == EntryPhase::Dismissed {
         return None;
@@ -263,19 +190,12 @@ pub(crate) fn show(
         return None;
     }
 
-    let anim_phase = if reduced_motion {
-        0.85_f32
-    } else {
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
-        (ui.ctx().input(|i| i.time) as f32) + 0.85
-    };
+    let anim_phase = wallpaper::phase(ui.ctx());
     let breath = if theme == WelcomeTheme::Aura {
         welcome_scene::breath(anim_phase)
     } else {
         0.5 + 0.5 * (anim_phase * 0.85).sin()
     };
-
-    paint_wallpaper(&painter, area, theme, anim_phase);
 
     entry.spacing_mut().interact_size.y = 24.0 * scale;
     entry.spacing_mut().button_padding = vec2(5.0, 2.0) * scale;
@@ -506,27 +426,40 @@ pub(crate) fn show(
         }
     }
 
-    // Live-persisted "Show welcome page on startup" toggle pill
-    let toggle_pill = Rect::from_center_size(at(0.0, below - 27.0), vec2(236.0, 28.0) * scale);
-    painter.rect(
-        toggle_pill,
-        14.0 * scale,
-        Color32::from_rgba_unmultiplied(17, 27, 45, 180),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(138, 180, 248, 56)),
-        StrokeKind::Inside,
-    );
-    let mut show_default = show_welcome_on_startup;
-    let checkbox = egui::Checkbox::new(
-        &mut show_default,
-        RichText::new("Show welcome page on startup")
-            .size(12.0 * scale)
-            .color(MUTED),
-    );
-    if entry
-        .put(toggle_pill.shrink2(vec2(10.0, 2.0) * scale), checkbox)
-        .changed()
-    {
-        return Some(Action::ToggleWelcomeOnStartup(show_default));
+    // The two preferences are independent, including when startup is skipped.
+    for (dx, width, label, mut checked, action) in [
+        (
+            -85.,
+            236.,
+            "Show welcome page on startup",
+            show_welcome_on_startup,
+            Action::ToggleWelcomeOnStartup as fn(bool) -> Action,
+        ),
+        (
+            124.,
+            158.,
+            "Keep background",
+            keep_background,
+            Action::KeepBackground,
+        ),
+    ] {
+        let pill = Rect::from_center_size(at(dx, below - 27.0), vec2(width, 28.0) * scale);
+        painter.rect(
+            pill,
+            14.0 * scale,
+            Color32::from_rgba_unmultiplied(17, 27, 45, 180),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(138, 180, 248, 56)),
+            StrokeKind::Inside,
+        );
+        let checkbox = egui::Checkbox::new(
+            &mut checked,
+            RichText::new(label).size(12.0 * scale).color(MUTED),
+        );
+        let response = entry.put(pill.shrink2(vec2(10.0, 2.0) * scale), checkbox);
+        if response.changed() {
+            response.surrender_focus();
+            return Some(action(checked));
+        }
     }
     selection
 }
@@ -594,9 +527,12 @@ mod tests {
             Some(Action::SetWelcomeTheme(WelcomeTheme::Christmas))
         );
         assert_eq!(
-            click(area.center_bottom() - vec2(0.0, 79.0), true),
+            click(area.center_bottom() - vec2(85.0, 79.0), true),
             Some(Action::ToggleWelcomeOnStartup(false))
         );
+        let keep = area.center_bottom() + vec2(124.0, -79.0);
+        assert_eq!(click(keep, false), None);
+        assert_eq!(click(keep, true), Some(Action::KeepBackground(false)));
     }
 
     #[test]

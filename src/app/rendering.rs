@@ -3290,7 +3290,13 @@ impl TerminalApp {
                 .collect()
         };
         self.ensure_pane_renderer_capacity(ctx);
+        let wallpaper = crate::ui::wallpaper::Wallpaper {
+            theme: self.config.welcome_theme,
+            keep: self.config.workspace_wallpaper,
+            welcome_scale: None,
+        };
         for renderer in &mut self.pane_renderers {
+            renderer.wallpaper = Some(wallpaper);
             renderer.reference_tools_height = tools_height;
         }
         if self.layout().panes().len() == 1 {
@@ -3866,6 +3872,14 @@ impl TerminalApp {
                         original_clip.intersect(view.native_clip(single_presentation_rect)),
                     );
                 }
+                let welcome_scale =
+                    self.config.effective_ui_font_size() / crate::config::DEFAULT_FONT_SIZE;
+                self.renderer.wallpaper = Some(crate::ui::wallpaper::Wallpaper {
+                    welcome_scale: (session.purpose == crate::session::SessionPurpose::Interactive
+                        && session.entry == crate::session::EntryPhase::Welcome)
+                        .then_some(welcome_scale),
+                    ..wallpaper
+                });
                 self.renderer.render_in_rect(
                     ui,
                     &mut terminal_guard,
@@ -3890,21 +3904,17 @@ impl TerminalApp {
                     if session.purpose == crate::session::SessionPurpose::Interactive
                         && session.entry != crate::session::EntryPhase::Dismissed
                     {
-                        let reduced_motion = ctx.data(|d| {
-                            d.get_temp::<bool>(egui::Id::new("organism_system_reduced_motion"))
-                                .unwrap_or(false)
-                        });
                         let action = crate::terminal_entry::show(
                             ui,
                             area,
                             &session_id,
                             session.entry,
                             &self.keybindings,
-                            self.config.effective_ui_font_size() / crate::config::DEFAULT_FONT_SIZE,
+                            welcome_scale,
                             terminal_interaction_enabled,
                             self.config.show_welcome_on_startup,
                             self.config.welcome_theme,
-                            reduced_motion,
+                            self.config.workspace_wallpaper,
                         );
                         if let Some(action) = action {
                             drop(terminal_guard);
@@ -3934,6 +3944,13 @@ impl TerminalApp {
                                 }
                                 crate::terminal_entry::Action::SetWelcomeTheme(theme) => {
                                     self.config.welcome_theme = theme;
+                                    self.config_panel.sync_from_config(&self.config);
+                                    let _ = self.save_config_now();
+                                    self.return_focus_to_terminal(ctx);
+                                }
+                                crate::terminal_entry::Action::KeepBackground(keep) => {
+                                    self.config.workspace_wallpaper = keep;
+                                    self.config_panel.sync_from_config(&self.config);
                                     let _ = self.save_config_now();
                                     self.return_focus_to_terminal(ctx);
                                 }
@@ -9207,6 +9224,84 @@ mod tests {
             0
         ));
     }
+    #[test]
+    fn workspace_wallpaper_sits_below_ansi_cells_in_all_four_presentations() {
+        use crate::config::{TerminalMode, WelcomeTheme};
+        let snapshots = std::env::var_os("EMBER_UI_SNAPSHOT_DIR").map(std::path::PathBuf::from);
+        if let Some(path) = &snapshots {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(920., 540.));
+        for mode in TerminalMode::PRESENTATIONS {
+            let ctx = egui::Context::default();
+            let mut capture = super::super::visual_test_support::OffscreenCapture::default();
+            let mut renderer = crate::ui::TerminalRenderer::new(
+                15.,
+                8.,
+                1.25,
+                config::ScrollbarVisibility::Auto,
+                theme::Theme::default(),
+            );
+            renderer.gpu_rendering = false;
+            renderer.select_presentation(mode);
+            let (cols, rows) = renderer.grid_dimensions(screen.size());
+            let mut terminal = crate::terminal::TerminalState::new(cols, rows);
+            terminal.process_input(b"\x1b]133;A\x07\x1b[36m~/winter\x1b[0m $ \x1b]133;B;jsh_id=check\x07cargo test\r\n\x1b]133;C;jsh_id=check\x07running tests\r\n\x1b[48;2;37;94;80m PASS \x1b[0m  rendering\r\n\x1b]133;D;0;jsh_id=check\x07\r\n\x1b]133;A\x07\x1b[36m~/winter\x1b[0m $ \x1b]133;B;jsh_id=live\x07");
+            let cursor = terminal.get_cursor_pos();
+            for choice in WelcomeTheme::ALL.into_iter().map(Some).chain([None]) {
+                renderer.wallpaper = Some(crate::ui::wallpaper::Wallpaper {
+                    theme: choice.unwrap_or_default(),
+                    keep: choice.is_some(),
+                    welcome_scale: None,
+                });
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        time: Some(2.1),
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        renderer.render_in_rect(
+                            ui,
+                            &mut terminal,
+                            true,
+                            true,
+                            true,
+                            &crate::search::SearchState::default(),
+                            &[],
+                            &None,
+                            screen,
+                        );
+                    },
+                );
+                let ansi = output
+                    .shapes
+                    .iter()
+                    .position(|s| {
+                        matches!(&s.shape, egui::Shape::Rect(rect)
+                        if rect.fill == egui::Color32::from_rgb(37,94,80))
+                    })
+                    .expect("the program's explicit background must be preserved");
+                let lights = output.shapes[..ansi]
+                    .iter()
+                    .filter(|s| matches!(s.shape, egui::Shape::Circle(_)))
+                    .count();
+                assert_eq!(lights > 10, choice.is_some(), "{mode:?} {choice:?}");
+                assert_eq!(terminal.get_cursor_pos(), cursor);
+                if let (Some(path), Some(choice)) = (&snapshots, choice) {
+                    capture.save(
+                        &ctx,
+                        &mut output,
+                        [920, 540],
+                        &path.join(format!("{}-{}.png", mode.label(), choice.as_str())),
+                    );
+                } else {
+                    output.textures_delta.clear();
+                }
+            }
+        }
+    }
+
     /// Compare actual native-card paint with/without the former full-row spacer.
     /// Output, cursor, grid size and the live companion surface remain unchanged.
     #[test]

@@ -434,9 +434,13 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub show_welcome_on_startup: bool,
 
-    /// Wallpaper on the welcome screen only. Independent of the terminal palette.
+    /// Wallpaper on the welcome screen and live panes. Independent of the terminal palette.
     #[serde(default)]
     pub welcome_theme: WelcomeTheme,
+
+    /// Retain a subdued scene behind the terminal after closing the welcome page.
+    #[serde(default = "default_true")]
+    pub workspace_wallpaper: bool,
 
     /// 把 OSC 133 上报的已完成命令追加到家族共享的 JSONL 历史索引（与
     /// anvil/forge/frost 同名配置键、同文件格式），供 Ctrl+Shift+H 选择器
@@ -789,6 +793,7 @@ impl Default for Config {
             block_compact: false,
             show_welcome_on_startup: true,
             welcome_theme: WelcomeTheme::default(),
+            workspace_wallpaper: true,
             command_history_enabled: default_command_history_enabled(),
             command_history_path: None,
             command_history_max_entries: default_command_history_max_entries(),
@@ -1591,11 +1596,14 @@ mod tests {
         let mut config: Config = toml::from_str("show_welcome_on_startup = false").unwrap();
         assert_eq!(config.welcome_theme, WelcomeTheme::Winter);
         assert_eq!(config.welcome_theme, Config::default().welcome_theme);
+        assert!(config.workspace_wallpaper && Config::default().workspace_wallpaper);
+        config.workspace_wallpaper = false;
         for choice in WelcomeTheme::ALL {
             config.welcome_theme = choice;
             let encoded = toml::to_string(&config).unwrap();
             let restored: Config = toml::from_str(&encoded).unwrap();
             assert_eq!(restored.welcome_theme, choice);
+            assert!(!restored.workspace_wallpaper);
             assert_eq!(restored.theme, config.theme);
             assert!(!restored.show_welcome_on_startup);
         }

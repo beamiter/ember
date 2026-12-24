@@ -22,8 +22,9 @@ eva_companion_enabled = true
 # Optional keybinding IDs: session:new_shell, session:new_block,
 # session:new_unified, session:new_chat (no default shortcuts).
 
-# Choose a welcome wallpaper here or on the welcome page. Shell colors are unchanged.
+# Choose a wallpaper here, on the welcome page or in Appearance.
 # welcome_theme = "winter"  # aura | winter | christmas
+# workspace_wallpaper = true  # false limits the wallpaper to the welcome page
 # show_welcome_on_startup = true
 
 # Drag the navigation/inspector edge grips to resize; double-click resets the

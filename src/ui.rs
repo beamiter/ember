@@ -1,6 +1,7 @@
 mod body_accessibility;
 pub(crate) mod chat;
 mod kitty_textures;
+pub(crate) mod wallpaper;
 use crate::color;
 use crate::gpu;
 use crate::search::SearchMatch;
@@ -1990,6 +1991,7 @@ pub struct TerminalRenderer {
     pub workspace_outer_rect: Option<egui::Rect>,
     /// Blank history in this frame only. Never includes the native prompt.
     pub(crate) entry_area: Option<egui::Rect>,
+    pub(crate) wallpaper: Option<wallpaper::Wallpaper>,
     /// Authenticated buffer text/GUI styles. Terminal cells remain only the
     /// compatibility surface outside this frame's buffer rectangle.
     pub native_vim9_frame: Option<std::sync::Arc<jterm_core::vim9::Vim9RenderFrame>>,
@@ -2188,6 +2190,7 @@ impl TerminalRenderer {
             last_content_terminal: None,
             workspace_outer_rect: None,
             entry_area: None,
+            wallpaper: None,
             native_vim9_frame: None,
             native_vim9_input_snapshot: None,
             native_vim9_font_size: None,
@@ -5728,12 +5731,44 @@ impl TerminalRenderer {
             background_rect.max.y = self.shared_composer_rect(content, composer).top()
                 - crate::glass_shell::token::TERMINAL_FOOTER_GAP;
         }
+        if self.requested_mode == crate::config::TerminalMode::Block
+            && !retained
+            && native_buffer.is_none()
+            && viewport.scroll_offset() == 0
+            && terminal.command_records().len() == 1
+            && terminal.preedit_text.is_empty()
+            && terminal.prompt_input_is_empty()
+            && viewport.chat_composer_rows().is_some_and(|composer| {
+                viewport
+                    .cells()
+                    .iter()
+                    .take(composer.start)
+                    .all(|row| row.iter().all(|cell| cell.character.is_whitespace()))
+            })
+        {
+            self.entry_area = Some(background_rect);
+        }
+
         if background_rect.is_positive() {
             painter.rect_filled(
                 background_rect,
                 crate::glass_shell::token::PANEL_RADIUS,
                 bg_with_opacity,
             );
+            // Both the GPU and software paths paint explicit cell backgrounds,
+            // selections, images and text after this layer. Full-screen clients
+            // and applications that set OSC 11 own their backdrop.
+            if let Some(mut wallpaper) = self.wallpaper {
+                wallpaper.keep &= native_buffer.is_none()
+                    && !terminal.is_alt_buffer()
+                    && terminal.colors.background_override().is_none();
+                wallpaper.paint(
+                    &painter,
+                    background_rect,
+                    self.entry_area.is_some(),
+                    bg_with_opacity,
+                );
+            }
             painter.rect_stroke(
                 background_rect,
                 crate::glass_shell::token::PANEL_RADIUS,
@@ -6863,24 +6898,6 @@ impl TerminalRenderer {
                 rows,
                 interaction_enabled,
             );
-        }
-
-        if self.requested_mode == crate::config::TerminalMode::Block
-            && !retained
-            && native_buffer.is_none()
-            && viewport.scroll_offset() == 0
-            && terminal.command_records().len() == 1
-            && terminal.preedit_text.is_empty()
-            && terminal.prompt_input_is_empty()
-            && viewport.chat_composer_rows().is_some_and(|composer| {
-                viewport
-                    .cells()
-                    .iter()
-                    .take(composer.start)
-                    .all(|row| row.iter().all(|cell| cell.character.is_whitespace()))
-            })
-        {
-            self.entry_area = Some(background_rect);
         }
 
         self.draw_reference_foreground_footer(ui, terminal);

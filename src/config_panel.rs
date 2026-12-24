@@ -146,6 +146,8 @@ pub struct ConfigPanel {
     edit_terminal_mode: Option<crate::config::TerminalMode>,
     edit_block_compact: bool,
     edit_show_welcome_on_startup: bool,
+    edit_workspace_wallpaper: bool,
+    edit_welcome_theme: crate::config::WelcomeTheme,
     edit_ai_enabled: bool,
     edit_ai_provider: String,
     edit_ai_model: String,
@@ -230,6 +232,8 @@ impl ConfigPanel {
             edit_terminal_mode: None,
             edit_block_compact: false,
             edit_show_welcome_on_startup: true,
+            edit_workspace_wallpaper: true,
+            edit_welcome_theme: crate::config::WelcomeTheme::default(),
             edit_ai_enabled: false,
             edit_ai_provider: "anthropic".to_string(),
             edit_ai_model: String::new(),
@@ -361,6 +365,8 @@ impl ConfigPanel {
         self.edit_terminal_mode = config.terminal_mode;
         self.edit_block_compact = config.block_compact;
         self.edit_show_welcome_on_startup = config.show_welcome_on_startup;
+        self.edit_workspace_wallpaper = config.workspace_wallpaper;
+        self.edit_welcome_theme = config.welcome_theme;
         self.edit_ai_enabled = config.ai_enabled;
         self.edit_ai_provider = config.ai_provider.clone();
         self.edit_ai_model = config.ai_model.clone();
@@ -435,6 +441,8 @@ impl ConfigPanel {
         config.terminal_mode = self.edit_terminal_mode;
         config.block_compact = self.edit_block_compact;
         config.show_welcome_on_startup = self.edit_show_welcome_on_startup;
+        config.workspace_wallpaper = self.edit_workspace_wallpaper;
+        config.welcome_theme = self.edit_welcome_theme;
         config.ai_enabled = self.edit_ai_enabled;
         config.ai_provider = self.edit_ai_provider.clone();
         config.ai_model = self.edit_ai_model.trim().to_string();
@@ -927,6 +935,23 @@ impl ConfigPanel {
         theme: &Theme,
     ) {
         ui.label(RichText::new("Appearance Settings").strong().size(14.0));
+        ui.separator();
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Wallpaper");
+            for choice in crate::config::WelcomeTheme::ALL {
+                self.has_changes |= ui
+                    .selectable_value(&mut self.edit_welcome_theme, choice, choice.label())
+                    .changed();
+            }
+        });
+        self.has_changes |= ui
+            .checkbox(
+                &mut self.edit_workspace_wallpaper,
+                "Keep background in terminal tabs",
+            )
+            .on_hover_text("Show a dimmer wallpaper in Block, Chat, Unified and Shell.")
+            .changed();
         ui.separator();
 
         if ui
@@ -2569,6 +2594,23 @@ mod tests {
         assert_eq!(applied.ascii_organism_motion, None);
         assert_eq!(applied.font_family, source.font_family);
         assert_eq!(applied.block_mode, source.block_mode);
+    }
+
+    #[test]
+    fn wallpaper_changes_survive_settings_with_welcome_disabled() {
+        let mut config = Config {
+            show_welcome_on_startup: false,
+            ..Config::default()
+        };
+        let mut panel = ConfigPanel::new();
+        panel.sync_from_config(&config);
+        assert!(panel.edit_workspace_wallpaper);
+        panel.edit_welcome_theme = crate::config::WelcomeTheme::Christmas;
+        panel.edit_workspace_wallpaper = false;
+        panel.apply_to_config(&mut config);
+        assert_eq!(config.welcome_theme, crate::config::WelcomeTheme::Christmas);
+        assert!(!config.workspace_wallpaper);
+        assert!(!config.show_welcome_on_startup);
     }
 
     #[test]

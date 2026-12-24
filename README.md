@@ -29,7 +29,9 @@ claimed.
 打开远程主机选择或配置提示，**New shell** 在新标签中打开终端。
 可用空间不足时显示精简提示。开始输入后，引导会自动消失。
 
-在欢迎页右上角切换动态背景。默认的 **Winter** 会飘雪，**Christmas** 有在雪地上走动的驯鹿，**Aura** 的四色光晕环绕卡片，每 6.4 秒明暗交替一次。Ember 会记住选择，也可以在配置文件中设置 `welcome_theme = "winter"`、`"christmas"` 或 `"aura"`。切换背景不会改变终端配色。关闭系统动画后，背景会保持静止。
+在欢迎页右上角或 **Settings → Appearance → Wallpaper** 切换动态背景。默认的 **Winter** 会飘雪，**Christmas** 有在雪地上走动的驯鹿，**Aura** 的四色光晕环绕卡片，每 6.4 秒明暗交替一次。Ember 会记住选择，也可以在配置文件中设置 `welcome_theme = "winter"`、`"christmas"` 或 `"aura"`。关闭系统动画后，背景会保持静止。
+
+默认情况下，Block、Chat、Unified 和 Shell 的工作区会保留较淡的同款背景，跳过欢迎页也生效。取消勾选 **Keep background** 或设置 `workspace_wallpaper = false` 即可仅在欢迎页显示。壁纸在文字和选区下方绘制，不改变终端配色。全屏程序进入备用屏幕或显式指定终端底色时会让出背景。
 
 Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取路径和行号、网址、命令参数或中文词段。按住第二次点击向两侧拖动，可以整词扩展或缩回选区。
 
