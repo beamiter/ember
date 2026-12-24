@@ -54,6 +54,8 @@ all-features = true
 rustdoc-args = ["--generate-link-to-definition"]
 
 [features]
+## Allow Ember to open a Vulkan device on the selected Linux display adapter.
+vaapi-dmabuf = []
 capture = ["dep:egui"]
 default = [
     "fragile-send-sync-non-atomic-wasm",

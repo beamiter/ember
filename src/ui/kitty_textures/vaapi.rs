@@ -28,11 +28,19 @@ pub(crate) fn setup(default: &WgpuSetup) -> Option<WgpuSetup> {
     if !requested() || !std::path::Path::new("/dev/dri").is_dir() {
         return None;
     }
-    vulkan::setup(default)
+    let WgpuSetup::CreateNew(config) = default else {
+        return None;
+    };
+    let mut config = config.clone();
+    config.native_device_factory = Some(vulkan::open_device);
+    Some(config.into())
 }
 
 #[derive(Default)]
-pub(super) struct Streams(HashMap<u64, Player>);
+pub(super) struct Streams {
+    players: HashMap<u64, Player>,
+    workers: Arc<()>,
+}
 
 struct Player {
     source: Weak<Playback>,
@@ -64,7 +72,16 @@ impl Mailbox {
 
 impl Streams {
     pub(super) fn prune(&mut self) {
-        self.0.retain(|_, p| p.source.strong_count() > 0);
+        self.players.retain(|_, p| p.source.strong_count() > 0);
+    }
+
+    // The UI is the only allocator. A worker holds its permit until play()
+    // returns, even if the placement disappears while it is winding down.
+    // Retained final frames and failed probes keep their records, not permits.
+    fn reserve_worker(&mut self) -> Option<Arc<()>> {
+        const MAX_WORKERS: usize = 4;
+        // One reference belongs to Streams itself.
+        (Arc::strong_count(&self.workers) <= MAX_WORKERS).then(|| self.workers.clone())
     }
 
     // None: use FFmpeg. Some(None): no new texture since the previous draw.
@@ -84,10 +101,8 @@ impl Streams {
         }
         let playback = image.playback.as_ref()?;
         let size = (image.width, image.height);
-        if !self.0.contains_key(&image.revision) {
-            if self.0.len() >= 4 {
-                return None;
-            }
+        if !self.players.contains_key(&image.revision) {
+            let permit = self.reserve_worker()?;
             let shared = Arc::new(Mutex::new(Mailbox {
                 visible: Instant::now(),
                 presented: false,
@@ -109,10 +124,11 @@ impl Streams {
                         status.fallback = claimed.is_none();
                         status.ended = true;
                     }
+                    drop(permit);
                     repaint.request_repaint();
                 })
                 .ok()?;
-            self.0.insert(
+            self.players.insert(
                 image.revision,
                 Player {
                     source: weak,
@@ -120,7 +136,7 @@ impl Streams {
                 },
             );
         }
-        let player = self.0.get(&image.revision)?;
+        let player = self.players.get(&image.revision)?;
         let sample = {
             let mut status = player.shared.lock().ok()?;
             if status.fallback {
@@ -397,4 +413,35 @@ fn va_chain_is_explicit_and_never_admits_system_memory() {
         assert!(!text.contains("decodebin"));
         assert!(launch(av1, true, (320, 180)).contains("audio/x-opus"));
     }
+}
+
+#[test]
+fn completed_streams_and_failed_probes_do_not_consume_worker_permits() {
+    let mut streams = Streams::default();
+    for id in 0..8 {
+        streams.players.insert(
+            id,
+            Player {
+                source: Weak::new(),
+                shared: Arc::new(Mutex::new(Mailbox {
+                    visible: Instant::now(),
+                    presented: id % 2 == 0,
+                    pending: None,
+                    fallback: id % 2 != 0,
+                    ended: true,
+                })),
+            },
+        );
+    }
+    let mut running: Vec<_> = (0..4).map(|_| streams.reserve_worker().unwrap()).collect();
+    assert_eq!(streams.players.len(), 8);
+    assert!(streams.reserve_worker().is_none());
+    running.pop();
+    running.push(streams.reserve_worker().unwrap());
+    assert_eq!(streams.players.len(), 8);
+    streams.prune();
+    assert!(streams.players.is_empty());
+    assert!(streams.reserve_worker().is_none());
+    drop(running);
+    assert!(streams.reserve_worker().is_some());
 }

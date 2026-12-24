@@ -402,15 +402,24 @@ cargo build --locked --features vaapi-dmabuf --bin ember
 JTERM_MEDIA_EMBER=vaapi RUST_LOG=info target/debug/ember
 ```
 
-The VA decoder and postprocessor must share the Vulkan render node and
-export a single linear AR24 DMA-BUF. The postprocessor converts the color
+Ember selects a display adapter compatible with the window before requesting
+DMA-BUF features. If the request fails, the normal WGPU device is opened on
+that adapter. The VA decoder and postprocessor must share its Vulkan render
+node and export a single linear AR24 DMA-BUF. The postprocessor converts the color
 format on the GPU. A successful import logs `VA Vulkan DMA-BUF import active`.
 Ember retains each surface until the queue releases ownership. The optional
 audio branch uses GStreamer's audio sink on the same clock when
 `JTERM_MEDIA_AUDIO=1`. Software adapters, missing plugins and incompatible
 devices use the regular player. Set `JTERM_MEDIA_HWACCEL=off` to disable VA.
 If negotiation fails after the compressed stream has been claimed, playback
-stops because consumed packets cannot be replayed.
+stops because consumed packets cannot be replayed. Each renderer limits VA
+probing and playback to four concurrent workers. A completed stream retained
+in scrollback releases its worker slot.
+
+To test device fallback on X11, run
+`cargo test --locked --features vaapi-dmabuf --bin ember native_device_decline_preserves_the_surface_adapter -- --ignored`.
+This test checks the adapter and surface selection. Hardware playback still
+requires a compatible VA device.
 
 Run these sender commands inside Ember.
 

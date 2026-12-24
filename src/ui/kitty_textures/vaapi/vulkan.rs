@@ -1,7 +1,7 @@
 //! Import a single-plane linear AR24 surface. Never reinterpret NV12, tiled
 //! storage, a foreign adapter's surfaces, or an unrecognized plane layout.
 use ash::{ext, vk};
-use egui_wgpu::{RenderState, WgpuSetup, WgpuSetupExisting};
+use egui_wgpu::RenderState;
 use gstreamer as gst;
 use gstreamer_allocators::DmaBufMemory;
 use gstreamer_video::{VideoInfoDmaDrm, VideoMeta};
@@ -12,31 +12,20 @@ use wgpu::{hal::api::Vulkan, TextureUses};
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 const EXTERNAL: wgpu::Features = wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
 
-pub(super) fn setup(base: &WgpuSetup) -> Option<WgpuSetup> {
-    let WgpuSetup::CreateNew(config) = base else {
-        return None;
-    };
-    if !config
-        .instance_descriptor
-        .backends
-        .contains(wgpu::Backends::VULKAN)
+/// Called only after egui has selected an adapter for the actual window.
+/// Never replace that adapter, even when a different GPU supports VA.
+pub(super) fn open_device(
+    adapter: &wgpu::Adapter,
+    base: &wgpu::DeviceDescriptor<'_>,
+) -> Option<(wgpu::Device, wgpu::Queue)> {
+    let info = adapter.get_info();
+    if info.backend != wgpu::Backend::Vulkan
+        || info.device_type == wgpu::DeviceType::Cpu
+        || !adapter.features().contains(EXTERNAL)
     {
         return None;
     }
-    let mut descriptor = config.clone().instance_descriptor;
-    descriptor.backends = wgpu::Backends::VULKAN;
-    let instance = wgpu::Instance::new(descriptor);
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: config.power_preference,
-        ..Default::default()
-    }))
-    .ok()?;
-    if !adapter.features().contains(EXTERNAL)
-        || adapter.get_info().device_type == wgpu::DeviceType::Cpu
-    {
-        return None;
-    }
-    let mut desc = (config.device_descriptor)(&adapter);
+    let mut desc = base.clone();
     desc.required_features |= EXTERNAL;
     if !desc.required_limits.check_limits(&adapter.limits()) {
         return None;
@@ -77,17 +66,7 @@ pub(super) fn setup(base: &WgpuSetup) -> Option<WgpuSetup> {
         )
         .ok()?
     };
-    let (device, queue) =
-        unsafe { adapter.create_device_from_hal::<Vulkan>(opened, &desc) }.ok()?;
-    Some(
-        WgpuSetupExisting {
-            instance,
-            adapter,
-            device,
-            queue,
-        }
-        .into(),
-    )
+    unsafe { adapter.create_device_from_hal::<Vulkan>(opened, &desc) }.ok()
 }
 
 pub(super) fn compatible_device(device: &wgpu::Device, size: (u32, u32)) -> Option<(u32, u32)> {
@@ -401,4 +380,52 @@ fn verifies_pitch_bounds_padding_and_allocation() {
     }
     assert_eq!(layout((320, 180), 1344, 1344 * 180 - 1), None);
     assert_eq!(layout((u32::MAX, 1), 1280, 1280), None);
+}
+
+/// Exercise the real surface-aware adapter request, including the normal
+/// request_device fallback when a native device factory declines the adapter.
+#[cfg(test)]
+#[test]
+#[ignore = "requires an X11 display and a surface-capable WGPU adapter"]
+fn native_device_decline_preserves_the_surface_adapter() {
+    use egui_wgpu::{WgpuConfiguration, WgpuSetupCreateNew};
+    use winit::{event_loop::EventLoop, platform::x11::EventLoopBuilderExtX11, window::Window};
+
+    static SELECTED: std::sync::Mutex<Option<wgpu::Adapter>> = std::sync::Mutex::new(None);
+    let events = EventLoop::builder()
+        .with_x11()
+        .with_any_thread(true)
+        .build()
+        .unwrap();
+    #[allow(deprecated)]
+    let window = events
+        .create_window(Window::default_attributes().with_visible(false))
+        .unwrap();
+    let instance = wgpu::Instance::default();
+    let surface = instance.create_surface(window).unwrap();
+    let mut setup = WgpuSetupCreateNew::without_display_handle();
+    setup.native_device_factory = Some(|adapter, desc| {
+        if adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+            assert!(open_device(adapter, desc).is_none());
+        }
+        assert!(SELECTED.lock().unwrap().replace(adapter.clone()).is_none());
+        None
+    });
+    let config = WgpuConfiguration {
+        wgpu_setup: setup.into(),
+        ..Default::default()
+    };
+    let state = pollster::block_on(RenderState::create(
+        &config,
+        &instance,
+        Some(&surface),
+        Default::default(),
+    ))
+    .unwrap();
+    assert_eq!(SELECTED.lock().unwrap().take().unwrap(), state.adapter);
+    assert!(state.adapter.is_surface_supported(&surface));
+    assert!(surface
+        .get_capabilities(&state.adapter)
+        .formats
+        .contains(&state.target_format));
 }

@@ -157,6 +157,14 @@ pub type NativeAdapterSelectorMethod = Arc<
         + Sync,
 >;
 
+/// Optionally open a device on the selected adapter. Returning `None` leaves
+/// the original descriptor and adapter available to wgpu's normal request.
+#[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+pub type NativeDeviceFactory = fn(
+    &wgpu::Adapter,
+    &wgpu::DeviceDescriptor<'_>,
+) -> Option<(wgpu::Device, wgpu::Queue)>;
+
 /// Configuration for creating a new wgpu setup.
 ///
 /// Used for [`WgpuSetup::CreateNew`].
@@ -201,6 +209,11 @@ pub struct WgpuSetupCreateNew {
     ///
     /// Defaults to `None`.
     pub native_adapter_selector: Option<NativeAdapterSelectorMethod>,
+
+    /// Called after surface-compatible adapter selection. The returned device
+    /// and queue must belong to that adapter and support the supplied descriptor.
+    #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+    pub native_device_factory: Option<NativeDeviceFactory>,
 
     /// Configuration passed on device request, given an adapter
     pub device_descriptor:
@@ -256,6 +269,8 @@ impl WgpuSetupCreateNew {
                 .unwrap_or(wgpu::PowerPreference::HighPerformance),
 
             native_adapter_selector: None,
+            #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+            native_device_factory: None,
 
             device_descriptor: Arc::new(|adapter| {
                 let base_limits = if adapter.get_info().backend == wgpu::Backend::Gl {
@@ -293,6 +308,8 @@ impl Clone for WgpuSetupCreateNew {
             display_handle: self.display_handle.clone(),
             power_preference: self.power_preference,
             native_adapter_selector: self.native_adapter_selector.clone(),
+            #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+            native_device_factory: self.native_device_factory,
             device_descriptor: Arc::clone(&self.device_descriptor),
         }
     }
@@ -305,6 +322,8 @@ impl core::fmt::Debug for WgpuSetupCreateNew {
             display_handle,
             power_preference,
             native_adapter_selector,
+            #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+            native_device_factory: _,
             device_descriptor: _,
         } = self;
         f.debug_struct("WgpuSetupCreateNew")

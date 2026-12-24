@@ -13,7 +13,7 @@ categories = ["command-line-utilities", "gui"]
 default = ["eva-handoff-recovery", "native-rich-pango"]
 eva-handoff-recovery = []
 native-rich-pango = ["dep:pango", "dep:pangocairo", "dep:cairo-rs"]
-vaapi-dmabuf = ["dep:ash", "dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video", "dep:gstreamer-allocators", "dep:pollster"]
+vaapi-dmabuf = ["dep:ash", "dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video", "dep:gstreamer-allocators", "egui-wgpu/vaapi-dmabuf"]
 
 [dependencies]
 # The local sibling supplies a single type identity for media and terminal state.
@@ -140,7 +140,6 @@ companion-client = { path = "vendor/companion-client" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ash = { version = "0.38", default-features = false, optional = true }
-pollster = { version = "1", optional = true }
 gstreamer = { version = "0.25", features = ["v1_24"], optional = true }
 gstreamer-app = { version = "0.25", features = ["v1_24"], optional = true }
 gstreamer-video = { version = "0.25", features = ["v1_24"], optional = true }
