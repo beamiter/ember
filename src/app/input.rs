@@ -1907,6 +1907,7 @@ impl TerminalApp {
 
     pub(crate) fn block_chrome_owns_keyboard(&self, ctx: &egui::Context) -> bool {
         self.vim9_chrome_owns_keyboard(ctx)
+            || crate::terminal_entry::picker_owns_keyboard(ctx)
             || self.config.command_cards_enabled()
                 && (super::rendering::block_workspace_has_focus(ctx)
                     || crate::ui::block_action_has_focus(ctx))

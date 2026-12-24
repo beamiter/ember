@@ -939,10 +939,17 @@ impl ConfigPanel {
 
         ui.horizontal_wrapped(|ui| {
             ui.label("Wallpaper");
-            for choice in crate::config::WelcomeTheme::ALL {
-                self.has_changes |= ui
-                    .selectable_value(&mut self.edit_welcome_theme, choice, choice.label())
-                    .changed();
+            egui::ComboBox::from_id_salt("wallpaper-theme")
+                .selected_text(self.edit_welcome_theme.label())
+                .show_ui(ui, |ui| {
+                    for choice in crate::config::WelcomeTheme::ALL {
+                        self.has_changes |= ui
+                            .selectable_value(&mut self.edit_welcome_theme, choice, choice.label())
+                            .changed();
+                    }
+                });
+            if self.edit_welcome_theme == crate::config::WelcomeTheme::Daylight {
+                ui.weak("Follows local time");
             }
         });
         self.has_changes |= ui

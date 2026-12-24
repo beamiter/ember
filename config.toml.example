@@ -23,7 +23,7 @@ eva_companion_enabled = true
 # session:new_unified, session:new_chat (no default shortcuts).
 
 # Choose a wallpaper here, on the welcome page or in Appearance.
-# welcome_theme = "winter"  # aura | winter | christmas
+# welcome_theme = "winter"  # aura | winter | christmas | rain | aurora | sakura | ocean | meteors | daylight
 # workspace_wallpaper = true  # false limits the wallpaper to the welcome page
 # show_welcome_on_startup = true
 

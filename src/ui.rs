@@ -1992,6 +1992,7 @@ pub struct TerminalRenderer {
     /// Blank history in this frame only. Never includes the native prompt.
     pub(crate) entry_area: Option<egui::Rect>,
     pub(crate) wallpaper: Option<wallpaper::Wallpaper>,
+    wallpaper_state: wallpaper::Animation,
     /// Authenticated buffer text/GUI styles. Terminal cells remain only the
     /// compatibility surface outside this frame's buffer rectangle.
     pub native_vim9_frame: Option<std::sync::Arc<jterm_core::vim9::Vim9RenderFrame>>,
@@ -2191,6 +2192,7 @@ impl TerminalRenderer {
             workspace_outer_rect: None,
             entry_area: None,
             wallpaper: None,
+            wallpaper_state: wallpaper::Animation::default(),
             native_vim9_frame: None,
             native_vim9_input_snapshot: None,
             native_vim9_font_size: None,
@@ -5767,6 +5769,8 @@ impl TerminalRenderer {
                     background_rect,
                     self.entry_area.is_some(),
                     bg_with_opacity,
+                    &mut self.wallpaper_state,
+                    viewport.key().grid_version,
                 );
             }
             painter.rect_stroke(

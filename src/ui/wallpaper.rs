@@ -22,38 +22,163 @@ fn reduced_motion(ctx: &egui::Context) -> bool {
     })
 }
 
-pub(crate) fn phase(ctx: &egui::Context) -> f32 {
-    if reduced_motion(ctx) {
-        0.85
-    } else {
-        ctx.input(|i| i.time as f32) + 0.85
+fn welcome_phase_id() -> egui::Id {
+    egui::Id::new("terminal-welcome-phase")
+}
+
+// The single welcome card pulses on the same clock as the wallpaper.
+pub(crate) fn phase(ctx: &egui::Context) -> f64 {
+    ctx.data(|d| d.get_temp(welcome_phase_id())).unwrap_or(0.85)
+}
+
+/// Each visible pane keeps two immutable meshes. Terminal repaints during
+/// bursts of output reuse both, even when the terminal itself runs at 120 Hz.
+#[derive(Default)]
+pub(super) struct Animation {
+    key: Option<LayerKey>,
+    backdrop: Option<egui::Shape>,
+    motion: Option<egui::Shape>,
+    sampled: f64,
+    elapsed: f64,
+    due: Option<f64>,
+    revision: Option<u64>,
+    busy_until: f64,
+    pointer: Option<Pos2>,
+}
+
+#[derive(Clone, PartialEq)]
+struct LayerKey {
+    area: Rect,
+    theme: WelcomeTheme,
+    tint: Option<Color32>,
+    minute: u16,
+    density: f32,
+    reduced: bool,
+}
+
+impl Animation {
+    fn interval(
+        &mut self,
+        now: f64,
+        revision: u64,
+        input: bool,
+        welcome: bool,
+        hover: bool,
+    ) -> f64 {
+        let output = self
+            .revision
+            .replace(revision)
+            .is_some_and(|old| old != revision);
+        let late = self.due.is_some_and(|deadline| now - deadline > 0.035);
+        if input || output || late {
+            self.busy_until = now + 0.48;
+        }
+        1.0 / if now < self.busy_until {
+            10.
+        } else if welcome || hover {
+            30.
+        } else {
+            24.
+        }
     }
 }
 
 impl Wallpaper {
-    pub(super) fn paint(self, painter: &egui::Painter, area: Rect, entry: bool, bg: Color32) {
+    pub(super) fn paint(
+        self,
+        painter: &egui::Painter,
+        area: Rect,
+        entry: bool,
+        bg: Color32,
+        state: &mut Animation,
+        revision: u64,
+    ) {
         let welcome = entry
             && self
                 .welcome_scale
                 .is_some_and(|scale| fits_welcome(area, scale));
         let clip = painter.clip_rect().intersect(area.shrink(1.0));
         if !clip.is_positive() || (!welcome && (!self.keep || bg.a() == 0)) {
+            *state = Animation::default();
             return;
         }
         let painter = painter.with_clip_rect(clip);
         let ctx = painter.ctx();
-        if !reduced_motion(ctx)
-            && ctx.input(|i| i.focused && !i.viewport().minimized.unwrap_or(false))
-        {
-            ctx.request_repaint_after(Duration::from_millis(if welcome { 33 } else { 66 }));
-        }
-        paint_scene(
-            &painter,
+        let reduced = reduced_motion(ctx);
+        let (now, active, target, input) = ctx.input(|i| {
+            let active = i.focused && !i.viewport().minimized.unwrap_or(false);
+            let hover = i.pointer.hover_pos().filter(|pos| clip.contains(*pos));
+            let busy = i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key { pressed: true, .. }
+                        | egui::Event::Text(_)
+                        | egui::Event::Paste(_)
+                        | egui::Event::MouseWheel { .. }
+                )
+            });
+            (i.time, active, hover, busy)
+        });
+        let animate = active && !reduced;
+        let running = state.due.is_some();
+        let interval = state.interval(now, revision, input, welcome, target.is_some());
+        let elapsed = now - state.sampled;
+        let mut scene = welcome_scene::Scene::new(self.theme, 0.85, !welcome, None);
+        let key = LayerKey {
             area,
-            self.theme,
-            phase(ctx),
-            (!welcome).then_some(bg),
-        );
+            theme: self.theme,
+            tint: (!welcome).then_some(bg),
+            minute: scene.minute,
+            density: ctx.pixels_per_point(),
+            reduced,
+        };
+        let changed = state.key.as_ref() != Some(&key);
+        if changed || running != animate || (animate && (elapsed >= interval || elapsed < 0.0)) {
+            if changed {
+                state.pointer = None;
+                state.backdrop = Some(layer(&key, 1.0, |emit| {
+                    scene.background(area.width(), area.height(), emit)
+                }));
+            }
+            if !animate {
+                state.pointer = None;
+            } else {
+                // Ignore time spent off screen or asleep. Advancing the
+                // foreground is independent of terminal repaint frequency.
+                if running {
+                    state.elapsed += elapsed.clamp(0., 0.15);
+                }
+                state.pointer = target.map(|point| {
+                    state.pointer.map_or(point, |from| {
+                        from.lerp(point, 1. - (-14. * elapsed.max(0.) as f32).exp())
+                    })
+                });
+                scene.pointer = state.pointer.map(|p| (p - area.min).into());
+            }
+            if !reduced {
+                scene.seconds += state.elapsed;
+            }
+            if welcome {
+                ctx.data_mut(|d| d.insert_temp(welcome_phase_id(), scene.seconds));
+            }
+            state.motion = Some(layer(&key, 1.0, |emit| {
+                scene.foreground(area.width(), area.height(), emit)
+            }));
+            state.sampled = now;
+            state.key = Some(key);
+        }
+        painter.extend(state.backdrop.iter().chain(&state.motion).cloned());
+        state.due = animate.then_some(state.sampled + interval);
+        if let Some(due) = state.due {
+            let delay = (due - now).max(0.001);
+            // egui subtracts predicted_dt. An early wakeup with a cached
+            // frame would otherwise request another immediate repaint.
+            let predicted =
+                ctx.input(|i| Duration::try_from_secs_f32(i.predicted_dt).unwrap_or_default());
+            ctx.request_repaint_after(Duration::from_secs_f64(delay).saturating_add(predicted));
+        } else if active && self.theme == WelcomeTheme::Daylight {
+            ctx.request_repaint_after(Duration::from_secs(60));
+        }
     }
 }
 
@@ -89,22 +214,28 @@ pub(crate) fn paint_radial_orb(
     rgb: (u8, u8, u8),
     peak_alpha: u8,
 ) {
+    let mut mesh = egui::Mesh::default();
+    radial_orb(&mut mesh, center, radius, rgb, peak_alpha);
+    painter.add(mesh);
+}
+
+fn radial_orb(mesh: &mut egui::Mesh, center: Pos2, radius: f32, rgb: (u8, u8, u8), peak_alpha: u8) {
     if peak_alpha == 0 || radius <= 1.0 {
         return;
     }
     // Interpolate alpha in one mesh. The radial falloff is flat at both ends
     // so even the broad, moving highlights fade into the pane without a rim.
-    const SIDES: u32 = 48;
+    let sides = if radius > 45. { 48 } else { 16 };
     let rings = if radius > 120.0 { 10 } else { 4 };
     let color = |alpha| Color32::from_rgba_unmultiplied(rgb.0, rgb.1, rgb.2, alpha);
-    let mut mesh = egui::Mesh::default();
+    let origin = mesh.vertices.len() as u32;
     mesh.colored_vertex(center, color(peak_alpha));
-    for side in 0..SIDES {
-        let angle = std::f32::consts::TAU * side as f32 / SIDES as f32;
+    for side in 0..sides {
+        let angle = std::f32::consts::TAU * side as f32 / sides as f32;
         let ray = vec2(angle.cos(), angle.sin()) * radius;
-        let a = 1 + side * rings;
-        let b = 1 + (side + 1) % SIDES * rings;
-        mesh.add_triangle(0, a, b);
+        let a = origin + 1 + side * rings;
+        let b = origin + 1 + (side + 1) % sides * rings;
+        mesh.add_triangle(origin, a, b);
         for ring in 0..rings {
             let t = (ring + 1) as f32 / rings as f32;
             let alpha = (peak_alpha as f32 * (1.0 - t * t).powi(3)).round() as u8;
@@ -116,55 +247,169 @@ pub(crate) fn paint_radial_orb(
             }
         }
     }
-    painter.add(mesh);
 }
 
-fn paint_scene(
-    painter: &egui::Painter,
-    area: Rect,
-    theme: WelcomeTheme,
-    phase: f32,
-    bg: Option<Color32>,
-) {
+// Pre-tessellate paths and batch quads directly. The mesh contains no text
+// or atlas-specific discs, so it survives font atlas changes.
+fn layer(
+    key: &LayerKey,
+    scale: f32,
+    draw: impl FnOnce(&mut dyn FnMut(welcome_scene::Shape)),
+) -> egui::Shape {
     use welcome_scene::Shape;
-    let tint = scene_tint(theme, bg);
-    let pos = |[x, y]: [f32; 2]| area.min + vec2(x, y);
+    let tint = scene_tint(key.theme, key.tint);
+    let pos = |[x, y]: [f32; 2]| key.area.min + vec2(x, y) * scale;
     let color = |rgba| {
         let [r, g, b, a] = tint(rgba);
         Color32::from_rgba_unmultiplied(r, g, b, a)
     };
-    let paint = |shape| match shape {
+    let mut mesh = egui::Mesh::default();
+    let mut tess = egui::epaint::Tessellator::new(key.density, Default::default(), [1, 1], vec![]);
+    tess.set_clip_rect(key.area);
+    draw(&mut |shape| match shape {
         Shape::Circle(p, radius, rgba) => {
-            painter.circle_filled(pos(p), radius, color(rgba));
+            tess.tessellate_shape(
+                egui::Shape::circle_filled(pos(p), radius * scale, color(rgba)),
+                &mut mesh,
+            );
         }
         Shape::Glow(p, radius, rgba) => {
             let [r, g, b, a] = tint(rgba);
-            paint_radial_orb(painter, pos(p), radius, (r, g, b), a);
+            radial_orb(&mut mesh, pos(p), radius * scale, (r, g, b), a);
+        }
+        Shape::Quad(points, [start, end]) => {
+            let i = mesh.vertices.len() as u32;
+            for (j, p) in points.into_iter().enumerate() {
+                mesh.colored_vertex(pos(p), color(if j < 2 { start } else { end }));
+            }
+            mesh.add_triangle(i, i + 1, i + 2);
+            mesh.add_triangle(i, i + 2, i + 3);
         }
         Shape::Triangle(points, rgba) => {
-            painter.add(egui::Shape::convex_polygon(
-                points.map(pos).to_vec(),
-                color(rgba),
-                Stroke::NONE,
-            ));
+            tess.tessellate_shape(
+                egui::Shape::convex_polygon(points.map(pos).to_vec(), color(rgba), Stroke::NONE),
+                &mut mesh,
+            );
         }
         Shape::Line(points, width, rgba) => {
             let ends = points.map(pos);
-            painter.line_segment(ends, Stroke::new(width, color(rgba)));
-            // The reindeer's body and joints use round caps. Leave
-            // translucent snowflake strokes alone to avoid bright seams.
-            if rgba[3] == 255 {
+            let line = egui::Shape::line_segment(ends, Stroke::new(width * scale, color(rgba)));
+            tess.tessellate_shape(line, &mut mesh);
+            if rgba[3] == 255 && width * scale > 2. {
                 for end in ends {
-                    painter.circle_filled(end, width * 0.5, color(rgba));
+                    tess.tessellate_shape(
+                        egui::Shape::circle_filled(end, width * scale * 0.5, color(rgba)),
+                        &mut mesh,
+                    );
                 }
             }
         }
-    };
-    if bg.is_some() {
-        welcome_scene::draw_workspace(theme, area.width(), area.height(), phase, paint);
-    } else if theme == WelcomeTheme::Aura {
-        welcome_scene::draw_aura(area.width(), area.height(), phase, paint);
+    });
+    if mesh.is_empty() {
+        egui::Shape::Noop
     } else {
-        welcome_scene::draw(theme, area.width(), area.height(), phase, paint);
+        egui::Shape::mesh(mesh)
+    }
+}
+
+pub(crate) fn thumbnail(painter: &egui::Painter, area: Rect, theme: WelcomeTheme) {
+    let scene = welcome_scene::Scene::new(theme, 2.5, false, None);
+    let key = LayerKey {
+        area,
+        theme,
+        tint: None,
+        minute: scene.minute,
+        density: painter.ctx().pixels_per_point(),
+        reduced: true,
+    };
+    let scale = area.width() / 720.;
+    let id = egui::Id::new(("theme-preview", theme.as_str()));
+    let cached = painter
+        .ctx()
+        .data(|d| d.get_temp::<(LayerKey, egui::Shape)>(id));
+    let preview = if let Some((_, shape)) = cached.filter(|(k, _)| k == &key) {
+        shape
+    } else {
+        let shape = layer(&key, scale, |emit| {
+            scene.draw(720., area.height() / scale, emit)
+        });
+        painter
+            .ctx()
+            .data_mut(|d| d.insert_temp(id, (key, shape.clone())));
+        shape
+    };
+    painter.with_clip_rect(area).add(preview);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_panes_throttle_then_recover() {
+        let mut state = Animation::default();
+        let idle = state.interval(0., 10, false, false, false);
+        let interactive = state.interval(0.1, 10, false, false, true);
+        let busy = state.interval(0.2, 11, false, false, true);
+        assert!(interactive < idle && busy > idle * 2.);
+        assert_eq!(state.interval(0.6, 11, false, false, false), busy);
+        assert_eq!(state.interval(0.8, 11, false, false, false), idle);
+        assert_eq!(state.interval(0.9, 11, true, false, false), busy);
+        assert_eq!(state.interval(1.6, 11, false, true, false), interactive);
+    }
+
+    #[test]
+    fn late_frames_back_off_and_pauses_freeze_motion() {
+        let mut animation = Animation::default();
+        let ctx = egui::Context::default();
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(800., 480.));
+        let wallpaper = Wallpaper {
+            theme: WelcomeTheme::Rain,
+            keep: true,
+            welcome_scale: Some(1.),
+        };
+        let mut frame = |time, focused, reduced| {
+            ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::new("organism_system_reduced_motion"), reduced)
+            });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    focused,
+                    screen_rect: Some(area),
+                    events: vec![egui::Event::PointerMoved(area.center())],
+                    ..Default::default()
+                },
+                |ui| wallpaper.paint(ui.painter(), area, true, Color32::BLACK, &mut animation, 1),
+            );
+            output.textures_delta.clear();
+            let mesh = |shape: &Option<egui::Shape>| match shape {
+                Some(egui::Shape::Mesh(m)) => m.clone(),
+                _ => panic!("expected a batched wallpaper layer"),
+            };
+            (
+                phase(&ctx),
+                animation.due,
+                animation.pointer,
+                mesh(&animation.backdrop),
+                mesh(&animation.motion),
+            )
+        };
+        let initial = frame(0., true, false);
+        assert!(initial.2.is_some());
+        let early = frame(0.01, true, false);
+        assert!(std::sync::Arc::ptr_eq(&initial.4, &early.4));
+        let late = frame(0.11, true, false);
+        assert!(late.1.unwrap() > 0.20);
+        assert!(std::sync::Arc::ptr_eq(&late.3, &initial.3));
+        assert!(!std::sync::Arc::ptr_eq(&late.4, &initial.4));
+        let paused = frame(0.13, false, false);
+        assert!(paused.1.is_none() && paused.2.is_none());
+        assert_eq!(paused.0, late.0);
+        let resumed = frame(1000., true, false);
+        assert_eq!(resumed.0, late.0);
+        let still = frame(1000.2, true, true);
+        assert!(still.1.is_none() && still.2.is_none());
+        assert_eq!(still.0, 0.85);
     }
 }

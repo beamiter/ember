@@ -9282,11 +9282,18 @@ mod tests {
                         if rect.fill == egui::Color32::from_rgb(37,94,80))
                     })
                     .expect("the program's explicit background must be preserved");
-                let lights = output.shapes[..ansi]
+                let wallpaper_vertices = output.shapes[..ansi]
                     .iter()
-                    .filter(|s| matches!(s.shape, egui::Shape::Circle(_)))
-                    .count();
-                assert_eq!(lights > 10, choice.is_some(), "{mode:?} {choice:?}");
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Mesh(mesh) => Some(mesh.vertices.len()),
+                        _ => None,
+                    })
+                    .sum::<usize>();
+                assert_eq!(
+                    wallpaper_vertices > 500,
+                    choice.is_some(),
+                    "{mode:?} {choice:?}"
+                );
                 assert_eq!(terminal.get_cursor_pos(), cursor);
                 if let (Some(path), Some(choice)) = (&snapshots, choice) {
                     capture.save(

@@ -67,7 +67,46 @@ fn theme_colors(theme: WelcomeTheme) -> (Color32, Color32) {
             Color32::from_rgb(255, 222, 156),
             Color32::from_rgb(84, 48, 52),
         ),
+        WelcomeTheme::Rain => (
+            Color32::from_rgb(171, 192, 255),
+            Color32::from_rgb(45, 49, 84),
+        ),
+        WelcomeTheme::Aurora => (
+            Color32::from_rgb(122, 249, 219),
+            Color32::from_rgb(24, 67, 72),
+        ),
+        WelcomeTheme::Sakura => (
+            Color32::from_rgb(255, 190, 218),
+            Color32::from_rgb(82, 40, 70),
+        ),
+        WelcomeTheme::Ocean => (
+            Color32::from_rgb(128, 224, 253),
+            Color32::from_rgb(18, 62, 86),
+        ),
+        WelcomeTheme::Meteors => (
+            Color32::from_rgb(215, 187, 255),
+            Color32::from_rgb(56, 40, 100),
+        ),
+        WelcomeTheme::Daylight => (
+            Color32::from_rgb(255, 217, 166),
+            Color32::from_rgb(77, 51, 46),
+        ),
     }
+}
+
+// Share keyboard ownership with the Block toolbar so arrow keys, Return
+// and Escape in the gallery never reach the underlying interactive shell.
+fn picker_id() -> egui::Id {
+    egui::Id::new("terminal-entry-theme-picker")
+}
+
+pub(crate) fn picker_owns_keyboard(ctx: &egui::Context) -> bool {
+    let Some((trigger, next, popup)) =
+        ctx.data(|d| d.get_temp::<(egui::Id, egui::Id, egui::Id)>(picker_id()))
+    else {
+        return false;
+    };
+    egui::Popup::is_id_open(ctx, popup) || ctx.memory(|m| m.has_focus(trigger) || m.has_focus(next))
 }
 
 fn theme_picker(
@@ -76,52 +115,134 @@ fn theme_picker(
     current: WelcomeTheme,
     scale: f32,
 ) -> Option<Action> {
-    let size = vec2(84.0, 26.0) * scale;
-    let width = (size.x + 2.0 * scale) * WelcomeTheme::ALL.len() as f32 + 6.0 * scale;
     let strip = Rect::from_min_size(
-        area.right_top() + vec2(-width - 14.0 * scale, 12.0 * scale),
-        vec2(width, size.y + 8.0 * scale),
+        area.right_top() + vec2(-190., 12.) * scale,
+        vec2(176., 34.) * scale,
     );
+    let (tint, background) = theme_colors(current);
     ui.painter().rect(
         strip,
-        12.0 * scale,
-        Color32::from_rgba_unmultiplied(14, 24, 41, 238),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(164, 202, 245, 68)),
+        12. * scale,
+        PANEL,
+        Stroke::new(1., BORDER),
         StrokeKind::Inside,
     );
-    let mut selection = None;
-    for (index, theme) in WelcomeTheme::ALL.into_iter().enumerate() {
-        let x = index as f32 * (size.x + 2.0 * scale);
-        let rect = Rect::from_min_size(strip.min + vec2(x, 0.0) + vec2(4.0, 4.0) * scale, size);
-        let selected = current == theme;
-        let (tint, background) = theme_colors(theme);
-        let button = egui::Button::new(
-            RichText::new(theme.label())
-                .size(12.0 * scale)
-                .color(if selected { tint } else { MUTED }),
+    let label = Rect::from_min_size(strip.min + vec2(4., 4.) * scale, vec2(136., 26.) * scale);
+    let button = egui::Button::new(RichText::new(current.label()).size(12. * scale).color(tint))
+        .min_size(label.size())
+        .fill(background)
+        .stroke(Stroke::new(1., tint.gamma_multiply(0.5)))
+        .corner_radius(8. * scale);
+    let response = ui.put(label, button).on_hover_text("Choose wallpaper");
+    let next = Rect::from_min_size(strip.min + vec2(143., 4.) * scale, vec2(28., 26.) * scale);
+    let arrow = ui
+        .put(
+            next,
+            egui::Button::new("").min_size(next.size()).frame(false),
         )
-        .min_size(size)
-        .selected(selected)
-        .fill(if selected {
-            background
-        } else if ui.rect_contains_pointer(rect) {
-            Color32::from_rgb(34, 49, 72)
-        } else {
-            Color32::TRANSPARENT
-        })
-        .stroke(if selected {
-            Stroke::new(1.0, tint.gamma_multiply(0.5))
-        } else {
-            Stroke::NONE
-        })
-        .corner_radius(8.0 * scale);
-        let response = ui.put(rect, button).on_hover_text("Welcome theme");
-        if response.clicked() {
-            response.surrender_focus();
-            selection = (!selected).then_some(Action::SetWelcomeTheme(theme));
-        }
+        .on_hover_text("Next wallpaper");
+    // Draw both chevrons directly. The terminal font may lack arrow glyphs.
+    let stroke = Stroke::new(1.5 * scale, tint);
+    let center = label.right_center() - vec2(14., 0.) * scale;
+    for side in [-1., 1.] {
+        ui.painter().line_segment(
+            [
+                center + vec2(side * 4., -2.) * scale,
+                center + vec2(0., 2.) * scale,
+            ],
+            stroke,
+        );
+        ui.painter().line_segment(
+            [
+                next.center() + vec2(-2., side * 4.) * scale,
+                next.center() + vec2(2., 0.) * scale,
+            ],
+            stroke,
+        );
     }
-    selection
+    arrow.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Next wallpaper")
+    });
+    let popup = egui::Popup::default_response_id(&response);
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(picker_id(), (response.id, arrow.id, popup)));
+    let items = WelcomeTheme::ALL;
+    let index = items
+        .iter()
+        .position(|theme| *theme == current)
+        .unwrap_or_default();
+    if arrow.clicked() {
+        arrow.surrender_focus();
+        return Some(Action::SetWelcomeTheme(items[(index + 1) % items.len()]));
+    }
+    if !ui.is_enabled() {
+        return None;
+    }
+    let mut selected = None;
+    let cell = vec2(102., 68.) * scale;
+    let grid = vec2(318., 216.) * scale;
+    egui::Popup::menu(&response)
+        .align(egui::RectAlign::BOTTOM_END)
+        .width(grid.x)
+        .gap(6. * scale)
+        .frame(
+            egui::Frame::popup(ui.style())
+                .fill(PANEL)
+                .stroke(Stroke::new(1., BORDER))
+                .inner_margin(7. * scale),
+        )
+        .show(|ui| {
+            let (body, _) = ui.allocate_exact_size(grid, egui::Sense::hover());
+            for (i, theme) in items.into_iter().enumerate() {
+                let origin = body.min + vec2((i % 3) as f32 * 108., (i / 3) as f32 * 74.) * scale;
+                let tile = Rect::from_min_size(origin, cell);
+                let hit = ui.interact(tile, ui.id().with(theme.as_str()), egui::Sense::click());
+                if response.clicked() && theme == current {
+                    hit.request_focus();
+                }
+                hit.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::Button,
+                        true,
+                        theme == current,
+                        theme.label(),
+                    )
+                });
+                let (color, fill) = theme_colors(theme);
+                let highlighted = hit.hovered() || hit.has_focus();
+                let active = theme == current;
+                let outline = if highlighted || active { color } else { BORDER };
+                let label = if active || highlighted { color } else { TEXT };
+                let painter = ui.painter();
+                painter.rect(
+                    tile,
+                    6. * scale,
+                    if highlighted || active {
+                        fill
+                    } else {
+                        Color32::from_rgb(13, 21, 39)
+                    },
+                    Stroke::new(if active { 2. } else { 1. }, outline),
+                    StrokeKind::Inside,
+                );
+                let picture =
+                    Rect::from_min_size(origin + vec2(4., 4.) * scale, vec2(94., 44.) * scale);
+                wallpaper::thumbnail(painter, picture, theme);
+                painter.text(
+                    tile.center_bottom() - vec2(0., 10.5) * scale,
+                    Align2::CENTER_CENTER,
+                    theme.label(),
+                    FontId::proportional(11.5 * scale),
+                    label,
+                );
+                if hit.clicked() {
+                    hit.surrender_focus();
+                    selected = (!active).then_some(Action::SetWelcomeTheme(theme));
+                    ui.close();
+                }
+            }
+        });
+    selected
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -192,9 +313,9 @@ pub(crate) fn show(
 
     let anim_phase = wallpaper::phase(ui.ctx());
     let breath = if theme == WelcomeTheme::Aura {
-        welcome_scene::breath(anim_phase)
+        welcome_scene::breath(anim_phase.rem_euclid(6.4) as f32)
     } else {
-        0.5 + 0.5 * (anim_phase * 0.85).sin()
+        0.5 + 0.5 * (anim_phase * 0.85).sin() as f32
     };
 
     entry.spacing_mut().interact_size.y = 24.0 * scale;
@@ -520,7 +641,19 @@ mod tests {
             frame(pointer(true), enabled);
             frame(pointer(false), enabled)
         };
-        let christmas = area.right_top() + vec2(-60.0, 29.0);
+        let gallery = area.right_top() + vec2(-120.0, 29.0);
+        assert_eq!(click(gallery, false), None);
+        assert!(!picker_owns_keyboard(&ctx));
+        assert_eq!(click(gallery, true), None);
+        frame(vec![], true);
+        assert!(picker_owns_keyboard(&ctx));
+        // Middle tile of the middle row beneath the trigger.
+        assert_eq!(
+            click(area.right_top() + vec2(-215., 164.), true),
+            Some(Action::SetWelcomeTheme(WelcomeTheme::Aurora))
+        );
+        assert!(!picker_owns_keyboard(&ctx));
+        let christmas = area.right_top() + vec2(-33.0, 29.0);
         assert_eq!(click(christmas, false), None);
         assert_eq!(
             click(christmas, true),
