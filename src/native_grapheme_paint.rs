@@ -30,9 +30,9 @@ pub(crate) fn raster(
     bold: bool,
     italic: bool,
     fg: Color32,
-    width: usize,
-    height: usize,
+    size: (usize, usize),
 ) -> Option<Raster> {
+    let (width, height) = size;
     if text.len() > 64
         || family.len() > 256
         || width == 0
@@ -183,7 +183,7 @@ impl Cache {
         let entry = if let Some(index) = hit {
             self.entries.remove(index).unwrap()
         } else {
-            let Some(bitmap) = raster(text, family, px, bold, italic, fg, size.0, size.1) else {
+            let Some(bitmap) = raster(text, family, px, bold, italic, fg, size) else {
                 return false;
             };
             let charge = bitmap.rgba.len().saturating_mul(2) + text.len() + family.len() + 256;
@@ -249,8 +249,7 @@ mod tests {
             false,
             false,
             Color32::WHITE,
-            48,
-            40,
+            (48, 40),
         )
         .unwrap();
         let separate = raster(
@@ -260,8 +259,7 @@ mod tests {
             false,
             false,
             Color32::WHITE,
-            48,
-            40,
+            (48, 40),
         )
         .unwrap();
         assert_eq!(joined.report.glyphs, 1);
@@ -284,8 +282,7 @@ mod tests {
                 false,
                 false,
                 Color32::WHITE,
-                17,
-                20,
+                (17, 20),
             )
             .unwrap();
             image::save_buffer(

@@ -16192,6 +16192,7 @@ mod native_rich_render_gate {
                 },
             );
             output.textures_delta.clear();
+            #[cfg(not(all(target_os = "linux", feature = "native-rich-pango")))]
             let jobs: Vec<_> = output
                 .shapes
                 .iter()
