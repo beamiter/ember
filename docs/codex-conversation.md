@@ -109,6 +109,14 @@ their count out of the group total. The timeline remembers its own filter.
 Use **上一页** and **下一页** for more than 24 matches. A large group
 can span pages. **看提问** opens the full question.
 
+Choose **整组审查** to append a read-only review request to your draft.
+The button counts every indexed path in the question, including files hidden
+by the filter or on other pages. The request includes the question number
+and relative paths. The original prompt and diff stay in the transcript.
+The editor keeps your text, images, picks and review marks. An identical
+request or an addition exceeding 128 KiB leaves the draft unchanged.
+You decide when to send it.
+
 Choose **定位变更** to expand the last recorded change for that file within
 the selected question, even if a later question changed it again. Use
 **返回时间线** or **Esc** to return to the filtered list. Historical jumps preserve

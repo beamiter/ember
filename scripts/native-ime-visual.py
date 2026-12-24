@@ -391,6 +391,32 @@ def preedit_chip_planes(pixels, width, height, body, contract):
     return planes
 
 
+def preedit_text_rectangle(pixels, width, region):
+    """Verify the scale-one end caret before taking the fixed text crop.
+
+    ui.rs adds 16px to the galley width, offsets its origin by 2px and
+    paints a separate 1px candidate caret. These fixtures place that caret
+    at the end. OCR of the whole chip reads the caret as a literal '|'.
+    Require the painted column and empty trailing inset independently of
+    the token, keeping all glyph pixels (including any actual punctuation).
+    """
+    left, top = region['x'], region['y']
+    right, bottom = left + region['width'], top + region['height']
+    caret = right - (16 - 2)
+    ink, fill = bytes((40, 52, 76)), bytes((231, 237, 253))
+    # One vertical inset pixel on each side; fractional galley baselines
+    # can also paint an edge pixel. Rounded corners have a 3px radius.
+    for y in range(top + 1, bottom - 1):
+        offset = (y * width + caret) * 3
+        if pixels[offset:offset + 3] != ink:
+            raise RuntimeError('Missing end caret on painted preedit chip')
+        if top + 3 <= y < bottom - 3:
+            trailing = pixels[offset + 3:(y * width + right) * 3]
+            if trailing != fill * (right - caret - 1):
+                raise RuntimeError('Unexpected paint after preedit caret')
+    return dict(region, width=caret - left)
+
+
 def reference_native_plane_witnesses(smoke, image, rectangle, contract):
     """Geometry only for multi-line planes; do not add a tighter OCR pass."""
     owned = rectangle['rect']
@@ -414,7 +440,9 @@ def reference_native_plane_witnesses(smoke, image, rectangle, contract):
         local_body = dict(body, x=body['x']-canvas['x'], y=body['y']-canvas['y'])
         for plane in preedit_chip_planes(raw, canvas['width'], canvas['height'], local_body, contract):
             local = plane['rectangle']
-            planes.append(dict(plane, rectangle=dict(local, x=local['x']+canvas['x'], y=local['y']+canvas['y'])))
+            text = preedit_text_rectangle(raw, canvas['width'], local)
+            region = dict(local, x=local['x']+canvas['x'], y=local['y']+canvas['y'])
+            planes.append(dict(plane, rectangle=region, text_rectangle=dict(region, width=text['width'])))
         return canvas, planes, hashlib.sha256(raw).hexdigest()
     for registration in native_body_registration(raw, canvas['width'], canvas['height'], single_line=False,
             min_height=contract['min_height'], max_height=contract['line_height']):
@@ -462,7 +490,7 @@ def painted_preedit_observations(smoke, label, image, rectangle, contract):
     canvas, planes, pixels_digest = reference_native_plane_witnesses(smoke,image,rectangle,contract)
     observations, evidence = [], []
     for index, plane in enumerate(planes):
-        region = plane['rectangle']
+        region = plane['text_rectangle']
         name = f'{label}-painted-preedit-{index}'
         target = smoke.out / (name+'.png')
         smoke.run(['convert',str(image),'-crop',
@@ -482,7 +510,7 @@ def painted_preedit_observations(smoke, label, image, rectangle, contract):
         evidence.append(dict(plane,image=str(target),image_sha256=digest,ocr_psm=7,
                              tsv=str(smoke.out/(name+'-psm7.tsv'))))
     return observations, dict(canvas=canvas,planes=planes,canvas_rgb_sha256=pixels_digest,
-                              observations=evidence,scope='fixed single-line OCR of every independently painted chip')
+                              observations=evidence,scope='fixed single-line OCR before each independently verified end caret')
 
 
 def inline_body_fixture_contract(config_path):
@@ -678,7 +706,7 @@ def snapshot(smoke, label, baseline, present, *, health_fallback=False, token_ps
         if glass_profile.selected(smoke):
             result['whole_image_token_ocr_psm'] = token_psm
             result['token_ocr_psm'] = 7
-            result['token_observation_profile'] = 'production-preedit-chip-v1/psm7'
+            result['token_observation_profile'] = 'production-preedit-chip-v1/end-caret/psm7'
     if footer_evidence is not None:
         result['health_header' if REFERENCE_SHELL_HEALTH else 'health_footer'] = footer_evidence
     (smoke.out / (label + '-visual.json')).write_text(json.dumps(result, indent=2))

@@ -37,6 +37,23 @@ class ChipTests(unittest.TestCase):
         self.assertGreater(planes[0]['ink_pixels'], 0)
         self.assertEqual(visual.require_native_plane_witness(self.token(), {'rect': self.body}, self.body, planes), planes[0])
 
+    def test_text_domain_requires_painted_end_caret_and_empty_inset_at_both_sizes(self):
+        for width, height in [(185, 18), (209, 21)]:
+            image = self.fixture(region=(30, 30, 30+width-1, 30+height-1))
+            region = self.planes(image)[0]['rectangle']
+            x = 30 + width - 14
+            paint = ImageDraw.Draw(image)
+            paint.rectangle((x, 31, 30+width-1, 30+height-2), fill=(231,237,253))
+            def text_rectangle():
+                return visual.preedit_text_rectangle(image.tobytes(), image.width, region)
+            with self.assertRaisesRegex(RuntimeError, 'Missing end caret'):
+                text_rectangle()
+            paint.line((x,31,x,30+height-2),fill=(40,52,76))
+            self.assertEqual(text_rectangle(), dict(region, width=width-14))
+            paint.point((x+1,35),fill=(40,52,76))
+            with self.assertRaisesRegex(RuntimeError, 'paint after preedit caret'):
+                text_rectangle()
+
     def test_wrong_palette_uniform_fill_low_density_or_wrong_line_height_fail(self):
         images = [self.fixture(fill=(230,237,253)), self.fixture(ink=(41,52,76)),
                   self.fixture(ink=(231,237,253)), self.fixture(region=(30,30,230,60)),
@@ -71,7 +88,7 @@ class ChipTests(unittest.TestCase):
         # Full-image segmentation differs but cannot add another occurrence.
         diagnostic = [('whole',[dict(token,width='159')]),('body',[])]
         self.assertEqual(visual.require_chip_observation_agreement(auth,diagnostic,{'rect':self.body},planes),[token])
-        for wrong in [visual.PREEDIT_TOKEN.lower(),'_'+visual.PREEDIT_TOKEN,visual.PREEDIT_TOKEN+'.']:
+        for wrong in [visual.PREEDIT_TOKEN.lower(),'_'+visual.PREEDIT_TOKEN,visual.PREEDIT_TOKEN+'.',visual.PREEDIT_TOKEN+'|']:
             with self.assertRaises(RuntimeError):
                 visual.require_chip_observation_agreement([('chip',[dict(token,text=wrong)])],diagnostic,{'rect':self.body},planes)
 

@@ -1,0 +1,19 @@
+--- in_window.py
++++ in_window_ember.py
+@@ -125,6 +125,16 @@
+         nonlocal resized, sent
+         ready = b"\x1b[?1049h" in data if name == "htop" else MARKER.encode() in data
+         if resized is None and ready:
++            if name in ("less", "less-X"):
++                # less 668 can discard the first input if SIGWINCH arrives
++                # between its prompt flush and blocking keyboard read. Keep
++                # relaying until the foreground pager sleeps with no pending
++                # output. The existing relay deadline still applies.
++                pid = os.tcgetpgrp(fd)
++                stat = Path(f"/proc/{pid}/stat").read_text()
++                state = stat.rsplit(")", 1)[1].split()[0]
++                if state != "S" or select.select([fd], [], [], 0)[0]:
++                    return
+             set_size(fd, max(5, rows - 2), max(12, cols - 3))
+             resized = time.monotonic()
+         if resized is not None and not sent and time.monotonic() - resized > 0.5:

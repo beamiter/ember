@@ -334,7 +334,13 @@ pub(super) struct Index {
     pruned: bool,
 }
 
+enum TimelineAction {
+    Locate(TimelineTarget),
+    Review(u64),
+}
+
 pub(super) enum Action {
+    ReviewQuestion(u64),
     Preview(String),
     Insert(String),
     Batch { review: bool },
@@ -610,7 +616,9 @@ impl Index {
         ui: &mut egui::Ui,
         id: egui::Id,
         focus: bool,
-    ) -> Option<TimelineTarget> {
+        editable: bool,
+        revision: u64,
+    ) -> Option<TimelineAction> {
         let edit = ui.add(
             egui::TextEdit::singleline(&mut self.timeline_filter)
                 .id(id.with("timeline-filter"))
@@ -687,12 +695,22 @@ impl Index {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(format!("第 {} 问 · {count} 个文件", group.number));
                         if ui.small_button("看提问").clicked() {
-                            selected = Some(TimelineTarget {
+                            selected = Some(TimelineAction::Locate(TimelineTarget {
                                 question: group.question_id,
                                 entry: group.question_id,
                                 path: None,
-                            });
+                            }));
                         }
+                        // A press spanning an index refresh must not silently
+                        // collect a newly added path hidden by the filter.
+                        ui.push_id(("review", revision), |ui| {
+                            if ui.add_enabled(editable,
+                                egui::Button::new(format!("整组审查 {}", group.total)).small())
+                                .on_hover_text("把整组文件加入只读审查草稿，包含其他页和筛选隐藏的路径，不发送")
+                                .clicked() {
+                                selected = Some(TimelineAction::Review(group.question_id));
+                            }
+                        });
                     });
                 });
                 ui.add(egui::Label::new(group.preview).truncate())
@@ -705,11 +723,11 @@ impl Index {
                                 .on_hover_text("展开此文件在该提问下的最后一次变更，不改变已阅标记")
                                 .clicked()
                             {
-                                selected = Some(TimelineTarget {
+                                selected = Some(TimelineAction::Locate(TimelineTarget {
                                     question: group.question_id,
                                     path: Some(path.to_owned()),
                                     entry,
-                                });
+                                }));
                             }
                             ui.add(
                                 egui::Label::new(egui::RichText::new(path).monospace()).truncate(),
@@ -973,6 +991,35 @@ impl Index {
         if self.scope == Scope::Picked {
             self.scope = Scope::All;
         }
+    }
+
+    pub(super) fn append_question(
+        &self,
+        question: u64,
+        draft: &mut Draft,
+        shown: &Snapshot,
+        latest: &Snapshot,
+    ) -> Result<(), String> {
+        let stale = "提问或变更已更新，请重新选择。";
+        if !latest.ready
+            || self.scope != Scope::Timeline
+            || shown.root != latest.root
+            || shown.thread_id != latest.thread_id
+            || shown.revision != latest.revision
+        {
+            return Err(stale.into());
+        }
+        let timeline = self.timeline.as_ref().ok_or(stale)?;
+        let page = timeline.page(
+            &self.timeline_filter,
+            self.timeline_page,
+            TIMELINE_PAGE_SIZE,
+        );
+        if !page.groups.iter().any(|g| g.question_id == question) {
+            return Err(stale.into());
+        }
+        let body = timeline.review_draft(question, REVIEW, &draft.input)?;
+        draft.append_text(&body)
     }
 
     pub(super) fn append_batch(
@@ -1307,6 +1354,8 @@ impl Index {
                         ui,
                         popup_id,
                         button.clicked() || old_scope != self.scope,
+                        editable,
+                        state.revision,
                     );
                     if timeline_selection.is_some() {
                         ui.close();
@@ -1503,8 +1552,13 @@ impl Index {
             self.return_to_timeline(ui.ctx(), popup_id);
             return Ok(None);
         }
-        if let Some(target) = timeline_selection {
-            return self.locate_timeline(target, state, &latest()).map(Some);
+        if let Some(action) = timeline_selection {
+            return match action {
+                TimelineAction::Locate(target) => {
+                    self.locate_timeline(target, state, &latest()).map(Some)
+                }
+                TimelineAction::Review(question) => Ok(Some(Action::ReviewQuestion(question))),
+            };
         }
         if copy_checklist {
             button.ctx.copy_text(self.checklist(state, &latest())?);
@@ -2202,6 +2256,67 @@ mod tests {
     }
 
     #[test]
+    fn question_review_preserves_picks_images_and_skips_stale_or_duplicate_drafts() {
+        let shown = Snapshot {
+            root: "/work".into(),
+            thread_id: Some("one".into()),
+            ready: true,
+            entries: vec![
+                Entry {
+                    kind: "user".into(),
+                    item_type: "userMessage".into(),
+                    text: "private prompt".into(),
+                    paths: vec![],
+                    ..reference(56, "")
+                },
+                reference(91, "src/a.rs:1"),
+                reference(92, "src/b.rs:2"),
+            ],
+            ..Default::default()
+        };
+        let mut index = Index {
+            scope: Scope::Timeline,
+            timeline_filter: "a.rs".into(),
+            ..Default::default()
+        };
+        index.refresh(&shown);
+        index.ensure_timeline(&shown);
+        index.add_visible(&[0]);
+        let mut draft = Draft {
+            input: "保留".into(),
+            attached_images: vec!["/work/img.png".into()],
+            ..Default::default()
+        };
+        let mut updated = shown.clone();
+        updated.revision += 1;
+        updated.entries[2].paths = vec!["src/replaced.rs".into()];
+        assert!(index
+            .append_question(56, &mut draft, &shown, &updated)
+            .is_err());
+        assert_eq!(draft.input, "保留");
+        index
+            .append_question(56, &mut draft, &shown, &shown)
+            .unwrap();
+        assert_eq!(
+            draft.input,
+            format!("保留\n\n第 1 问 · 2 个变更文件\n\n{REVIEW}\n\n- `src/b.rs`\n- `src/a.rs`")
+        );
+        let saved = draft.input.clone();
+        assert!(index
+            .append_question(56, &mut draft, &shown, &shown)
+            .is_err());
+        assert_eq!(draft.input, saved);
+        draft.input = "x".repeat(128 * 1024);
+        assert!(index
+            .append_question(56, &mut draft, &shown, &shown)
+            .is_err());
+        assert_eq!(draft.input.len(), 128 * 1024);
+        assert_eq!(draft.attached_images, [Attachment::from("/work/img.png")]);
+        assert!(draft.pending.is_none() && index.reviewed.is_empty());
+        assert_eq!(index.picks.len(), 1);
+    }
+
+    #[test]
     fn timeline_locates_the_historical_change_and_rejects_retargeting() {
         let question = |id, text: &str| Entry {
             kind: "user".into(),
@@ -2502,6 +2617,10 @@ mod tests {
         assert!(egui::Popup::is_id_open(&ctx, id));
         assert!(matches!(click("看提问", "修复"), Some(Action::Locate(56))));
         assert!(click("返回时间线", "第 1 问 · 提问原文").is_none());
+        assert!(matches!(
+            click("整组审查 1", "修复"),
+            Some(Action::ReviewQuestion(56))
+        ));
         assert!(index.reviewing.is_none());
     }
 

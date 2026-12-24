@@ -143,8 +143,10 @@ class SyntheticSmoke:
             chip = self.chip_box()
             draw.rounded_rectangle((chip['x'],chip['y'],chip['x']+chip['width']-1,
                                     chip['y']+chip['height']-1),radius=3,fill=(231,237,253))
-            for x in range(chip['x']+10,chip['x']+chip['width']-10,8):
+            caret = chip['x'] + chip['width'] - 14
+            for x in range(chip['x']+10,caret-2,8):
                 draw.rectangle((x,chip['y']+5,x+2,chip['y']+15),fill=(40,52,76))
+            draw.line((caret,chip['y']+1,caret,chip['y']+chip['height']-2),fill=(40,52,76))
         image.save(self.out/(label+'.png'))
 
     def token_box(self):
@@ -153,7 +155,7 @@ class SyntheticSmoke:
 
     def chip_box(self):
         token=self.token_box()
-        return dict(x=token['x']-10,y=token['y']-4,width=200,height=18)
+        return dict(x=token['x']-10,y=token['y']-4,width=204,height=18)
 
     def run(self,args,**kwargs):
         if args[:3]==['swaymsg','-t','get_tree']:
@@ -253,7 +255,12 @@ class GlassIntegrationTests(unittest.TestCase):
         self.assertEqual(during['token_observation_groups'][0]['source'],'during-painted-preedit-0')
         self.assertEqual(during['native_plane_geometry']['observations'][0]['ocr_psm'],7)
         self.assertEqual(during['token_ocr_psm'],7)
-        self.assertEqual(during['token_observation_profile'],'production-preedit-chip-v1/psm7')
+        self.assertEqual(during['token_observation_profile'],'production-preedit-chip-v1/end-caret/psm7')
+        plane = during['native_plane_geometry']['planes'][0]
+        self.assertEqual(plane['rectangle'],self.smoke.chip_box())
+        self.assertEqual(plane['text_rectangle'],dict(self.smoke.chip_box(),width=190))
+        with Image.open(during['native_plane_geometry']['observations'][0]['image']) as cropped:
+            self.assertEqual(cropped.size,(190,18))
         self.assertTrue(visual.verify_restoration(self.smoke,before,during,after)['after_restored'])
         self.assertEqual(self.smoke.captures,['before','during','after'])
 

@@ -173,6 +173,7 @@ impl Steering {
 }
 
 enum DraftAddition {
+    ReviewQuestion(u64),
     Entry { id: u64, code: Option<usize> },
     Path(String),
     Batch { review: bool },
@@ -1900,6 +1901,9 @@ impl Panel {
                 self.search = ConversationSearch::default();
                 located = Some(id);
             }
+            Ok(Some(files::Action::ReviewQuestion(question))) => {
+                append = Some(DraftAddition::ReviewQuestion(question))
+            }
             Ok(Some(files::Action::Notes)) => append = Some(DraftAddition::Notes),
             Ok(Some(files::Action::Insert(path))) => append = Some(DraftAddition::Path(path)),
             Ok(Some(files::Action::Batch { review })) => {
@@ -2185,6 +2189,12 @@ impl Panel {
                         .append_entry(id, code, &state, &client.snapshot())
                 }
                 DraftAddition::Path(path) => self.draft.append_text(&path),
+                DraftAddition::ReviewQuestion(question) => self.files.append_question(
+                    question,
+                    &mut self.draft,
+                    &state,
+                    &client.snapshot(),
+                ),
                 DraftAddition::Notes => {
                     self.files
                         .append_notes(&mut self.draft, &state, &client.snapshot())
