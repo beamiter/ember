@@ -35,48 +35,36 @@ fn expanded(area: Rect, phase: EntryPhase, scale: f32) -> bool {
 fn paint_radial_orb(
     painter: &egui::Painter,
     center: Pos2,
-    rx: f32,
-    ry: f32,
+    radius: f32,
     rgb: (u8, u8, u8),
     peak_alpha: u8,
 ) {
-    if peak_alpha == 0 || rx <= 1.0 || ry <= 1.0 {
+    if peak_alpha == 0 || radius <= 1.0 {
         return;
     }
-    let segments = 48usize;
+    // Interpolate alpha in one mesh. The radial falloff is flat at both ends
+    // so even the broad, moving highlights fade into the pane without a rim.
+    const SIDES: u32 = 48;
+    let rings = if radius > 120.0 { 10 } else { 4 };
+    let color = |alpha| Color32::from_rgba_unmultiplied(rgb.0, rgb.1, rgb.2, alpha);
     let mut mesh = egui::Mesh::default();
-    let mid_alpha = ((peak_alpha as f32) * 0.42).round() as u8;
-    mesh.colored_vertex(
-        center,
-        Color32::from_rgba_unmultiplied(rgb.0, rgb.1, rgb.2, peak_alpha),
-    );
-    // Inner ring (at 46% radius) for soft Gaussian-like falloff.
-    for i in 0..segments {
-        let angle = std::f32::consts::TAU * (i as f32) / (segments as f32);
-        let p = pos2(
-            center.x + angle.cos() * rx * 0.46,
-            center.y + angle.sin() * ry * 0.46,
-        );
-        mesh.colored_vertex(
-            p,
-            Color32::from_rgba_unmultiplied(rgb.0, rgb.1, rgb.2, mid_alpha),
-        );
-    }
-    // Outer ring (100% radius, transparent).
-    for i in 0..segments {
-        let angle = std::f32::consts::TAU * (i as f32) / (segments as f32);
-        let p = pos2(center.x + angle.cos() * rx, center.y + angle.sin() * ry);
-        mesh.colored_vertex(p, Color32::TRANSPARENT);
-    }
-    for i in 0..segments {
-        let next = (i + 1) % segments;
-        let inner_a = (1 + i) as u32;
-        let inner_b = (1 + next) as u32;
-        let outer_a = (1 + segments + i) as u32;
-        let outer_b = (1 + segments + next) as u32;
-        mesh.add_triangle(0, inner_a, inner_b);
-        mesh.add_triangle(inner_a, outer_a, outer_b);
-        mesh.add_triangle(inner_a, outer_b, inner_b);
+    mesh.colored_vertex(center, color(peak_alpha));
+    for side in 0..SIDES {
+        let angle = std::f32::consts::TAU * side as f32 / SIDES as f32;
+        let ray = vec2(angle.cos(), angle.sin()) * radius;
+        let a = 1 + side * rings;
+        let b = 1 + (side + 1) % SIDES * rings;
+        mesh.add_triangle(0, a, b);
+        for ring in 0..rings {
+            let t = (ring + 1) as f32 / rings as f32;
+            let alpha = (peak_alpha as f32 * (1.0 - t * t).powi(3)).round() as u8;
+            mesh.colored_vertex(center + ray * t, color(alpha));
+            if ring > 0 {
+                let (i, j) = (a + ring, b + ring);
+                mesh.add_triangle(i - 1, i, j);
+                mesh.add_triangle(i - 1, j, j - 1);
+            }
+        }
     }
     painter.add(mesh);
 }
@@ -104,176 +92,41 @@ fn paint_sparkle(painter: &egui::Painter, center: Pos2, radius: f32, color: Colo
     painter.add(mesh);
 }
 
-fn paint_gemini_aura(painter: &egui::Painter, area: Rect, phase: f32, scale: f32) {
-    let center = area.center() + vec2(0.0, -8.0 * scale);
-    let breath = 0.5 + 0.5 * (phase * 0.85).sin();
-    let span = (area.width().min(area.height()) / 520.0).clamp(0.6, 1.4) * scale;
-
-    // 1. Gemini Sapphire Blue orb
-    let orb1 = center
-        + vec2(
-            -104.0 * (phase * 0.62).cos() - 26.0,
-            -54.0 * (phase * 0.48).sin() - 18.0,
-        ) * span;
-    let r1 = (210.0 + 36.0 * (phase * 0.72).sin()) * span;
-    paint_radial_orb(
-        painter,
-        orb1,
-        r1 * 1.15,
-        r1 * 0.92,
-        (66, 133, 244),
-        ((0.24 + 0.10 * breath) * 255.0) as u8,
-    );
-
-    // 2. Nebula Violet / Amethyst orb
-    let orb2 = center
-        + vec2(
-            110.0 * (phase * 0.53 + 1.8).cos() + 22.0,
-            -38.0 * (phase * 0.67 + 0.9).sin() - 8.0,
-        ) * span;
-    let r2 = (204.0 + 34.0 * (phase * 0.64 + 1.5).sin()) * span;
-    paint_radial_orb(
-        painter,
-        orb2,
-        r2 * 1.12,
-        r2 * 0.94,
-        (155, 114, 203),
-        ((0.23 + 0.09 * (1.0 - breath)) * 255.0) as u8,
-    );
-
-    // 3. Warm Gemini Rose orb
-    let orb3 = center
-        + vec2(
-            72.0 * (phase * 0.46 + 3.4).sin(),
-            66.0 + 24.0 * (phase * 0.74 + 2.2).cos(),
-        ) * span;
-    let r3 = (172.0 + 28.0 * (phase * 0.81 + 2.6).sin()) * span;
-    paint_radial_orb(
-        painter,
-        orb3,
-        r3 * 1.16,
-        r3 * 0.86,
-        (217, 101, 112),
-        ((0.16 + 0.07 * breath) * 255.0) as u8,
-    );
-
-    // 4. Luminous Cyan central core bloom
-    let core_r = (156.0 + 32.0 * breath) * span;
-    paint_radial_orb(
-        painter,
-        center + vec2(0.0, -24.0 * span),
-        core_r * 1.1,
-        core_r,
-        (56, 189, 248),
-        ((0.15 + 0.09 * breath) * 255.0) as u8,
-    );
-
-    // 5. Sweeping iridescent Gemini breathing halo ring
-    let ring_r = (212.0 + 12.0 * breath) * span;
-    let segments = 64usize;
-    let base_angle = phase * 0.38;
-    let palette = [
-        (66.0_f32, 133.0, 244.0),
-        (56.0, 189.0, 248.0),
-        (155.0, 114.0, 203.0),
-        (217.0, 101.0, 112.0),
-    ];
-    for i in 0..segments {
-        let f0 = i as f32 / segments as f32;
-        let f1 = (i + 1) as f32 / segments as f32;
-        let a0 = base_angle + f0 * std::f32::consts::TAU;
-        let a1 = base_angle + f1 * std::f32::consts::TAU;
-        let p0 = center + vec2(a0.cos(), a0.sin()) * ring_r;
-        let p1 = center + vec2(a1.cos(), a1.sin()) * ring_r;
-        let t = f0 * palette.len() as f32;
-        let idx = (t.floor() as usize) % palette.len();
-        let next = (idx + 1) % palette.len();
-        let frac = t - t.floor();
-        let r = (palette[idx].0 * (1.0 - frac) + palette[next].0 * frac) as u8;
-        let g = (palette[idx].1 * (1.0 - frac) + palette[next].1 * frac) as u8;
-        let b = (palette[idx].2 * (1.0 - frac) + palette[next].2 * frac) as u8;
-        let shimmer = 0.5 + 0.5 * (f0 * std::f32::consts::TAU * 2.0 + phase * 1.1).sin();
-        let alpha = ((0.08 + 0.16 * shimmer) * (0.75 + 0.25 * breath) * 255.0) as u8;
-        painter.line_segment(
-            [p0, p1],
-            Stroke::new(1.5 * scale, Color32::from_rgba_unmultiplied(r, g, b, alpha)),
-        );
-    }
-
-    // 6. Delicate twinkling 4-point starlight sparkles
-    let sparkles = [
-        (
-            -242.0_f32,
-            -124.0_f32,
-            6.0_f32,
-            0.0_f32,
-            (168u8, 199u8, 250u8),
-        ),
-        (246.0, -108.0, 6.8, 1.7, (196, 181, 253)),
-        (-258.0, 88.0, 4.8, 3.1, (125, 211, 252)),
-        (252.0, 96.0, 5.4, 4.5, (245, 184, 194)),
-        (16.0, -182.0, 4.4, 2.3, (232, 240, 254)),
-    ];
-    for (dx, dy, size, offset, (r, g, b)) in sparkles {
-        let twinkle = 0.5 + 0.5 * (phase * 1.55 + offset).sin();
-        let pos = center + vec2(dx, dy) * span;
-        let sr = size * span * (0.78 + 0.34 * twinkle);
-        let alpha = ((0.22 + 0.62 * twinkle) * 255.0) as u8;
-        paint_sparkle(
-            painter,
-            pos,
-            sr,
-            Color32::from_rgba_unmultiplied(r, g, b, alpha),
-        );
-    }
-}
-
-fn paint_wallpaper(
-    painter: &egui::Painter,
-    area: Rect,
-    theme: WelcomeTheme,
-    phase: f32,
-    scale: f32,
-) {
+fn paint_wallpaper(painter: &egui::Painter, area: Rect, theme: WelcomeTheme, phase: f32) {
     use welcome_scene::Shape;
-    if theme == WelcomeTheme::Aura {
-        paint_gemini_aura(painter, area, phase, scale);
-        return;
-    }
     let pos = |[x, y]: [f32; 2]| area.min + vec2(x, y);
     let color = |[r, g, b, a]: [u8; 4]| Color32::from_rgba_unmultiplied(r, g, b, a);
-    welcome_scene::draw(
-        theme,
-        area.width(),
-        area.height(),
-        phase,
-        |shape| match shape {
-            Shape::Circle(p, radius, rgba) => {
-                painter.circle_filled(pos(p), radius, color(rgba));
-            }
-            Shape::Glow(p, radius, [r, g, b, a]) => {
-                paint_radial_orb(painter, pos(p), radius, radius, (r, g, b), a);
-            }
-            Shape::Triangle(points, rgba) => {
-                painter.add(egui::Shape::convex_polygon(
-                    points.map(pos).to_vec(),
-                    color(rgba),
-                    Stroke::NONE,
-                ));
-            }
-            Shape::Line(points, width, rgba) => {
-                let ends = points.map(pos);
-                painter.line_segment(ends, Stroke::new(width, color(rgba)));
-                // The reindeer's body and joints use round caps. Leave
-                // translucent snowflake strokes alone to avoid bright seams.
-                if rgba[3] == 255 {
-                    for end in ends {
-                        painter.circle_filled(end, width * 0.5, color(rgba));
-                    }
+    let paint = |shape| match shape {
+        Shape::Circle(p, radius, rgba) => {
+            painter.circle_filled(pos(p), radius, color(rgba));
+        }
+        Shape::Glow(p, radius, [r, g, b, a]) => {
+            paint_radial_orb(painter, pos(p), radius, (r, g, b), a);
+        }
+        Shape::Triangle(points, rgba) => {
+            painter.add(egui::Shape::convex_polygon(
+                points.map(pos).to_vec(),
+                color(rgba),
+                Stroke::NONE,
+            ));
+        }
+        Shape::Line(points, width, rgba) => {
+            let ends = points.map(pos);
+            painter.line_segment(ends, Stroke::new(width, color(rgba)));
+            // The reindeer's body and joints use round caps. Leave
+            // translucent snowflake strokes alone to avoid bright seams.
+            if rgba[3] == 255 {
+                for end in ends {
+                    painter.circle_filled(end, width * 0.5, color(rgba));
                 }
             }
-        },
-    );
+        }
+    };
+    if theme == WelcomeTheme::Aura {
+        welcome_scene::draw_aura(area.width(), area.height(), phase, paint);
+    } else {
+        welcome_scene::draw(theme, area.width(), area.height(), phase, paint);
+    }
 }
 
 fn theme_colors(theme: WelcomeTheme) -> (Color32, Color32) {
@@ -413,14 +266,16 @@ pub(crate) fn show(
     let anim_phase = if reduced_motion {
         0.85_f32
     } else {
-        let interval = if theme == WelcomeTheme::Aura { 16 } else { 33 };
-        ui.ctx()
-            .request_repaint_after(Duration::from_millis(interval));
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
         (ui.ctx().input(|i| i.time) as f32) + 0.85
     };
-    let breath = 0.5 + 0.5 * (anim_phase * 0.85).sin();
+    let breath = if theme == WelcomeTheme::Aura {
+        welcome_scene::breath(anim_phase)
+    } else {
+        0.5 + 0.5 * (anim_phase * 0.85).sin()
+    };
 
-    paint_wallpaper(&painter, area, theme, anim_phase, scale);
+    paint_wallpaper(&painter, area, theme, anim_phase);
 
     entry.spacing_mut().interact_size.y = 24.0 * scale;
     entry.spacing_mut().button_padding = vec2(5.0, 2.0) * scale;
@@ -477,7 +332,6 @@ pub(crate) fn show(
         paint_radial_orb(
             &painter,
             symbol.center(),
-            52.0 * scale * (0.94 + 0.12 * breath),
             52.0 * scale * (0.94 + 0.12 * breath),
             (100, 150, 250),
             ((0.24 + 0.12 * breath) * 255.0) as u8,
