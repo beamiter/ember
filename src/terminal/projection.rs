@@ -1885,381 +1885,6 @@ impl ProjectionCacheKey {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::super::{ProjectedSelectionAnchor, RawCellAnchor};
-    use super::{
-        FinishedOutputRange, ProjectedRowKind, ProjectionCacheKey, ProjectionMode, ProjectionPlan,
-        ProjectionPolicy, RawCellBoundary, RawRowId, RawRowLayout, RawRowSource, RawSliceOrigin,
-        RawSliceSource, ResolvedCollapse,
-    };
-    use std::collections::BTreeSet;
-
-    fn key(grid_version: u64) -> ProjectionCacheKey {
-        ProjectionCacheKey::new(
-            grid_version,
-            2,
-            3,
-            4,
-            5,
-            6,
-            7,
-            8,
-            false,
-            ProjectionMode::Identity,
-        )
-    }
-
-    #[test]
-    fn layout_key_ignores_cell_revision_but_tracks_every_topology_input() {
-        let baseline = key(10);
-        assert_eq!(baseline.layout_key(), key(11).layout_key());
-
-        let changed = [
-            ProjectionCacheKey::new(10, 9, 3, 4, 5, 6, 7, 8, false, ProjectionMode::Identity),
-            ProjectionCacheKey::new(10, 2, 9, 4, 5, 6, 7, 8, false, ProjectionMode::Identity),
-            ProjectionCacheKey::new(10, 2, 3, 9, 5, 6, 7, 8, false, ProjectionMode::Identity),
-            ProjectionCacheKey::new(10, 2, 3, 4, 9, 6, 7, 8, false, ProjectionMode::Identity),
-            ProjectionCacheKey::new(10, 2, 3, 4, 5, 9, 7, 8, false, ProjectionMode::Identity),
-            ProjectionCacheKey::new(10, 2, 3, 4, 5, 6, 9, 8, false, ProjectionMode::Identity),
-            ProjectionCacheKey::new(10, 2, 3, 4, 5, 6, 7, 9, false, ProjectionMode::Identity),
-            ProjectionCacheKey::new(10, 2, 3, 4, 5, 6, 7, 8, true, ProjectionMode::Identity),
-            ProjectionCacheKey::new(10, 2, 3, 4, 5, 6, 7, 8, false, ProjectionMode::Bypass),
-        ];
-        for changed in changed {
-            assert_ne!(baseline.layout_key(), changed.layout_key());
-        }
-    }
-
-    #[test]
-    fn identity_plan_reflows_history_but_keeps_grid_as_a_hard_boundary() {
-        let history_first = RawRowId::new(1);
-        let history_second = RawRowId::new(2);
-        let blank_history = RawRowId::new(3);
-        let grid_row = RawRowId::new(4);
-        let plan = ProjectionPlan::identity(
-            [
-                RawRowLayout::new(0, history_first, 3, [], true),
-                RawRowLayout::new(1, history_second, 3, [], false),
-                RawRowLayout::new(2, blank_history, 0, [], false),
-            ],
-            [RawRowLayout::new(3, grid_row, 0, [], true)],
-            4,
-        );
-
-        assert_eq!(plan.cols, 4);
-        assert_eq!(plan.rows.len(), 4);
-        assert_eq!(plan.raw_slice_count, 4);
-
-        let first = &plan.rows[0];
-        assert!(first.wrapped);
-        assert_eq!(first.raw_slices.len(), 2);
-        assert_eq!(
-            first.raw_slices[0].source,
-            RawSliceSource {
-                absolute_row: 0,
-                col_start: 0,
-            }
-        );
-        assert_eq!(first.raw_slices[0].len, 3);
-        assert_eq!(first.raw_slices[1].view_col_start, 3);
-        assert_eq!(
-            first.raw_slices[1].origin,
-            Some(RawSliceOrigin {
-                row: history_second,
-                col_start: 0,
-            })
-        );
-        assert_eq!(first.raw_slices[1].len, 1);
-
-        let second = &plan.rows[1];
-        assert!(!second.wrapped);
-        assert_eq!(second.raw_slices.len(), 1);
-        assert_eq!(second.raw_slices[0].view_col_start, 0);
-        assert_eq!(second.raw_slices[0].source.col_start, 1);
-        assert_eq!(second.raw_slices[0].len, 2);
-        assert_eq!(
-            second.row_source,
-            Some(RawRowSource {
-                raw_row: history_second,
-                raw_absolute_row: 1,
-            })
-        );
-
-        let blank = &plan.rows[2];
-        assert!(blank.raw_slices.is_empty());
-        assert_eq!(
-            blank.row_source,
-            Some(RawRowSource {
-                raw_row: blank_history,
-                raw_absolute_row: 2,
-            })
-        );
-        assert!(!blank.wrapped);
-
-        let grid = &plan.rows[3];
-        assert_eq!(grid.raw_slices.len(), 1);
-        assert_eq!(grid.raw_slices[0].source.absolute_row, 3);
-        assert_eq!(grid.raw_slices[0].len, 4);
-        assert!(grid.wrapped, "grid wrap metadata must not join rows");
-
-        assert_eq!(plan.raw_rows[0].first_view_row, Some(0));
-        assert_eq!(plan.raw_rows[0].last_view_row, Some(0));
-        assert_eq!(plan.raw_rows[1].first_view_row, Some(0));
-        assert_eq!(plan.raw_rows[1].last_view_row, Some(1));
-        assert_eq!(plan.raw_rows[2].first_view_row, Some(2));
-        assert_eq!(plan.raw_rows[2].last_view_row, Some(2));
-        assert_eq!(plan.raw_rows[3].first_view_row, Some(3));
-        assert_eq!(plan.raw_rows[3].last_view_row, Some(3));
-    }
-
-    #[test]
-    fn selection_cell_anchor_fails_closed_when_live_trailing_blank_is_trimmed() {
-        let row_id = RawRowId::new(44);
-        let trailing_blank = ProjectedSelectionAnchor::Cell(RawCellAnchor { row_id, column: 10 });
-
-        // Live grid rows expose stable origins through the full terminal
-        // width, including trailing blank cells.
-        let live = ProjectionPlan::identity(
-            std::iter::empty(),
-            [RawRowLayout::new(0, row_id, 4, [], false)],
-            12,
-        );
-        assert_eq!(
-            live.selection_point_for_anchor(trailing_blank),
-            Some((0, 10))
-        );
-
-        // Once the same physical row enters compressed history, only its four
-        // active cells remain. Reusing row identity here would silently change
-        // a selected space into an empty string.
-        let history = ProjectionPlan::identity(
-            [RawRowLayout::new(0, row_id, 4, [], false)],
-            std::iter::empty(),
-            12,
-        );
-        assert_eq!(history.selection_point_for_anchor(trailing_blank), None);
-    }
-
-    #[test]
-    fn identity_plan_keeps_untracked_sources_without_claiming_origins() {
-        let plan = ProjectionPlan::identity(
-            [RawRowLayout::new(0, RawRowId::UNTRACKED, 2, [], false)],
-            [RawRowLayout::new(1, RawRowId::UNTRACKED, 0, [], false)],
-            5,
-        );
-
-        assert_eq!(plan.rows.len(), 2);
-        let history = &plan.rows[0];
-        assert_eq!(
-            history.raw_slices[0].source,
-            RawSliceSource {
-                absolute_row: 0,
-                col_start: 0,
-            }
-        );
-        assert_eq!(history.raw_slices[0].len, 2);
-        assert_eq!(history.raw_slices[0].origin, None);
-        assert_eq!(history.row_source, None);
-
-        let grid = &plan.rows[1];
-        assert_eq!(grid.raw_slices[0].source.absolute_row, 1);
-        assert_eq!(grid.raw_slices[0].len, 5);
-        assert_eq!(grid.raw_slices[0].origin, None);
-        assert_eq!(grid.row_source, None);
-    }
-
-    #[test]
-    fn identity_plan_width_one_skips_wide_continuation_and_marks_body() {
-        let row = RawRowId::new(7);
-        let plan = ProjectionPlan::identity(
-            [RawRowLayout::new(0, row, 3, [1], false)],
-            std::iter::empty(),
-            1,
-        );
-
-        assert_eq!(plan.rows.len(), 2);
-        assert_eq!(plan.raw_slice_count, 2);
-        assert_eq!(plan.rows[0].raw_slices[0].source.col_start, 0);
-        assert!(plan.rows[0].raw_slices[0].narrow_wide_body);
-        assert!(plan.rows[0].wrapped);
-        assert_eq!(plan.rows[1].raw_slices[0].source.col_start, 2);
-        assert!(!plan.rows[1].raw_slices[0].narrow_wide_body);
-        assert!(!plan.rows[1].wrapped);
-        assert_eq!(plan.raw_rows[0].first_view_row, Some(0));
-        assert_eq!(plan.raw_rows[0].last_view_row, Some(1));
-    }
-
-    #[test]
-    fn identity_plan_never_splits_a_wide_pair_at_a_reflow_boundary() {
-        let row = RawRowId::new(9);
-        let plan = ProjectionPlan::identity(
-            [RawRowLayout::new(0, row, 7, [4], false)],
-            std::iter::empty(),
-            4,
-        );
-
-        assert_eq!(plan.rows.len(), 2);
-        assert_eq!(plan.rows[0].raw_slices[0].len, 3);
-        assert!(plan.rows[0].wrapped);
-        assert_eq!(plan.rows[1].raw_slices[0].source.col_start, 3);
-        assert_eq!(plan.rows[1].raw_slices[0].len, 4);
-        assert!(!plan.rows[1].wrapped);
-    }
-
-    #[test]
-    fn collapse_splice_keeps_two_disjoint_ranges_on_one_raw_row() {
-        let row = RawRowId::new(21);
-        let base = ProjectionPlan::identity(
-            std::iter::empty(),
-            [RawRowLayout::new(0, row, 12, [], false)],
-            12,
-        );
-        // Deliberately reverse raw order: caller iteration order is policy
-        // order, not a geometry contract.
-        let collapses = [
-            ResolvedCollapse {
-                range: FinishedOutputRange {
-                    zone_id: 42,
-                    start: RawCellBoundary { row, col: 6 },
-                    end: RawCellBoundary { row, col: 8 },
-                },
-                start_absolute: 0,
-                end_absolute: 0,
-            },
-            ResolvedCollapse {
-                range: FinishedOutputRange {
-                    zone_id: 41,
-                    start: RawCellBoundary { row, col: 2 },
-                    end: RawCellBoundary { row, col: 4 },
-                },
-                start_absolute: 0,
-                end_absolute: 0,
-            },
-        ];
-
-        let collapsed = base.splice_collapses(&collapses, 9);
-
-        assert_eq!(collapsed.effective_collapsed, BTreeSet::from([41, 42]));
-        assert_eq!(
-            collapsed
-                .rows
-                .iter()
-                .filter(|row| matches!(row.kind, ProjectedRowKind::CollapsedSummary { .. }))
-                .count(),
-            2
-        );
-        let raw: Vec<_> = collapsed
-            .rows
-            .iter()
-            .flat_map(|row| row.raw_slices.iter())
-            .map(|slice| (slice.source.col_start, slice.len, slice.view_col_start))
-            .collect();
-        assert_eq!(raw, vec![(0, 2, 0), (4, 2, 4), (8, 4, 8)]);
-    }
-
-    #[test]
-    fn collapse_splice_counts_a_real_empty_history_row_without_cell_origins() {
-        let row = RawRowId::new(22);
-        let base = ProjectionPlan::identity(
-            [RawRowLayout::new(0, row, 0, [], false)],
-            std::iter::empty(),
-            8,
-        );
-        assert!(base.rows[0].raw_slices.is_empty());
-        let range = FinishedOutputRange {
-            zone_id: 51,
-            start: RawCellBoundary { row, col: 0 },
-            end: RawCellBoundary { row, col: 8 },
-        };
-
-        let collapsed = base.splice_collapses(
-            &[ResolvedCollapse {
-                range,
-                start_absolute: 0,
-                end_absolute: 0,
-            }],
-            3,
-        );
-
-        assert_eq!(collapsed.rows.len(), 1);
-        assert!(matches!(
-            collapsed.rows[0].kind,
-            ProjectedRowKind::CollapsedSummary {
-                hidden_range,
-                hidden_display_rows: 1,
-                ..
-            } if hidden_range == range
-        ));
-        assert!(collapsed.rows[0].raw_slices.is_empty());
-        assert!(collapsed.rows[0].row_source.is_none());
-    }
-
-    #[test]
-    fn collapse_policy_is_idempotent_and_never_wraps_its_revision() {
-        let mut policy = ProjectionPolicy::new();
-        assert!(policy.collapse(7));
-        assert!(!policy.collapse(7));
-        assert!(policy.is_collapsed(7));
-        assert!(policy.expand(7));
-        assert!(!policy.expand(7));
-        assert!(policy.is_identity());
-
-        policy.revision = u64::MAX;
-        assert!(!policy.collapse(8));
-        assert!(!policy.is_collapsed(8));
-    }
-
-    #[test]
-    fn batch_collapse_is_one_idempotent_transaction_and_refuses_overflow_atomically() {
-        let mut policy = ProjectionPolicy::new();
-        policy.collapse(4);
-        let revision = policy.revision();
-        assert_eq!(policy.set_collapsed_batch(&[4, 6, 6, 8], true), 2);
-        assert_eq!(policy.revision(), revision + 1);
-        assert_eq!(
-            policy.collapsed_zone_ids().collect::<Vec<_>>(),
-            vec![4, 6, 8]
-        );
-        assert_eq!(policy.set_collapsed_batch(&[8, 6, 4], true), 0);
-        assert_eq!(policy.revision(), revision + 1);
-        assert_eq!(policy.set_collapsed_batch(&[6, 99, 6], false), 1);
-        assert_eq!(policy.revision(), revision + 2);
-        policy.revision = u64::MAX;
-        assert_eq!(policy.set_collapsed_batch(&[4, 8], false), 0);
-        assert_eq!(policy.set_collapsed_batch(&[12, 14], true), 0);
-        assert_eq!(policy.collapsed_zone_ids().collect::<Vec<_>>(), vec![4, 8]);
-    }
-
-    #[test]
-    fn collapse_of_already_trimmed_trailing_blanks_stays_identity() {
-        let row = RawRowId::new(23);
-        // History reflow already omits raw columns 2..8. Hiding a subset of
-        // those structural/non-document cells must not manufacture a summary
-        // row or leave the identity fast path.
-        let base = ProjectionPlan::identity(
-            [RawRowLayout::new(0, row, 2, [], false)],
-            std::iter::empty(),
-            8,
-        );
-        let collapsed = base.clone().splice_collapses(
-            &[ResolvedCollapse {
-                range: FinishedOutputRange {
-                    zone_id: 61,
-                    start: RawCellBoundary { row, col: 4 },
-                    end: RawCellBoundary { row, col: 6 },
-                },
-                start_absolute: 0,
-                end_absolute: 0,
-            }],
-            5,
-        );
-
-        assert!(collapsed.effective_collapsed.is_empty());
-        assert_eq!(collapsed.rows, base.rows);
-    }
-}
-
 /// One affine run in the raw/display origin map.
 ///
 /// Runs never cross a raw row or a display row. Structural cells introduced
@@ -2865,5 +2490,380 @@ impl ProjectedViewport {
                 .column
                 .saturating_add(anchor.column - span.raw_start.column),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{ProjectedSelectionAnchor, RawCellAnchor};
+    use super::{
+        FinishedOutputRange, ProjectedRowKind, ProjectionCacheKey, ProjectionMode, ProjectionPlan,
+        ProjectionPolicy, RawCellBoundary, RawRowId, RawRowLayout, RawRowSource, RawSliceOrigin,
+        RawSliceSource, ResolvedCollapse,
+    };
+    use std::collections::BTreeSet;
+
+    fn key(grid_version: u64) -> ProjectionCacheKey {
+        ProjectionCacheKey::new(
+            grid_version,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            false,
+            ProjectionMode::Identity,
+        )
+    }
+
+    #[test]
+    fn layout_key_ignores_cell_revision_but_tracks_every_topology_input() {
+        let baseline = key(10);
+        assert_eq!(baseline.layout_key(), key(11).layout_key());
+
+        let changed = [
+            ProjectionCacheKey::new(10, 9, 3, 4, 5, 6, 7, 8, false, ProjectionMode::Identity),
+            ProjectionCacheKey::new(10, 2, 9, 4, 5, 6, 7, 8, false, ProjectionMode::Identity),
+            ProjectionCacheKey::new(10, 2, 3, 9, 5, 6, 7, 8, false, ProjectionMode::Identity),
+            ProjectionCacheKey::new(10, 2, 3, 4, 9, 6, 7, 8, false, ProjectionMode::Identity),
+            ProjectionCacheKey::new(10, 2, 3, 4, 5, 9, 7, 8, false, ProjectionMode::Identity),
+            ProjectionCacheKey::new(10, 2, 3, 4, 5, 6, 9, 8, false, ProjectionMode::Identity),
+            ProjectionCacheKey::new(10, 2, 3, 4, 5, 6, 7, 9, false, ProjectionMode::Identity),
+            ProjectionCacheKey::new(10, 2, 3, 4, 5, 6, 7, 8, true, ProjectionMode::Identity),
+            ProjectionCacheKey::new(10, 2, 3, 4, 5, 6, 7, 8, false, ProjectionMode::Bypass),
+        ];
+        for changed in changed {
+            assert_ne!(baseline.layout_key(), changed.layout_key());
+        }
+    }
+
+    #[test]
+    fn identity_plan_reflows_history_but_keeps_grid_as_a_hard_boundary() {
+        let history_first = RawRowId::new(1);
+        let history_second = RawRowId::new(2);
+        let blank_history = RawRowId::new(3);
+        let grid_row = RawRowId::new(4);
+        let plan = ProjectionPlan::identity(
+            [
+                RawRowLayout::new(0, history_first, 3, [], true),
+                RawRowLayout::new(1, history_second, 3, [], false),
+                RawRowLayout::new(2, blank_history, 0, [], false),
+            ],
+            [RawRowLayout::new(3, grid_row, 0, [], true)],
+            4,
+        );
+
+        assert_eq!(plan.cols, 4);
+        assert_eq!(plan.rows.len(), 4);
+        assert_eq!(plan.raw_slice_count, 4);
+
+        let first = &plan.rows[0];
+        assert!(first.wrapped);
+        assert_eq!(first.raw_slices.len(), 2);
+        assert_eq!(
+            first.raw_slices[0].source,
+            RawSliceSource {
+                absolute_row: 0,
+                col_start: 0,
+            }
+        );
+        assert_eq!(first.raw_slices[0].len, 3);
+        assert_eq!(first.raw_slices[1].view_col_start, 3);
+        assert_eq!(
+            first.raw_slices[1].origin,
+            Some(RawSliceOrigin {
+                row: history_second,
+                col_start: 0,
+            })
+        );
+        assert_eq!(first.raw_slices[1].len, 1);
+
+        let second = &plan.rows[1];
+        assert!(!second.wrapped);
+        assert_eq!(second.raw_slices.len(), 1);
+        assert_eq!(second.raw_slices[0].view_col_start, 0);
+        assert_eq!(second.raw_slices[0].source.col_start, 1);
+        assert_eq!(second.raw_slices[0].len, 2);
+        assert_eq!(
+            second.row_source,
+            Some(RawRowSource {
+                raw_row: history_second,
+                raw_absolute_row: 1,
+            })
+        );
+
+        let blank = &plan.rows[2];
+        assert!(blank.raw_slices.is_empty());
+        assert_eq!(
+            blank.row_source,
+            Some(RawRowSource {
+                raw_row: blank_history,
+                raw_absolute_row: 2,
+            })
+        );
+        assert!(!blank.wrapped);
+
+        let grid = &plan.rows[3];
+        assert_eq!(grid.raw_slices.len(), 1);
+        assert_eq!(grid.raw_slices[0].source.absolute_row, 3);
+        assert_eq!(grid.raw_slices[0].len, 4);
+        assert!(grid.wrapped, "grid wrap metadata must not join rows");
+
+        assert_eq!(plan.raw_rows[0].first_view_row, Some(0));
+        assert_eq!(plan.raw_rows[0].last_view_row, Some(0));
+        assert_eq!(plan.raw_rows[1].first_view_row, Some(0));
+        assert_eq!(plan.raw_rows[1].last_view_row, Some(1));
+        assert_eq!(plan.raw_rows[2].first_view_row, Some(2));
+        assert_eq!(plan.raw_rows[2].last_view_row, Some(2));
+        assert_eq!(plan.raw_rows[3].first_view_row, Some(3));
+        assert_eq!(plan.raw_rows[3].last_view_row, Some(3));
+    }
+
+    #[test]
+    fn selection_cell_anchor_fails_closed_when_live_trailing_blank_is_trimmed() {
+        let row_id = RawRowId::new(44);
+        let trailing_blank = ProjectedSelectionAnchor::Cell(RawCellAnchor { row_id, column: 10 });
+
+        // Live grid rows expose stable origins through the full terminal
+        // width, including trailing blank cells.
+        let live = ProjectionPlan::identity(
+            std::iter::empty(),
+            [RawRowLayout::new(0, row_id, 4, [], false)],
+            12,
+        );
+        assert_eq!(
+            live.selection_point_for_anchor(trailing_blank),
+            Some((0, 10))
+        );
+
+        // Once the same physical row enters compressed history, only its four
+        // active cells remain. Reusing row identity here would silently change
+        // a selected space into an empty string.
+        let history = ProjectionPlan::identity(
+            [RawRowLayout::new(0, row_id, 4, [], false)],
+            std::iter::empty(),
+            12,
+        );
+        assert_eq!(history.selection_point_for_anchor(trailing_blank), None);
+    }
+
+    #[test]
+    fn identity_plan_keeps_untracked_sources_without_claiming_origins() {
+        let plan = ProjectionPlan::identity(
+            [RawRowLayout::new(0, RawRowId::UNTRACKED, 2, [], false)],
+            [RawRowLayout::new(1, RawRowId::UNTRACKED, 0, [], false)],
+            5,
+        );
+
+        assert_eq!(plan.rows.len(), 2);
+        let history = &plan.rows[0];
+        assert_eq!(
+            history.raw_slices[0].source,
+            RawSliceSource {
+                absolute_row: 0,
+                col_start: 0,
+            }
+        );
+        assert_eq!(history.raw_slices[0].len, 2);
+        assert_eq!(history.raw_slices[0].origin, None);
+        assert_eq!(history.row_source, None);
+
+        let grid = &plan.rows[1];
+        assert_eq!(grid.raw_slices[0].source.absolute_row, 1);
+        assert_eq!(grid.raw_slices[0].len, 5);
+        assert_eq!(grid.raw_slices[0].origin, None);
+        assert_eq!(grid.row_source, None);
+    }
+
+    #[test]
+    fn identity_plan_width_one_skips_wide_continuation_and_marks_body() {
+        let row = RawRowId::new(7);
+        let plan = ProjectionPlan::identity(
+            [RawRowLayout::new(0, row, 3, [1], false)],
+            std::iter::empty(),
+            1,
+        );
+
+        assert_eq!(plan.rows.len(), 2);
+        assert_eq!(plan.raw_slice_count, 2);
+        assert_eq!(plan.rows[0].raw_slices[0].source.col_start, 0);
+        assert!(plan.rows[0].raw_slices[0].narrow_wide_body);
+        assert!(plan.rows[0].wrapped);
+        assert_eq!(plan.rows[1].raw_slices[0].source.col_start, 2);
+        assert!(!plan.rows[1].raw_slices[0].narrow_wide_body);
+        assert!(!plan.rows[1].wrapped);
+        assert_eq!(plan.raw_rows[0].first_view_row, Some(0));
+        assert_eq!(plan.raw_rows[0].last_view_row, Some(1));
+    }
+
+    #[test]
+    fn identity_plan_never_splits_a_wide_pair_at_a_reflow_boundary() {
+        let row = RawRowId::new(9);
+        let plan = ProjectionPlan::identity(
+            [RawRowLayout::new(0, row, 7, [4], false)],
+            std::iter::empty(),
+            4,
+        );
+
+        assert_eq!(plan.rows.len(), 2);
+        assert_eq!(plan.rows[0].raw_slices[0].len, 3);
+        assert!(plan.rows[0].wrapped);
+        assert_eq!(plan.rows[1].raw_slices[0].source.col_start, 3);
+        assert_eq!(plan.rows[1].raw_slices[0].len, 4);
+        assert!(!plan.rows[1].wrapped);
+    }
+
+    #[test]
+    fn collapse_splice_keeps_two_disjoint_ranges_on_one_raw_row() {
+        let row = RawRowId::new(21);
+        let base = ProjectionPlan::identity(
+            std::iter::empty(),
+            [RawRowLayout::new(0, row, 12, [], false)],
+            12,
+        );
+        // Deliberately reverse raw order: caller iteration order is policy
+        // order, not a geometry contract.
+        let collapses = [
+            ResolvedCollapse {
+                range: FinishedOutputRange {
+                    zone_id: 42,
+                    start: RawCellBoundary { row, col: 6 },
+                    end: RawCellBoundary { row, col: 8 },
+                },
+                start_absolute: 0,
+                end_absolute: 0,
+            },
+            ResolvedCollapse {
+                range: FinishedOutputRange {
+                    zone_id: 41,
+                    start: RawCellBoundary { row, col: 2 },
+                    end: RawCellBoundary { row, col: 4 },
+                },
+                start_absolute: 0,
+                end_absolute: 0,
+            },
+        ];
+
+        let collapsed = base.splice_collapses(&collapses, 9);
+
+        assert_eq!(collapsed.effective_collapsed, BTreeSet::from([41, 42]));
+        assert_eq!(
+            collapsed
+                .rows
+                .iter()
+                .filter(|row| matches!(row.kind, ProjectedRowKind::CollapsedSummary { .. }))
+                .count(),
+            2
+        );
+        let raw: Vec<_> = collapsed
+            .rows
+            .iter()
+            .flat_map(|row| row.raw_slices.iter())
+            .map(|slice| (slice.source.col_start, slice.len, slice.view_col_start))
+            .collect();
+        assert_eq!(raw, vec![(0, 2, 0), (4, 2, 4), (8, 4, 8)]);
+    }
+
+    #[test]
+    fn collapse_splice_counts_a_real_empty_history_row_without_cell_origins() {
+        let row = RawRowId::new(22);
+        let base = ProjectionPlan::identity(
+            [RawRowLayout::new(0, row, 0, [], false)],
+            std::iter::empty(),
+            8,
+        );
+        assert!(base.rows[0].raw_slices.is_empty());
+        let range = FinishedOutputRange {
+            zone_id: 51,
+            start: RawCellBoundary { row, col: 0 },
+            end: RawCellBoundary { row, col: 8 },
+        };
+
+        let collapsed = base.splice_collapses(
+            &[ResolvedCollapse {
+                range,
+                start_absolute: 0,
+                end_absolute: 0,
+            }],
+            3,
+        );
+
+        assert_eq!(collapsed.rows.len(), 1);
+        assert!(matches!(
+            collapsed.rows[0].kind,
+            ProjectedRowKind::CollapsedSummary {
+                hidden_range,
+                hidden_display_rows: 1,
+                ..
+            } if hidden_range == range
+        ));
+        assert!(collapsed.rows[0].raw_slices.is_empty());
+        assert!(collapsed.rows[0].row_source.is_none());
+    }
+
+    #[test]
+    fn collapse_policy_is_idempotent_and_never_wraps_its_revision() {
+        let mut policy = ProjectionPolicy::new();
+        assert!(policy.collapse(7));
+        assert!(!policy.collapse(7));
+        assert!(policy.is_collapsed(7));
+        assert!(policy.expand(7));
+        assert!(!policy.expand(7));
+        assert!(policy.is_identity());
+
+        policy.revision = u64::MAX;
+        assert!(!policy.collapse(8));
+        assert!(!policy.is_collapsed(8));
+    }
+
+    #[test]
+    fn batch_collapse_is_one_idempotent_transaction_and_refuses_overflow_atomically() {
+        let mut policy = ProjectionPolicy::new();
+        policy.collapse(4);
+        let revision = policy.revision();
+        assert_eq!(policy.set_collapsed_batch(&[4, 6, 6, 8], true), 2);
+        assert_eq!(policy.revision(), revision + 1);
+        assert_eq!(
+            policy.collapsed_zone_ids().collect::<Vec<_>>(),
+            vec![4, 6, 8]
+        );
+        assert_eq!(policy.set_collapsed_batch(&[8, 6, 4], true), 0);
+        assert_eq!(policy.revision(), revision + 1);
+        assert_eq!(policy.set_collapsed_batch(&[6, 99, 6], false), 1);
+        assert_eq!(policy.revision(), revision + 2);
+        policy.revision = u64::MAX;
+        assert_eq!(policy.set_collapsed_batch(&[4, 8], false), 0);
+        assert_eq!(policy.set_collapsed_batch(&[12, 14], true), 0);
+        assert_eq!(policy.collapsed_zone_ids().collect::<Vec<_>>(), vec![4, 8]);
+    }
+
+    #[test]
+    fn collapse_of_already_trimmed_trailing_blanks_stays_identity() {
+        let row = RawRowId::new(23);
+        // History reflow already omits raw columns 2..8. Hiding a subset of
+        // those structural/non-document cells must not manufacture a summary
+        // row or leave the identity fast path.
+        let base = ProjectionPlan::identity(
+            [RawRowLayout::new(0, row, 2, [], false)],
+            std::iter::empty(),
+            8,
+        );
+        let collapsed = base.clone().splice_collapses(
+            &[ResolvedCollapse {
+                range: FinishedOutputRange {
+                    zone_id: 61,
+                    start: RawCellBoundary { row, col: 4 },
+                    end: RawCellBoundary { row, col: 6 },
+                },
+                start_absolute: 0,
+                end_absolute: 0,
+            }],
+            5,
+        );
+
+        assert!(collapsed.effective_collapsed.is_empty());
+        assert_eq!(collapsed.rows, base.rows);
     }
 }

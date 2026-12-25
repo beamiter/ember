@@ -1187,7 +1187,7 @@ impl CommandPalette {
     fn result_count(&self) -> usize {
         self.quick_select
             .as_ref()
-            .map_or_else(|| self.search_results.len(), |(_, picker)| picker.len())
+            .map_or(self.search_results.len(), |(_, picker)| picker.len())
     }
 
     /// 选择下一个命令
