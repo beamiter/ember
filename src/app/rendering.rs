@@ -1308,8 +1308,9 @@ fn block_workspace_control(
     let label_text = if effectively_enabled {
         egui::RichText::new(label)
     } else {
-        egui::RichText::new(label)
-            .color(crate::glass_shell::rgba(crate::glass_shell::token::DISABLED_TEXT))
+        egui::RichText::new(label).color(crate::glass_shell::rgba(
+            crate::glass_shell::token::DISABLED_TEXT,
+        ))
     };
     let response = ui
         .push_id(label, |ui| {

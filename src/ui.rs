@@ -4058,8 +4058,8 @@ impl TerminalRenderer {
         for summary in summaries {
             let hovered = hovered_row == Some(summary.row);
             let (_, row_height) = snapped_span(content_rect.top(), summary.row, line_height);
-            let row_top =
-                self.canvas_row_content(content_rect, summary.row).top() + summary.row as f32 * line_height;
+            let row_top = self.canvas_row_content(content_rect, summary.row).top()
+                + summary.row as f32 * line_height;
             let y = row_top + row_height * 0.5;
             let Some(clip) = collapsed_summary_clip(content_rect, y, row_height, self.char_width)
             else {
@@ -4070,11 +4070,7 @@ impl TerminalRenderer {
                 label.push_str("  Preview: ");
                 label.push_str(&summary.preview);
             }
-            let text_color = if hovered {
-                fg
-            } else {
-                fg.gamma_multiply(0.84)
-            };
+            let text_color = if hovered { fg } else { fg.gamma_multiply(0.84) };
             let galley = painter.layout_no_wrap(label, font.clone(), text_color);
             let pad_x = (self.char_width * 0.65).max(6.0);
             let pill_left = content_rect.left() + (self.char_width * 0.35).max(3.0);
@@ -5547,7 +5543,8 @@ impl TerminalRenderer {
         let accent = self.block_accent_color();
         let fg = self.theme.terminal_foreground();
         for entry in entries {
-            let Some(rect) = self.unified_entry_rect(entry, content_rect, line_height, viewport_rows)
+            let Some(rect) =
+                self.unified_entry_rect(entry, content_rect, line_height, viewport_rows)
             else {
                 continue;
             };
@@ -5567,7 +5564,12 @@ impl TerminalRenderer {
                 ))
             } else if matches!(entry.outcome, BlockOutcome::Failed(_)) {
                 let err = self.block_outcome_color(entry.outcome);
-                Some(Color32::from_rgba_unmultiplied(err.r(), err.g(), err.b(), 16))
+                Some(Color32::from_rgba_unmultiplied(
+                    err.r(),
+                    err.g(),
+                    err.b(),
+                    16,
+                ))
             } else if entry.hovered && !entry.live {
                 Some(Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 9))
             } else {
@@ -5599,7 +5601,8 @@ impl TerminalRenderer {
         let panel_bg = self.theme.ui.panel_bg;
 
         for entry in entries {
-            let Some(rect) = self.unified_entry_rect(entry, content_rect, line_height, viewport_rows)
+            let Some(rect) =
+                self.unified_entry_rect(entry, content_rect, line_height, viewport_rows)
             else {
                 continue;
             };
@@ -5631,7 +5634,10 @@ impl TerminalRenderer {
             let rail_left = (content_rect.left() - rail_width - 1.5).max(content_rect.left() - 6.0);
             let rail_rect = egui::Rect::from_min_max(
                 egui::pos2(rail_left, rect.top() + 1.0),
-                egui::pos2(rail_left + rail_width, (rect.bottom() - 1.0).max(rect.top() + 2.0)),
+                egui::pos2(
+                    rail_left + rail_width,
+                    (rect.bottom() - 1.0).max(rect.top() + 2.0),
+                ),
             );
             painter.rect_filled(
                 rail_rect,
@@ -6351,7 +6357,8 @@ impl TerminalRenderer {
             .map(|rect| {
                 egui::pos2(
                     (rect.left() + 12.0).min(rect.right()),
-                    (rect.top() + line_height).clamp(content_rect.top() + 4.0, content_rect.bottom() - 4.0),
+                    (rect.top() + line_height)
+                        .clamp(content_rect.top() + 4.0, content_rect.bottom() - 4.0),
                 )
             });
         let block_row_backdrops = if let Some(entries) = block_chrome.as_deref() {
@@ -15857,7 +15864,13 @@ mod transcript_canvas_tests {
             content.top() + (finished.span.first_row as f32 + 0.5) * renderer.line_height,
         );
         let target = renderer
-            .unified_block_at_position(&entries, hit_pos, content, renderer.line_height, retained.rows())
+            .unified_block_at_position(
+                &entries,
+                hit_pos,
+                content,
+                renderer.line_height,
+                retained.rows(),
+            )
             .expect("right-click inside Unified completed zone should resolve target");
         assert_eq!(target.id, finished.id);
     }
