@@ -6658,8 +6658,14 @@ impl TerminalRenderer {
                 pos.x >= (content_rect.left() - 6.0).max(0.0)
                     && pos.x < content_rect.left()
                     && unified_chrome.as_deref().is_some_and(|entries| {
-                        self.unified_block_at_position(entries, pos, content_rect, line_height, rows)
-                            .is_some()
+                        self.unified_block_at_position(
+                            entries,
+                            pos,
+                            content_rect,
+                            line_height,
+                            rows,
+                        )
+                        .is_some()
                     })
             })
         {

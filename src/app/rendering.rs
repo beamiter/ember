@@ -1832,7 +1832,14 @@ fn draw_block_workspace(
             action = Some(BlockWorkspaceAction::Target(Target::CopyBlocks));
         }
         if inner.width() >= 560.0
-            && fits(row, if snapshot.bookmarked { "★ Saved" } else { "☆ Save" })
+            && fits(
+                row,
+                if snapshot.bookmarked {
+                    "★ Saved"
+                } else {
+                    "☆ Save"
+                },
+            )
             && block_workspace_control(
                 row,
                 focus,
@@ -1903,9 +1910,7 @@ fn draw_block_workspace(
                     crate::glass_shell::rgba(crate::glass_shell::token::ACCENT_TOP),
                 ))
                 .min_size(egui::vec2(0.0, BLOCK_WORKSPACE_ROW_HEIGHT));
-                let response = row
-                    .push_id("Go live", |ui| ui.add_enabled(true, btn))
-                    .inner;
+                let response = row.push_id("Go live", |ui| ui.add_enabled(true, btn)).inner;
                 focus.controls.push(response.id);
                 if response.enabled() {
                     focus.control_rects.push(response.rect);
