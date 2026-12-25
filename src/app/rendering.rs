@@ -2461,6 +2461,7 @@ impl TerminalApp {
             renderer.block_compact = self.renderer.block_compact;
             renderer.gpu_rendering = self.renderer.gpu_rendering;
             renderer.wgpu_render_state = self.renderer.wgpu_render_state.clone();
+            renderer.set_window_stream_audio(self.stream_audio.clone());
             renderer.sync_font_metrics(ctx);
             self.pane_renderers.push(renderer);
         }

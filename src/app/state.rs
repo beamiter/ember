@@ -223,6 +223,7 @@ pub struct TerminalApp {
     pub(crate) codex_file: super::codex_file::State,
     pub(crate) vim9_shell_entry_session: Option<String>,
     pub renderer: TerminalRenderer,
+    pub(crate) stream_audio: crate::ui::WindowStreamAudio,
     pub(crate) terminal_font_pixels_per_point: f32,
     pub clipboard: Option<ClipboardManager>,
     /// Serializes OSC 5522 clipboard reads. Clipboard owners are external

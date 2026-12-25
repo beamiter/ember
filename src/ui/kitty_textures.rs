@@ -15,6 +15,38 @@ pub(crate) mod vaapi;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ENTRIES: usize = 100;
 
+/// A single visibility set spans all renderers of the native workspace.
+/// Splitting, zooming or dropping one cache cannot revoke a sibling's sound.
+#[derive(Clone, Default)]
+pub(crate) struct WindowStreamAudio(
+    Arc<parking_lot::Mutex<jterm_core::inline_media::VisibleStreamAudio<()>>>,
+);
+
+#[allow(dead_code, reason = "The native workspace drives the pass lifecycle")]
+impl WindowStreamAudio {
+    pub(crate) fn observe_visibility(&self, input: &egui::RawInput) {
+        // A hidden root may receive only logic ticks, or still paint because
+        // a child viewport is visible. Neither case should renew root audio.
+        if input.viewport_id == egui::ViewportId::ROOT && input.viewport().visible() == Some(false)
+        {
+            let mut audio = self.0.lock();
+            audio.discard_frame();
+            audio.finish_frame();
+        }
+    }
+
+    pub(crate) fn end_pass(&self, ctx: &egui::Context, complete: bool) {
+        if ctx.viewport_id() != egui::ViewportId::ROOT {
+            return;
+        }
+        if !complete || ctx.will_discard() {
+            self.0.lock().discard_frame();
+        } else {
+            self.0.lock().finish_frame();
+        }
+    }
+}
+
 // Image ids can collide across tabs. The protocol adapter assigns each new
 // payload a process-wide revision, including replacements of the same id.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -185,6 +217,7 @@ pub(super) struct Cache {
     // An evicted view may still be referenced by this pass's mesh.
     retired: Vec<Native>,
     pub(super) provider: Option<VideoTextureProvider>,
+    pub(super) stream_audio: Option<super::WindowStreamAudio>,
     #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
     vaapi: vaapi::Streams,
     bytes: usize,
@@ -195,6 +228,7 @@ impl Default for Cache {
         Self {
             retired: Vec::new(),
             provider: None,
+            stream_audio: None,
             #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
             vaapi: Default::default(),
             entries: LruCache::new(NonZeroUsize::new(MAX_ENTRIES).unwrap()),
@@ -455,8 +489,18 @@ impl Cache {
             key.width = image.width;
             key.height = image.height;
         }
-        let stream = stream_raster
-            .and_then(|raster| jterm_core::inline_media::sample_stream(raster, now, true));
+        let stream = stream_raster.and_then(|raster| {
+            // Only visible placements reaching the built-in decoder count.
+            // Host textures and VA-API have independent playback owners.
+            let owner = self.stream_audio.is_none()
+                || (ctx.viewport_id() == egui::ViewportId::ROOT
+                    && ctx.input(|input| input.viewport().visible() != Some(false)));
+            let sample = jterm_core::inline_media::sample_stream(raster, now, owner)?;
+            if let Some(audio) = self.stream_audio.as_ref().filter(|_| owner) {
+                audio.0.lock().mark((), raster);
+            }
+            Some(sample)
+        });
         let (frame, data, next) = if let Some(sample) = &stream {
             (sample.index, sample.rgba.as_slice(), sample.next_in)
         } else if let Some(playback) = &image.playback {
@@ -540,6 +584,115 @@ mod tests {
             height,
             data: Arc::new(vec![255; (width * height * 4) as usize]),
         }
+    }
+
+    fn audio_stream() -> KittyImage {
+        use jterm_core::inline_media::{
+            decode_extended, take_stream_input, Playback, MAX_MEDIA_PIXELS_BYTES,
+        };
+        let mut packet = jterm_engine::terminal::STREAM_MAGIC.to_vec();
+        packet.extend(1u64.to_be_bytes());
+        packet.extend([0, 0, 0, 0, 0, 1, 0, 1, 24, 1]);
+        let raster = Arc::new(decode_extended(&packet, MAX_MEDIA_PIXELS_BYTES).unwrap());
+        // Test the real sampler without starting an external decoder.
+        drop(take_stream_input(&raster).unwrap());
+        let mut stream = image(1, 1, 1);
+        stream.playback = Some(Arc::new(Playback::new(raster)));
+        stream
+    }
+
+    #[test]
+    fn stream_audio_survives_pane_changes_and_commits_only_the_last_complete_pass() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+        let audio = WindowStreamAudio::default();
+        let pane = || Cache {
+            stream_audio: Some(audio.clone()),
+            ..Default::default()
+        };
+        let mut first = pane();
+        let mut second = pane();
+        let stream = audio_stream();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(8., 8.));
+        let offscreen = rect.translate(egui::vec2(8., 0.));
+        let _ = ctx.run_ui(Default::default(), |_| {
+            first.get(&ctx, &stream, rect, rect, 1.).unwrap();
+            audio.end_pass(&ctx, true);
+        });
+        drop(first);
+        assert!(!audio.0.lock().is_empty());
+        let _ = ctx.run_ui(Default::default(), |_| {
+            audio.end_pass(&ctx, false);
+        });
+        assert!(!audio.0.lock().is_empty());
+
+        for visible_on_last_pass in [true, false] {
+            let mut passes = 0;
+            let _ = ctx.run_ui(Default::default(), |_| {
+                let last = passes == 1;
+                let visible = last == visible_on_last_pass;
+                let placement = if visible { rect } else { offscreen };
+                assert_eq!(
+                    second.get(&ctx, &stream, placement, rect, 1.).is_some(),
+                    visible
+                );
+                if !last {
+                    ctx.request_discard("collect terminal output before presenting");
+                }
+                audio.end_pass(&ctx, true);
+                assert_eq!(audio.0.lock().is_empty(), last && !visible);
+                passes += 1;
+            });
+            assert_eq!(passes, 2);
+        }
+    }
+
+    #[test]
+    fn stream_audio_ignores_focus_and_children_and_stops_on_explicit_root_hide() {
+        let ctx = egui::Context::default();
+        let audio = WindowStreamAudio::default();
+        let mut pane = Cache {
+            stream_audio: Some(audio.clone()),
+            ..Default::default()
+        };
+        let stream = audio_stream();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(8., 8.));
+        let mut paint = |input| {
+            let _ = ctx.run_ui(input, |_| {
+                pane.get(&ctx, &stream, rect, rect, 1.).unwrap();
+                audio.end_pass(&ctx, true);
+            });
+        };
+        let mut root = egui::RawInput {
+            focused: false,
+            ..Default::default()
+        };
+        paint(root.clone());
+        audio.observe_visibility(&root);
+        let _ = ctx.run_logic(&root, |_| {});
+        assert!(!audio.0.lock().is_empty());
+
+        let child_id = egui::ViewportId::from_hash_of("observer");
+        let mut child = egui::RawInput {
+            viewport_id: child_id,
+            ..Default::default()
+        };
+        child.viewports.entry(child_id).or_default().occluded = Some(true);
+        audio.observe_visibility(&child);
+        let _ = ctx.run_ui(child.clone(), |_| audio.end_pass(&ctx, true));
+        assert!(!audio.0.lock().is_empty());
+
+        root.viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .minimized = Some(true);
+        audio.observe_visibility(&root);
+        assert!(audio.0.lock().is_empty());
+        // eframe may still draw the hidden root for a visible child.
+        paint(root);
+        child.viewports.entry(child_id).or_default().occluded = Some(false);
+        paint(child);
+        assert!(audio.0.lock().is_empty());
     }
 
     #[test]

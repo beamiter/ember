@@ -19,6 +19,7 @@ use jterm_engine::input::{
 #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
 pub(crate) use kitty_textures::vaapi::setup as vaapi_setup;
 pub use kitty_textures::VideoTextureFrame;
+pub(crate) use kitty_textures::WindowStreamAudio;
 use smallvec::SmallVec;
 use std::borrow::Cow;
 
@@ -2164,6 +2165,11 @@ pub struct TerminalRenderer {
 }
 
 impl TerminalRenderer {
+    #[allow(dead_code, reason = "Installed by the native workspace")]
+    pub(crate) fn set_window_stream_audio(&mut self, audio: WindowStreamAudio) {
+        self.texture_cache.stream_audio = Some(audio);
+    }
+
     /// Install an optional GPU-resident video source before playback starts.
     /// The callback is local to this renderer and only runs on the WGPU path.
     pub fn set_video_texture_provider(&mut self, provider: Option<VideoTextureProvider>) {

@@ -3657,6 +3657,8 @@ impl TerminalApp {
         renderer.block_compact = cfg.block_compact;
         renderer.gpu_rendering = cfg.gpu_rendering;
         renderer.wgpu_render_state = wgpu_render_state.clone();
+        let stream_audio = ui::WindowStreamAudio::default();
+        renderer.set_window_stream_audio(stream_audio.clone());
 
         // 布局引用稳定 session ID，因此某个 shell 恢复失败时可以只折叠
         // 对应分支；旧版/损坏快照则从真正的活跃 session 回退到单 pane。
@@ -3724,6 +3726,7 @@ impl TerminalApp {
             vim9_shell_tabs: Default::default(),
             codex_file: Default::default(),
             renderer,
+            stream_audio,
             terminal_font_pixels_per_point,
             clipboard,
             clipboard_request_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -7023,6 +7026,7 @@ impl eframe::App for TerminalApp {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.stream_audio.observe_visibility(raw_input);
         if raw_input.viewport_id != egui::ViewportId::ROOT {
             // Child viewers have no keyboard, drop, scroll or global zoom authority.
             // Keep only pointer events for their own Close observer button.
@@ -7272,6 +7276,7 @@ impl eframe::App for TerminalApp {
             self.apply_font_size_change(ctx);
         }
         self.organism.eva.begin_trace_draw();
+        let mut workspace_drawn = false;
         (|| {
             // Capture before any command, panel, dialog, or pane interaction in
             // this frame. SSH follow is drained only after rendering, so a first
@@ -10189,6 +10194,7 @@ impl eframe::App for TerminalApp {
                         || link_press_override,
                     trace_terminal_output,
                 );
+                workspace_drawn = true;
             }
             #[cfg(target_os = "linux")]
             self.organism.eva.register_wayland_owner(ctx, frame);
@@ -10353,6 +10359,8 @@ impl eframe::App for TerminalApp {
             self.finish_terminal_ime_reset(ctx);
             self.poll_codex_file(ctx);
         })();
+        // Include every split and any request_discard made after painting.
+        self.stream_audio.end_pass(ctx, workspace_drawn);
         self.sync_terminal_focus(
             ctx,
             ctx.input(|input| input.viewport().focused.unwrap_or(true)),
