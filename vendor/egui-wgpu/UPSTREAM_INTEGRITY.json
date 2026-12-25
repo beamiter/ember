@@ -3,11 +3,13 @@
   "upstream_revision": "49682f8baa058bf49e011035cfbd6e825f88a5ef",
   "changed_files": [
     "Cargo.toml",
+    "src/capture.rs",
     "src/egui.wgsl",
     "src/lib.rs",
     "src/renderer.rs",
     "src/setup.rs",
-    "src/winit.rs"
+    "src/winit.rs",
+    "src/winit/stream_layer.rs"
   ],
   "files": {
     ".cargo_vcs_info.json": {
@@ -32,7 +34,7 @@
     },
     "src/capture.rs": {
       "upstream_sha256": "c16f0548435842ce212b4aa5d8ec84b9b6ef9868e95c7cf285bf85ac3ab952fb",
-      "local_sha256": "c16f0548435842ce212b4aa5d8ec84b9b6ef9868e95c7cf285bf85ac3ab952fb"
+      "local_sha256": "a2327e0ad8d0d7d038114219f25e6a2ee0cda5980408b1477d00d760084c466a"
     },
     "src/egui.wgsl": {
       "upstream_sha256": "3f29892e50fa5363a1945d0d969f130ab5b61add4280d9d711d7902499857a9f",
@@ -44,7 +46,7 @@
     },
     "src/renderer.rs": {
       "upstream_sha256": "f12f5b914c3fe042d025f9ec11e6890607bf774125772b0ae900677cb63465f4",
-      "local_sha256": "09b4e13698b5d91f9289e4af6d944f76809d00d3fd459e4d7c66b409954f7ae3"
+      "local_sha256": "657cf8c5bd81650729b4767b9859c86ad7e66c4732e55ec67fada2c626bfafe8"
     },
     "src/setup.rs": {
       "upstream_sha256": "c438389fc2b4e8a4d5dfe2eef57c76caed3cb2c199f9f15d7f80b105cf4246bf",
@@ -56,7 +58,11 @@
     },
     "src/winit.rs": {
       "upstream_sha256": "700364b7fe1fe2b8f6b1fc28f1a8cf58b6c78bf63e7849cdfded18461470fe2e",
-      "local_sha256": "51e6b65d5bf3b5664f447680aa9d94e4a48d4282d9c8ef0bdbc02d62cdf3c3dc"
+      "local_sha256": "f22897e9ac9c2cbb22acf60ad587d10ba00a346b6e76b7d761f377c5bbc1e0c4"
+    },
+    "src/winit/stream_layer.rs": {
+      "upstream_sha256": null,
+      "local_sha256": "80a8f9527bc4b9e94b5e8d2e6fc0f7b13448fabb08ff9ed77164a39e66123e93"
     }
   }
 }

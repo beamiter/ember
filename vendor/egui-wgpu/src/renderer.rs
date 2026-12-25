@@ -251,6 +251,11 @@ pub struct Renderer {
     /// sampler.
     textures: HashMap<epaint::TextureId, Texture>,
     next_user_texture_id: u64,
+    // Source generation for the optional software-GL background cache.
+    #[cfg(feature = "winit")]
+    pub(crate) managed_revision: Option<u64>,
+    #[cfg(feature = "winit")]
+    pub(crate) stream_pass: Option<(egui::ViewportId, u64, epaint::TextureId)>,
     samplers: HashMap<epaint::textures::TextureOptions, wgpu::Sampler>,
 
     options: RendererOptions,
@@ -646,10 +651,27 @@ impl Renderer {
             texture_bind_group_layout,
             textures: HashMap::default(),
             next_user_texture_id: 0,
+            #[cfg(feature = "winit")]
+            managed_revision: Some(0),
+            #[cfg(feature = "winit")]
+            stream_pass: None,
             samplers: HashMap::default(),
             options,
             callback_resources: CallbackResources::default(),
         }
+    }
+
+    /// Permit the software GL painter to reuse a matching background for
+    /// this one video pass. The video itself is always drawn live. Only
+    /// opt in when managed textures are written via this renderer.
+    #[cfg(feature = "winit")]
+    pub fn note_stream_pass(
+        &mut self,
+        id: egui::ViewportId,
+        pass: u64,
+        texture: epaint::TextureId,
+    ) {
+        self.stream_pass = Some((id, pass, texture));
     }
 
     /// Executes the egui renderer onto an existing wgpu renderpass.
@@ -668,6 +690,18 @@ impl Renderer {
         paint_jobs: &[epaint::ClippedPrimitive],
         screen_descriptor: &ScreenDescriptor,
     ) {
+        self.render_from_mesh(render_pass, paint_jobs, screen_descriptor, 0);
+    }
+
+    // update_buffers allocates slices only for meshes (including fully
+    // clipped ones). The offset counts meshes, never paint callbacks.
+    pub(crate) fn render_from_mesh(
+        &self,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        paint_jobs: &[epaint::ClippedPrimitive],
+        screen_descriptor: &ScreenDescriptor,
+        offset: usize,
+    ) {
         profiling::function_scope!();
 
         let pixels_per_point = screen_descriptor.pixels_per_point;
@@ -678,8 +712,8 @@ impl Renderer {
         let mut needs_reset = true;
         let mut drawing_vertex_colors = false;
 
-        let mut index_buffer_slices = self.index_buffer.slices.iter();
-        let mut vertex_buffer_slices = self.vertex_buffer.slices.iter();
+        let mut index_buffer_slices = self.index_buffer.slices[offset..].iter();
+        let mut vertex_buffer_slices = self.vertex_buffer.slices[offset..].iter();
 
         for epaint::ClippedPrimitive {
             clip_rect,
@@ -815,6 +849,10 @@ impl Renderer {
     ) {
         profiling::function_scope!();
 
+        #[cfg(feature = "winit")]
+        if matches!(id, epaint::TextureId::Managed(_)) {
+            self.managed_revision = self.managed_revision.and_then(|n| n.checked_add(1));
+        }
         let width = image_delta.image.width() as u32;
         let height = image_delta.image.height() as u32;
 
@@ -952,6 +990,10 @@ impl Renderer {
     }
 
     pub fn free_texture(&mut self, id: &epaint::TextureId) {
+        #[cfg(feature = "winit")]
+        if matches!(id, epaint::TextureId::Managed(_)) {
+            self.managed_revision = self.managed_revision.and_then(|n| n.checked_add(1));
+        }
         if let Some(texture) = self.textures.remove(id).and_then(|t| t.texture) {
             texture.destroy();
         }
@@ -1076,6 +1118,12 @@ impl Renderer {
     ) {
         profiling::function_scope!();
 
+        // A foreign binding may change behind our back. If it replaces
+        // a managed texture, stop caching for the rest of this renderer's life.
+        #[cfg(feature = "winit")]
+        if matches!(id, epaint::TextureId::Managed(_)) {
+            self.managed_revision = None;
+        }
         let Texture {
             bind_group: user_texture_binding,
             ..

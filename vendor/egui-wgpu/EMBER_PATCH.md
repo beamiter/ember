@@ -45,3 +45,24 @@ until the backdrop changes and never generates a presentation event. Animated
 foreground, cursor, terminal text and selections remain separate. Recheck
 pixel alignment, clipping, channel order, resize invalidation and texture
 release when rebasing this modification.
+
+## Stream playback on software GL
+
+During active inline playback, the winit painter can reuse one background
+across frames. On the second identical pass it rasterizes the leading managed
+meshes to a single-sample texture. It draws that texture at pixel coordinates
+and continues with the first user texture or callback in original order. A
+fresh drawable is fully painted on every frame. Video uploads, callbacks and
+the publication hooks stay on their original paths.
+
+A pass-local texture hint ties this optimization to the active viewport and
+video. The renderer tracks all managed texture changes. Only opt in when
+managed pixels are updated through the renderer. Changes to the device,
+viewport, clear color, scale, format, dimensions, clips, vertices, indices or
+texture IDs force a full redraw. The snapshot is limited to 2 MiB and 2048
+jobs, with at most 2,097,152 pixels of RGBA or BGRA storage. Screenshots,
+explicit native feedback, depth or MSAA, unsupported formats, oversized
+passes and non-CPU GL adapters use the ordinary renderer.
+
+Run `cargo test -p egui-wgpu --lib --locked stream_layer` from Ember and
+compare Xvfb screenshots for matching video frame IDs on llvmpipe.

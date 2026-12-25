@@ -22,6 +22,8 @@ fn trace_workspace_wait(context: &Context, stage: &str, elapsed: std::time::Dura
     }
 }
 
+mod stream_layer;
+
 struct SurfaceState {
     surface: wgpu::Surface<'static>,
     alpha_mode: wgpu::CompositeAlphaMode,
@@ -46,6 +48,7 @@ pub struct Painter {
     options: RendererOptions,
     support_transparent_backbuffer: bool,
     screen_capture_state: Option<CaptureState>,
+    stream_layer: stream_layer::Cache,
 
     instance: wgpu::Instance,
     render_state: Option<RenderState>,
@@ -64,7 +67,9 @@ impl Painter {
         self.native_feedback_pass = pass;
     }
     /// Native submission evidence, not compositor scanout proof.
-    pub fn last_presented_viewport(&self) -> Option<ViewportId> { self.last_presented_viewport }
+    pub fn last_presented_viewport(&self) -> Option<ViewportId> {
+        self.last_presented_viewport
+    }
 
     /// Manages [`wgpu`] state, including surface state, required to render egui.
     ///
@@ -95,6 +100,7 @@ impl Painter {
             options,
             support_transparent_backbuffer,
             screen_capture_state: None,
+            stream_layer: stream_layer::Cache::default(),
 
             instance,
             render_state: None,
@@ -223,6 +229,7 @@ impl Painter {
             }
         } else {
             log::warn!("No window - clearing all surfaces");
+            self.stream_layer = stream_layer::Cache::default();
             self.surfaces.clear();
         }
         Ok(())
@@ -252,6 +259,7 @@ impl Painter {
             }
         } else {
             log::warn!("No window - clearing all surfaces");
+            self.stream_layer = stream_layer::Cache::default();
             self.surfaces.clear();
         }
         Ok(())
@@ -285,6 +293,7 @@ impl Painter {
         height: u32,
         resizing: bool,
     ) {
+        self.stream_layer = stream_layer::Cache::default();
         let alpha_mode = {
             // Panic: We use the same failure mode as `resize_and_generate_depth_texture_view_and_msaa_view`
             let render_state = self
@@ -587,8 +596,10 @@ impl Painter {
             pixels_per_point,
         };
 
+        let stream_pass;
         let user_cmd_bufs = {
             let mut renderer = render_state.renderer.write();
+            stream_pass = renderer.stream_pass.take();
             #[expect(clippy::iter_over_hash_type)] // Order doesn't matter here
             for (id, image_deltas) in textures_delta.set.drain() {
                 for image_delta in image_deltas {
@@ -607,7 +618,9 @@ impl Painter {
                 // swapchain image while its predecessor awaits scene feedback.
                 let _ = render_state.queue.submit([]);
                 render_queue_guard.commands_submitted = true;
-                for id in textures_delta.free.drain() { renderer.free_texture(&id); }
+                for id in textures_delta.free.drain() {
+                    renderer.free_texture(&id);
+                }
                 return vsync_sec;
             }
 
@@ -686,6 +699,27 @@ impl Painter {
                     (texture_view, Some(&target_view))
                 });
 
+            let stream = stream_pass.and_then(|(id, pass, texture)| {
+                (id == viewport_id
+                    && Some(pass) == self.context.cumulative_pass_nr_for(id).checked_sub(1)
+                    && !capture
+                    && native_feedback_pass.is_none()
+                    && self.options.msaa_samples <= 1
+                    && self.options.depth_stencil_format.is_none())
+                .then_some(texture)
+            });
+            let copied = self.stream_layer.prepare(
+                render_state,
+                &renderer,
+                &mut encoder,
+                target_texture,
+                &screen_descriptor,
+                clipped_primitives,
+                clear_color,
+                viewport_id,
+                stream,
+            );
+
             let render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("egui_render"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -737,11 +771,20 @@ impl Painter {
             // Forgetting the pass' lifetime means that we are no longer compile-time protected from
             // runtime errors caused by accessing the parent encoder before the render pass is dropped.
             // Since we don't pass it on to the renderer, we should be perfectly safe against this mistake here!
-            renderer.render(
-                &mut render_pass.forget_lifetime(),
-                clipped_primitives,
-                &screen_descriptor,
-            );
+            {
+                let mut pass = render_pass.forget_lifetime();
+                if let Some((layer, count)) = copied {
+                    layer.blit(&mut pass);
+                    renderer.render_from_mesh(
+                        &mut pass,
+                        &clipped_primitives[count..],
+                        &screen_descriptor,
+                        count,
+                    );
+                } else {
+                    renderer.render(&mut pass, clipped_primitives, &screen_descriptor);
+                }
+            }
 
             if capture && let Some(capture_state) = &mut self.screen_capture_state {
                 capture_buffer = Some(capture_state.copy_textures(
@@ -808,16 +851,25 @@ impl Painter {
             #[cfg(target_os = "linux")]
             let published = if feedback_pass.is_some() {
                 if window.native_frame_feedback_is_surface_bound() {
-                    wgpu_hal::vulkan::publication::observe_submission(|| render_state.queue.present(output_frame)).1
+                    wgpu_hal::vulkan::publication::observe_submission(|| {
+                        render_state.queue.present(output_frame);
+                    })
+                    .1
                 } else {
-                    wgpu_hal::vulkan::publication::observe(|| render_state.queue.present(output_frame)).1
+                    wgpu_hal::vulkan::publication::observe(|| {
+                        render_state.queue.present(output_frame);
+                    })
+                    .1
                 }
             } else {
                 render_state.queue.present(output_frame);
                 false
             };
             #[cfg(not(target_os = "linux"))]
-            let published = { render_state.queue.present(output_frame); false };
+            let published = {
+                render_state.queue.present(output_frame);
+                false
+            };
             if let Some(pass) = feedback_pass {
                 window.finish_native_frame_feedback(pass, published);
             }

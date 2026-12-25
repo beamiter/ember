@@ -109,6 +109,13 @@ impl CaptureState {
         }
     }
 
+    /// Draw this texture one-to-one. No CPU readback or alpha blending.
+    pub(crate) fn blit(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
     /// Handles copying from the [`CaptureState`] texture to the surface texture and the buffer.
     /// Pass the returned buffer to [`CaptureState::read_screen_rgba`] to read the data back to the cpu.
     pub fn copy_textures(
@@ -168,9 +175,7 @@ impl CaptureState {
             multiview_mask: None,
         });
 
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind_group, &[]);
-        pass.draw(0..3, 0..1);
+        self.blit(&mut pass);
 
         buffer
     }

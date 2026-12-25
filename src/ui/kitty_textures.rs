@@ -527,7 +527,13 @@ impl Cache {
             })
         };
         if let (Some(state), Some(_)) = (native, stream.as_ref()) {
-            return painted(self.upload(image, key, state, frame, data));
+            let id = self.upload(image, key, state, frame, data);
+            if frame != 0 && next.is_some() {
+                let viewport = ctx.viewport_id();
+                let pass = ctx.cumulative_pass_nr_for(viewport);
+                state.renderer.write().note_stream_pass(viewport, pass, id);
+            }
+            return painted(id);
         }
         if let Some(entry) = self.entries.get(&key).filter(|entry| entry.frame == frame) {
             if let Texture::Managed(handle) = &entry.texture {
