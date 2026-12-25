@@ -1736,6 +1736,83 @@ mod tests {
     }
 
     #[test]
+    fn mixed_ime_and_keys_copy_once_across_a_discarded_palette_pass() {
+        use egui::{Event, ImeEvent, Key, Modifiers, OutputCommand};
+
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.max_passes = 2.try_into().unwrap());
+        let mut palette = CommandPalette::new();
+        palette.open();
+        // Give TextEdit focus before the batch containing both candidates and Ctrl+C.
+        assert_eq!(query_frame(&ctx, &mut palette, vec![]), None);
+        let up = |key| Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let preedit = |text: &str| {
+            Event::Ime(ImeEvent::Preedit {
+                text: text.into(),
+                active_range_chars: None,
+            })
+        };
+        let events = vec![
+            opening_key(Key::A, Modifiers::NONE),
+            Event::Text("a".into()),
+            up(Key::A),
+            preedit("ni"),
+            Event::Ime(ImeEvent::Commit("你".into())),
+            opening_key(Key::Enter, Modifiers::NONE),
+            up(Key::Enter),
+            preedit("hao"),
+            Event::Ime(ImeEvent::Commit("好".into())),
+            opening_key(Key::Enter, Modifiers::NONE),
+            up(Key::Enter),
+            opening_key(Key::B, Modifiers::NONE),
+            Event::Text("b".into()),
+            up(Key::B),
+            opening_key(Key::A, Modifiers::CTRL | Modifiers::COMMAND),
+            Event::Copy,
+        ];
+        let mut passes = 0;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                passes += 1;
+                ui.ctx().input_mut(|input| {
+                    assert!(!palette.guard_ime_confirmation(&mut input.events));
+                    assert!(!input.key_pressed(Key::Enter));
+                    assert_eq!(input.key_released(Key::Enter), passes == 1);
+                });
+                palette.query_edit(ui);
+                assert_eq!(palette.search_query, "a你好b");
+                assert_eq!(palette.take_confirm_action(), None);
+                if passes == 1 {
+                    ui.ctx()
+                        .request_discard("redo layout after a native input burst");
+                }
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(passes, 2);
+        let copied: Vec<_> = out
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                OutputCommand::CopyText(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(copied, ["a你好b"]);
+    }
+
+    #[test]
     fn palette_confirmation_uses_this_frames_text_and_paste() {
         for edit in [
             egui::Event::Text("Close Tab".into()),

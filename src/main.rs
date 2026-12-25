@@ -953,7 +953,11 @@ fn main() -> Result<(), eframe::Error> {
                     if native.is_some() {
                         app.output_redraw = cc.wgpu_render_state.as_ref().and_then(|state| {
                             let info = state.adapter.get_info();
-                            app::output_redraw::OutputRedraw::for_x11(info.backend, info.vendor)
+                            app::output_redraw::OutputRedraw::for_x11(
+                                info.backend,
+                                info.vendor,
+                                info.device_type,
+                            )
                         });
                     }
                 }
@@ -8363,12 +8367,17 @@ impl eframe::App for TerminalApp {
             // The shared output owner keeps any unparsed bytes with this PTY.
             // A paste confirmation opened during this batch also owns focus before
             // any following output can re-enable mode 1004.
-            let primary = {
+            let (primary, cli_input) = {
                 let mut terminal = session.terminal.lock();
                 terminal.set_host_window_focused(
                     active_terminal_focus_allowed && !terminal_input_blocked,
                 );
-                !terminal.is_alt_buffer_active()
+                let primary = !terminal.is_alt_buffer_active();
+                let cli_input = submitted_key
+                    && active_terminal_focus_allowed
+                    && !terminal_input_blocked
+                    && (!primary || terminal.inline_cli_scope_floor().is_some());
+                (primary, cli_input)
             };
             let poll_at = std::time::Instant::now();
             let uninterrupted = !accepted_terminal_input
@@ -10245,6 +10254,7 @@ impl eframe::App for TerminalApp {
                     ctx,
                     has_pending_data,
                     self.output_redraw.as_mut(),
+                    cli_input && !shell_exit_observed,
                 );
             }
 

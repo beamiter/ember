@@ -2,6 +2,7 @@
 //! visible in reverse order. A last PTY update may then stay hidden until
 //! the next input. Keep the immediate draw and allow one later redraw if
 //! two frames landed close together and no later frame superseded them.
+//! Software GL only shares the immediate echo probe, never the repair timer.
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -9,6 +10,7 @@ pub(crate) struct OutputRedraw {
     previous: Option<Instant>,
     pending: Option<Instant>,
     waiting_for_output: bool,
+    software_gl: bool,
 }
 
 /// The active pump must have finished its previous allowance. A new
@@ -24,37 +26,59 @@ pub(crate) fn can_collect_echo(
         && (foreground_pending || (processed_bytes == 0 && !background_backlogged))
 }
 
+/// A burst can arrive as one batch. Require every press to have text and
+/// allow only its own optional release. Never swallow a mixed widget event.
+fn plain_strokes(mut events: &[eframe::egui::Event]) -> bool {
+    use eframe::egui::Event;
+    if events.is_empty() {
+        return false;
+    }
+    while !events.is_empty() {
+        let [Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        }, Event::Text(text), tail @ ..] = events
+        else {
+            return false;
+        };
+        if !modifiers.is_none() || text.is_empty() {
+            return false;
+        }
+        events = match tail {
+            [Event::Key {
+                key: up,
+                pressed: false,
+                modifiers,
+                ..
+            }, rest @ ..]
+                if key == up && modifiers.is_none() =>
+            {
+                rest
+            }
+            _ => tail,
+        };
+    }
+    true
+}
+
+fn plain_input(ctx: &eframe::egui::Context) -> bool {
+    !ctx.text_edit_focused()
+        && ctx.input(|input| {
+            input.focused
+                && !input.pointer.any_down()
+                && input.raw.dropped_files.is_empty()
+                && input.raw.hovered_files.is_empty()
+                && plain_strokes(&input.raw.events)
+        })
+}
+
 /// Only skip the layout of a pass egui has agreed to discard. A plain
 /// keystroke has already reached the PTY. Other input (including focus,
 /// drag-and-drop, IME and pointer transitions) still needs the widgets.
 pub(crate) fn discard_before_layout(ctx: &eframe::egui::Context) -> bool {
-    use eframe::egui::Event;
-    if ctx.current_pass_index() != 0 || ctx.will_discard() || ctx.text_edit_focused() {
-        return false;
-    }
-    let text_only = ctx.input(|input| {
-        input.focused
-            && !input.pointer.any_down()
-            && input.raw.dropped_files.is_empty()
-            && input.raw.hovered_files.is_empty()
-            && match input.raw.events.as_slice() {
-                [Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers,
-                    ..
-                }, Event::Text(_), tail @ ..]
-                    if modifiers.is_none() =>
-                {
-                    tail.is_empty()
-                        || matches!(tail,
-                            [Event::Key { key: up, pressed: false, modifiers, .. }]
-                                if key == up && modifiers.is_none())
-                }
-                _ => false,
-            }
-    });
-    if !text_only {
+    if ctx.current_pass_index() != 0 || ctx.will_discard() || !plain_input(ctx) {
         return false;
     }
     // The terminal itself normally holds egui focus. egui clears focus at
@@ -66,7 +90,7 @@ pub(crate) fn discard_before_layout(ctx: &eframe::egui::Context) -> bool {
         },
         None => None,
     };
-    request_echo_pass(ctx, true, None);
+    request_echo_pass(ctx, true, None, false);
     if !ctx.will_discard() {
         return false;
     }
@@ -87,20 +111,35 @@ pub(crate) fn request_echo_pass(
     ctx: &eframe::egui::Context,
     pending_data: bool,
     redraw: Option<&mut OutputRedraw>,
+    cli_input: bool,
 ) {
     if ctx.current_pass_index() != 0 || ctx.will_discard() {
         return;
     }
-    let probe = redraw.is_some_and(|state| !std::mem::replace(&mut state.waiting_for_output, true));
+    // On software GL a stale present can hold up the real echo for a
+    // full frame. Give a quiet CLI text pass one last nonblocking poll.
+    // Keep NVIDIA's existing probe independent of the software path.
+    let probe = redraw.is_some_and(|state| {
+        (!state.software_gl || (cli_input && plain_input(ctx)))
+            && !std::mem::replace(&mut state.waiting_for_output, true)
+    });
     if pending_data || probe {
         ctx.request_discard("Collect an immediate terminal reply before presenting");
     }
 }
 
 impl OutputRedraw {
-    pub(crate) fn for_x11(backend: wgpu::Backend, vendor: u32) -> Option<Self> {
+    pub(crate) fn for_x11(
+        backend: wgpu::Backend,
+        vendor: u32,
+        device: wgpu::DeviceType,
+    ) -> Option<Self> {
         const NVIDIA: u32 = 0x10de;
-        (backend == wgpu::Backend::Vulkan && vendor == NVIDIA).then(Self::default)
+        let software_gl = backend == wgpu::Backend::Gl && device == wgpu::DeviceType::Cpu;
+        (software_gl || (backend == wgpu::Backend::Vulkan && vendor == NVIDIA)).then_some(Self {
+            software_gl,
+            ..Self::default()
+        })
     }
 
     /// The delay is a request for an extra frame, never a wait in the
@@ -109,6 +148,13 @@ impl OutputRedraw {
         const OVERLAP: Duration = Duration::from_millis(16);
         const QUIET: Duration = Duration::from_millis(80);
 
+        if self.software_gl {
+            // A submitted frame on this adapter needs no Xwayland repair.
+            if output_changed {
+                self.waiting_for_output = false;
+            }
+            return None;
+        }
         let previous = self.previous.replace(now);
         if output_changed {
             self.waiting_for_output = false;
@@ -150,7 +196,7 @@ mod tests {
                     }
                 }
             });
-            request_echo_pass(ui.ctx(), ready, state.as_deref_mut());
+            request_echo_pass(ui.ctx(), ready, state.as_deref_mut(), false);
         });
         output.textures_delta.clear();
         assert_eq!(keys, "x");
@@ -279,10 +325,98 @@ mod tests {
     }
 
     #[test]
+    fn software_gl_probes_only_plain_cli_input_and_never_arms_a_repair() {
+        use eframe::egui::{Context, Event, Key, Modifiers, RawInput};
+        let mut state = OutputRedraw::for_x11(wgpu::Backend::Gl, 0, wgpu::DeviceType::Cpu).unwrap();
+        let ctx = Context::default();
+        let key = |key, pressed| Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let burst = vec![
+            key(Key::X, true),
+            Event::Text("x".into()),
+            key(Key::X, false),
+            key(Key::Y, true),
+            Event::Text("y".into()),
+            key(Key::Y, false),
+        ];
+        let mut layouts = 0;
+        let mut first = ctx.run_ui(
+            RawInput {
+                events: burst.clone(),
+                ..Default::default()
+            },
+            |ui| {
+                if !discard_before_layout(ui.ctx()) {
+                    assert_eq!(ui.ctx().current_pass_index(), 1);
+                    layouts += 1;
+                }
+            },
+        );
+        first.textures_delta.clear();
+        assert_eq!(layouts, 1);
+        let mut mismatch = burst.clone();
+        mismatch[5] = key(Key::X, false);
+        assert!(!plain_strokes(&mismatch));
+        for (cli, copy, changed, expected) in [
+            (false, false, false, 1),
+            (true, true, false, 1),
+            (true, false, false, 2),
+            (true, false, true, 1),
+            (true, false, true, 2),
+        ] {
+            let mut events = burst.clone();
+            if copy {
+                events.push(Event::Copy);
+            }
+            let mut passes = 0;
+            let mut text = String::new();
+            let mut out = ctx.run_ui(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    passes += 1;
+                    ui.ctx().input(|input| {
+                        for event in &input.events {
+                            if let Event::Text(t) = event {
+                                text.push_str(t);
+                            }
+                        }
+                    });
+                    request_echo_pass(ui.ctx(), false, Some(&mut state), cli);
+                },
+            );
+            out.textures_delta.clear();
+            assert_eq!(text, "xy");
+            assert_eq!(passes, expected);
+            assert_eq!(state.after_frame(Instant::now(), changed), None);
+        }
+    }
+
+    #[test]
     fn only_uses_the_affected_x11_renderer() {
-        assert!(OutputRedraw::for_x11(wgpu::Backend::Vulkan, 0x10de).is_some());
-        assert!(OutputRedraw::for_x11(wgpu::Backend::Gl, 0x10de).is_none());
-        assert!(OutputRedraw::for_x11(wgpu::Backend::Vulkan, 0x1002).is_none());
+        assert!(OutputRedraw::for_x11(
+            wgpu::Backend::Vulkan,
+            0x10de,
+            wgpu::DeviceType::DiscreteGpu
+        )
+        .is_some());
+        assert!(
+            OutputRedraw::for_x11(wgpu::Backend::Gl, 0x10de, wgpu::DeviceType::DiscreteGpu)
+                .is_none()
+        );
+        assert!(OutputRedraw::for_x11(
+            wgpu::Backend::Vulkan,
+            0x1002,
+            wgpu::DeviceType::DiscreteGpu
+        )
+        .is_none());
     }
 
     #[test]
