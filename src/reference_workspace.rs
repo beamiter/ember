@@ -1083,27 +1083,44 @@ impl TerminalApp {
                 if row_left >= 104.0 {
                     for (i, mode) in config::TerminalMode::PRESENTATIONS.into_iter().enumerate() {
                         let label = mode.label();
+                        let tip = match mode {
+                            config::TerminalMode::Shell => {
+                                "Shell — classic raw terminal stream without block overlays"
+                            }
+                            config::TerminalMode::Block | config::TerminalMode::Normal => {
+                                "Block — boxed command cards with a docked prompt composer"
+                            }
+                            config::TerminalMode::Unified => {
+                                "Unified — continuous full-bleed terminal with subtle semantic command rails, outcome pills, and block navigation"
+                            }
+                            config::TerminalMode::Chat => {
+                                "Chat — conversation transcript with a docked live shell"
+                            }
+                        };
                         let r = egui::Rect::from_min_size(
                             egui::pos2(row_left + i as f32 * (mode_width + 4.0), control_top),
                             egui::vec2(mode_width, button_h),
                         );
                         let selected = mode == active;
-                        let response = ui.put(
-                            r,
-                            egui::Button::new(
-                                RichText::new(label)
-                                    .size(12.0 * scale)
-                                    .color(shell::rgba(shell::token::TEXT)),
-                            )
-                            .truncate()
-                            .fill(if selected {
-                                shell::rgba(shell::MODE_SELECTED)
+                        let mut button = egui::Button::new(
+                            RichText::new(label)
+                                .size(12.0 * scale)
+                                .color(shell::rgba(shell::token::TEXT)),
+                        )
+                        .truncate()
+                        .stroke(Stroke::new(
+                            1.0,
+                            if selected {
+                                shell::rgba(shell::token::ACCENT_TOP)
                             } else {
-                                Color32::from_rgb(33, 46, 67)
-                            })
-                            .stroke(Stroke::new(1.0, shell::rgba(shell::token::BORDER)))
-                            .corner_radius(shell::CONTROL_RADIUS),
-                        );
+                                shell::rgba(shell::token::BORDER)
+                            },
+                        ))
+                        .corner_radius(shell::CONTROL_RADIUS);
+                        if selected {
+                            button = button.fill(shell::rgba(shell::MODE_SELECTED));
+                        }
+                        let response = ui.put(r, button).on_hover_text(tip);
                         if response.clicked() && !selected {
                             requested_mode = Some(mode);
                         }
@@ -2033,12 +2050,19 @@ impl TerminalApp {
         for (label, value) in &fields {
             ui.label(
                 RichText::new(*label)
-                    .size(11.0 * scale)
+                    .size(10.0 * scale)
                     .color(rgb(color::CHROME_MUTED)),
             );
-            ui.add(egui::Label::new(RichText::new(value).size(9.0 * scale)).wrap())
-                .on_hover_text(value);
-            ui.add_space(12.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(value)
+                        .size(11.5 * scale)
+                        .color(rgb(color::CHROME_TEXT)),
+                )
+                .wrap(),
+            )
+            .on_hover_text(value);
+            ui.add_space(10.0);
         }
         ui.horizontal_wrapped(|ui| {
             if inspector_copy_button(ui, !private && cwd.is_some(), "context-dir", "Copy directory")

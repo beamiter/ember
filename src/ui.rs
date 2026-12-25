@@ -2094,6 +2094,7 @@ pub struct TerminalRenderer {
     requested_block_context_menu: Option<(u64, usize, String)>,
     keyboard_context_menu: bool,
     focus_keyboard_context_menu: bool,
+    last_active_block_anchor_pos: Option<egui::Pos2>,
     /// Press-time whole-card ownership. Gesture, modifiers and stable target
     /// never get recomputed from the release position.
     block_primary_press: Option<BlockPrimaryPress>,
@@ -2286,6 +2287,7 @@ impl TerminalRenderer {
             requested_block_context_menu: None,
             keyboard_context_menu: false,
             focus_keyboard_context_menu: false,
+            last_active_block_anchor_pos: None,
             block_primary_press: None,
             summary_primary_press: None,
             projected_scroll_request: None,
@@ -3471,8 +3473,17 @@ impl TerminalRenderer {
         terminal: &TerminalState,
         rows: usize,
     ) -> Option<Vec<BlockChromeEntry>> {
+        self.compute_block_chrome_inner(terminal, rows, false)
+    }
+
+    fn compute_block_chrome_inner(
+        &self,
+        terminal: &TerminalState,
+        rows: usize,
+        allow_continuous: bool,
+    ) -> Option<Vec<BlockChromeEntry>> {
         if !self.block_mode
-            || self.continuous_block
+            || (!allow_continuous && self.continuous_block)
             || terminal.is_alt_buffer_active()
             || !terminal.viewport_buffer_mapping_is_exact()
         {
@@ -3744,12 +3755,48 @@ impl TerminalRenderer {
         }
     }
 
+    /// Lightweight semantic chrome for Unified mode (`continuous_block`):
+    /// preserves raw native cell layout and never claims left-click card hits,
+    /// while rendering semantic left rails, hairline dividers, rounded outcome
+    /// pills, selection visibility, and right-click context targets.
+    fn unified_chrome_snapshot(
+        &self,
+        terminal: &TerminalState,
+        viewport: &ProjectedViewport,
+        rows: usize,
+    ) -> Option<Vec<BlockChromeEntry>> {
+        if !self.block_mode
+            || !self.continuous_block
+            || self.chat_mode
+            || terminal.is_alt_buffer_active()
+        {
+            return None;
+        }
+        if viewport.is_transformed() || !terminal.viewport_buffer_mapping_is_exact() {
+            self.compute_projected_block_chrome_inner(terminal, viewport, true)
+        } else {
+            self.compute_block_chrome_inner(terminal, rows, true)
+        }
+    }
+
     fn compute_projected_block_chrome(
         &self,
         terminal: &TerminalState,
         viewport: &ProjectedViewport,
     ) -> Option<Vec<BlockChromeEntry>> {
-        if !self.block_mode || self.continuous_block || terminal.is_alt_buffer_active() {
+        self.compute_projected_block_chrome_inner(terminal, viewport, false)
+    }
+
+    fn compute_projected_block_chrome_inner(
+        &self,
+        terminal: &TerminalState,
+        viewport: &ProjectedViewport,
+        allow_continuous: bool,
+    ) -> Option<Vec<BlockChromeEntry>> {
+        if !self.block_mode
+            || (!allow_continuous && self.continuous_block)
+            || terminal.is_alt_buffer_active()
+        {
             return None;
         }
         let records = terminal.command_records();
@@ -4001,33 +4048,66 @@ impl TerminalRenderer {
         &self,
         painter: &egui::Painter,
         summaries: &[SummaryRowEntry],
+        hovered_row: Option<usize>,
         content_rect: egui::Rect,
         line_height: f32,
     ) {
-        let color = self.theme.terminal_foreground().gamma_multiply(0.72);
+        let fg = self.theme.terminal_foreground();
+        let accent = self.block_accent_color();
         let font = FontId::monospace(self.font_size);
         for summary in summaries {
+            let hovered = hovered_row == Some(summary.row);
             let (_, row_height) = snapped_span(content_rect.top(), summary.row, line_height);
-            let y = self.canvas_row_content(content_rect, summary.row).top()
-                + summary.row as f32 * line_height
-                + row_height * 0.5;
+            let row_top =
+                self.canvas_row_content(content_rect, summary.row).top() + summary.row as f32 * line_height;
+            let y = row_top + row_height * 0.5;
             let Some(clip) = collapsed_summary_clip(content_rect, y, row_height, self.char_width)
             else {
                 continue;
             };
-            painter.with_clip_rect(clip).text(
-                egui::pos2(content_rect.left() + self.char_width, y),
-                egui::Align2::LEFT_CENTER,
-                {
-                    let mut label = crate::block_mode::collapsed_summary_text(summary.hidden_rows);
-                    if !summary.preview.is_empty() {
-                        label.push_str("  Preview: ");
-                        label.push_str(&summary.preview);
-                    }
-                    label
-                },
-                font.clone(),
-                color,
+            let mut label = crate::block_mode::collapsed_summary_text(summary.hidden_rows);
+            if !summary.preview.is_empty() {
+                label.push_str("  Preview: ");
+                label.push_str(&summary.preview);
+            }
+            let text_color = if hovered {
+                fg
+            } else {
+                fg.gamma_multiply(0.84)
+            };
+            let galley = painter.layout_no_wrap(label, font.clone(), text_color);
+            let pad_x = (self.char_width * 0.65).max(6.0);
+            let pill_left = content_rect.left() + (self.char_width * 0.35).max(3.0);
+            let pill_right = (pill_left + galley.size().x + pad_x * 2.0)
+                .min((content_rect.right() - 4.0).max(pill_left + 1.0));
+            let pill_rect = egui::Rect::from_min_max(
+                egui::pos2(pill_left, row_top + 1.0),
+                egui::pos2(pill_right, (row_top + row_height - 1.0).max(row_top + 2.0)),
+            );
+            let fill = Color32::from_rgba_unmultiplied(
+                accent.r(),
+                accent.g(),
+                accent.b(),
+                if hovered { 48 } else { 24 },
+            );
+            let stroke_color = Color32::from_rgba_unmultiplied(
+                accent.r(),
+                accent.g(),
+                accent.b(),
+                if hovered { 165 } else { 85 },
+            );
+            let clipped = painter.with_clip_rect(clip);
+            clipped.rect(
+                pill_rect,
+                egui::CornerRadius::same(4),
+                fill,
+                egui::Stroke::new(1.0, stroke_color),
+                egui::StrokeKind::Inside,
+            );
+            clipped.galley(
+                egui::pos2(pill_left + pad_x, y - galley.size().y * 0.5),
+                galley,
+                text_color,
             );
         }
     }
@@ -4789,9 +4869,9 @@ impl TerminalRenderer {
             egui::Popup::context_menu(response)
         };
         let popup = if !from_action_button && self.keyboard_context_menu {
-            popup.at_position(
-                self.last_content_rect.unwrap_or(response.rect).left_top() + egui::vec2(8.0, 8.0),
-            )
+            popup.at_position(self.last_active_block_anchor_pos.unwrap_or_else(|| {
+                self.last_content_rect.unwrap_or(response.rect).left_top() + egui::vec2(8.0, 8.0)
+            }))
         } else {
             popup
         };
@@ -5402,6 +5482,332 @@ impl TerminalRenderer {
         }
     }
 
+    fn unified_entry_rect(
+        &self,
+        entry: &BlockChromeEntry,
+        content_rect: egui::Rect,
+        line_height: f32,
+        viewport_rows: usize,
+    ) -> Option<egui::Rect> {
+        if viewport_rows == 0 || entry.span.first_row >= viewport_rows {
+            return None;
+        }
+        let last_row = entry.span.last_row.min(viewport_rows.saturating_sub(1));
+        let (top_y, _) = self.canvas_row_span(content_rect, entry.span.first_row, line_height);
+        let (bottom_top, bottom_h) = self.canvas_row_span(content_rect, last_row, line_height);
+        let bottom_y = (bottom_top + bottom_h).min(content_rect.bottom());
+        if bottom_y <= top_y {
+            return None;
+        }
+        Some(egui::Rect::from_min_max(
+            egui::pos2(content_rect.left(), top_y.max(content_rect.top())),
+            egui::pos2(content_rect.right(), bottom_y),
+        ))
+    }
+
+    fn unified_block_at_position<'a>(
+        &self,
+        entries: &'a [BlockChromeEntry],
+        pos: egui::Pos2,
+        content_rect: egui::Rect,
+        line_height: f32,
+        rows: usize,
+    ) -> Option<&'a BlockChromeEntry> {
+        if !line_height.is_finite() || line_height <= 0.0 || rows == 0 {
+            return None;
+        }
+        let hit_left = (content_rect.left() - 6.0).max(0.0);
+        if pos.x < hit_left
+            || pos.x > content_rect.right()
+            || pos.y < content_rect.top()
+            || pos.y > content_rect.bottom()
+        {
+            return None;
+        }
+        let row = (((self.canvas_pointer_position(pos).y
+            - self.canvas_mapping_rect(content_rect).top())
+            / line_height)
+            .floor() as usize)
+            .min(rows.saturating_sub(1));
+        entries
+            .iter()
+            .rev()
+            .find(|entry| !entry.live && row >= entry.span.first_row && row <= entry.span.last_row)
+    }
+
+    fn draw_unified_chrome_backgrounds(
+        &self,
+        painter: &egui::Painter,
+        entries: &[BlockChromeEntry],
+        content_rect: egui::Rect,
+        line_height: f32,
+        viewport_rows: usize,
+    ) {
+        use crate::block_mode::BlockOutcome;
+        let accent = self.block_accent_color();
+        let fg = self.theme.terminal_foreground();
+        for entry in entries {
+            let Some(rect) = self.unified_entry_rect(entry, content_rect, line_height, viewport_rows)
+            else {
+                continue;
+            };
+            let wash = if entry.active {
+                Some(Color32::from_rgba_unmultiplied(
+                    accent.r(),
+                    accent.g(),
+                    accent.b(),
+                    34,
+                ))
+            } else if entry.selected {
+                Some(Color32::from_rgba_unmultiplied(
+                    accent.r(),
+                    accent.g(),
+                    accent.b(),
+                    20,
+                ))
+            } else if matches!(entry.outcome, BlockOutcome::Failed(_)) {
+                let err = self.block_outcome_color(entry.outcome);
+                Some(Color32::from_rgba_unmultiplied(err.r(), err.g(), err.b(), 16))
+            } else if entry.hovered && !entry.live {
+                Some(Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 9))
+            } else {
+                None
+            };
+            if let Some(fill) = wash {
+                painter.rect_filled(rect, 0.0, fill);
+            }
+        }
+    }
+
+    fn draw_unified_chrome(
+        &self,
+        painter: &egui::Painter,
+        entries: &[BlockChromeEntry],
+        grid: &[Vec<crate::terminal::TerminalCell>],
+        content_rect: egui::Rect,
+        char_width: f32,
+        line_height: f32,
+    ) {
+        use crate::block_mode::{self, BlockOutcome};
+        const BADGE_PAD_X: f32 = 6.0;
+        const BADGE_PAD_Y: f32 = block_mode::BADGE_PAD_Y;
+        const BADGE_RIGHT_MARGIN: f32 = 8.0;
+
+        let viewport_rows = grid.len();
+        let fg = self.theme.terminal_foreground();
+        let accent = self.block_accent_color();
+        let panel_bg = self.theme.ui.panel_bg;
+
+        for entry in entries {
+            let Some(rect) = self.unified_entry_rect(entry, content_rect, line_height, viewport_rows)
+            else {
+                continue;
+            };
+            let (top_y, _) = self.canvas_row_span(content_rect, entry.span.first_row, line_height);
+            let status = self.block_outcome_color(entry.outcome);
+            let rail_color = if entry.active || entry.selected {
+                accent
+            } else {
+                status
+            };
+            let rail_width = if entry.active {
+                3.5
+            } else if entry.selected || entry.live {
+                3.0
+            } else {
+                2.5
+            };
+            let rail_alpha = if entry.active || entry.live {
+                255
+            } else if entry.selected {
+                235
+            } else if matches!(entry.outcome, BlockOutcome::Failed(_)) {
+                230
+            } else if entry.hovered {
+                205
+            } else {
+                165
+            };
+            let rail_left = (content_rect.left() - rail_width - 1.5).max(content_rect.left() - 6.0);
+            let rail_rect = egui::Rect::from_min_max(
+                egui::pos2(rail_left, rect.top() + 1.0),
+                egui::pos2(rail_left + rail_width, (rect.bottom() - 1.0).max(rect.top() + 2.0)),
+            );
+            painter.rect_filled(
+                rail_rect,
+                egui::CornerRadius::same(2),
+                Color32::from_rgba_unmultiplied(
+                    rail_color.r(),
+                    rail_color.g(),
+                    rail_color.b(),
+                    rail_alpha,
+                ),
+            );
+
+            if entry.active && matches!(entry.outcome, BlockOutcome::Failed(_)) {
+                let inner_err = egui::Rect::from_min_max(
+                    egui::pos2(rail_rect.right(), rect.top() + 1.0),
+                    egui::pos2(
+                        rail_rect.right() + 1.5,
+                        (rect.bottom() - 1.0).max(rect.top() + 2.0),
+                    ),
+                );
+                painter.rect_filled(
+                    inner_err,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(status.r(), status.g(), status.b(), 230),
+                );
+            }
+
+            if entry.span.starts_in_viewport && entry.span.first_row > 0 {
+                let divider_color = if entry.active {
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 140)
+                } else if entry.selected {
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 95)
+                } else if matches!(entry.outcome, BlockOutcome::Failed(_)) {
+                    Color32::from_rgba_unmultiplied(status.r(), status.g(), status.b(), 90)
+                } else {
+                    Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 34)
+                };
+                painter.hline(
+                    rect.left()..=rect.right(),
+                    rect.top(),
+                    egui::Stroke::new(1.0, divider_color),
+                );
+            }
+
+            if entry.active || entry.selected {
+                let edge_alpha = if entry.active { 125 } else { 70 };
+                painter.hline(
+                    rect.left()..=rect.right(),
+                    rect.bottom(),
+                    egui::Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(
+                            accent.r(),
+                            accent.g(),
+                            accent.b(),
+                            edge_alpha,
+                        ),
+                    ),
+                );
+            }
+
+            if entry.bookmarked && entry.span.starts_in_viewport {
+                let center = egui::pos2(
+                    rail_rect.center().x,
+                    (top_y + line_height * 0.5).clamp(rect.top() + 3.0, rect.bottom() - 3.0),
+                );
+                painter.circle_filled(center, 2.5, accent);
+                painter.circle_stroke(center, 2.5, egui::Stroke::new(0.8, fg));
+            }
+
+            if !entry.span.starts_in_viewport && !entry.first_row_is_raw {
+                continue;
+            }
+            let clock = entry
+                .active
+                .then(|| entry.finished_at.and_then(block_mode::epoch_secs))
+                .flatten()
+                .map(|secs| {
+                    block_mode::format_local_time_of_day(
+                        secs,
+                        block_mode::local_utc_offset_secs(secs),
+                    )
+                });
+            let mut candidates = block_mode::badge_text_candidates(
+                entry.outcome,
+                entry.duration_ms,
+                entry.start_mark_seen,
+                entry.completion_provenance,
+                clock.as_deref(),
+            );
+            if entry.bookmarked {
+                for candidate in &mut candidates {
+                    *candidate = format!("★ {candidate}");
+                }
+            }
+            if candidates.is_empty() {
+                continue;
+            }
+            let row_chars: Vec<char> = grid
+                .get(entry.span.first_row)
+                .map(|row| {
+                    row.iter()
+                        .map(|cell| {
+                            if cell.flags.wide_continuation() {
+                                '\u{fffd}'
+                            } else {
+                                cell.character
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let badge_fill = Color32::from_rgba_unmultiplied(
+                ((u16::from(panel_bg[0]) * 4 + u16::from(status.r())) / 5) as u8,
+                ((u16::from(panel_bg[1]) * 4 + u16::from(status.g())) / 5) as u8,
+                ((u16::from(panel_bg[2]) * 4 + u16::from(status.b())) / 5) as u8,
+                232,
+            );
+            let badge_stroke =
+                Color32::from_rgba_unmultiplied(status.r(), status.g(), status.b(), 135);
+            'badge: for font_size in block_mode::badge_font_ladder(line_height, false) {
+                let badge_font = FontId::proportional(font_size);
+                for text in &candidates {
+                    let galley = painter.layout_no_wrap(
+                        block_badge_display_text(text),
+                        badge_font.clone(),
+                        status,
+                    );
+                    let text_size = galley.size();
+                    let bg_size = egui::vec2(
+                        text_size.x + 2.0 * BADGE_PAD_X,
+                        text_size.y + 2.0 * BADGE_PAD_Y,
+                    );
+                    if bg_size.y > line_height {
+                        break;
+                    }
+                    let bg_rect = egui::Rect::from_min_size(
+                        egui::pos2(
+                            content_rect.right() - BADGE_RIGHT_MARGIN - bg_size.x,
+                            top_y + ((line_height - bg_size.y).max(0.0)) / 2.0,
+                        ),
+                        bg_size,
+                    );
+                    if bg_rect.left() < content_rect.left() || char_width <= 0.0 {
+                        continue;
+                    }
+                    let start_col =
+                        ((bg_rect.left() - content_rect.left()) / char_width).floor() as usize;
+                    if block_mode::badge_covers_only_blank_cells(&row_chars, start_col) {
+                        let radius = (bg_size.y * 0.5).ceil().min(255.0) as u8;
+                        painter.rect(
+                            bg_rect,
+                            egui::CornerRadius::same(radius),
+                            badge_fill,
+                            egui::Stroke::new(1.0, badge_stroke),
+                            egui::StrokeKind::Inside,
+                        );
+                        painter.galley(
+                            bg_rect.min + egui::vec2(BADGE_PAD_X, BADGE_PAD_Y),
+                            galley,
+                            status,
+                        );
+                        if entry.outcome == BlockOutcome::Running {
+                            if let Some(elapsed_ms) = entry.duration_ms {
+                                painter.ctx().request_repaint_after(
+                                    block_mode::running_badge_refresh_interval(elapsed_ms),
+                                );
+                            }
+                        }
+                        break 'badge;
+                    }
+                }
+            }
+        }
+    }
+
     /// Fractions (0 = track top/oldest retained line, 1 = bottom/newest grid
     /// line) of every FAILED block's first row, for the scrollbar markers.
     /// These are positional hints only: placement uses stable line ids over
@@ -5891,6 +6297,9 @@ impl TerminalRenderer {
         let mut block_chrome = (!retained)
             .then(|| self.block_chrome_snapshot(terminal, &viewport, rows))
             .flatten();
+        let mut unified_chrome = (!retained && block_chrome.is_none())
+            .then(|| self.unified_chrome_snapshot(terminal, &viewport, rows))
+            .flatten();
         if let Some(entries) = block_chrome.as_deref().filter(|_| !self.chat_mode) {
             let command_ranges: Vec<_> = entries
                 .iter()
@@ -5914,21 +6323,37 @@ impl TerminalRenderer {
                 }
             }
         }
-        if block_chrome.is_none() || !interaction_enabled {
+        if (block_chrome.is_none() && unified_chrome.is_none()) || !interaction_enabled {
             if let Some(id) = self.context_action_popup.take() {
                 egui::Popup::close_id(ui.ctx(), id);
                 self.context_block_id = None;
             }
         }
+        let pointer_hover = ui.ctx().input(|input| input.pointer.hover_pos());
         if let Some(entries) = block_chrome.as_deref_mut() {
-            self.update_block_hover(
-                entries,
-                ui.ctx().input(|input| input.pointer.hover_pos()),
-                content_rect,
-                line_height,
-                rows,
-            );
+            self.update_block_hover(entries, pointer_hover, content_rect, line_height, rows);
         }
+        if let Some(entries) = unified_chrome.as_deref_mut() {
+            let hovered_id = pointer_hover
+                .and_then(|pos| {
+                    self.unified_block_at_position(entries, pos, content_rect, line_height, rows)
+                })
+                .map(|entry| entry.id.clone());
+            for entry in entries.iter_mut() {
+                entry.hovered = hovered_id.as_deref() == Some(entry.id.as_str());
+            }
+        }
+        self.last_active_block_anchor_pos = block_chrome
+            .as_deref()
+            .or(unified_chrome.as_deref())
+            .and_then(|entries| entries.iter().find(|entry| entry.active))
+            .and_then(|entry| self.unified_entry_rect(entry, content_rect, line_height, rows))
+            .map(|rect| {
+                egui::pos2(
+                    (rect.left() + 12.0).min(rect.right()),
+                    (rect.top() + line_height).clamp(content_rect.top() + 4.0, content_rect.bottom() - 4.0),
+                )
+            });
         let block_row_backdrops = if let Some(entries) = block_chrome.as_deref() {
             if self.chat_mode {
                 self.draw_chat_backgrounds(&painter, terminal, &viewport, entries, content_rect, bg)
@@ -5943,6 +6368,15 @@ impl TerminalRenderer {
                 self.block_row_backdrops(entries, rows, bg)
             }
         } else {
+            if let Some(entries) = unified_chrome.as_deref() {
+                self.draw_unified_chrome_backgrounds(
+                    &history_painter,
+                    entries,
+                    content_rect,
+                    line_height,
+                    rows,
+                );
+            }
             Vec::new()
         };
         let cursor_point = viewport.cursor();
@@ -6325,12 +6759,23 @@ impl TerminalRenderer {
             }
             self.keyboard_context_menu = false;
             self.focus_keyboard_context_menu = false;
+            let unified_context_hit = click_pos.and_then(|pos| {
+                self.unified_block_at_position(
+                    unified_chrome.as_deref()?,
+                    pos,
+                    content_rect,
+                    line_height,
+                    rows,
+                )
+                .map(|entry| entry.id.as_str())
+            });
             self.context_block_id = context_target_after_pointer_frame(
                 self.context_block_id.take(),
                 true,
                 summary_hit
                     .map(|summary| summary.record_id.as_str())
-                    .or_else(|| block_hit.as_ref().map(|(record_id, _)| record_id.as_str())),
+                    .or_else(|| block_hit.as_ref().map(|(record_id, _)| record_id.as_str()))
+                    .or(unified_context_hit),
             );
             if let Some(record_id) = self.context_block_id.clone() {
                 self.context_block_terminal = Some(rendered_terminal);
@@ -6939,8 +7384,40 @@ impl TerminalRenderer {
                     line_height,
                 );
             }
+        } else if let Some(entries) = &unified_chrome {
+            self.draw_unified_chrome(
+                &history_painter,
+                entries,
+                &grid,
+                content_rect,
+                char_width,
+                line_height,
+            );
         }
-        self.draw_collapsed_summaries(&painter, &summaries, content_rect, line_height);
+        let hovered_summary_row = interaction_enabled
+            .then(|| {
+                pointer_hover.and_then(|pos| {
+                    Self::summary_at_position(
+                        &summaries,
+                        self.canvas_pointer_position(pos),
+                        self.canvas_mapping_rect(content_rect),
+                        line_height,
+                        rows,
+                    )
+                    .map(|summary| summary.row)
+                })
+            })
+            .flatten();
+        if hovered_summary_row.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        self.draw_collapsed_summaries(
+            &painter,
+            &summaries,
+            hovered_summary_row,
+            content_rect,
+            line_height,
+        );
         if let Some(entries) = &block_chrome {
             self.show_block_action_rail(
                 ui,
@@ -15350,6 +15827,39 @@ mod transcript_canvas_tests {
             assert_eq!((renderer.char_width, renderer.line_height), block_metrics);
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn unified_chrome_provides_selection_and_context_targets_without_block_cards() {
+        let (mut renderer, mut terminal, mut policy) = fixture(false);
+        renderer.select_presentation(crate::config::TerminalMode::Unified);
+        policy.set_block_chrome(false, 0);
+        policy.set_block_spacing(false);
+        policy.set_retain_identity_canvas(true);
+        let ctx = egui::Context::default();
+        let mut state = ProjectionViewState::new();
+        let mut canvas = TranscriptCanvas::default();
+        let retained =
+            renderer.canvas_viewport(&mut terminal, &policy, &mut state, &mut canvas, &ctx);
+        assert!(renderer
+            .block_chrome_snapshot(&terminal, &retained, retained.rows())
+            .is_none());
+        let entries = renderer
+            .unified_chrome_snapshot(&terminal, &retained, retained.rows())
+            .expect("Unified mode should produce lightweight chrome entries");
+        let finished = entries
+            .iter()
+            .find(|entry| !entry.live)
+            .expect("completed command should be visible in Unified chrome");
+        let content = egui::Rect::from_min_size(egui::pos2(20.0, 10.0), egui::vec2(360.0, 320.0));
+        let hit_pos = egui::pos2(
+            content.left() + 16.0,
+            content.top() + (finished.span.first_row as f32 + 0.5) * renderer.line_height,
+        );
+        let target = renderer
+            .unified_block_at_position(&entries, hit_pos, content, renderer.line_height, retained.rows())
+            .expect("right-click inside Unified completed zone should resolve target");
+        assert_eq!(target.id, finished.id);
     }
 
     #[test]

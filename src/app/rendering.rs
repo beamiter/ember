@@ -1207,6 +1207,7 @@ struct BlockWorkspaceSnapshot {
     read_only: bool,
     alternate_screen: bool,
     search_shortcut: String,
+    unified_mode: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1303,11 +1304,18 @@ fn block_workspace_control(
     enabled: bool,
     tooltip: &str,
 ) -> egui::Response {
+    let effectively_enabled = enabled && ui.is_enabled();
+    let label_text = if effectively_enabled {
+        egui::RichText::new(label)
+    } else {
+        egui::RichText::new(label)
+            .color(crate::glass_shell::rgba(crate::glass_shell::token::DISABLED_TEXT))
+    };
     let response = ui
         .push_id(label, |ui| {
             ui.add_enabled(
                 enabled,
-                egui::Button::new(label)
+                egui::Button::new(label_text)
                     .truncate()
                     .min_size(egui::vec2(0.0, BLOCK_WORKSPACE_ROW_HEIGHT)),
             )
@@ -1690,7 +1698,11 @@ fn block_workspace_overflow(
         action,
         "Block appearance settings",
         true,
-        "Open Settings to change block mode and compact spacing",
+        if snapshot.unified_mode {
+            "Open Settings to change presentation mode and terminal appearance"
+        } else {
+            "Open Settings to change presentation mode and compact spacing"
+        },
         BlockWorkspaceAction::Command(Command::ConfigOpen),
     );
 }
@@ -1710,6 +1722,19 @@ fn block_workspace_control_width(ui: &egui::Ui, label: &str) -> f32 {
         + 16.0
 }
 
+/// Ensure the toolbar accent maintains legible contrast over the dark glass
+/// `token::TOP` bar even when a light terminal theme supplies a dark accent.
+fn block_workspace_readable_accent(accent: egui::Color32) -> egui::Color32 {
+    let luminance = 0.2126 * f32::from(accent.r())
+        + 0.7152 * f32::from(accent.g())
+        + 0.0722 * f32::from(accent.b());
+    if luminance < 115.0 {
+        crate::glass_shell::rgba(crate::glass_shell::token::ACCENT_TOP)
+    } else {
+        accent
+    }
+}
+
 /// Paint a single stable row. Context actions replace optional navigation;
 /// full selection and session actions always remain available in the menu.
 fn draw_block_workspace(
@@ -1723,6 +1748,7 @@ fn draw_block_workspace(
 ) -> Option<BlockWorkspaceAction> {
     use crate::block_mode::BlockMenuAction as Target;
     use crate::keybindings::Command;
+    let accent = block_workspace_readable_accent(accent);
     let mut action = None;
     let inner = rect.shrink2(egui::vec2(8.0, 6.0));
     let selected = snapshot.selected_count > 0 && !snapshot.alternate_screen;
@@ -1746,10 +1772,17 @@ fn draw_block_workspace(
     row_ui.spacing_mut().interact_size.y = inner.height();
     let row = &mut row_ui;
     let search_width = block_workspace_control_width(row, "Search");
-    let guidance = format!(
-        "{} retained blocks. Click a command header or its left stripe to select it; Shift-click extends a range. Right-click opens block actions. Search, navigation and appearance are available in the menu.",
-        snapshot.completed_count
-    );
+    let guidance = if snapshot.unified_mode {
+        format!(
+            "{} retained blocks in Unified mode. Right-click a command for actions, or use Previous/Next, Search, Ctrl+↑ and Shift+F10.",
+            snapshot.completed_count
+        )
+    } else {
+        format!(
+            "{} retained blocks. Click a command header or its left stripe to select it; Shift-click extends a range. Right-click opens block actions. Search, navigation and appearance are available in the menu.",
+            snapshot.completed_count
+        )
+    };
     if row.available_width() >= search_width + block_workspace_control_width(row, "Blocks") + 24.0 {
         row.label(egui::RichText::new("Blocks").strong().color(accent))
             .on_hover_text(&guidance);
@@ -3119,6 +3152,8 @@ impl TerminalApp {
                 .keybindings
                 .pretty_bindings_for("block:search")
                 .join(" / "),
+            unified_mode: self.config.effective_terminal_mode()
+                == crate::config::TerminalMode::Unified,
         };
         drop(retained_records);
         drop(terminal);

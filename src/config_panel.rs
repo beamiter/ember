@@ -1822,14 +1822,27 @@ impl ConfigPanel {
             self.edit_terminal_mode = Some(mode);
             self.has_changes = true;
         }
-        if mode == crate::config::TerminalMode::Chat {
-            ui.label("Conversation transcript with a docked live shell. Tab, history, multiline input and interactive programs keep their native PTY.");
-        }
+        let mode_description = match mode {
+            crate::config::TerminalMode::Unified => {
+                "Continuous full-bleed terminal stream with lightweight semantic rails, exit badges, and block navigation."
+            }
+            crate::config::TerminalMode::Block | crate::config::TerminalMode::Normal => {
+                "Boxed command cards with a docked live prompt composer."
+            }
+            crate::config::TerminalMode::Chat => {
+                "Conversation transcript with a docked live shell. Tab, history, multiline input and interactive programs keep their native PTY."
+            }
+            crate::config::TerminalMode::Shell => {
+                "Classic terminal stream without command block chrome."
+            }
+        };
+        ui.label(egui::RichText::new(mode_description).weak());
         if ui
             .add_enabled(
                 mode.docked(),
                 egui::Checkbox::new(&mut self.edit_block_compact, "Compact spacing"),
             )
+            .on_disabled_hover_text("Compact spacing applies to Block and Chat card layouts.")
             .changed()
         {
             self.has_changes = true;
