@@ -2154,7 +2154,10 @@ Agent and Tasks surfaces remain available.
 图片剪贴板功能在 X11 下使用 `xclip`，在 Wayland 下使用 `wl-clipboard`。
 
 在 Codex CLI 的全屏备用屏幕中，单击回复里由 Codex 标出的图片链接即可在其右侧栏预览。
-在 Codex CLI 0.172.0-alpha.2 中，按 `Ctrl+X` 再按 `t` 打开 **Open in sidebar**，选中代码、Markdown 或图片文件并回车。
+在本地全屏 Codex CLI 0.180.0 中，按 `Ctrl+X` 再按 `t` 打开 **Open in sidebar**。
+用方向键选中 **Files** 下的源码或文本文件，看到 `enter open` 后按 `Enter`。Codex 打开预览后，终端会自动用 Vim9 编辑原文件，沿用你的 `~/.vimrc` 和插件。
+用 `:wq` 保存退出，或用 `:q` 退出未修改的文件，回到原会话和预览。只想预览时，单击回复里的文件链接即可。
+图片等媒体仍由 Codex 预览。若无法核对完整路径，终端会保留预览。
 打开预览后，按 `Ctrl+X` 再按 `s` 聚焦侧栏，按 `Ctrl+X` 再按 `z` 可放大或还原预览。
 按 `Ctrl+X` 再按 `c` 回到主输入框。
 打开多张图片后，侧栏有焦点时用 `←` / `→` 切换，按 `Esc` 关闭当前图片。

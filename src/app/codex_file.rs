@@ -145,7 +145,23 @@ fn batch(events: &[Event], mut held: Vec<Key>) -> Option<Batch> {
                 && (!repeat || held.contains(key))
                 && !matches!(first, Some(Gesture::Click(_))) =>
             {
-                pressed = Some((*key, *repeat));
+                // Enter has no Text event. Only a standalone physical
+                // press may open the chooser selection.
+                if *key == Key::Enter {
+                    if first.is_some() {
+                        return None;
+                    }
+                    if *repeat {
+                        first = Some(Gesture::Held);
+                    } else {
+                        first = Some(Gesture::Key(Action::Enter));
+                        if !held.contains(key) {
+                            held.push(*key);
+                        }
+                    }
+                } else {
+                    pressed = Some((*key, *repeat));
+                }
             }
             Event::Key {
                 key,
@@ -261,7 +277,8 @@ fn cell_style(frame: &ProjectedViewport, row: usize, col: usize) -> Option<(bool
 
 // Use the same nonblocking foreground and ordering fence as Chat controls.
 // In particular, never leave a delayed 'p' in a retry FIFO for another job.
-fn toggle(
+fn preview_key(
+    byte: u8,
     session: &Session,
     foreground: i32,
     barriers: &SessionInputBarriers,
@@ -272,7 +289,7 @@ fn toggle(
         && barriers.try_admit_control(&session.metadata.session_id, None, responses, || {
             session
                 .shell
-                .try_write_control_byte(b'p', |group| group == foreground)
+                .try_write_control_byte(byte, |group| group == foreground)
         })
 }
 
@@ -458,14 +475,15 @@ pub(crate) fn route(
         }
     };
     // Most keys in Command Center belong to Codex. Avoid projecting and
-    // flattening the grid unless the first row can be a closable file tab.
+    // flattening the grid without a tab or the chooser's +.
+    let marker = if action == Action::Enter { '+' } else { '×' };
     if !terminal
         .vt
         .screen
         .grid
         .row_slice(0)?
         .iter()
-        .any(|c| c.character == '×')
+        .any(|c| c.character == marker)
     {
         return None;
     }
@@ -478,7 +496,13 @@ pub(crate) fn route(
     }
     let request = if let Some(feedback) = session.codex_collection.local(&preview) {
         Request::Local(feedback)
-    } else if toggle(session, foreground, barriers, responses) {
+    } else if preview_key(
+        preview.initial_byte(),
+        session,
+        foreground,
+        barriers,
+        responses,
+    ) {
         Request::Path
     } else {
         return None;
@@ -581,22 +605,33 @@ impl TerminalApp {
             frame
         };
         if matches!(pending.request, Request::Path) {
-            let target = match pending.preview.poll(&text, pid) {
-                Poll::Waiting => return self.wait_for_preview(ctx, pending),
-                Poll::Cancel => return,
-                Poll::Restore(target) => target,
-            };
             let Some(responses) = self.session_manager.protocol_response_sender(index) else {
                 return;
             };
-            if !toggle(
+            let result = pending
+                .preview
+                .poll(&text, pid, |row, col| cell_style(&frame, row, col));
+            match result {
+                Poll::Waiting => return self.wait_for_preview(ctx, pending),
+                Poll::Cancel => return,
+                Poll::ShowPath | Poll::Restore(_) => {}
+            }
+            if !preview_key(
+                b'p',
                 session,
                 pending.foreground,
                 &self.osc_paste_input_barriers,
                 &responses,
             ) {
+                if matches!(result, Poll::ShowPath) {
+                    self.set_status("Codex is busy. Press e to edit the file.");
+                    return;
+                }
                 return self.wait_for_preview(ctx, pending);
             }
+            let Poll::Restore(target) = result else {
+                return self.wait_for_preview(ctx, pending);
+            };
             pending.request = Request::Restoring(target);
             if pending.preview.queueable() {
                 return self.wait_for_preview(ctx, pending);
@@ -703,7 +738,8 @@ impl TerminalApp {
                 break;
             };
             let session = &self.session_manager.sessions()[index];
-            if toggle(
+            if preview_key(
+                preview.initial_byte(),
                 session,
                 pending.foreground,
                 &self.osc_paste_input_barriers,
