@@ -88,9 +88,16 @@ impl Streams {
     pub(super) fn poll(
         &mut self,
         image: &KittyImage,
-        state: &RenderState,
-        ctx: &egui::Context,
+        owner: Option<(&RenderState, &egui::Context)>,
     ) -> Option<Option<Lease>> {
+        let Some((state, ctx)) = owner else {
+            // A hidden root or observer may reuse an existing VA binding, but
+            // cannot start a worker, renew visibility or consume its preroll.
+            // A failed probe leaves the shared FFmpeg preview available.
+            let player = self.players.get(&image.revision)?;
+            let status = player.shared.lock().ok()?;
+            return (!status.fallback).then_some(None);
+        };
         if !state
             .device
             .features()
@@ -370,6 +377,49 @@ fn play(
         }
     }
     Some(())
+}
+
+#[test]
+fn passive_poll_preserves_va_binding_and_never_claims_the_stream() {
+    let mut streams = Streams::default();
+    let image = super::tests::unopened_audio_stream();
+    let playback = image.playback.as_ref().unwrap();
+    assert!(streams.poll(&image, None).is_none());
+    assert!(streams.players.is_empty());
+
+    let last = Instant::now() - Duration::from_secs(1);
+    let shared = Arc::new(Mutex::new(Mailbox {
+        visible: last,
+        presented: false,
+        pending: None,
+        fallback: false,
+        ended: false,
+    }));
+    streams.players.insert(
+        image.revision,
+        Player {
+            source: Arc::downgrade(playback),
+            shared: shared.clone(),
+        },
+    );
+    // Reuse the last binding while probing, playing and after EOS.
+    for (presented, ended) in [(false, false), (true, false), (true, true)] {
+        {
+            let mut status = shared.lock().unwrap();
+            status.presented = presented;
+            status.ended = ended;
+        }
+        assert!(matches!(streams.poll(&image, None), Some(None)));
+        let status = shared.lock().unwrap();
+        assert_eq!(status.visible, last);
+        assert_eq!(status.presented, presented);
+    }
+
+    shared.lock().unwrap().fallback = true;
+    assert!(streams.poll(&image, None).is_none());
+    let raster = playback.raster();
+    assert!(media::sample_stream(raster, Instant::now(), false).is_some());
+    assert!(media::take_stream_input(raster).is_some());
 }
 
 #[test]

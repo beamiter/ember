@@ -433,6 +433,10 @@ impl Cache {
             .as_deref()
             .map(|p| p.raster())
             .filter(|r| r.is_stream());
+        let owner = stream_raster.is_some()
+            && (self.stream_audio.is_none()
+                || (ctx.viewport_id() == egui::ViewportId::ROOT
+                    && ctx.input(|input| input.viewport().visible() != Some(false))));
         // Stream frames are opaque (or a zero-filled transparent poster).
         // Keep one native view at decoder resolution even across zooms.
         let native = stream_raster.and(gpu).filter(|state| {
@@ -443,7 +447,7 @@ impl Cache {
             key.height = image.height;
             #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
             if self.provider.is_none() {
-                if let Some(frame) = self.vaapi.poll(image, state, ctx) {
+                if let Some(frame) = self.vaapi.poll(image, owner.then_some((state, ctx))) {
                     // A worker owns this stream. While waiting, retain the last
                     // image, including the final frame after pipeline shutdown.
                     if let Some(lease) = frame {
@@ -492,9 +496,6 @@ impl Cache {
         let stream = stream_raster.and_then(|raster| {
             // Only visible placements reaching the built-in decoder count.
             // Host textures and VA-API have independent playback owners.
-            let owner = self.stream_audio.is_none()
-                || (ctx.viewport_id() == egui::ViewportId::ROOT
-                    && ctx.input(|input| input.viewport().visible() != Some(false)));
             let sample = jterm_core::inline_media::sample_stream(raster, now, owner)?;
             if let Some(audio) = self.stream_audio.as_ref().filter(|_| owner) {
                 audio.0.lock().mark((), raster);
@@ -592,18 +593,22 @@ mod tests {
         }
     }
 
-    fn audio_stream() -> KittyImage {
-        use jterm_core::inline_media::{
-            decode_extended, take_stream_input, Playback, MAX_MEDIA_PIXELS_BYTES,
-        };
+    pub(super) fn unopened_audio_stream() -> KittyImage {
+        use jterm_core::inline_media::{decode_extended, Playback, MAX_MEDIA_PIXELS_BYTES};
         let mut packet = jterm_engine::terminal::STREAM_MAGIC.to_vec();
         packet.extend(1u64.to_be_bytes());
         packet.extend([0, 0, 0, 0, 0, 1, 0, 1, 24, 1]);
         let raster = Arc::new(decode_extended(&packet, MAX_MEDIA_PIXELS_BYTES).unwrap());
-        // Test the real sampler without starting an external decoder.
-        drop(take_stream_input(&raster).unwrap());
         let mut stream = image(1, 1, 1);
         stream.playback = Some(Arc::new(Playback::new(raster)));
+        stream
+    }
+
+    fn audio_stream() -> KittyImage {
+        let stream = unopened_audio_stream();
+        // Test the real sampler without starting an external decoder.
+        let raster = stream.playback.as_ref().unwrap().raster();
+        drop(jterm_core::inline_media::take_stream_input(raster).unwrap());
         stream
     }
 
