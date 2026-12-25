@@ -121,6 +121,23 @@ pub struct VideoTextureFrame {
     pub next_in: Option<std::time::Duration>,
 }
 
+// Video frames become available at a media-clock deadline. egui normally
+// advances a repaint by one predicted frame, so a stream can wake up early,
+// sample the same frame and present the whole window again. Keep the raw
+// request nonzero even when late to avoid egui's extra settling pass.
+fn request_stream_repaint(ctx: &egui::Context, remaining: std::time::Duration) {
+    use std::time::Duration;
+
+    let viewport = ctx.viewport_id();
+    let predicted = ctx.input_for(viewport, |input| {
+        Duration::try_from_secs_f32(input.predicted_dt).unwrap_or_default()
+    });
+    let delay = remaining
+        .saturating_add(predicted)
+        .max(Duration::from_nanos(1));
+    ctx.request_repaint_after_for(delay, viewport);
+}
+
 impl Key {
     fn extent(self) -> wgpu::Extent3d {
         wgpu::Extent3d {
@@ -424,7 +441,7 @@ impl Cache {
                 .filter(|frame| key.accepts(&frame.texture))
             {
                 if let Some(delay) = frame.next_in {
-                    ctx.request_repaint_after(delay.saturating_sub(now.elapsed()));
+                    request_stream_repaint(ctx, delay.saturating_sub(now.elapsed()));
                 }
                 return Some(Painted {
                     id: self.imported(image, key, state, frame.texture),
@@ -449,7 +466,12 @@ impl Cache {
             (0, image.data.as_slice(), None)
         };
         if let Some(delay) = next {
-            ctx.request_repaint_after(delay.saturating_sub(now.elapsed()));
+            let remaining = delay.saturating_sub(now.elapsed());
+            if stream.is_some() {
+                request_stream_repaint(ctx, remaining);
+            } else {
+                ctx.request_repaint_after(remaining);
+            }
         }
         if expected != data.len() {
             return None;
@@ -517,6 +539,39 @@ mod tests {
             width,
             height,
             data: Arc::new(vec![255; (width * height * 4) as usize]),
+        }
+    }
+
+    #[test]
+    fn stream_repaint_targets_the_active_viewport_once_at_the_media_deadline() {
+        use std::time::Duration;
+        let id = egui::ViewportId::from_hash_of("video");
+        let ctx = egui::Context::default();
+        let paint = |request: Option<Duration>| {
+            let mut input = egui::RawInput {
+                viewport_id: id,
+                predicted_dt: 0.016,
+                ..Default::default()
+            };
+            input.viewports.insert(id, Default::default());
+            let mut output = ctx.run_ui(input, |ui| {
+                if let Some(remaining) = request {
+                    request_stream_repaint(ui.ctx(), remaining);
+                }
+            });
+            output.textures_delta.clear();
+            output.viewport_output[&id].repaint_delay
+        };
+        for _ in 0..4 {
+            paint(None);
+        }
+        for delay in [
+            Duration::from_millis(42),
+            Duration::from_millis(6),
+            Duration::ZERO,
+        ] {
+            assert_eq!(paint(Some(delay)), delay);
+            assert_eq!(paint(None), Duration::MAX);
         }
     }
 
