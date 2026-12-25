@@ -1945,6 +1945,9 @@ impl std::fmt::Debug for NativeRichSnapshot {
 }
 #[derive(Clone, Debug)]
 pub struct ProjectedViewport {
+    // The cache may remember that an exact source and viewport had no
+    // non-scalar clusters. It never pins the snapshot or its budget lease.
+    native_scalar_source: Option<(u64, u64)>,
     native_rich_source: Option<(u64, u64)>,
     native_rich_heads: Option<Arc<NativeRichSnapshot>>,
     failure: Option<super::ProjectionUnavailable>,
@@ -1970,6 +1973,23 @@ pub struct ProjectedViewport {
 }
 
 impl ProjectedViewport {
+    pub(super) fn remember_scalar_source(&mut self, frame: &Self, source: (u64, u64)) {
+        // The same grid can be projected at different raw-cell origins.
+        if Arc::ptr_eq(&self.cells, &frame.cells)
+            && Arc::ptr_eq(&self.origins_by_display, &frame.origins_by_display)
+        {
+            self.native_scalar_source = Some(source);
+        }
+    }
+
+    pub(super) fn native_cluster_candidates(&self, source: (u64, u64)) -> &[Vec<TerminalCell>] {
+        if self.native_scalar_source == Some(source) && self.is_available() {
+            &[]
+        } else {
+            self.cells()
+        }
+    }
+
     pub(super) fn with_native_rich_snapshot(
         mut self,
         source: (u64, u64),
@@ -2057,6 +2077,7 @@ impl ProjectedViewport {
         });
         Self {
             failure: None,
+            native_scalar_source: None,
             native_rich_source: None,
             native_rich_heads: None,
             validity: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -2110,6 +2131,7 @@ impl ProjectedViewport {
         });
         Self {
             failure: None,
+            native_scalar_source: None,
             native_rich_source: None,
             native_rich_heads: None,
             validity: Arc::new(std::sync::atomic::AtomicBool::new(true)),

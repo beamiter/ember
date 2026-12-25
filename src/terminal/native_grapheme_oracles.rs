@@ -145,3 +145,87 @@ fn rich_snapshot_lease_is_shared_and_frame_budget_fails_closed() {
         .projected_viewport(HistoryProjection::identity(), false)
         .is_available());
 }
+
+#[test]
+fn native_scalar_repaints_reuse_only_the_exact_projection() {
+    for canvas in [false, true] {
+        let mut t = terminal();
+        assert!(t.enable_native_grapheme_model());
+        let mut policy = ProjectionPolicy::new();
+        policy.set_retain_identity_canvas(canvas);
+        let mut state = ProjectionViewState::new();
+        let mut project = |t: &mut TerminalState| {
+            t.projected_viewport_with_rows(
+                HistoryProjection::identity(),
+                true,
+                &policy,
+                &mut state,
+                None,
+            )
+        };
+
+        t.process_input(b"playing");
+        let first = project(&mut t);
+        let repaint = project(&mut t);
+        let source = first.native_rich_source().unwrap();
+        assert!(first.scalar_only_frame() && repaint.scalar_only_frame());
+        assert!(repaint.native_cluster_candidates(source).is_empty());
+        assert_eq!(first.cells(), repaint.cells());
+        assert_eq!(first.cursor(), repaint.cursor());
+        assert_eq!(first.row_wrapped(), repaint.row_wrapped());
+        for (row, cells) in first.cells().iter().enumerate() {
+            for col in 0..cells.len() {
+                let point = DisplayPoint::new(row, col);
+                assert_eq!(first.raw_anchor_at(point), repaint.raw_anchor_at(point));
+                assert_eq!(
+                    first.native_rich_cluster(row, col),
+                    repaint.native_rich_cluster(row, col)
+                );
+            }
+        }
+
+        // Palette updates can leave the geometry unchanged but advance the source.
+        t.process_input(b"\x1b]11;#123456\x07");
+        let palette = project(&mut t);
+        assert_ne!(palette.native_rich_source(), Some(source));
+        assert!(!palette
+            .native_cluster_candidates(palette.native_rich_source().unwrap())
+            .is_empty());
+
+        t.on_resize(24, 3);
+        let resized = project(&mut t);
+        assert_eq!(resized.cells()[0].len(), 24);
+        assert!(!resized
+            .native_cluster_candidates(resized.native_rich_source().unwrap())
+            .is_empty());
+        t.process_input("\re\u{301}".as_bytes());
+        for _ in 0..2 {
+            let rich = project(&mut t);
+            assert!(!rich.scalar_only_frame());
+            assert!(
+                (0..rich.cells().len()).any(|r| rich.native_rich_cluster(r, 0) == Some("e\u{301}"))
+            );
+        }
+        t.process_input(b"\x1b[?1049h\x1b[2J");
+        assert!(project(&mut t).scalar_only_frame());
+        assert!(project(&mut t).scalar_only_frame());
+        t.process_input(b"\x1b[?1049l");
+        assert!(!project(&mut t).scalar_only_frame());
+        t.process_input(b"\x1b[2J");
+        assert!(project(&mut t).scalar_only_frame());
+    }
+}
+
+#[test]
+fn native_scalar_scan_cannot_be_skipped_at_revision_exhaustion() {
+    let mut t = terminal();
+    assert!(t.enable_native_grapheme_model());
+    t.search_source_revision = u64::MAX;
+    t.process_input(b"playing");
+    for _ in 0..2 {
+        let frame = t.projected_viewport(HistoryProjection::identity(), false);
+        let source = frame.native_rich_source().unwrap();
+        assert_eq!(source.1, 0);
+        assert!(!frame.native_cluster_candidates(source).is_empty());
+    }
+}

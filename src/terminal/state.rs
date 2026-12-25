@@ -5621,7 +5621,7 @@ impl super::TerminalState {
         self.stamp_native_rich_viewport(frame)
     }
 
-    fn stamp_native_rich_viewport(&self, frame: ProjectedViewport) -> ProjectedViewport {
+    fn stamp_native_rich_viewport(&mut self, frame: ProjectedViewport) -> ProjectedViewport {
         let Some(state) = self.native_rich.as_ref() else {
             return frame;
         };
@@ -5632,7 +5632,7 @@ impl super::TerminalState {
         let mut pending = Vec::new();
         let mut bytes = 128usize;
         let mut rows = HashMap::new();
-        for (row, cells) in frame.cells().iter().enumerate() {
+        for (row, cells) in frame.native_cluster_candidates(source).iter().enumerate() {
             for (column, cell) in cells.iter().enumerate() {
                 if cell.flags.wide_continuation() {
                     continue;
@@ -5676,6 +5676,16 @@ impl super::TerminalState {
         let Some(lease) = budget.reserve(bytes) else {
             return frame.native_rich_unavailable();
         };
+        // Media repaints can reuse the same text viewport for many frames.
+        // Cache only completed scalar scans. Revision zero denotes overflow.
+        if pending.is_empty() && source.1 != 0 && frame.is_available() {
+            if let Some(cached) = &mut self.projected_viewport_cache {
+                cached.remember_scalar_source(&frame, source);
+            }
+            if let Some((_, cached)) = &mut self.transformed_viewport_cache {
+                cached.remember_scalar_source(&frame, source);
+            }
+        }
         let heads = pending
             .into_iter()
             .map(|(point, text)| (point, Arc::from(text)))
