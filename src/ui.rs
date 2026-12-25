@@ -6620,6 +6620,18 @@ impl TerminalRenderer {
             )
             .map(|(entry, header)| (entry.id.clone(), header))
         });
+        let unified_rail_hit = click_pos
+            .filter(|pos| pos.x < content_rect.left())
+            .and_then(|pos| {
+                self.unified_block_at_position(
+                    unified_chrome.as_deref()?,
+                    pos,
+                    content_rect,
+                    line_height,
+                    rows,
+                )
+                .map(|entry| entry.id.clone())
+            });
         if interaction_enabled
             && ui
                 .input(|input| input.pointer.hover_pos())
@@ -6641,6 +6653,20 @@ impl TerminalRenderer {
             response.clone().on_hover_text(
                 "Select block to show Actions above · Right-click for menu · Ctrl+↑ selects the previous block · Shift+F10 opens its full menu",
             );
+        } else if interaction_enabled
+            && pointer_hover.is_some_and(|pos| {
+                pos.x >= (content_rect.left() - 6.0).max(0.0)
+                    && pos.x < content_rect.left()
+                    && unified_chrome.as_deref().is_some_and(|entries| {
+                        self.unified_block_at_position(entries, pos, content_rect, line_height, rows)
+                            .is_some()
+                    })
+            })
+        {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            response.clone().on_hover_text(
+                "Click rail to select block (Shift-click extends) · Right-click anywhere in command for actions · Shift+F10 opens menu",
+            );
         }
         let summary_hit = click_pos.and_then(|pos| {
             Self::summary_at_position(
@@ -6655,10 +6681,19 @@ impl TerminalRenderer {
         let primary_block_gesture =
             (interaction_enabled && primary_pressed && summary_hit.is_none())
                 .then_some(())
-                .and(block_hit.as_ref())
-                .and_then(|(record_id, header)| {
-                    let gesture = block_press_gesture(modifiers, *header)?;
-                    Some((record_id.clone(), gesture))
+                .and_then(|()| {
+                    block_hit
+                        .as_ref()
+                        .and_then(|(record_id, header)| {
+                            let gesture = block_press_gesture(modifiers, *header)?;
+                            Some((record_id.clone(), gesture))
+                        })
+                        .or_else(|| {
+                            unified_rail_hit.as_ref().and_then(|record_id| {
+                                let gesture = block_press_gesture(modifiers, true)?;
+                                Some((record_id.clone(), gesture))
+                            })
+                        })
                 });
         if let Some((record_id, gesture)) = primary_block_gesture.as_ref() {
             self.block_primary_press = Some(BlockPrimaryPress {

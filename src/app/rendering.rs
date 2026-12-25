@@ -1831,6 +1831,27 @@ fn draw_block_workspace(
         {
             action = Some(BlockWorkspaceAction::Target(Target::CopyBlocks));
         }
+        if inner.width() >= 560.0
+            && fits(row, if snapshot.bookmarked { "★ Saved" } else { "☆ Save" })
+            && block_workspace_control(
+                row,
+                focus,
+                if snapshot.bookmarked {
+                    "★ Saved"
+                } else {
+                    "☆ Save"
+                },
+                valid,
+                if snapshot.bookmarked {
+                    "Remove bookmark from active block (Ctrl+Shift+B)"
+                } else {
+                    "Bookmark active block (Ctrl+Shift+B)"
+                },
+            )
+            .clicked()
+        {
+            action = Some(BlockWorkspaceAction::Target(Target::ToggleBookmark));
+        }
         if inner.width() >= 650.0
             && fits(row, "Deselect")
             && block_workspace_control(
@@ -1862,19 +1883,49 @@ fn draw_block_workspace(
             }
         }
     }
-    if (snapshot.in_history || selected)
-        && inner.width() >= 480.0
-        && fits(row, "Go live")
-        && block_workspace_control(
-            row,
-            focus,
-            "Go live",
-            true,
-            "Return to the newest output and clear block selection. No command is run.",
-        )
-        .clicked()
-    {
-        action = Some(BlockWorkspaceAction::Live);
+    if (snapshot.in_history || selected) && inner.width() >= 480.0 {
+        let live_label = if snapshot.unseen_completed > 0 {
+            format!("Go live · {} new", snapshot.unseen_completed)
+        } else {
+            "Go live".to_owned()
+        };
+        if fits(row, &live_label) {
+            let live_response = if snapshot.unseen_completed > 0 {
+                let btn = egui::Button::new(
+                    egui::RichText::new(&live_label)
+                        .strong()
+                        .color(crate::glass_shell::rgba(crate::glass_shell::token::TEXT)),
+                )
+                .truncate()
+                .fill(crate::glass_shell::rgba(crate::glass_shell::MODE_SELECTED))
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    crate::glass_shell::rgba(crate::glass_shell::token::ACCENT_TOP),
+                ))
+                .min_size(egui::vec2(0.0, BLOCK_WORKSPACE_ROW_HEIGHT));
+                let response = row
+                    .push_id("Go live", |ui| ui.add_enabled(true, btn))
+                    .inner;
+                focus.controls.push(response.id);
+                if response.enabled() {
+                    focus.control_rects.push(response.rect);
+                }
+                response.on_hover_text(
+                    "Return to the newest output and clear block selection. No command is run.",
+                )
+            } else {
+                block_workspace_control(
+                    row,
+                    focus,
+                    &live_label,
+                    true,
+                    "Return to the newest output and clear block selection. No command is run.",
+                )
+            };
+            if live_response.clicked() {
+                action = Some(BlockWorkspaceAction::Live);
+            }
+        }
     }
     let status = if snapshot.alternate_screen {
         "Full-screen app · Block tools paused".to_owned()
