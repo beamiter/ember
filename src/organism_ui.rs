@@ -3517,16 +3517,11 @@ impl PreviewUi {
             let context = self.display_context(now, demo);
             let full = availability != GreetingAvailability::Closed
                 && resolved_motion(motion) == OrganismMotion::Full;
-            let frame = demo.map_or_else(
-                || {
-                    if full {
-                        now.as_millis() as u64 / 100
-                    } else {
-                        0
-                    }
-                },
-                |step| step.frame(full),
-            );
+            let frame = match demo {
+                Some(step) => step.frame(full),
+                None if full => now.as_millis() as u64 / 100,
+                None => 0,
+            };
             ui.small(format!(
                 "Example: {}",
                 behavior_explanation(context.behavior)
