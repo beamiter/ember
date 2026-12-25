@@ -419,9 +419,15 @@ JTERM_MEDIA_EMBER=vaapi RUST_LOG=info target/debug/ember
 Ember selects a display adapter compatible with the window before requesting
 DMA-BUF features. If the request fails, the normal WGPU device is opened on
 that adapter. The VA decoder and postprocessor must share its Vulkan render
-node and export a single linear AR24 DMA-BUF. The postprocessor converts the color
-format on the GPU. A successful import logs `VA Vulkan DMA-BUF import active`.
-Ember retains each surface until the queue releases ownership. The optional
+node. On little-endian systems Ember checks linear AR24 (BGRA) and AB24
+(RGBA) independently for DMA-BUF import and linear filtering. It accepts
+one full-size plane with the negotiated dimensions, format and stride. Tiled
+and multi-plane exports are unsupported. The VA postprocessor converts YUV
+on the GPU. WGPU samples its exported surface without a CPU readback or upload.
+A successful import logs `VA Vulkan DMA-BUF import active` and the format.
+Ember retains each surface until the queue releases ownership. Compressed
+input is read directly into GStreamer buffers. The appsrc queue is limited
+to eight buffers and 128 KiB of payload, whichever is reached first. The optional
 audio branch uses GStreamer's audio sink on the same clock when
 `JTERM_MEDIA_AUDIO=1`. Software adapters, missing plugins and incompatible
 devices use the regular player. Set `JTERM_MEDIA_HWACCEL=off` to disable VA.

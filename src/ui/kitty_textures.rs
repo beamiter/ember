@@ -40,10 +40,16 @@ enum Texture {
 struct Native {
     renderer: Weak<egui::epaint::mutex::RwLock<egui_wgpu::Renderer>>,
     id: TextureId,
-    texture: wgpu::Texture,
-    imported: bool,
+    source: NativeSource,
+}
+
+// The binding retains exactly one source. A DMA-BUF must keep its VA lease
+// alive, and only our own upload texture may ever receive CPU writes.
+enum NativeSource {
+    Upload(wgpu::Texture),
+    Host(wgpu::Texture),
     #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
-    lease: Option<vaapi::Lease>,
+    DmaBuf(vaapi::Lease),
 }
 
 impl Drop for Native {
@@ -71,10 +77,15 @@ impl Native {
             view_formats: &[],
         });
         Self::upload(state, &texture, pixels);
-        Self::bind(state, texture, false)
+        Self::bind(state, NativeSource::Upload(texture))
     }
 
-    fn bind(state: &RenderState, texture: wgpu::Texture, imported: bool) -> Self {
+    fn bind(state: &RenderState, source: NativeSource) -> Self {
+        let texture = match &source {
+            NativeSource::Upload(texture) | NativeSource::Host(texture) => texture,
+            #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+            NativeSource::DmaBuf(lease) => &lease.texture,
+        };
         let id = state.renderer.write().register_native_texture(
             &state.device,
             &texture.create_view(&Default::default()),
@@ -83,10 +94,7 @@ impl Native {
         Self {
             renderer: Arc::downgrade(&state.renderer),
             id,
-            texture,
-            imported,
-            #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
-            lease: None,
+            source,
         }
     }
 
@@ -285,13 +293,15 @@ impl Cache {
     ) -> TextureId {
         if let Some(entry) = self.entries.get(&key) {
             if let Texture::Native(view) = &entry.texture {
-                if view.belongs_to(state) && view.imported && view.texture == texture {
+                if view.belongs_to(state)
+                    && matches!(&view.source, NativeSource::Host(host) if *host == texture)
+                {
                     return view.id;
                 }
             }
         }
         self.evict(key);
-        let view = Native::bind(state, texture, true);
+        let view = Native::bind(state, NativeSource::Host(texture));
         let id = view.id;
         self.insert(image, key, 0, Texture::Native(view));
         id
@@ -306,10 +316,16 @@ impl Cache {
         data: &[u8],
     ) -> TextureId {
         if let Some(entry) = self.entries.get_mut(&key) {
-            if let Texture::Native(view) = &entry.texture {
-                if view.belongs_to(state) && !view.imported {
+            if let Texture::Native(
+                view @ Native {
+                    source: NativeSource::Upload(texture),
+                    ..
+                },
+            ) = &entry.texture
+            {
+                if view.belongs_to(state) {
                     if entry.frame != frame {
-                        Native::upload(state, &view.texture, data);
+                        Native::upload(state, texture, data);
                         entry.frame = frame;
                     }
                     return view.id;
@@ -381,8 +397,7 @@ impl Cache {
                     // image, including the final frame after pipeline shutdown.
                     if let Some(lease) = frame {
                         self.evict(key);
-                        let mut view = Native::bind(state, lease.texture.clone(), true);
-                        view.lease = Some(lease);
+                        let view = Native::bind(state, NativeSource::DmaBuf(lease));
                         self.insert(image, key, 0, Texture::Native(view));
                     }
                     return self
@@ -390,7 +405,8 @@ impl Cache {
                         .get(&key)
                         .and_then(|entry| match &entry.texture {
                             Texture::Native(view)
-                                if view.belongs_to(state) && view.lease.is_some() =>
+                                if view.belongs_to(state)
+                                    && matches!(&view.source, NativeSource::DmaBuf(_)) =>
                             {
                                 Some(Painted {
                                     id: view.id,
@@ -679,7 +695,7 @@ mod tests {
         let Texture::Native(view) = &cache.entries.peek(&key).unwrap().texture else {
             panic!()
         };
-        assert_eq!(view.texture, texture);
+        assert!(matches!(&view.source, NativeSource::Host(host) if *host == texture));
         let pixels = image.data.clone();
         let source = Painted {
             id,

@@ -1,15 +1,57 @@
-//! Import a single-plane linear AR24 surface. Never reinterpret NV12, tiled
+//! Import a single-plane linear AR24 or AB24 surface. Never reinterpret NV12, tiled
 //! storage, a foreign adapter's surfaces, or an unrecognized plane layout.
 use ash::{ext, vk};
 use egui_wgpu::RenderState;
 use gstreamer as gst;
 use gstreamer_allocators::DmaBufMemory;
-use gstreamer_video::{VideoInfoDmaDrm, VideoMeta};
+use gstreamer_video::{VideoCropMeta, VideoFormat, VideoInfoDmaDrm, VideoMeta};
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::sync::Arc;
 use wgpu::{hal::api::Vulkan, TextureUses};
 
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
+// DMA-DRM fourcc names list the most significant component first. On
+// little-endian hosts AR24 stores BGRA bytes, AB24 stores RGBA bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Format {
+    Ar24,
+    Ab24,
+}
+
+impl Format {
+    pub(super) fn fourcc(self) -> &'static str {
+        match self {
+            Self::Ar24 => "AR24",
+            Self::Ab24 => "AB24",
+        }
+    }
+
+    fn vk(self) -> vk::Format {
+        match self {
+            Self::Ar24 => vk::Format::B8G8R8A8_UNORM,
+            Self::Ab24 => vk::Format::R8G8B8A8_UNORM,
+        }
+    }
+
+    fn texture(self) -> wgpu::TextureFormat {
+        match self {
+            Self::Ar24 => wgpu::TextureFormat::Bgra8Unorm,
+            Self::Ab24 => wgpu::TextureFormat::Rgba8Unorm,
+        }
+    }
+
+    fn video(self) -> VideoFormat {
+        match self {
+            Self::Ar24 => VideoFormat::Bgra,
+            Self::Ab24 => VideoFormat::Rgba,
+        }
+    }
+}
+
+pub(super) struct Capabilities {
+    pub(super) node: (u32, u32),
+    pub(super) formats: Vec<Format>,
+}
+
 const EXTERNAL: wgpu::Features = wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
 
 /// Called only after egui has selected an adapter for the actual window.
@@ -69,7 +111,10 @@ pub(super) fn open_device(
     unsafe { adapter.create_device_from_hal::<Vulkan>(opened, &desc) }.ok()
 }
 
-pub(super) fn compatible_device(device: &wgpu::Device, size: (u32, u32)) -> Option<(u32, u32)> {
+pub(super) fn compatible_device(device: &wgpu::Device, size: (u32, u32)) -> Option<Capabilities> {
+    if cfg!(target_endian = "big") {
+        return None;
+    }
     // SAFETY: All Vulkan queries use the instance owning this physical device.
     // The chained structs live through each query. No external handles escape.
     unsafe {
@@ -100,65 +145,81 @@ pub(super) fn compatible_device(device: &wgpu::Device, size: (u32, u32)) -> Opti
             return None;
         }
 
-        let mut modifier = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
-            .drm_format_modifier(0)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default()
-            .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-        let query = vk::PhysicalDeviceImageFormatInfo2::default()
-            .format(vk::Format::B8G8R8A8_UNORM)
-            .ty(vk::ImageType::TYPE_2D)
-            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-            .usage(vk::ImageUsageFlags::SAMPLED)
-            .push_next(&mut modifier)
-            .push_next(&mut external);
-        let mut flags = vk::ExternalImageFormatProperties::default();
-        let mut result = vk::ImageFormatProperties2::default().push_next(&mut flags);
-        instance
-            .get_physical_device_image_format_properties2(physical, &query, &mut result)
-            .ok()?;
-        let limit = result.image_format_properties.max_extent;
-        if size.0 > limit.width
-            || size.1 > limit.height
-            || !flags
-                .external_memory_properties
-                .external_memory_features
-                .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
-        {
+        // Check the exact VkFormat, linear modifier and output dimensions for
+        // every format offered to VA before claiming the compressed stream.
+        let formats: Vec<_> = [Format::Ar24, Format::Ab24]
+            .into_iter()
+            .filter_map(|format| {
+                let mut modifier = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
+                    .drm_format_modifier(0)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE);
+                let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default()
+                    .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+                let query = vk::PhysicalDeviceImageFormatInfo2::default()
+                    .format(format.vk())
+                    .ty(vk::ImageType::TYPE_2D)
+                    .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+                    .usage(vk::ImageUsageFlags::SAMPLED)
+                    .push_next(&mut modifier)
+                    .push_next(&mut external);
+                let mut flags = vk::ExternalImageFormatProperties::default();
+                let mut result = vk::ImageFormatProperties2::default().push_next(&mut flags);
+                instance
+                    .get_physical_device_image_format_properties2(physical, &query, &mut result)
+                    .ok()?;
+                let limit = result.image_format_properties.max_extent;
+                if size.0 > limit.width
+                    || size.1 > limit.height
+                    || !flags
+                        .external_memory_properties
+                        .external_memory_features
+                        .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+                {
+                    return None;
+                }
+                // A sampleable modifier need not support egui's linear filtering.
+                let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
+                instance.get_physical_device_format_properties2(
+                    physical,
+                    format.vk(),
+                    &mut vk::FormatProperties2::default().push_next(&mut list),
+                );
+                let mut props = vec![
+                    vk::DrmFormatModifierPropertiesEXT::default();
+                    list.drm_format_modifier_count as usize
+                ];
+                list.p_drm_format_modifier_properties = props.as_mut_ptr();
+                instance.get_physical_device_format_properties2(
+                    physical,
+                    format.vk(),
+                    &mut vk::FormatProperties2::default().push_next(&mut list),
+                );
+                if !props.iter().any(sampleable_linear) {
+                    return None;
+                }
+                Some(format)
+            })
+            .collect();
+        if formats.is_empty() {
             return None;
         }
-        // A sampleable modifier need not support egui's linear filtering.
-        let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
-        instance.get_physical_device_format_properties2(
-            physical,
-            vk::Format::B8G8R8A8_UNORM,
-            &mut vk::FormatProperties2::default().push_next(&mut list),
-        );
-        let mut props = vec![
-            vk::DrmFormatModifierPropertiesEXT::default();
-            list.drm_format_modifier_count as usize
-        ];
-        list.p_drm_format_modifier_properties = props.as_mut_ptr();
-        instance.get_physical_device_format_properties2(
-            physical,
-            vk::Format::B8G8R8A8_UNORM,
-            &mut vk::FormatProperties2::default().push_next(&mut list),
-        );
-        if !props.iter().any(|p| {
-            p.drm_format_modifier == 0
-                && p.drm_format_modifier_plane_count == 1
-                && p.drm_format_modifier_tiling_features.contains(
-                    vk::FormatFeatureFlags::SAMPLED_IMAGE
-                        | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
-                )
-        }) {
-            return None;
-        }
-        Some((
-            drm.render_major.try_into().ok()?,
-            drm.render_minor.try_into().ok()?,
-        ))
+        Some(Capabilities {
+            node: (
+                drm.render_major.try_into().ok()?,
+                drm.render_minor.try_into().ok()?,
+            ),
+            formats,
+        })
     }
+}
+
+fn sampleable_linear(p: &vk::DrmFormatModifierPropertiesEXT) -> bool {
+    p.drm_format_modifier == 0
+        && p.drm_format_modifier_plane_count == 1
+        && p.drm_format_modifier_tiling_features.contains(
+            vk::FormatFeatureFlags::SAMPLED_IMAGE
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+        )
 }
 
 fn layout(size: (u32, u32), stride: i32, bytes: usize) -> Option<u64> {
@@ -174,13 +235,22 @@ fn layout(size: (u32, u32), stride: i32, bytes: usize) -> Option<u64> {
     Some(pitch.into())
 }
 
-fn accepts_caps(caps: &gst::CapsRef, size: (u32, u32)) -> bool {
-    gstreamer_video::is_dma_drm_caps(caps)
-        && VideoInfoDmaDrm::from_caps(caps).is_ok_and(|info| {
-            info.fourcc() == u32::from_le_bytes(*b"AR24")
-                && info.modifier() == 0
-                && (info.width(), info.height()) == size
-        })
+fn negotiated_format(
+    caps: &gst::CapsRef,
+    size: (u32, u32),
+    supported: &[Format],
+) -> Option<Format> {
+    if !caps.is_fixed() || !gstreamer_video::is_dma_drm_caps(caps) {
+        return None;
+    }
+    let info = VideoInfoDmaDrm::from_caps(caps).ok()?;
+    if info.modifier() != 0 || (info.width(), info.height()) != size {
+        return None;
+    }
+    supported
+        .iter()
+        .copied()
+        .find(|f| info.fourcc().to_le_bytes() == f.fourcc().as_bytes())
 }
 
 pub(in super::super) struct Lease {
@@ -203,16 +273,19 @@ impl Lease {
         sample: gst::Sample,
         size: (u32, u32),
         slot: Arc<()>,
+        supported: &[Format],
     ) -> Option<Self> {
-        if !accepts_caps(sample.caps()?, size) {
-            return None;
-        }
+        let format = negotiated_format(sample.caps()?, size, supported)?;
         let buffer = sample.buffer()?;
         let meta = buffer.meta::<VideoMeta>()?;
         if buffer.n_memory() != 1
             || meta.n_planes() != 1
             || (meta.width(), meta.height()) != size
             || meta.offset() != [0]
+            || (meta.format() != VideoFormat::DmaDrm && meta.format() != format.video())
+            || buffer
+                .meta::<VideoCropMeta>()
+                .is_some_and(|crop| crop.rect() != (0, 0, size.0, size.1))
         {
             return None;
         }
@@ -247,7 +320,7 @@ impl Lease {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: FORMAT,
+            format: format.texture(),
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         };
@@ -257,13 +330,13 @@ impl Lease {
             mip_level_count: 1,
             sample_count: 1,
             dimension: desc.dimension,
-            format: FORMAT,
+            format: format.texture(),
             usage: TextureUses::RESOURCE,
             memory_flags: wgpu::hal::MemoryFlags::empty(),
             view_formats: vec![],
         };
         // SAFETY: The fixed VA pipeline produced a single, linear, full-size
-        // BGRA plane on this render node. The HAL and public descriptors match.
+        // BGRA or RGBA plane on this render node. The HAL and public descriptors match.
         // Acquire foreign ownership before the queue samples the image. WGPU
         // tracks RESOURCE, so it never discards the producer's contents.
         let imported = unsafe {
@@ -355,21 +428,56 @@ fn barrier(
 }
 
 #[test]
-fn accepts_only_matching_linear_bgra_dma_buf_caps() {
+fn import_requires_a_single_linear_filterable_plane() {
+    let mut property = vk::DrmFormatModifierPropertiesEXT::default()
+        .drm_format_modifier_plane_count(1)
+        .drm_format_modifier_tiling_features(vk::FormatFeatureFlags::SAMPLED_IMAGE);
+    assert!(!sampleable_linear(&property));
+    property.drm_format_modifier_tiling_features |=
+        vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+    assert!(sampleable_linear(&property));
+    assert!(!sampleable_linear(
+        &property.drm_format_modifier_plane_count(2)
+    ));
+    assert!(!sampleable_linear(&property.drm_format_modifier(1)));
+}
+
+#[test]
+fn requires_exact_linear_format_supported_by_the_selected_device() {
     gst::init().unwrap();
     let caps = |format| {
         format!("video/x-raw(memory:DMABuf), format=DMA_DRM, drm-format={format}, width=320, height=180")
             .parse::<gst::Caps>()
             .unwrap()
     };
-    assert!(accepts_caps(&caps("AR24"), (320, 180)));
-    assert!(!accepts_caps(&caps("AR24"), (320, 181)));
-    assert!(!accepts_caps(&caps("AR24:0x0100000000000002"), (320, 180)));
-    assert!(!accepts_caps(&caps("NV12"), (320, 180)));
+    let size = (320, 180);
+    let formats = [Format::Ar24, Format::Ab24];
+    for format in formats {
+        let c = caps(format.fourcc());
+        assert_eq!(negotiated_format(&c, size, &formats), Some(format));
+        assert_eq!(negotiated_format(&c, (320, 181), &formats), None);
+        assert_eq!(negotiated_format(&c, size, &[]), None);
+    }
+    assert_eq!(
+        negotiated_format(&caps("AB24"), size, &[Format::Ar24]),
+        None
+    );
+    assert_eq!(Format::Ar24.texture(), wgpu::TextureFormat::Bgra8Unorm);
+    assert_eq!(Format::Ab24.texture(), wgpu::TextureFormat::Rgba8Unorm);
+    assert_eq!(Format::Ar24.video(), VideoFormat::Bgra);
+    assert_eq!(Format::Ab24.video(), VideoFormat::Rgba);
+    for incompatible in [
+        "NV12",
+        "XR24",
+        "AR24:0x0100000000000002",
+        "AB24:0x0100000000000002",
+    ] {
+        assert_eq!(negotiated_format(&caps(incompatible), size, &formats), None);
+    }
     let cpu: gst::Caps = "video/x-raw, format=BGRA, width=320, height=180"
         .parse()
         .unwrap();
-    assert!(!accepts_caps(&cpu, (320, 180)));
+    assert_eq!(negotiated_format(&cpu, size, &formats), None);
 }
 
 #[test]

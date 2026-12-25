@@ -158,16 +158,21 @@ impl Streams {
     }
 }
 
-// Require VA surfaces through the colorspace conversion stage. The sole
-// supported external layout is packed linear AR24 (BGRA on little endian).
-fn launch(av1: bool, audio: bool, (w, h): (u32, u32)) -> String {
+// Keep VA surfaces through color conversion. Only offer single-plane
+// linear layouts that the selected Vulkan device can import and filter.
+fn launch(av1: bool, audio: bool, (w, h): (u32, u32), formats: &[vulkan::Format]) -> String {
+    let format_list = formats
+        .iter()
+        .map(|f| f.fourcc())
+        .collect::<Vec<_>>()
+        .join(",");
     let codec = if av1 { "av1" } else { "h264" };
     let queue = "queue max-size-buffers=12 max-size-bytes=524288 max-size-time=300000000";
     let mut pipeline = format!(
-        "appsrc name=input format=bytes block=true max-bytes=131072 ! matroskademux name=d \
+        "appsrc name=input format=bytes block=true max-buffers=8 max-bytes=131072 ! matroskademux name=d \
          d.video_0 ! video/x-{codec},width={w},height={h} ! {queue} ! {codec}parse ! \
          va{codec}dec name=decoder ! video/x-raw(memory:VAMemory),width={w},height={h} ! \
-         vapostproc name=convert ! video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=AR24,width={w},height={h} ! \
+         vapostproc name=convert ! video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=(string){{{format_list}}},width={w},height={h} ! \
          appsink name=video sync=true max-buffers=2 drop=true wait-on-eos=false enable-last-sample=false"
     );
     if audio {
@@ -195,12 +200,12 @@ fn play(
     ctx: &egui::Context,
     size: (u32, u32),
 ) -> Option<()> {
-    let render_node = vulkan::compatible_device(device, size)?;
+    let supported = vulkan::compatible_device(device, size)?;
     let playback = source.upgrade()?;
     let info = media::stream_info(playback.raster())?;
     let audio = info.has_audio && std::env::var_os("JTERM_MEDIA_AUDIO").is_some_and(|v| v == "1");
     gst::init().ok()?;
-    let description = launch(info.av1, audio, size);
+    let description = launch(info.av1, audio, size, &supported.formats);
     let pipeline = gst::parse::launch(&description)
         .ok()?
         .downcast::<gst::Pipeline>()
@@ -225,7 +230,7 @@ fn play(
         element.find_property("device-path")?;
         let path = element.property::<Option<String>>("device-path")?;
         let node = std::fs::metadata(path).ok()?.rdev();
-        if (libc::major(node), libc::minor(node)) != render_node {
+        if (libc::major(node), libc::minor(node)) != supported.node {
             return None;
         }
         let pad = element.static_pad("src")?;
@@ -327,13 +332,21 @@ fn play(
                 }
             }
             let sample = deferred.take().expect("one deferred sample");
-            let Some(lease) = Lease::import(device, queue, sample, size, slots.clone()) else {
+            let Some(lease) = Lease::import(
+                device,
+                queue,
+                sample,
+                size,
+                slots.clone(),
+                &supported.formats,
+            ) else {
                 log::warn!("VA producer returned an incompatible or unsignalled DMA-BUF");
                 break;
             };
             if !imported {
                 log::info!(
-                    "VA Vulkan DMA-BUF import active: linear AR24 {}x{}",
+                    "VA Vulkan DMA-BUF import active: linear {:?} {}x{}",
+                    lease.texture.format(),
                     size.0,
                     size.1
                 );
@@ -382,16 +395,27 @@ fn lease_allows_cold_preroll_and_transient_stalls_but_not_detach() {
     assert!(!mailbox.live(at(59), start, true, true));
 }
 
+// Read the compressed packet directly into the buffer handed to appsrc.
+// Bound both the byte count and the number of partially filled allocations.
+fn read_packet(stream: &mut impl Read) -> io::Result<gst::Buffer> {
+    let mut packet = gst::Buffer::with_size(32768).map_err(io::Error::other)?;
+    let buffer = packet.get_mut().expect("fresh appsrc buffer");
+    let bytes = stream.read(
+        buffer
+            .map_writable()
+            .map_err(io::Error::other)?
+            .as_mut_slice(),
+    )?;
+    buffer.set_size(bytes);
+    Ok(packet)
+}
+
 fn feed(mut stream: StreamInput, src: AppSrc, stopped: Arc<AtomicBool>) {
-    let mut buf = [0_u8; 32768];
     while !stopped.load(Ordering::Acquire) {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if src
-                    .push_buffer(gst::Buffer::from_slice(buf[..n].to_vec()))
-                    .is_err()
-                {
+        match read_packet(&mut stream) {
+            Ok(packet) if packet.size() == 0 => break,
+            Ok(packet) => {
+                if src.push_buffer(packet).is_err() {
                     return;
                 }
             }
@@ -403,15 +427,53 @@ fn feed(mut stream: StreamInput, src: AppSrc, stopped: Arc<AtomicBool>) {
 }
 
 #[test]
+fn appsrc_owns_the_original_packet_allocation() {
+    gst::init().unwrap();
+    struct Probe(usize);
+    impl Read for Probe {
+        fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+            self.0 = data.as_ptr() as usize;
+            data[..3].copy_from_slice(b"jts");
+            Ok(3)
+        }
+    }
+    let mut reader = Probe(0);
+    let packet = read_packet(&mut reader).unwrap();
+    let bytes = packet.map_readable().unwrap();
+    assert_eq!(bytes.as_slice(), b"jts");
+    assert_eq!(bytes.as_slice().as_ptr() as usize, reader.0);
+    assert_eq!(read_packet(&mut io::empty()).unwrap().size(), 0);
+}
+
+#[test]
 fn va_chain_is_explicit_and_never_admits_system_memory() {
+    gst::init().unwrap();
+    let formats = [vulkan::Format::Ar24, vulkan::Format::Ab24];
     for av1 in [true, false] {
-        let text = launch(av1, false, (320, 180));
+        let text = launch(av1, false, (320, 180), &formats);
         assert!(text.contains(if av1 { "vaav1dec" } else { "vah264dec" }));
         assert!(text.contains("memory:VAMemory"));
-        assert!(text.contains("memory:DMABuf),format=DMA_DRM,drm-format=AR24"));
+        assert!(text
+            .contains("appsrc name=input format=bytes block=true max-buffers=8 max-bytes=131072"));
+        assert!(text.contains("memory:DMABuf),format=DMA_DRM,drm-format=(string){AR24,AB24}"));
+        let caps = text
+            .split(" ! ")
+            .find(|s| s.starts_with("video/x-raw(memory:DMABuf)"))
+            .unwrap();
+        let caps: gst::Caps = caps.parse().unwrap();
+        for format in ["AR24", "AB24", "NV12", "XR24", "AB24:0x0100000000000002"] {
+            let candidate: gst::Caps = format!("video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format={format},width=320,height=180").parse().unwrap();
+            assert_eq!(
+                caps.can_intersect(&candidate),
+                matches!(format, "AR24" | "AB24")
+            );
+        }
         assert!(!text.contains("audio_0"));
         assert!(!text.contains("decodebin"));
-        assert!(launch(av1, true, (320, 180)).contains("audio/x-opus"));
+        let rgba_only = launch(av1, true, (320, 180), &formats[1..]);
+        assert!(rgba_only.contains("audio/x-opus"));
+        assert!(rgba_only.contains("drm-format=(string){AB24}"));
+        assert!(!rgba_only.contains("AR24"));
     }
 }
 
