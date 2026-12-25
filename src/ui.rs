@@ -1264,6 +1264,12 @@ fn projected_header_contains(
     range.is_some_and(|(start, end)| start <= point && point <= end)
 }
 
+fn unified_bookmark_y(rect: egui::Rect, preferred: f32) -> Option<f32> {
+    // A fractional scroll can expose less than one marker diameter.
+    let (min, max) = (rect.top() + 3.0, rect.bottom() - 3.0);
+    (min <= max).then(|| preferred.clamp(min, max))
+}
+
 fn projected_span_edge_flags(
     prompt: Option<DisplayPoint>,
     next_prompt: Option<DisplayPoint>,
@@ -5700,12 +5706,11 @@ impl TerminalRenderer {
             }
 
             if entry.bookmarked && entry.span.starts_in_viewport {
-                let center = egui::pos2(
-                    rail_rect.center().x,
-                    (top_y + line_height * 0.5).clamp(rect.top() + 3.0, rect.bottom() - 3.0),
-                );
-                painter.circle_filled(center, 2.5, accent);
-                painter.circle_stroke(center, 2.5, egui::Stroke::new(0.8, fg));
+                if let Some(y) = unified_bookmark_y(rect, top_y + line_height * 0.5) {
+                    let center = egui::pos2(rail_rect.center().x, y);
+                    painter.circle_filled(center, 2.5, accent);
+                    painter.circle_stroke(center, 2.5, egui::Stroke::new(0.8, fg));
+                }
             }
 
             if !entry.span.starts_in_viewport && !entry.first_row_is_raw {
@@ -15902,6 +15907,15 @@ mod transcript_canvas_tests {
             assert_eq!((renderer.char_width, renderer.line_height), block_metrics);
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn unified_bookmark_skips_clipped_rows_until_the_marker_fits() {
+        let row = |top| egui::Rect::from_min_max(egui::pos2(20.0, top), egui::pos2(380.0, 330.0));
+        assert_eq!(unified_bookmark_y(row(326.75), 336.75), None);
+        assert_eq!(unified_bookmark_y(row(324.0), 334.0), Some(327.0));
+        assert_eq!(unified_bookmark_y(row(310.0), 320.0), Some(320.0));
+        assert_eq!(unified_bookmark_y(row(310.0), 300.0), Some(313.0));
     }
 
     #[test]
