@@ -9,6 +9,7 @@ mod terminal_focus;
 pub use jterm_core::char_width; // P5：字符宽度缓存（已抽取到 jterm_core）
 pub mod agent;
 mod agent_cli;
+mod artifact_uri;
 pub mod block_mode;
 pub mod bottom_bar;
 pub mod clipboard;

@@ -107,6 +107,7 @@ enum Request {
     Path,
     Restoring(Option<Target>),
     Local(Feedback),
+    ContinueQueue,
     ClearAfterRedraw,
 }
 
@@ -289,6 +290,25 @@ fn pending_owner(native: Option<i32>, codex: Option<i32>, expected: i32) -> Resu
     }
 }
 
+// A platform can report Copy or Cut without a corresponding Key event.
+// Such an event cancels any pending clipboard write just like a fresh press.
+fn needs_routing(events: &[Event]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            Event::Key { pressed: true, .. }
+                | Event::Text(_)
+                | Event::Ime(_)
+                | Event::Paste(_)
+                | Event::Copy
+                | Event::Cut
+                | Event::PointerButton { pressed: true, .. }
+                | Event::MouseWheel { .. }
+                | Event::WindowFocused(false)
+        )
+    })
+}
+
 pub(crate) fn route(
     state: &mut State,
     events: &[Event],
@@ -297,18 +317,7 @@ pub(crate) fn route(
     barriers: &SessionInputBarriers,
     responses: &ProtocolResponseSender,
 ) -> Option<Gesture> {
-    if !events.iter().any(|event| {
-        matches!(
-            event,
-            Event::Key { pressed: true, .. }
-                | Event::Text(_)
-                | Event::Ime(_)
-                | Event::Paste(_)
-                | Event::PointerButton { pressed: true, .. }
-                | Event::MouseWheel { .. }
-                | Event::WindowFocused(false)
-        )
-    }) {
+    if !needs_routing(events) {
         for event in events {
             if let Event::Key {
                 key,
@@ -474,7 +483,9 @@ pub(crate) fn route(
     drop(terminal);
     let foreground = session.shell.foreground_pgid()?;
     let mut preview = Preview::begin(&text, session.get_shell_pid(), action)?;
-    if !preview.capture(|row, col| cell_style(&frame, row, col)) {
+    if !preview.matches_foreground(foreground)
+        || !preview.capture(|row, col| cell_style(&frame, row, col))
+    {
         return None;
     }
     let request = if let Some(feedback) = session.codex_collection.local(&preview) {
@@ -615,39 +626,46 @@ impl TerminalApp {
             let Poll::Restore(target) = result else {
                 return self.wait_for_preview(ctx, pending);
             };
+            // Opening Vim or a viewer also changes focus. Only do so after
+            // observing the original reader again on this attachment.
             pending.request = Request::Restoring(target);
-            if pending.preview.queueable() {
-                return self.wait_for_preview(ctx, pending);
-            }
-        } else {
-            match pending.preview.restored(&text, pid) {
-                Resume::Waiting => return self.wait_for_preview(ctx, pending),
-                Resume::Cancel => return,
-                Resume::Ready => {}
-            }
+            return self.wait_for_preview(ctx, pending);
+        }
+        match pending.preview.restored(&text, pid) {
+            Resume::Waiting => return self.wait_for_preview(ctx, pending),
+            Resume::Cancel => return,
+            Resume::Ready => {}
         }
 
         ctx.request_repaint();
         let mut collected = false;
+        let tick = Instant::now();
+        let mut completed = usize::from(matches!(
+            pending.request,
+            Request::ClearAfterRedraw | Request::Local(_)
+        ));
         let mut feedback = match pending.request {
             Request::Path => unreachable!(),
+            Request::ContinueQueue => None,
             Request::ClearAfterRedraw => {
                 // restored() just verified the same panel and foreground
                 // on the current complete frame. Capture Clear afresh.
                 let Some(mut clear) = Preview::begin(&text, pid, Action::Clear) else {
                     return;
                 };
-                if !clear.capture(|row, col| cell_style(&frame, row, col)) {
+                if !clear.matches_foreground(pending.foreground)
+                    || !clear.capture(|row, col| cell_style(&frame, row, col))
+                {
                     return;
                 }
                 let session = self.session_manager.get_active_session_mut();
                 let Some(feedback) = session.codex_collection.local(&clear) else {
                     return;
                 };
-                feedback
+                Some(feedback)
             }
-            Request::Local(feedback) => feedback,
-            Request::Restoring(target) => match target {
+            Request::Local(feedback) => Some(feedback),
+            Request::Restoring(target) => Some(match target {
                 Some(Target::Vim(path, start)) => {
                     return self.open_vim9_from_terminal(
                         jterm_core::vim9::Vim9EntryRequest::user_action(path),
@@ -669,7 +687,7 @@ impl TerminalApp {
                 }
                 Some(Target::Copy { text, message }) => Feedback::Copy { text, message },
                 None => Feedback::Notice("Codex did not display a complete local file path"),
-            },
+            }),
         };
 
         // A local-only preview stores the panel identity without retaining
@@ -687,18 +705,31 @@ impl TerminalApp {
         // Re-capture each selection on the restored grid. A later notice
         // (for example Clear) must not discard the previous clipboard write.
         let mut copy = None;
-        let mut message;
+        let mut message = None;
         let overflow = pending.overflow;
         loop {
-            match feedback {
-                Feedback::Notice(status) => message = Some(status),
-                Feedback::Copy {
-                    text,
-                    message: status,
-                } => {
-                    copy = Some((text, status));
-                    message = None;
+            if let Some(result) = feedback.take() {
+                match result {
+                    Feedback::Notice(status) => message = Some(status),
+                    Feedback::Copy {
+                        text,
+                        message: status,
+                    } => {
+                        copy = Some((text, status));
+                        message = None;
+                    }
                 }
+            }
+            // Publish this frame's feedback before yielding. New keys join
+            // the same FIFO and the next repaint must verify ownership again.
+            if completed > 0
+                && !pending.queue.is_empty()
+                && Queue::yield_frame(completed, tick.elapsed())
+            {
+                pending.request = Request::ContinueQueue;
+                pending.overflow = false;
+                self.codex_file.pending = Some(pending);
+                break;
             }
             let Some(action) = pending
                 .queue
@@ -709,12 +740,15 @@ impl TerminalApp {
             let Some(mut preview) = Preview::begin(&text, pid, action) else {
                 break;
             };
-            if !preview.capture(|row, col| cell_style(&frame, row, col)) {
+            if !preview.matches_foreground(pending.foreground)
+                || !preview.capture(|row, col| cell_style(&frame, row, col))
+            {
                 break;
             }
             let session = self.session_manager.get_active_session_mut();
             if let Some(local) = session.codex_collection.local(&preview) {
-                feedback = local;
+                completed += 1;
+                feedback = Some(local);
                 continue;
             }
             let Some(responses) = self.session_manager.protocol_response_sender(index) else {
@@ -867,14 +901,14 @@ mod tests {
         };
         let first = batch(&sequence("a")[..2], Vec::new()).unwrap();
         let mut next = vec![key(Key::A, false)];
-        next.extend(sequence("azl0auwaa"));
+        next.extend(sequence("azl0a9uwaa"));
         let mut parsed = batch(&next, first.held).unwrap();
         assert_eq!(parsed.first, Gesture::Key(Action::Add));
-        for ch in "zl0auwaa".chars() {
+        for ch in "zl0a9uwaa".chars() {
             assert_eq!(parsed.tail.pop(), Action::key(ch));
         }
         assert!(parsed.tail.is_empty() && !parsed.overflow && parsed.held.is_empty());
-        for mixed in ["ao", "ea", "ap", "az9"] {
+        for mixed in ["ao", "ea", "ap", "azm"] {
             assert!(batch(&sequence(mixed), Vec::new()).is_none());
         }
         assert!(batch(&next, Vec::new()).is_none());
@@ -939,7 +973,7 @@ mod tests {
 
     #[test]
     fn key_actions_require_matching_plain_text() {
-        for ch in "oefvtsbdyxrhawlinguz012345678".chars() {
+        for ch in "oefvtsbdyxrhawlinguz0123456789".chars() {
             let action = Action::key(ch).expect("known preview shortcut");
             let text = ch.to_string();
             let key = Key::from_name(&text).unwrap();
@@ -963,6 +997,16 @@ mod tests {
             assert_eq!(gesture(&[press.clone(), Event::Text(text.repeat(2))]), None);
             let mismatch = if key == Key::E { "f" } else { "e" };
             assert_eq!(gesture(&[press, Event::Text(mismatch.into())]), None);
+        }
+    }
+
+    #[test]
+    fn standalone_clipboard_gestures_interrupt_pending_preview_input() {
+        assert!(!needs_routing(&[]));
+        for event in [Event::Copy, Event::Cut, Event::Paste("a".into())] {
+            let events = [event];
+            assert!(needs_routing(&events));
+            assert_eq!(gesture(&events), None);
         }
     }
 
@@ -1000,6 +1044,8 @@ mod tests {
             vec![press.clone(), Event::Text("O".into())],
             vec![press.clone(), text.clone(), Event::WindowFocused(false)],
             vec![press.clone(), text.clone(), Event::Paste("o".into())],
+            vec![press.clone(), text.clone(), Event::Copy],
+            vec![press.clone(), text.clone(), Event::Cut],
             vec![press.clone(), text.clone(), Event::Text("k".into())],
             vec![press, text, click(Modifiers::NONE)],
             vec![Event::Ime(ImeEvent::Commit("o".into()))],

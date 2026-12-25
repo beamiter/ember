@@ -6,6 +6,7 @@ mod ai_chat_store;
 mod ai_command_suggestion;
 mod alternate_scroll;
 mod app;
+mod artifact_uri;
 mod block_export;
 mod block_mode;
 mod block_search;

@@ -198,7 +198,13 @@ pub(crate) fn visible_multiline_bounded(text: &str, max_bytes: usize) -> String 
 fn visible_bounded_with_lines(text: &str, max_bytes: usize, multiline: bool) -> String {
     let mut visible = String::with_capacity(text.len().min(max_bytes));
     let mut truncated = false;
+    // Roll back to a complete input character, including its whole escape.
+    let prefix_limit = max_bytes.saturating_sub('…'.len_utf8());
+    let mut ellipsis_at = 0;
     for character in text.chars() {
+        if visible.len() <= prefix_limit {
+            ellipsis_at = visible.len();
+        }
         if (multiline && character == '\n')
             || (!character.is_control() && !is_visual_spoofing_character(character))
         {
@@ -222,9 +228,7 @@ fn visible_bounded_with_lines(text: &str, max_bytes: usize, multiline: bool) -> 
         visible.push_str(replacement);
     }
     if truncated && max_bytes >= '…'.len_utf8() {
-        while visible.len() > max_bytes - '…'.len_utf8() {
-            visible.pop();
-        }
+        visible.truncate(ellipsis_at);
         visible.push('…');
     }
     visible
@@ -243,6 +247,38 @@ pub(crate) fn bound_toast_text(text: impl Into<String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncation_keeps_escapes_and_multibyte_characters_whole() {
+        let input = "界\u{202e}\t\r\n\u{1b}🙂end";
+        let pieces = [
+            "界",
+            "\\u{202E}",
+            "\\t",
+            "\\r",
+            "\\n",
+            "\\u{1B}",
+            "🙂",
+            "e",
+            "n",
+            "d",
+        ];
+        let full = pieces.concat();
+        assert_eq!(visible_bounded(input, full.len()), full);
+        assert_eq!(visible_bounded("\t界", 2), "\\t");
+        for limit in '…'.len_utf8()..full.len() {
+            let mut expected = String::new();
+            for piece in pieces {
+                if expected.len() + piece.len() + '…'.len_utf8() > limit {
+                    break;
+                }
+                expected.push_str(piece);
+            }
+            expected.push('…');
+            assert_eq!(visible_bounded(input, limit), expected, "limit {limit}");
+        }
+        assert_eq!(visible_multiline_bounded("文\n\u{202e}尾", 12), "文\n…");
+    }
 
     #[test]
     fn input_limits_count_visible_utf8_bytes_and_keep_a_prefix() {
