@@ -62,7 +62,7 @@ up or selecting a question pauses automatic scrolling. New replies and
 streaming updates light up **有新内容 ↓**. Click it or **回到最新** to
 resume following the conversation. Loading earlier turns keeps your place.
 
-**搜索当前对话内容** (Ctrl+F) searches loaded messages, tool details and
+**查找消息** (Ctrl+F) searches loaded messages, tool details and
 file paths as literal text, ignoring case. Each matching message counts
 once. After typing, choose **全部** (all), **提问** (confirmed prompts),
 **回复** (replies and plans), **操作** (activities) or **变更** (file changes).
@@ -71,6 +71,13 @@ command output and ordinary mentions. Changing scope keeps
 the current match when possible, otherwise it selects the first result.
 Use **上一条** / **下一条** or Shift+Enter / Enter to move between matches.
 Load earlier turns to include more history.
+
+Enter `#3` to step through the third question, its replies and activities,
+one match per nonempty message. Enter `#3 src/main.rs` to search only that
+turn for a path. Use `#last` or `#last failed` to follow the most recent
+confirmed question. You can combine either selector with a search scope.
+The numbers follow the loaded questions and may change when older history
+loads. Use `##3` or `##last` to search for the literal text.
 
 Choose **定位原文** or press Alt+Enter in the search field to read the
 selected message in context with automatic scrolling paused. This opens a
@@ -108,6 +115,14 @@ in a question shows all its files. A path match shows the matching files and
 their count out of the group total. The timeline remembers its own filter.
 Use **上一页** and **下一页** for more than 24 matches. A large group
 can span pages. **看提问** opens the full question.
+
+Enter `#3` to see only question 3. Enter `#3 src/` to filter that question
+by path, even when the prompt mentions `src/`. Numbers follow the loaded
+question list and may change when you load older history. Use `##3` to
+search for the literal text `#3`.
+
+When a filter hides some files, choose **审查匹配** to draft a read-only
+review of the matching paths in that question across all pages.
 
 Choose **整组审查** to append a read-only review request to your draft.
 The button counts every indexed path in the question, including files hidden

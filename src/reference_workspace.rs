@@ -400,6 +400,15 @@ impl TerminalApp {
             })
     }
 
+    fn reference_navigation_docked(&self, width: f32, requested: bool) -> bool {
+        let alternate = self.reference_inspector.alternate_owner == Some(self.active_session_epoch)
+            && !self.codex_ide_open()
+            && !self.ai_chat_panel.is_open
+            && self.agent_sessions.workspace_task.is_none()
+            && self.sidebar.view != sidebar::SidebarView::Tasks;
+        shell::dock_navigation(width, alternate, requested)
+    }
+
     pub(crate) fn reference_layout(&self, ctx: &egui::Context) -> shell::Layout {
         if let Some(layout) = self.reference_eva_dock(ctx) {
             return layout;
@@ -407,7 +416,7 @@ impl TerminalApp {
         let size = ctx.viewport_rect().size();
         let mut layout =
             shell::Layout::with_sidebar_widths(size.x, size.y, self.reference_sidebar_widths());
-        if !self.sidebar.visible {
+        if !self.reference_navigation_docked(size.x, self.sidebar.visible) {
             layout = layout.without_navigation();
         }
         if !self.reference_inspector.open && !self.active_file_preview_is_open() {
@@ -430,7 +439,7 @@ impl TerminalApp {
                 .clamp(320.0, 420.0),
         );
         let mut layout = shell::Layout::with_sidebar_widths(size.x, size.y, widths);
-        if !self.sidebar.visible {
+        if !self.reference_navigation_docked(size.x, self.sidebar.visible) {
             layout = layout.without_navigation();
         }
         let layout = layout.with_chrome_font_size(self.config.effective_ui_font_size());
@@ -525,9 +534,10 @@ impl TerminalApp {
 
     pub(crate) fn reference_navigation_is_compact(&self, ctx: &egui::Context) -> bool {
         let size = ctx.viewport_rect().size();
-        shell::Layout::with_sidebar_widths(size.x, size.y, self.reference_sidebar_widths())
-            .navigation
-            .is_none()
+        !self.reference_navigation_docked(size.x, true)
+            || shell::Layout::with_sidebar_widths(size.x, size.y, self.reference_sidebar_widths())
+                .navigation
+                .is_none()
     }
 
     pub(crate) fn reference_navigation_drawer_rect(
@@ -1357,8 +1367,7 @@ impl TerminalApp {
                     };
                     let selected = match key {
                         "workspace" => {
-                            self.sidebar.visible
-                                && self.sidebar.view == sidebar::SidebarView::Sessions
+                            nav_visible && self.sidebar.view == sidebar::SidebarView::Sessions
                         }
                         "folder" => {
                             self.sidebar.visible && self.sidebar.view == sidebar::SidebarView::Files
@@ -1432,11 +1441,23 @@ impl TerminalApp {
         if self.codex_ide_panel.open {
             self.codex_ide_panel.close_panel();
         } else {
-            let session = self.session_manager.get_active_session_mut();
-            let root = verified_session_directory(session).map(|path| path.display().to_string());
-            self.codex_ide_panel.open(root);
-            self.reference_navigation_entered_canvas(ctx);
+            self.show_reference_codex_ide(ctx);
         }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn show_reference_codex_ide(&mut self, ctx: &egui::Context) {
+        if !self.codex_ide_panel.open {
+            let root = if self.reference_private_title() {
+                // None would keep the previously selected project in the field.
+                Some(String::new())
+            } else {
+                let session = self.session_manager.get_active_session_mut();
+                verified_session_directory(session).map(|path| path.display().to_string())
+            };
+            self.codex_ide_panel.open(root);
+        }
+        self.reference_navigation_entered_canvas(ctx);
     }
 
     pub(crate) fn set_agent_workspace_enabled(&mut self, ctx: &egui::Context, enabled: bool) {

@@ -31,3 +31,17 @@ this feature. Existing devices and adapter selection are unchanged.
 
 On upgrades, exercise the surface-compatible fallback from Ember under X11
 and check the optional hardware path on a matching VA and Vulkan render node.
+
+## Software adapter drawing
+
+For CPU adapters on a gamma framebuffer, use the interpolated vertex color
+directly when every UV is WHITE_UV in the default atlas. Text, mixed meshes,
+images and user textures retain the sampled path and the original blend state.
+
+Ember may also flatten a stable, opaque terminal landscape using CachedLayer.
+Keep this call on the UI thread before the frame upload and outside renderer
+locks. The offscreen pass submits its own buffers, holds a weak registration
+until the backdrop changes and never generates a presentation event. Animated
+foreground, cursor, terminal text and selections remain separate. Recheck
+pixel alignment, clipping, channel order, resize invalidation and texture
+release when rebasing this modification.

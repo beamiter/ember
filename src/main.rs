@@ -10,6 +10,7 @@ mod block_export;
 mod block_mode;
 mod block_search;
 mod bottom_bar;
+mod cli_tab;
 mod clipboard;
 use jterm_core::codex_conversation;
 mod codex_gui;
@@ -6835,6 +6836,12 @@ impl TerminalApp {
 
         // Resolve the active tab again after a mode-button press, before sizing its PTY.
         self.sync_tab_presentation();
+        self.reference_inspector.alternate_owner = self
+            .session_manager
+            .sessions()
+            .get(self.session_manager.active_index())
+            .is_some_and(|session| session.terminal.lock().is_alt_buffer_active())
+            .then_some(self.active_session_epoch);
         self.observe_reference_shell(ctx);
         self.render_reference_topbar(root_ui);
         let mode = self.config.effective_terminal_mode();
@@ -10137,28 +10144,52 @@ impl eframe::App for TerminalApp {
                 self.poll_native_agent_runtime(ctx, frame);
             }
 
-            // 渲染 UI
-            // A host-owned Ctrl-link press must not start renderer-local text
-            // selection in the same frame. The mouse capture already suppresses
-            // PTY reporting and PRIMARY-copy release for this gesture.
-            self.render_ui(
-                root_ui,
-                // Keep recomputing the creature's same-frame blank-region proof
-                // during its own pointer-only control. Every other barrier stays
-                // active; the main PTY pointer route above remains blocked.
-                (terminal_pointer_input_blocked && !organism_pointer_claimed)
-                    || link_press_override,
-                frame_selection_input_blocked || link_press_override,
-                self.eva_body_input_blocked(ctx)
-                    || semantic_paste_blocks_pointer
-                    || native_vim9_pointer_claimed
-                    || sidebar_resize_pointer_claimed
-                    || inspector_drawer_owns_pointer
-                    || pointer_coordinates_held
-                    || !mouse_projection_viewport.is_available()
-                    || link_press_override,
-                trace_terminal_output,
-            );
+            // A fresh echo may already be queued before we build the workspace.
+            // Skip only expendable layout on an otherwise quiet text pass. Keep
+            // all post-pass work, including focus and the normal late echo check.
+            let discard_layout = submitted_key
+                && !terminal_input_blocked
+                && !has_cursor_move_input
+                && !has_mouse_input
+                && !output_followup_needed
+                && !shell_exit_observed
+                && processed_bytes == 0
+                && !background_has_more
+                && !has_more_data
+                && self
+                    .session_manager
+                    .sessions()
+                    .get(self.session_manager.active_index())
+                    .is_some_and(|current| {
+                        current.metadata.session_id == active_session_id
+                            && current.purpose != crate::session::SessionPurpose::RetainedCommand
+                            && current.shell.has_pending_output()
+                    })
+                && app::output_redraw::discard_before_layout(ctx);
+            if !discard_layout {
+                // 渲染 UI
+                // A host-owned Ctrl-link press must not start renderer-local text
+                // selection in the same frame. The mouse capture already suppresses
+                // PTY reporting and PRIMARY-copy release for this gesture.
+                self.render_ui(
+                    root_ui,
+                    // Keep recomputing the creature's same-frame blank-region proof
+                    // during its own pointer-only control. Every other barrier stays
+                    // active; the main PTY pointer route above remains blocked.
+                    (terminal_pointer_input_blocked && !organism_pointer_claimed)
+                        || link_press_override,
+                    frame_selection_input_blocked || link_press_override,
+                    self.eva_body_input_blocked(ctx)
+                        || semantic_paste_blocks_pointer
+                        || native_vim9_pointer_claimed
+                        || sidebar_resize_pointer_claimed
+                        || inspector_drawer_owns_pointer
+                        || pointer_coordinates_held
+                        || !mouse_projection_viewport.is_available()
+                        || link_press_override,
+                    trace_terminal_output,
+                );
+            }
             #[cfg(target_os = "linux")]
             self.organism.eva.register_wayland_owner(ctx, frame);
 

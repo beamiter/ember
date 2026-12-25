@@ -147,11 +147,8 @@ fn fs_main_linear_framebuffer(in: VertexOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(out_color_linear, out_color_gamma.a);
 }
 
-@fragment
-fn fs_main_gamma_framebuffer(in: VertexOutput) -> @location(0) vec4<f32> {
-    // We expect "normal" textures that are NOT sRGB-aware.
-    let tex_gamma = sample_texture(in);
-    var out_color_gamma = in.color * tex_gamma;
+fn gamma_output(in: VertexOutput, color: vec4<f32>) -> vec4<f32> {
+    var out_color_gamma = color;
     // Dither the float color down to eight bits to reduce banding.
     // This step is optional for egui backends.
     if r_locals.dithering == 1 {
@@ -159,4 +156,16 @@ fn fs_main_gamma_framebuffer(in: VertexOutput) -> @location(0) vec4<f32> {
         out_color_gamma = vec4<f32>(out_color_gamma_rgb, out_color_gamma.a);
     }
     return out_color_gamma;
+}
+
+@fragment
+fn fs_main_gamma_framebuffer(in: VertexOutput) -> @location(0) vec4<f32> {
+    return gamma_output(in, in.color * sample_texture(in));
+}
+
+// Ember's software adapter draws large gradients over the same white
+// texel. Preserve the original interpolation, dithering and blend state.
+@fragment
+fn fs_vertex_color(in: VertexOutput) -> @location(0) vec4<f32> {
+    return gamma_output(in, in.color);
 }

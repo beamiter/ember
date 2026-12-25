@@ -1,26 +1,49 @@
 //! Conservative command-line classification for the space-saving Blocks bar.
 //! No subprocesses or shell evaluation. Keep paging and the reader in sync.
 
+#[path = "agy_cli.rs"]
+mod agy_cli;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Surface {
+pub(crate) enum Surface {
     Immersive,
     Codex,
     Claude,
+    Antigravity,
 }
 
 pub fn immersive_block_command(command: &str) -> bool {
     classify_command(command).is_some()
 }
 
+impl Surface {
+    pub(crate) fn reads(self) -> bool {
+        matches!(self, Self::Codex | Self::Claude | Self::Antigravity)
+    }
+}
+
+/// A kernel task name alone cannot distinguish an agy conversation, a
+/// navigator, and a print job. Read argv only for agy and retain just its mode.
+pub(crate) fn foreground(
+    name: &str,
+    argv: impl FnOnce() -> Option<Vec<String>>,
+) -> Option<Surface> {
+    if name != "agy" {
+        return classify_command(name);
+    }
+    let args = argv()?;
+    if args.first()?.rsplit('/').next()? != "agy" {
+        return None;
+    }
+    classify(&args)
+}
+
 pub(crate) fn reading_agent_command(command: &str) -> bool {
-    matches!(
-        classify_command(command),
-        Some(Surface::Codex | Surface::Claude)
-    )
+    classify_command(command).is_some_and(Surface::reads)
 }
 
 pub(crate) fn reading_agent_argv(argv: &[String]) -> bool {
-    matches!(classify(argv), Some(Surface::Codex | Surface::Claude))
+    classify(argv).is_some_and(Surface::reads)
 }
 
 #[allow(dead_code)] // Only the binary renders the Codex conversation.
@@ -143,6 +166,13 @@ fn classify(words: &[String]) -> Option<Surface> {
             }
         }
     };
+    if name == "agy" && !package_launcher {
+        return match agy_cli::mode(args)? {
+            agy_cli::Mode::Inline => Some(Surface::Antigravity),
+            // Agent View runs its own multi-session navigator.
+            agy_cli::Mode::AgentView => Some(Surface::Immersive),
+        };
+    }
     if name == "codex" {
         return codex_surface(args);
     }
@@ -401,6 +431,76 @@ mod tests {
 #[cfg(test)]
 mod reading_tests {
     use super::reading_agent_command as reads;
+    #[test]
+    fn agy_task_name_alone_never_enters_immersive_or_reading_mode() {
+        use super::{foreground, Surface};
+        assert!(foreground("agy", || None).is_none());
+        assert!(foreground("agy", || Some(vec!["codex".into()])).is_none());
+        assert!(foreground("vim", || panic!("unrelated process")).is_some());
+        assert!(foreground("codex", || panic!("unrelated process")).is_some_and(Surface::reads));
+        for (args, immersive, reader) in [
+            (vec!["--resume", "abc"], true, true),
+            (vec!["-continue"], true, true),
+            (
+                vec!["--no-server", "agentview", "--needs-you=true"],
+                true,
+                false,
+            ),
+            (vec!["--continue", "--print", "hello"], false, false),
+            (vec!["--hub"], false, false),
+            (vec!["server", "start"], false, false),
+        ] {
+            let mode = foreground("agy", || {
+                Some(
+                    std::iter::once("/opt/tools with spaces/agy")
+                        .chain(args.iter().copied())
+                        .map(str::to_owned)
+                        .collect(),
+                )
+            });
+            assert_eq!(mode.is_some(), immersive, "{args:?}");
+            assert_eq!(mode.is_some_and(Surface::reads), reader, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn agy_reads_only_interactive_conversations_in_shell_and_direct_launches() {
+        for (command, immersive, reads) in [
+            ("agy", true, true),
+            ("env LANG=C '/opt/my tools/agy' -c", true, true),
+            ("command agy --conversation abc", true, true),
+            ("agy -resume=abc", true, true),
+            ("agy --continue --print='task'", false, false),
+            ("agy agentview --needs-you=true my query", true, false),
+            ("agy -i '检查 --print | less'", true, true),
+            ("agy --no-server agentview --needs-you", true, false),
+            ("agy --hub", false, false),
+            ("agy --prompt=task", false, false),
+            ("agy --continue -p hello", false, false),
+            ("agy models", false, false),
+            ("echo agy", false, false),
+            ("npx agy", false, false),
+            ("ssh host agy", false, false),
+        ] {
+            let argv = super::shell_words(command).unwrap();
+            assert_eq!(
+                super::immersive_block_command(command),
+                immersive,
+                "{command}"
+            );
+            assert_eq!(super::reading_agent_command(command), reads, "{command}");
+            assert_eq!(super::reading_agent_argv(&argv), reads, "{command}");
+            assert!(!super::codex_command(command));
+            assert!(!super::codex_argv(&argv));
+        }
+        assert!(!reads("agy | less"));
+        assert!(!reads("agy -i 'unfinished"));
+        assert!(!reads(&format!(
+            "agy -i {}",
+            "x".repeat(super::MAX_COMMAND_BYTES)
+        )));
+    }
+
     #[test]
     fn direct_argv_preserves_quoted_arguments_and_excludes_batch_launches() {
         for argv in [

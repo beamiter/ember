@@ -24,6 +24,58 @@ pub(crate) fn can_collect_echo(
         && (foreground_pending || (processed_bytes == 0 && !background_backlogged))
 }
 
+/// Only skip the layout of a pass egui has agreed to discard. A plain
+/// keystroke has already reached the PTY. Other input (including focus,
+/// drag-and-drop, IME and pointer transitions) still needs the widgets.
+pub(crate) fn discard_before_layout(ctx: &eframe::egui::Context) -> bool {
+    use eframe::egui::Event;
+    if ctx.current_pass_index() != 0 || ctx.will_discard() || ctx.text_edit_focused() {
+        return false;
+    }
+    let text_only = ctx.input(|input| {
+        input.focused
+            && !input.pointer.any_down()
+            && input.raw.dropped_files.is_empty()
+            && input.raw.hovered_files.is_empty()
+            && match input.raw.events.as_slice() {
+                [Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                }, Event::Text(_), tail @ ..]
+                    if modifiers.is_none() =>
+                {
+                    tail.is_empty()
+                        || matches!(tail,
+                            [Event::Key { key: up, pressed: false, modifiers, .. }]
+                                if key == up && modifiers.is_none())
+                }
+                _ => false,
+            }
+    });
+    if !text_only {
+        return false;
+    }
+    // The terminal itself normally holds egui focus. egui clears focus at
+    // end_pass for any id not registered during that pass, even on discard.
+    let focus = match ctx.memory(|memory| memory.focused()) {
+        Some(id) => match ctx.read_response(id) {
+            Some(response) => Some(response),
+            None => return false,
+        },
+        None => None,
+    };
+    request_echo_pass(ctx, true, None);
+    if !ctx.will_discard() {
+        return false;
+    }
+    if let Some(response) = focus {
+        ctx.check_for_id_clash(response.id, response.rect, "terminal awaiting echo");
+    }
+    true
+}
+
 /// If a key has been delivered but the terminal hasn't been updated yet,
 /// egui can do one more pass without presenting the pre-echo image. Native
 /// input is taken only on the first pass. Do not block or read the PTY here.
@@ -124,6 +176,94 @@ mod tests {
     fn an_extra_pass_never_replays_input_or_runs_a_third_time() {
         assert_eq!(key_passes(None, false), 1);
         assert_eq!(key_passes(None, true), 2);
+    }
+
+    #[test]
+    fn only_skip_plain_text_when_another_pass_will_really_paint() {
+        use eframe::egui::{Context, Event, Key, Modifiers, RawInput};
+        let key = Event::Key {
+            key: Key::X,
+            physical_key: Some(Key::X),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        for (passes, extra, expected) in [
+            (2, None, vec![true, false]),
+            (1, None, vec![false]),
+            (2, Some(key.clone()), vec![false]),
+            (2, Some(Event::PointerGone), vec![false]),
+            (2, Some(Event::WindowFocused(false)), vec![false]),
+            (2, Some(Event::Paste("abc".into())), vec![false]),
+            (
+                2,
+                Some(Event::Ime(eframe::egui::ImeEvent::Commit("中".into()))),
+                vec![false],
+            ),
+        ] {
+            let ctx = Context::default();
+            ctx.options_mut(|o| o.max_passes = passes.try_into().unwrap());
+            let mut events = vec![key.clone(), Event::Text("x".into())];
+            events.extend(extra);
+            let mut discarded = vec![];
+            let mut texts = 0;
+            let mut output = ctx.run_ui(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    texts += ui.ctx().input(|i| {
+                        i.events
+                            .iter()
+                            .filter(|e| matches!(e, Event::Text(_)))
+                            .count()
+                    });
+                    discarded.push(discard_before_layout(ui.ctx()));
+                },
+            );
+            output.textures_delta.clear();
+            assert_eq!(discarded, expected);
+            assert_eq!(texts, 1);
+        }
+    }
+
+    #[test]
+    fn skipping_layout_keeps_keyboard_focus_through_the_echo_pass() {
+        use eframe::egui::{Context, Event, Key, Modifiers, RawInput, Sense};
+        let ctx = Context::default();
+        let mut id = None;
+        let mut setup = ctx.run_ui(RawInput::default(), |ui| {
+            let response = ui.allocate_response(ui.available_size(), Sense::click());
+            id = Some(response.id);
+            response.request_focus();
+        });
+        setup.textures_delta.clear();
+        let key = |pressed| Event::Key {
+            key: Key::X,
+            physical_key: Some(Key::X),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let raw = RawInput {
+            events: vec![key(true), Event::Text("x".into()), key(false)],
+            ..Default::default()
+        };
+        let mut layouts = 0;
+        let mut output = ctx.run_ui(raw, |ui| {
+            assert_eq!(ui.memory(|m| m.focused()), id);
+            if discard_before_layout(ui.ctx()) {
+                return;
+            }
+            assert_eq!(ui.ctx().current_pass_index(), 1);
+            layouts += 1;
+            let response = ui.allocate_response(ui.available_size(), Sense::click());
+            assert!(response.has_focus());
+        });
+        output.textures_delta.clear();
+        assert_eq!(layouts, 1);
+        assert_eq!(ctx.memory(|m| m.focused()), id);
     }
 
     #[test]

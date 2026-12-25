@@ -2,6 +2,11 @@
   "upstream_archive_sha256": "5cef1f6d1bba40b09a4d0d62cb822b81030922cfbf65c5373398c3a3caafc5bd",
   "upstream_revision": "49682f8baa058bf49e011035cfbd6e825f88a5ef",
   "changed_files": [
+    "Cargo.toml",
+    "src/egui.wgsl",
+    "src/lib.rs",
+    "src/renderer.rs",
+    "src/setup.rs",
     "src/winit.rs"
   ],
   "files": {
@@ -15,7 +20,7 @@
     },
     "Cargo.toml": {
       "upstream_sha256": "cd2f49b8f2ccd77e0d03643fb82b2cb8fac31d88e6b5c444aa0a7eba0567a6ce",
-      "local_sha256": "cd2f49b8f2ccd77e0d03643fb82b2cb8fac31d88e6b5c444aa0a7eba0567a6ce"
+      "local_sha256": "098425be260460d40338b733fd08945126659835569cb2f3640bbc9bfca0fc49"
     },
     "Cargo.toml.orig": {
       "upstream_sha256": "70b8dc7ec418a004997cb3c039c707a430c00942952ec143cd093a49146c2146",
@@ -31,19 +36,19 @@
     },
     "src/egui.wgsl": {
       "upstream_sha256": "3f29892e50fa5363a1945d0d969f130ab5b61add4280d9d711d7902499857a9f",
-      "local_sha256": "3f29892e50fa5363a1945d0d969f130ab5b61add4280d9d711d7902499857a9f"
+      "local_sha256": "5bf11e7f74f57e271c1dbbf20acbf1e93c0cb0e75f3b41ff4976417eb8e75f6e"
     },
     "src/lib.rs": {
       "upstream_sha256": "91cdd2d78b4a6b4fd9f6fccd1414a0c1fed8972660a0df2c8ef0bf73077f2b7c",
-      "local_sha256": "91cdd2d78b4a6b4fd9f6fccd1414a0c1fed8972660a0df2c8ef0bf73077f2b7c"
+      "local_sha256": "e38c9b920d0edad37ad42ad95bd85de67853a31196c538c28bf8de0451cca0ce"
     },
     "src/renderer.rs": {
       "upstream_sha256": "f12f5b914c3fe042d025f9ec11e6890607bf774125772b0ae900677cb63465f4",
-      "local_sha256": "f12f5b914c3fe042d025f9ec11e6890607bf774125772b0ae900677cb63465f4"
+      "local_sha256": "09b4e13698b5d91f9289e4af6d944f76809d00d3fd459e4d7c66b409954f7ae3"
     },
     "src/setup.rs": {
       "upstream_sha256": "c438389fc2b4e8a4d5dfe2eef57c76caed3cb2c199f9f15d7f80b105cf4246bf",
-      "local_sha256": "c438389fc2b4e8a4d5dfe2eef57c76caed3cb2c199f9f15d7f80b105cf4246bf"
+      "local_sha256": "5d5ea0f94afddb07444637e5c5c09e04086886c852878bfb05be4af4af287a9a"
     },
     "src/texture_copy.wgsl": {
       "upstream_sha256": "b5f7873cceca89e13932ce8d32e487feed2124f414e9959fc7dbe4a5d33939c6",
@@ -51,7 +56,7 @@
     },
     "src/winit.rs": {
       "upstream_sha256": "700364b7fe1fe2b8f6b1fc28f1a8cf58b6c78bf63e7849cdfded18461470fe2e",
-      "local_sha256": "046ea8ce9f375132cbcb442fba8e8174f2ce96e2e7ec987223e09f20c49025fb"
+      "local_sha256": "51e6b65d5bf3b5664f447680aa9d94e4a48d4282d9c8ef0bdbc02d62cdf3c3dc"
     }
   }
 }

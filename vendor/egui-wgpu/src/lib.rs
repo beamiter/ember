@@ -290,7 +290,8 @@ impl RenderState {
         };
         let target_format = crate::preferred_framebuffer_format(&surface_formats)?;
 
-        let renderer = Renderer::new(&device, target_format, options);
+        let software = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+        let renderer = Renderer::with_adapter(&device, target_format, options, software);
 
         // On wasm, depending on feature flags, wgpu objects may or may not implement sync.
         // It doesn't make sense to switch to Rc for that special usecase, so simply disable the lint.

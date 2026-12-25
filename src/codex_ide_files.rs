@@ -335,13 +335,18 @@ pub(super) struct Index {
     pruned: bool,
 }
 
+pub(super) enum QuestionReview {
+    All(u64),
+    Matches(u64),
+}
+
 enum TimelineAction {
     Locate(TimelineTarget),
-    Review(u64),
+    Review(QuestionReview),
 }
 
 pub(super) enum Action {
-    ReviewQuestion(u64),
+    ReviewQuestion(QuestionReview),
     Preview(String),
     Insert(String),
     Batch { review: bool },
@@ -666,7 +671,7 @@ impl Index {
                 .desired_width(f32::INFINITY)
                 .char_limit(256)
                 .return_key(None)
-                .hint_text("筛选提问或项目路径"),
+                .hint_text("提问、路径或 #3 src/…"),
         );
         if focus {
             edit.request_focus();
@@ -750,7 +755,13 @@ impl Index {
                                 egui::Button::new(format!("整组审查 {}", group.total)).small())
                                 .on_hover_text("把整组文件加入只读审查草稿，包含其他页和筛选隐藏的路径，不发送")
                                 .clicked() {
-                                selected = Some(TimelineAction::Review(group.question_id));
+                                selected = Some(TimelineAction::Review(QuestionReview::All(group.question_id)));
+                            }
+                            if group.matches < group.total && ui.add_enabled(editable,
+                                egui::Button::new(format!("审查匹配 {}", group.matches)).small())
+                                .on_hover_text("只把本问匹配的文件加入只读审查草稿，跨页汇总，不发送")
+                                .clicked() {
+                                selected = Some(TimelineAction::Review(QuestionReview::Matches(group.question_id)));
                             }
                         });
                     });
@@ -1049,7 +1060,7 @@ impl Index {
 
     pub(super) fn append_question(
         &self,
-        question: u64,
+        review: QuestionReview,
         draft: &mut Draft,
         shown: &Snapshot,
         latest: &Snapshot,
@@ -1063,6 +1074,10 @@ impl Index {
         {
             return Err(stale.into());
         }
+        let (question, filter) = match review {
+            QuestionReview::All(question) => (question, None),
+            QuestionReview::Matches(question) => (question, Some(self.timeline_filter.as_str())),
+        };
         let id = self.visible_review_id(question).ok_or(stale)?;
         if shown.revision != latest.revision {
             let mut fresh = Self {
@@ -1077,7 +1092,7 @@ impl Index {
             }
         }
         let timeline = self.timeline.as_ref().ok_or(stale)?;
-        let body = timeline.review_draft(question, REVIEW, &draft.input)?;
+        let body = timeline.review_draft(question, filter, REVIEW, &draft.input)?;
         draft.append_text(&body)
     }
 
@@ -2364,7 +2379,10 @@ mod tests {
                 _ => updated.ready = false,
             }
             assert!(index
-                .append_question(56, &mut draft, &shown, &updated)
+                .append_question(QuestionReview::All(56), &mut draft, &shown, &updated)
+                .is_err());
+            assert!(index
+                .append_question(QuestionReview::Matches(56), &mut draft, &shown, &updated)
                 .is_err());
             assert_eq!(draft.input, "保留");
         }
@@ -2379,7 +2397,15 @@ mod tests {
             ..reference(93, "")
         });
         index
-            .append_question(56, &mut draft, &shown, &streamed)
+            .append_question(QuestionReview::Matches(56), &mut draft, &shown, &streamed)
+            .unwrap();
+        assert_eq!(
+            draft.input,
+            format!("保留\n\n第 1 问 · 1 个变更文件\n\n{REVIEW}\n\n- `src/a.rs`")
+        );
+        draft.input = "保留".into();
+        index
+            .append_question(QuestionReview::All(56), &mut draft, &shown, &streamed)
             .unwrap();
         assert_eq!(
             draft.input,
@@ -2387,12 +2413,12 @@ mod tests {
         );
         let saved = draft.input.clone();
         assert!(index
-            .append_question(56, &mut draft, &shown, &shown)
+            .append_question(QuestionReview::All(56), &mut draft, &shown, &shown)
             .is_err());
         assert_eq!(draft.input, saved);
         draft.input = "x".repeat(128 * 1024);
         assert!(index
-            .append_question(56, &mut draft, &shown, &shown)
+            .append_question(QuestionReview::All(56), &mut draft, &shown, &shown)
             .is_err());
         assert_eq!(draft.input.len(), 128 * 1024);
         assert_eq!(draft.attached_images, [Attachment::from("/work/img.png")]);
@@ -2428,7 +2454,7 @@ mod tests {
         );
         let mut draft = Draft::default();
         assert!(index
-            .append_question(1, &mut draft, &shown, &latest)
+            .append_question(QuestionReview::All(1), &mut draft, &shown, &latest)
             .is_err());
         assert!(draft.input.is_empty());
     }
@@ -2757,7 +2783,7 @@ mod tests {
         assert!(click("返回时间线", "第 1 问 · 提问原文").is_none());
         assert!(matches!(
             click("整组审查 1", "修复"),
-            Some(Action::ReviewQuestion(56))
+            Some(Action::ReviewQuestion(QuestionReview::All(56)))
         ));
         assert!(index.reviewing.is_none());
     }

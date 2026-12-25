@@ -236,6 +236,7 @@ impl Default for RendererOptions {
 /// Renderer for a egui based GUI.
 pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
+    vertex_color_pipeline: Option<wgpu::RenderPipeline>,
 
     index_buffer: SlicedBuffer,
     vertex_buffer: SlicedBuffer,
@@ -260,6 +261,178 @@ pub struct Renderer {
     pub callback_resources: CallbackResources,
 }
 
+/// Only the default atlas guarantees an opaque white texel at WHITE_UV.
+/// Mixed batches (text, icons, images) still need the regular texture path.
+fn vertex_colors_only(mesh: &epaint::Mesh) -> bool {
+    mesh.texture_id == epaint::TextureId::Managed(0)
+        && mesh.vertices.iter().all(|v| v.uv == epaint::WHITE_UV)
+}
+
+#[test]
+fn gradients_skip_sampling_but_mixed_and_custom_textures_do_not() {
+    let mut mesh = epaint::Mesh::default();
+    mesh.colored_vertex(epaint::pos2(0.0, 0.0), epaint::Color32::BLACK);
+    mesh.colored_vertex(epaint::pos2(0.0, 1.0), epaint::Color32::WHITE);
+    mesh.colored_vertex(epaint::pos2(1.0, 0.0), epaint::Color32::TRANSPARENT);
+    mesh.add_triangle(0, 1, 2);
+    assert!(vertex_colors_only(&mesh));
+    mesh.vertices[2].uv = epaint::pos2(0.5, 0.5);
+    assert!(!vertex_colors_only(&mesh));
+    mesh.vertices[2].uv = epaint::WHITE_UV;
+    for id in [epaint::TextureId::User(0), epaint::TextureId::Managed(1)] {
+        mesh.texture_id = id;
+        assert!(!vertex_colors_only(&mesh));
+    }
+}
+
+/// An immutable colored mesh rendered into a single texture. A scene can
+/// replace it on resize or theme change without leaking registered textures.
+/// Create and drop outside renderer locks. Dropping unregisters the
+/// image and may take a write lock on the renderer.
+pub struct CachedLayer {
+    renderer: std::sync::Weak<epaint::mutex::RwLock<Renderer>>,
+    id: epaint::TextureId,
+    bounds: epaint::emath::Rect,
+}
+
+impl Drop for CachedLayer {
+    fn drop(&mut self) {
+        if let Some(renderer) = self.renderer.upgrade() {
+            renderer.write().free_texture(&self.id);
+        }
+    }
+}
+
+impl CachedLayer {
+    /// Build before the current frame uploads its buffers, outside any
+    /// renderer callback. Never cache text, custom textures or mixed meshes.
+    pub fn from_vertex_colors(
+        state: &crate::RenderState,
+        mesh: &epaint::Mesh,
+        area: epaint::emath::Rect,
+        density: f32,
+    ) -> Option<Self> {
+        use epaint::emath::{Rect, pos2};
+        let (bounds, size) = layer_extent(area, density)?;
+        let format = state.target_format;
+        if !matches!(
+            format,
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
+        ) || !vertex_colors_only(mesh)
+            || mesh.is_empty()
+            || !mesh.is_valid()
+        {
+            return None;
+        }
+        let [width, height] = size;
+        let mut renderer = state.renderer.write();
+        if renderer.vertex_color_pipeline.is_none()
+            || renderer.options.msaa_samples > 1
+            || renderer.options.depth_stencil_format.is_some()
+            || !renderer.textures.contains_key(&mesh.texture_id)
+        {
+            return None;
+        }
+        let mut local = mesh.clone();
+        local.translate(-bounds.min.to_vec2());
+        let jobs = [epaint::ClippedPrimitive {
+            clip_rect: Rect::from_min_size(pos2(0., 0.), bounds.size()),
+            primitive: Primitive::Mesh(local),
+        }];
+        let screen = ScreenDescriptor {
+            size_in_pixels: size,
+            pixels_per_point: density,
+        };
+        let device = &state.device;
+        let queue = &state.queue;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("static backdrop"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        // Only a mesh is accepted. No user callbacks or deferred commands
+        // can run between this upload and the immediate queue submission.
+        let commands = renderer.update_buffers(device, queue, &mut encoder, &jobs, &screen);
+        debug_assert!(commands.is_empty());
+        {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            renderer.render(&mut pass.forget_lifetime(), &jobs, &screen);
+        }
+        queue.submit([encoder.finish()]);
+        // Both formats expose the same normalized, filterable RGBA samples.
+        let id = renderer.register_native_texture(device, &view, wgpu::FilterMode::Nearest);
+        Some(Self {
+            id,
+            bounds,
+            renderer: std::sync::Arc::downgrade(&state.renderer),
+        })
+    }
+
+    pub fn image(&self) -> epaint::Shape {
+        use epaint::emath::{Rect, pos2};
+        epaint::Shape::image(
+            self.id,
+            self.bounds,
+            Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+            epaint::Color32::WHITE,
+        )
+    }
+}
+
+fn layer_extent(
+    area: epaint::emath::Rect,
+    density: f32,
+) -> Option<(epaint::emath::Rect, [u32; 2])> {
+    if !area.is_finite() || !area.is_positive() || !density.is_finite() || density <= 0. {
+        return None;
+    }
+    let min = (area.min * density).floor();
+    let max = (area.max * density).ceil();
+    let [w, h] = [(max.x - min.x) as u32, (max.y - min.y) as u32];
+    if w == 0 || h == 0 || w > 2048 || h > 2048 || w * h > 2_097_152 {
+        return None;
+    }
+    Some((
+        epaint::emath::Rect::from_min_max(min / density, max / density),
+        [w, h],
+    ))
+}
+
+#[test]
+fn layer_extent_aligns_fractional_pixels_and_limits_allocation() {
+    use epaint::emath::{Rect, pos2};
+    let area = Rect::from_min_max(pos2(1.5, 2.5), pos2(101.5, 52.5));
+    let (bounds, size) = layer_extent(area, 1.5).unwrap();
+    assert_eq!(size, [151, 76]);
+    assert!(bounds.contains_rect(area));
+    assert!(layer_extent(area, 0.).is_none());
+    assert!(layer_extent(area, f32::NAN).is_none());
+    assert!(layer_extent(Rect::EVERYTHING, 1.).is_none());
+    assert!(layer_extent(Rect::from_min_max(pos2(0., 0.), pos2(2048., 1025.)), 1.).is_none());
+}
+
 impl Renderer {
     /// Creates a renderer for a egui UI.
     ///
@@ -269,6 +442,15 @@ impl Renderer {
         device: &wgpu::Device,
         output_color_format: wgpu::TextureFormat,
         options: RendererOptions,
+    ) -> Self {
+        Self::with_adapter(device, output_color_format, options, false)
+    }
+
+    pub(crate) fn with_adapter(
+        device: &wgpu::Device,
+        output_color_format: wgpu::TextureFormat,
+        options: RendererOptions,
+        software: bool,
     ) -> Self {
         profiling::function_scope!();
 
@@ -370,7 +552,7 @@ impl Renderer {
                 bias: wgpu::DepthBiasState::default(),
             });
 
-        let pipeline = {
+        let create_pipeline = |vertex_colors: bool| {
             profiling::scope!("create_render_pipeline");
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("egui_pipeline"),
@@ -397,7 +579,7 @@ impl Renderer {
                     polygon_mode: wgpu::PolygonMode::default(),
                     strip_index_format: None,
                 },
-                depth_stencil,
+                depth_stencil: depth_stencil.clone(),
                 multisample: wgpu::MultisampleState {
                     alpha_to_coverage_enabled: false,
                     count: options.msaa_samples.max(1),
@@ -406,7 +588,9 @@ impl Renderer {
 
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
-                    entry_point: Some(if output_color_format.is_srgb() {
+                    entry_point: Some(if vertex_colors {
+                        "fs_vertex_color"
+                    } else if output_color_format.is_srgb() {
                         log::warn!("Detected a linear (sRGBA aware) framebuffer {output_color_format:?}. egui prefers Rgba8Unorm or Bgra8Unorm");
                         "fs_main_linear_framebuffer"
                     } else {
@@ -442,7 +626,9 @@ impl Renderer {
             (core::mem::size_of::<u32>() * 1024 * 3) as _;
 
         Self {
-            pipeline,
+            pipeline: create_pipeline(false),
+            vertex_color_pipeline: (software && !output_color_format.is_srgb())
+                .then(|| create_pipeline(true)),
             vertex_buffer: SlicedBuffer {
                 buffer: create_vertex_buffer(device, VERTEX_BUFFER_START_CAPACITY),
                 slices: Vec::with_capacity(64),
@@ -490,6 +676,7 @@ impl Renderer {
         // Whether or not we need to reset the render pass because a paint callback has just
         // run.
         let mut needs_reset = true;
+        let mut drawing_vertex_colors = false;
 
         let mut index_buffer_slices = self.index_buffer.slices.iter();
         let mut vertex_buffer_slices = self.vertex_buffer.slices.iter();
@@ -509,6 +696,7 @@ impl Renderer {
                     1.0,
                 );
                 render_pass.set_pipeline(&self.pipeline);
+                drawing_vertex_colors = false;
                 render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
                 needs_reset = false;
             }
@@ -543,6 +731,17 @@ impl Renderer {
                         .expect("You must call .update_buffers() before .render()");
 
                     if let Some(Texture { bind_group, .. }) = self.textures.get(&mesh.texture_id) {
+                        if let Some(colors) = &self.vertex_color_pipeline {
+                            let vertex_colors = vertex_colors_only(mesh);
+                            if vertex_colors != drawing_vertex_colors {
+                                render_pass.set_pipeline(if vertex_colors {
+                                    colors
+                                } else {
+                                    &self.pipeline
+                                });
+                                drawing_vertex_colors = vertex_colors;
+                            }
+                        }
                         render_pass.set_bind_group(1, bind_group, &[]);
                         render_pass.set_index_buffer(
                             self.index_buffer.buffer.slice(

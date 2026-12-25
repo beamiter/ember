@@ -317,16 +317,25 @@ impl Session {
         directory
     }
 
+    fn foreground_job(&self) -> Option<i32> {
+        let shell_pid = self.get_shell_pid();
+        self.shell
+            .foreground_pgid()
+            .or_else(|| jterm_core::process::foreground_pgid_via_stat(shell_pid))
+            .filter(|group| *group > 1 && *group != shell_pid)
+    }
+
+    fn foreground_surface(group: i32) -> Option<crate::immersive_command::Surface> {
+        use jterm_core::process::{process_comm, read_proc_cmdline};
+        crate::immersive_command::foreground(&process_comm(group)?, || read_proc_cmdline(group))
+    }
+
     #[allow(dead_code)] // The Block toolbar is compiled into the binary.
     pub(crate) fn block_foreground_is_immersive(&self) -> bool {
         const REFRESH_INTERVAL: Duration = Duration::from_millis(250);
-        let shell_pid = self.get_shell_pid();
-        let foreground = self
-            .shell
-            .foreground_pgid()
-            .or_else(|| jterm_core::process::foreground_pgid_via_stat(shell_pid));
+        let foreground = self.foreground_job();
         let mut cached = self.block_foreground.lock();
-        let Some(group) = foreground.filter(|group| *group != shell_pid) else {
+        let Some(group) = foreground else {
             *cached = None;
             return false;
         };
@@ -337,9 +346,7 @@ impl Session {
             return *immersive;
         }
         // A process can exec or change its name without changing its group.
-        let immersive = jterm_core::process::process_comm(group)
-            .as_deref()
-            .is_some_and(crate::immersive_command::immersive_block_command);
+        let immersive = Self::foreground_surface(group).is_some();
         *cached = Some((group, now, immersive));
         immersive
     }
@@ -384,9 +391,10 @@ impl Session {
         let inline_agent = changed
             && !terminal.is_alt_buffer_active()
             && (terminal.inline_cli_scope_floor().is_some()
-                || crate::session_manager::get_foreground_command(self.get_shell_pid())
-                    .as_deref()
-                    .is_some_and(crate::immersive_command::reading_agent_command));
+                || self
+                    .foreground_job()
+                    .and_then(Self::foreground_surface)
+                    .is_some_and(crate::immersive_command::Surface::reads));
         if inline_agent
             && !force
             && self

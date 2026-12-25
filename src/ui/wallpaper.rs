@@ -41,12 +41,16 @@ pub(crate) fn phase(ctx: &egui::Context) -> f64 {
 pub(super) struct Animation {
     key: Option<LayerKey>,
     backdrop: Option<egui::Shape>,
+    baked: Option<egui_wgpu::CachedLayer>,
+    changed_at: f64,
     motion: Option<egui::Shape>,
     sampled: f64,
     elapsed: f64,
     due: Option<f64>,
     revision: Option<u64>,
     busy_until: f64,
+    pub(super) software_adapter: Option<bool>,
+    resume_at: Option<f64>,
     pointer: Option<Pos2>,
 }
 
@@ -77,6 +81,18 @@ impl Animation {
         if input || output || late {
             self.busy_until = now + 0.48;
         }
+        // A late presentation can lower the animation rate, but only real
+        // activity may postpone the next wallpaper wake on a CPU adapter.
+        // Otherwise an overloaded surface could keep itself paused forever.
+        if self.software_adapter == Some(true) && !welcome {
+            if input || output {
+                self.resume_at = Some(self.busy_until);
+            } else if self.resume_at.is_some_and(|due| now >= due) {
+                self.resume_at = None;
+            }
+        } else {
+            self.resume_at = None;
+        }
         1.0 / if now < self.busy_until {
             10.
         } else if welcome || hover {
@@ -88,6 +104,7 @@ impl Animation {
 }
 
 impl Wallpaper {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn paint(
         self,
         painter: &egui::Painter,
@@ -96,6 +113,7 @@ impl Wallpaper {
         bg: Color32,
         state: &mut Animation,
         revision: u64,
+        render: Option<&egui_wgpu::RenderState>,
     ) {
         let welcome = entry
             && self
@@ -103,7 +121,10 @@ impl Wallpaper {
                 .is_some_and(|scale| fits_welcome(area, scale));
         let clip = painter.clip_rect().intersect(area.shrink(1.0));
         if !clip.is_positive() || (!welcome && (!self.keep || bg.a() == 0)) {
-            *state = Animation::default();
+            *state = Animation {
+                software_adapter: state.software_adapter,
+                ..Animation::default()
+            };
             return;
         }
         let painter = painter.with_clip_rect(clip);
@@ -137,9 +158,15 @@ impl Wallpaper {
             reduced,
         };
         let changed = state.key.as_ref() != Some(&key);
-        if changed || running != animate || (animate && (elapsed >= interval || elapsed < 0.0)) {
+        // Terminal input, output and resize still paint the cached meshes.
+        // Avoid rebuilding motion or requesting intermediate decorative frames.
+        let advance =
+            animate && state.resume_at.is_none() && (elapsed >= interval || elapsed < 0.0);
+        if changed || running != animate || advance {
             if changed {
                 state.pointer = None;
+                state.baked = None;
+                state.changed_at = now;
                 state.backdrop = Some(layer(&key, 1.0, |emit| {
                     scene.background(area.width(), area.height(), emit)
                 }));
@@ -171,8 +198,34 @@ impl Wallpaper {
             state.sampled = now;
             state.key = Some(key);
         }
-        painter.extend(state.backdrop.iter().chain(&state.motion).cloned());
-        state.due = animate.then_some(state.sampled + interval);
+        // Do not upload a full-size surface for every step of a resize.
+        // The foreground clock stays independent of the static landscape.
+        if !welcome
+            && active
+            && !input
+            && state.resume_at.is_none()
+            && bg.a() == 255
+            && state.software_adapter == Some(true)
+            && state.baked.is_none()
+            && now - state.changed_at >= 0.10
+            && !ctx.will_discard()
+        {
+            if let (Some(render), Some(egui::Shape::Mesh(mesh))) = (render, &state.backdrop) {
+                state.baked = egui_wgpu::CachedLayer::from_vertex_colors(
+                    render,
+                    mesh,
+                    area,
+                    ctx.pixels_per_point(),
+                );
+            }
+        }
+        if let Some(image) = &state.baked {
+            painter.add(image.image());
+        } else {
+            painter.extend(state.backdrop.iter().cloned());
+        }
+        painter.extend(state.motion.iter().cloned());
+        state.due = animate.then_some(state.resume_at.unwrap_or(state.sampled + interval));
         if let Some(due) = state.due {
             let delay = (due - now).max(0.001);
             // egui subtracts predicted_dt. An early wakeup with a cached
@@ -368,6 +421,72 @@ mod tests {
     }
 
     #[test]
+    fn only_active_cpu_terminal_defers_decorative_frames() {
+        for (software, welcome) in [(false, false), (true, true)] {
+            let mut state = Animation {
+                software_adapter: Some(software),
+                ..Animation::default()
+            };
+            assert_eq!(state.interval(1., 1, true, welcome, false), 0.1);
+            assert!(state.resume_at.is_none());
+        }
+        let mut state = Animation {
+            software_adapter: Some(true),
+            ..Animation::default()
+        };
+        let ctx = egui::Context::default();
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(800., 480.));
+        let wallpaper = Wallpaper {
+            theme: WelcomeTheme::Rain,
+            keep: true,
+            welcome_scale: None,
+        };
+        let mut frame = |time, revision, typing| {
+            let input = egui::RawInput {
+                time: Some(time),
+                focused: true,
+                screen_rect: Some(area),
+                events: if typing {
+                    vec![egui::Event::Text("a".into())]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                wallpaper.paint(
+                    ui.painter(),
+                    area,
+                    false,
+                    Color32::BLACK,
+                    &mut state,
+                    revision,
+                    None,
+                );
+            });
+            output.textures_delta.clear();
+            let Some(egui::Shape::Mesh(mesh)) = &state.motion else {
+                panic!("expected the cached wallpaper to remain visible");
+            };
+            (state.due.unwrap(), mesh.clone())
+        };
+        let (_, initial) = frame(0., 1, false);
+        let (after_key, held) = frame(0.01, 1, true);
+        assert_eq!(after_key, 0.01 + 0.48);
+        assert!(std::sync::Arc::ptr_eq(&initial, &held));
+        let (after_output, held) = frame(0.2, 2, false);
+        assert_eq!(after_output, 0.2 + 0.48);
+        assert!(std::sync::Arc::ptr_eq(&initial, &held));
+        let (unchanged, held) = frame(0.6, 2, false);
+        assert_eq!(unchanged, after_output);
+        assert!(std::sync::Arc::ptr_eq(&initial, &held));
+        // A late wake must advance the animation, not restart the 480 ms pause.
+        let (next, resumed) = frame(0.8, 2, false);
+        assert!(next > 0.8 && next < 1.0);
+        assert!(!std::sync::Arc::ptr_eq(&initial, &resumed));
+    }
+
+    #[test]
     fn late_frames_back_off_and_pauses_freeze_motion() {
         let mut animation = Animation::default();
         let ctx = egui::Context::default();
@@ -389,7 +508,17 @@ mod tests {
                     events: vec![egui::Event::PointerMoved(area.center())],
                     ..Default::default()
                 },
-                |ui| wallpaper.paint(ui.painter(), area, true, Color32::BLACK, &mut animation, 1),
+                |ui| {
+                    wallpaper.paint(
+                        ui.painter(),
+                        area,
+                        true,
+                        Color32::BLACK,
+                        &mut animation,
+                        1,
+                        None,
+                    )
+                },
             );
             output.textures_delta.clear();
             let mesh = |shape: &Option<egui::Shape>| match shape {

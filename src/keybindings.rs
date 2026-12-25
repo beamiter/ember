@@ -181,6 +181,13 @@ pub enum Command {
     AgentWorkspaceToggle,
     /// Reveal Codex CLI history in Agent Workspace without resuming a session.
     ShowCodexCli,
+    /// Reveal the native Codex IDE without changing or closing the project.
+    ShowCodexIde,
+    /// Start one fresh local CLI. No default chord.
+    AgentLaunchCodex,
+    AgentResumeCodex,
+    AgentLaunchAgy,
+    AgentResumeAgy,
     /// Agent 面板（按命令逐条批准后才执行）。默认 `ctrl+alt+g`——与
     /// anvil/forge/frost 的 `OpenAgent` 同键位。此前 ember 把它放在
     /// Ctrl+Shift+Alt+A 上，而那个键位在其余三个终端都是 AI 聊天面板：
@@ -329,6 +336,11 @@ impl std::fmt::Display for Command {
             Command::SidebarToggle => write!(f, "sidebar:toggle"),
             Command::AgentWorkspaceToggle => write!(f, "agent_workspace:toggle"),
             Command::ShowCodexCli => write!(f, "agent_workspace:codex"),
+            Command::ShowCodexIde => write!(f, "codex_ide:show"),
+            Command::AgentLaunchCodex => write!(f, "agent:launch:codex"),
+            Command::AgentResumeCodex => write!(f, "agent:resume:codex"),
+            Command::AgentLaunchAgy => write!(f, "agent:launch:agy"),
+            Command::AgentResumeAgy => write!(f, "agent:resume:agy"),
             Command::AgentToggle => write!(f, "agent:toggle"),
             Command::AgentSessions => write!(f, "agent:sessions"),
             Command::TaskToggle => write!(f, "task:toggle"),
@@ -457,6 +469,11 @@ impl std::str::FromStr for Command {
             "sidebar:toggle" => Ok(Command::SidebarToggle),
             "agent_workspace:toggle" => Ok(Command::AgentWorkspaceToggle),
             "agent_workspace:codex" => Ok(Command::ShowCodexCli),
+            "codex_ide:show" => Ok(Command::ShowCodexIde),
+            "agent:launch:codex" => Ok(Command::AgentLaunchCodex),
+            "agent:resume:codex" => Ok(Command::AgentResumeCodex),
+            "agent:launch:agy" => Ok(Command::AgentLaunchAgy),
+            "agent:resume:agy" => Ok(Command::AgentResumeAgy),
             "agent:toggle" => Ok(Command::AgentToggle),
             "agent:sessions" => Ok(Command::AgentSessions),
             "task:toggle" => Ok(Command::TaskToggle),
@@ -1276,6 +1293,11 @@ mod tests {
             Command::TaskToggle,
             Command::AgentWorkspaceToggle,
             Command::ShowCodexCli,
+            Command::ShowCodexIde,
+            Command::AgentLaunchCodex,
+            Command::AgentResumeCodex,
+            Command::AgentLaunchAgy,
+            Command::AgentResumeAgy,
         ] {
             assert_eq!(command.to_string().parse::<Command>().unwrap(), command);
         }

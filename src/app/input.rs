@@ -2566,6 +2566,24 @@ impl TerminalApp {
                 self.set_agent_workspace_enabled(ctx, !self.config.agent_workspace_enabled);
             }
             keybindings::Command::ShowCodexCli => self.show_codex_cli(ctx),
+            keybindings::Command::AgentLaunchCodex => {
+                self.open_cli_tab(ctx, crate::cli_tab::Cli::Codex);
+            }
+            keybindings::Command::AgentLaunchAgy => {
+                self.open_cli_tab(ctx, crate::cli_tab::Cli::Agy);
+            }
+            keybindings::Command::AgentResumeCodex => {
+                self.open_cli_tab(ctx, crate::cli_tab::Cli::ResumeCodex);
+            }
+            keybindings::Command::AgentResumeAgy => {
+                self.open_cli_tab(ctx, crate::cli_tab::Cli::ResumeAgy);
+            }
+            keybindings::Command::ShowCodexIde => {
+                #[cfg(unix)]
+                self.show_reference_codex_ide(ctx);
+                #[cfg(not(unix))]
+                self.set_status("Codex IDE requires a Unix platform");
+            }
             keybindings::Command::JshInstall => {
                 self.install_or_update_jsh();
             }
@@ -2630,6 +2648,22 @@ impl TerminalApp {
         let query_id = self.command_palette.query_widget_id;
         self.command_palette.close();
         self.save_ui_history();
+        if matches!(
+            command,
+            keybindings::Command::AgentLaunchCodex
+                | keybindings::Command::AgentLaunchAgy
+                | keybindings::Command::AgentResumeCodex
+                | keybindings::Command::AgentResumeAgy
+        ) {
+            // Release the palette editor before checking terminal ownership.
+            self.restore_palette_focus(ctx);
+            if !self.palette_source_is_current() {
+                self.set_status(
+                    "The source pane changed. Reopen the palette in the target terminal.",
+                );
+                return false;
+            }
+        }
         if command == keybindings::Command::QuickSelect {
             self.restore_palette_focus(ctx);
             if self.palette_source_is_current() {

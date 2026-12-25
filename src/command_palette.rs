@@ -133,6 +133,37 @@ enum Confirmation {
     AllMatches,
 }
 
+// A short, explicit CLI query can put the provider before or after
+// the action. Avoid letting a word in a resume description outrank
+// the requested new session. All other queries keep their fuzzy order.
+fn preferred_cli_action(query: &str) -> Option<crate::keybindings::Command> {
+    use crate::keybindings::Command;
+    let lower = query.to_ascii_lowercase();
+    let mut words = lower.split_ascii_whitespace();
+    let first = words.next()?;
+    let second = words.next().unwrap_or("");
+    let third = words.next();
+    if words.next().is_some() {
+        return None;
+    }
+    let (provider, action) = match (first, second, third) {
+        ("new" | "open" | "resume" | "continue", provider, None | Some("cli")) => (provider, first),
+        (provider, "cli", action) => (provider, action.unwrap_or("")),
+        (provider, action, None) => (provider, action),
+        _ => return None,
+    };
+    match (provider, action) {
+        ("codex", "" | "sidebar") => Some(Command::ShowCodexCli),
+        ("codex", "new" | "open") => Some(Command::AgentLaunchCodex),
+        ("codex", "resume" | "--last") => Some(Command::AgentResumeCodex),
+        ("agy" | "antigravity", "" | "new" | "open") => Some(Command::AgentLaunchAgy),
+        ("agy" | "antigravity", "resume" | "continue" | "--continue") => {
+            Some(Command::AgentResumeAgy)
+        }
+        _ => None,
+    }
+}
+
 impl CommandPalette {
     pub fn new() -> Self {
         let matcher = SkimMatcherV2::default();
@@ -188,6 +219,37 @@ impl CommandPalette {
                 CommandCategory::Session,
                 "Focus sidebar search in Agent Workspace without resuming a session",
                 crate::keybindings::Command::ShowCodexCli,
+            ),
+            #[cfg(unix)]
+            CommandInfo::new(
+                "Show Codex IDE",
+                CommandCategory::Session,
+                "Choose a local project or return to the open conversation",
+                crate::keybindings::Command::ShowCodexIde,
+            ),
+            CommandInfo::new(
+                "Open Codex CLI in new tab",
+                CommandCategory::Session,
+                "Start in the active local terminal directory without sending a prompt",
+                crate::keybindings::Command::AgentLaunchCodex,
+            ),
+            CommandInfo::new(
+                "Open agy CLI in new tab",
+                CommandCategory::Session,
+                "Start in the active local terminal directory without sending a prompt",
+                crate::keybindings::Command::AgentLaunchAgy,
+            ),
+            CommandInfo::new(
+                "Resume Codex CLI in new tab",
+                CommandCategory::Session,
+                "Continue the latest conversation with codex resume --last",
+                crate::keybindings::Command::AgentResumeCodex,
+            ),
+            CommandInfo::new(
+                "Resume agy CLI in new tab",
+                CommandCategory::Session,
+                "Continue the latest Antigravity conversation with agy --continue",
+                crate::keybindings::Command::AgentResumeAgy,
             ),
             CommandInfo::new(
                 "Agent Sessions",
@@ -1170,15 +1232,17 @@ impl CommandPalette {
             if contains_spoofing_or_replacement(&self.search_query) {
                 return;
             }
-            // 使用模糊匹配
+            let preferred = preferred_cli_action(&self.search_query);
             for cmd in &self.all_commands {
+                if preferred.as_ref() == Some(&cmd.command) {
+                    self.search_results.push((cmd.clone(), i64::MAX));
+                    continue;
+                }
                 let search_str = format!("{} {}", cmd.name, cmd.description);
                 if let Some(score) = self.matcher.fuzzy_match(&search_str, &self.search_query) {
                     self.search_results.push((cmd.clone(), score));
                 }
             }
-
-            // 按分数从高到低排序
             self.search_results
                 .sort_by_key(|result| std::cmp::Reverse(result.1));
         }
@@ -1251,8 +1315,24 @@ impl CommandPalette {
             .map(|(cmd_info, _)| cmd_info.command.clone())
     }
 
+    // Keep CLI actions discoverable without making Enter on an empty
+    // palette start a process. Apply the same policy to older saved history.
+    fn eligible_for_recents(command: &crate::keybindings::Command) -> bool {
+        use crate::keybindings::Command;
+        !matches!(
+            command,
+            Command::AgentLaunchCodex
+                | Command::AgentLaunchAgy
+                | Command::AgentResumeCodex
+                | Command::AgentResumeAgy
+        )
+    }
+
     /// 执行命令（记录到最近使用）
     pub fn execute_command(&mut self, command: crate::keybindings::Command) {
+        if !Self::eligible_for_recents(&command) {
+            return;
+        }
         self.recent_commands.retain(|cmd| cmd != &command);
         self.recent_commands.push_front(command);
         while self.recent_commands.len() > self.max_recent {
@@ -1274,7 +1354,11 @@ impl CommandPalette {
     /// 校验上限避免被手改后的脏数据撑大内存。
     pub fn restore_recent_commands(&mut self, list: Vec<crate::keybindings::Command>) {
         self.recent_commands.clear();
-        for cmd in list.into_iter().take(self.max_recent) {
+        for cmd in list
+            .into_iter()
+            .take(self.max_recent)
+            .filter(Self::eligible_for_recents)
+        {
             self.recent_commands.push_back(cmd);
         }
     }
@@ -1697,6 +1781,36 @@ mod tests {
     }
 
     #[test]
+    fn cli_tabs_never_become_the_default_on_reopen_or_history_restore() {
+        use crate::keybindings::Command;
+        let launches = [
+            Command::AgentLaunchCodex,
+            Command::AgentLaunchAgy,
+            Command::AgentResumeCodex,
+            Command::AgentResumeAgy,
+        ];
+        let mut palette = CommandPalette::new();
+        let mut saved = launches.to_vec();
+        saved.push(Command::EditCopy);
+        palette.restore_recent_commands(saved);
+        for action in launches {
+            palette.execute_command(action.clone());
+            palette.open();
+            assert_eq!(palette.get_selected_command(), Some(Command::EditCopy));
+            assert_eq!(palette.recent_commands_snapshot(), [Command::EditCopy]);
+            assert_eq!(
+                palette
+                    .get_results()
+                    .iter()
+                    .filter(|(item, _)| item.command == action)
+                    .count(),
+                1
+            );
+            palette.close();
+        }
+    }
+
+    #[test]
     fn test_recent_commands() {
         let mut palette = CommandPalette::new();
         palette.execute_command(crate::keybindings::Command::SessionNew);
@@ -1716,6 +1830,7 @@ mod tests {
             let recent: Vec<_> = palette
                 .all_commands()
                 .iter()
+                .filter(|entry| CommandPalette::eligible_for_recents(&entry.command))
                 .take(recent_count)
                 .map(|entry| entry.command.clone())
                 .collect();
@@ -1952,6 +2067,12 @@ mod tests {
             Command::SidebarToggle,
             Command::AgentWorkspaceToggle,
             Command::ShowCodexCli,
+            #[cfg(unix)]
+            Command::ShowCodexIde,
+            Command::AgentLaunchCodex,
+            Command::AgentLaunchAgy,
+            Command::AgentResumeCodex,
+            Command::AgentResumeAgy,
             Command::AgentToggle,
             Command::AgentSessions,
             Command::TaskToggle,
@@ -1968,10 +2089,59 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn codex_ide_is_distinct_from_cli_search() {
+        let mut palette = CommandPalette::new();
+        for query in ["codex ide", "Show Codex IDE"] {
+            palette.set_query(query);
+            assert_eq!(
+                palette.get_selected_command(),
+                Some(crate::keybindings::Command::ShowCodexIde)
+            );
+        }
+    }
+
+    #[test]
+    fn fresh_cli_tabs_require_an_explicit_launch_action() {
+        use crate::keybindings::Command;
+        let mut palette = CommandPalette::new();
+        for (query, expected) in [
+            ("new codex", Command::AgentLaunchCodex),
+            ("codex new", Command::AgentLaunchCodex),
+            ("new agy", Command::AgentLaunchAgy),
+            ("antigravity", Command::AgentLaunchAgy),
+            ("Open Antigravity CLI", Command::AgentLaunchAgy),
+            ("agy resume", Command::AgentResumeAgy),
+            ("resume antigravity", Command::AgentResumeAgy),
+            ("agy --continue", Command::AgentResumeAgy),
+            ("codex resume", Command::AgentResumeCodex),
+            ("codex --last", Command::AgentResumeCodex),
+            ("codex cli resume", Command::AgentResumeCodex),
+            ("new tab", Command::SessionNew),
+            ("open codex", Command::AgentLaunchCodex),
+            ("resume codex", Command::AgentResumeCodex),
+            ("resume agy", Command::AgentResumeAgy),
+            ("open codex cli in new tab", Command::AgentLaunchCodex),
+            ("agy", Command::AgentLaunchAgy),
+            ("open agy", Command::AgentLaunchAgy),
+            ("open agy cli", Command::AgentLaunchAgy),
+            ("Open agy CLI in new tab", Command::AgentLaunchAgy),
+        ] {
+            palette.set_query(query);
+            assert_eq!(palette.get_selected_command(), Some(expected), "{query}");
+        }
+    }
+
     #[test]
     fn codex_cli_palette_opens_the_sidebar_before_generic_agent_sessions() {
         let mut palette = CommandPalette::new();
-        for query in ["codex", "codex cli", "codex sidebar"] {
+        for query in [
+            "codex",
+            "codex cli",
+            "codex sidebar",
+            "Show Codex CLI conversations",
+        ] {
             palette.set_query(query);
             assert_eq!(
                 palette.get_selected_command(),

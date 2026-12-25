@@ -6226,6 +6226,15 @@ impl TerminalRenderer {
                 wallpaper.keep &= native_buffer.is_none()
                     && !terminal.is_alt_buffer()
                     && terminal.colors.background_override().is_none();
+                // The adapter is fixed for this renderer's lifetime. Querying
+                // its descriptive strings on every repaint would allocate.
+                if let Some(render) = &self.wgpu_render_state {
+                    self.wallpaper_state
+                        .software_adapter
+                        .get_or_insert_with(|| {
+                            render.adapter.get_info().device_type == wgpu::DeviceType::Cpu
+                        });
+                }
                 wallpaper.paint(
                     &painter,
                     background_rect,
@@ -6233,6 +6242,7 @@ impl TerminalRenderer {
                     bg_with_opacity,
                     &mut self.wallpaper_state,
                     viewport.key().grid_version,
+                    self.wgpu_render_state.as_ref(),
                 );
             }
             painter.rect_stroke(
@@ -14935,6 +14945,23 @@ mod transcript_canvas_tests {
                     == text
             })
             .expect("visible fixture text")
+    }
+
+    #[test]
+    fn agy_inline_scope_yields_to_fullscreen_and_retires_before_print_mode() {
+        let mut terminal = TerminalState::new(40, 12);
+        terminal.process_input(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07agy -c\r\n\x1b]133;C;id=1;cmdline_url=agy%20-c\x07",
+        );
+        let floor = terminal.inline_cli_scope_floor().unwrap();
+        terminal.process_input(b"\x1b[?1049h");
+        assert!(terminal.inline_cli_scope_floor().is_none());
+        terminal.process_input(b"\x1b[?1049l");
+        assert_eq!(terminal.inline_cli_scope_floor(), Some(floor));
+        terminal.process_input(b"\x1b]133;D;0;id=1\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert!(terminal.inline_cli_scope_floor().is_none());
+        terminal.process_input(b"agy -p task\r\n\x1b]133;C;id=2;cmdline_url=agy%20-p%20task\x07");
+        assert!(terminal.inline_cli_scope_floor().is_none());
     }
 
     #[test]

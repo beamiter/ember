@@ -334,6 +334,13 @@ pub struct Layout {
     navigation_open: bool,
     inspector_open: bool,
 }
+
+/// A narrow full-screen program borrows the dock width for its PTY. The
+/// navigation drawer remains available independently of the dock preference.
+pub fn dock_navigation(width: f32, alternate: bool, requested: bool) -> bool {
+    requested && !(alternate && width < 960.0)
+}
+
 impl Layout {
     pub fn for_size(width: f32, height: f32) -> Self {
         Self::with_sidebar_widths(width, height, SidebarWidths::default())
@@ -779,6 +786,41 @@ impl SidebarResizeState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_alternate_screen_recovers_navigation_width_and_restores_the_dock() {
+        let layout = |width, alternate, requested| {
+            let dock = Layout::for_size(width, 615.0);
+            if dock_navigation(width, alternate, requested) {
+                dock
+            } else {
+                dock.without_navigation()
+            }
+        };
+        let content = |layout: Layout| {
+            terminal_content_rect(
+                EguiRect::from_min_size(
+                    egui::pos2(layout.center.x, layout.center.y),
+                    egui::vec2(layout.center.width, layout.center.height),
+                ),
+                layout.header.height,
+            )
+        };
+        let main = layout(775.0, false, true);
+        let full = layout(775.0, true, true);
+        assert!(main.navigation.is_some());
+        assert!(full.navigation.is_none());
+        assert_eq!(content(full).width(), 705.0);
+        assert_eq!(content(full).width() - content(main).width(), 278.0);
+        assert_eq!(content(full).height(), content(main).height());
+        assert!(layout(959.0, true, true).navigation.is_none());
+        assert!(layout(960.0, true, true).navigation.is_some());
+        assert_eq!(content(layout(775.0, false, true)), content(main));
+        for alternate in [true, false] {
+            assert!(layout(1100.0, alternate, false).navigation.is_none());
+        }
+    }
+
     fn pointer_frame(
         context: &egui::Context,
         state: &mut SidebarResizeState,

@@ -13,6 +13,9 @@ use std::sync::Arc;
 
 #[path = "codex_ide_files.rs"]
 mod files;
+#[path = "codex_ide_turn_find.rs"]
+mod turn_find;
+use turn_find::Turn;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Draft {
@@ -173,7 +176,7 @@ impl Steering {
 }
 
 enum DraftAddition {
-    ReviewQuestion(u64),
+    ReviewQuestion(files::QuestionReview),
     Entry { id: u64, code: Option<usize> },
     Path(String),
     Batch { review: bool },
@@ -766,12 +769,10 @@ impl ConversationSearch {
         if !changed && !scope_changed && self.revision == Some(state.revision) {
             return;
         }
+        let (turn, term) = Turn::parse(query);
         if changed {
             self.indexed_query = query.to_owned();
-            self.pattern = regex::RegexBuilder::new(&regex::escape(query))
-                .case_insensitive(true)
-                .build()
-                .ok();
+            self.pattern = turn.pattern(term);
         }
         self.revision = Some(state.revision);
         self.indexed_scope = self.scope;
@@ -779,10 +780,9 @@ impl ConversationSearch {
         self.hits.clear();
         if let Some(pattern) = &self.pattern {
             self.hits.extend(
-                state
-                    .entries
-                    .iter()
-                    .enumerate()
+                turn.bounds(&state.entries, is_question)
+                    .map(|index| (index, &state.entries[index]))
+                    .filter(|(_, entry)| turn == Turn::All || entry.id != 0)
                     .filter(|(_, entry)| self.scope.includes(entry))
                     .filter_map(|(index, entry)| SearchHit::find(index, entry, pattern)),
             );
@@ -825,7 +825,10 @@ impl ConversationSearch {
         }
         // A stream can replace a result or prepend a page between rendering
         // and activation. Recheck the identity and match, never the ordinal.
-        let target = latest.entries.iter().find(|entry| entry.id == hit.id)?;
+        let (turn, _) = Turn::parse(&self.indexed_query);
+        let target = latest.entries[turn.bounds(&latest.entries, is_question)]
+            .iter()
+            .find(|entry| entry.id == hit.id)?;
         if target.kind != source.kind || !self.scope.includes(target) {
             return None;
         }
@@ -858,8 +861,8 @@ impl ConversationSearch {
                     .return_key(None)
                     .char_limit(512)
                     .desired_width(220.0)
-                    .hint_text("搜索当前对话内容 (Ctrl+F)"),
-            ).on_hover_text("在已加载的消息、操作详情和路径中查找。Enter 下一条，Shift+Enter 上一条，Alt+Enter 定位原文。");
+                    .hint_text("查找消息 · #3 或 #last 路径"),
+            ).on_hover_text("用 #3 限定第 3 问，用 #last 限定最新一问，空格后可加关键词。Enter 下一条，Shift+Enter 上一条，Alt+Enter 定位原文。");
             let active = !self.query.trim().is_empty();
             if active {
                 let before = self.hits.get(self.current).map(|h| h.id);
@@ -2294,6 +2297,27 @@ fn entry_heading(
     append
 }
 
+fn typing_after_press(events: &[egui::Event]) -> bool {
+    use egui::{Event, ImeEvent, PointerButton};
+    let mut typed = false;
+    for event in events.iter().rev() {
+        match event {
+            Event::PointerButton {
+                button: PointerButton::Primary,
+                pressed: true,
+                ..
+            } => return typed,
+            Event::Text(text)
+            | Event::Paste(text)
+            | Event::Ime(ImeEvent::Commit(text) | ImeEvent::Preedit { text, .. }) => {
+                typed |= !text.is_empty();
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn composer(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -2302,6 +2326,24 @@ fn composer(
     editable: bool,
     steering: bool,
 ) -> bool {
+    // egui 0.36 handles keyboard input before pointer presses. In an empty
+    // editor a press has exactly one destination. Honor it before same-frame
+    // typing, so the stale empty layout cannot put the cursor back at zero.
+    let early_press = editable
+        && ui.is_enabled()
+        && input.is_empty()
+        && ui.input(|i| i.pointer.primary_pressed() && typing_after_press(&i.events))
+        && ui
+            .ctx()
+            .read_response(id)
+            .is_some_and(|r| r.hovered() && !r.dragged() && r.interact_pointer_pos().is_some())
+        && ui.memory(|m| m.focused().is_none() || m.has_focus(id));
+    // Mask this already-handled press for the editor only. Let TextEdit
+    // apply the original key, selection, paste and IME events in order.
+    let handled_press = early_press.then(|| {
+        ui.memory_mut(|m| m.request_focus(id));
+        ui.input_mut(|i| std::mem::take(&mut i.pointer))
+    });
     let edit = ui.add_enabled(
         editable,
         egui::TextEdit::multiline(input)
@@ -2310,6 +2352,9 @@ fn composer(
             .desired_width(f32::INFINITY)
             .hint_text(hint),
     );
+    if let Some(pointer) = handled_press {
+        ui.input_mut(|i| i.pointer = pointer);
+    }
     if steering {
         // TextEdit gives up focus for the outside click. Reclaim it after
         // layout without resetting the selection, cursor or undo history.
@@ -3045,6 +3090,123 @@ mod tests {
             next.steer_accepted = Some(17);
             assert!(!panel.steering.observe(&mut panel.draft, &next, false));
             assert_eq!(panel.draft.input, original);
+        }
+    }
+
+    fn composer_input_frame(
+        ctx: &egui::Context,
+        editor: egui::Id,
+        text: &mut String,
+        events: Vec<egui::Event>,
+    ) -> egui::Rect {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let pressed = ui.input(|i| i.pointer.primary_pressed());
+                composer(ui, editor, text, "Enter a question", true, false);
+                assert_eq!(ui.input(|i| i.pointer.primary_pressed()), pressed);
+            },
+        );
+        output.textures_delta.clear();
+        ctx.read_response(editor).unwrap().rect
+    }
+
+    #[test]
+    fn composer_honors_a_click_before_same_frame_text_paste_or_ime() {
+        use egui::{Event, ImeEvent, Key, Modifiers, PointerButton};
+        let arrow = Event::Key {
+            key: Key::ArrowLeft,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::SHIFT,
+        };
+        for (focused, x, release_later) in [
+            (true, 1.0, false),
+            (true, 100.0, true),
+            (false, 1.0, true),
+            (false, 100.0, false),
+        ] {
+            for (initial, next, expected) in [
+                (
+                    vec![Event::Text("a".into())],
+                    Event::Text("bc".into()),
+                    "abc",
+                ),
+                (
+                    vec![Event::Paste("ab".into()), arrow.clone()],
+                    Event::Text("c".into()),
+                    "ac",
+                ),
+                (
+                    vec![Event::Ime(ImeEvent::Preedit {
+                        text: "ni".into(),
+                        active_range_chars: None,
+                    })],
+                    Event::Ime(ImeEvent::Commit("你".into())),
+                    "你",
+                ),
+            ] {
+                let ctx = egui::Context::default();
+                let editor = egui::Id::new("composer");
+                let mut text = String::new();
+                let mut frame = |events| composer_input_frame(&ctx, editor, &mut text, events);
+                frame(vec![]);
+                if focused {
+                    ctx.memory_mut(|m| m.request_focus(editor));
+                }
+                let pos = frame(vec![]).left_top() + egui::vec2(x, 10.0);
+                let button = |pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                let mut events = vec![Event::PointerMoved(pos), button(true)];
+                if !release_later {
+                    events.push(button(false));
+                }
+                events.extend(initial);
+                frame(events);
+                if release_later {
+                    frame(vec![button(false), next]);
+                } else {
+                    frame(vec![next]);
+                }
+                assert_eq!(text, expected, "focused={focused}, x={x}");
+            }
+        }
+    }
+
+    #[test]
+    fn composer_still_applies_a_click_after_typing_or_in_an_existing_draft() {
+        use egui::{Event, Modifiers, PointerButton};
+        for initial in ["", "bc"] {
+            let ctx = egui::Context::default();
+            let editor = egui::Id::new("composer");
+            let mut text = initial.to_owned();
+            let mut frame = |events| composer_input_frame(&ctx, editor, &mut text, events);
+            frame(vec![]);
+            ctx.memory_mut(|m| m.request_focus(editor));
+            let pos = frame(vec![]).left_top() + egui::vec2(1.0, 10.0);
+            let mut events = vec![Event::PointerMoved(pos)];
+            if initial.is_empty() {
+                events.push(Event::Text("bc".into()));
+            }
+            for pressed in [true, false] {
+                events.push(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            frame(events);
+            frame(vec![Event::Text("a".into())]);
+            assert_eq!(text, "abc");
         }
     }
 
@@ -3839,6 +4001,39 @@ mod tests {
         draft.input.pop();
         draft.append_entry(3, None, &shown, &shown).unwrap();
         assert_eq!(draft.input.len(), limit);
+    }
+
+    #[test]
+    fn turn_search_rechecks_the_question_after_history_changes() {
+        let mut state = snapshot("/project", Some("thread"));
+        state.entries = vec![
+            message(70, "src/a.rs"),
+            prompt(19, "first"),
+            message(20, "src/a.rs"),
+            prompt(2, "second"),
+            message(5, "src/a.rs"),
+            prompt(0, "src/a.rs"),
+        ];
+        let mut search = ConversationSearch {
+            query: "#2 SRC/A.RS".into(),
+            ..Default::default()
+        };
+        search.refresh(&state);
+        assert_eq!(search.hits.len(), 1);
+        assert_eq!(search.hits[0].id, 5);
+        assert_eq!(search.hits[0].found, "src/a.rs");
+        let mut next = state.clone();
+        next.revision += 1;
+        next.entries.insert(0, prompt(90, "older"));
+        assert_eq!(search.locate(&state, &next), None);
+        search.refresh(&next);
+        assert_eq!(search.hits[0].id, 20);
+        search.query = "#last".into();
+        search.refresh(&next);
+        assert_eq!(search.hits.len(), 2);
+        search.scope = SearchScope::Replies;
+        search.refresh(&next);
+        assert_eq!(search.locate(&next, &next), Some(5));
     }
 
     #[test]

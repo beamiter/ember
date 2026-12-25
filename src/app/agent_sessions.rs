@@ -3377,6 +3377,54 @@ impl TerminalApp {
         }
     }
 
+    pub(crate) fn open_cli_tab(&mut self, ctx: &egui::Context, cli: crate::cli_tab::Cli) {
+        if self.terminal_input_blocked(ctx)
+            || self.active_vim9_editor().is_some()
+            || self.active_file_preview_is_open()
+        {
+            self.set_status("Return to a local terminal before opening a CLI tab.");
+            return;
+        }
+        let child = self
+            .session_manager
+            .sessions()
+            .get(self.session_manager.active_index())
+            .filter(|_| {
+                !self.tabs.flags(self.tabs.active_index()).private_title
+                    && !self.active_terminal_is_read_only()
+            })
+            .map(|session| session.get_shell_pid());
+        let launch = match cli.prepare(child) {
+            Ok(launch) => launch,
+            Err(reason) => {
+                self.set_status(reason);
+                return;
+            }
+        };
+        let (cols, rows) = crate::terminal::clamp_terminal_dimensions(self.cols, self.rows);
+        match self.session_manager.new_command_session_in_cwd(
+            launch.label.into(),
+            launch.argv,
+            Path::new(&launch.cwd),
+            cols,
+            rows,
+            self.config.scrollback_lines,
+        ) {
+            Ok(created) => {
+                self.tabs.on_session_inserted(created.session_index);
+                self.insert_tab_and_suspend_canvas(created.session_index);
+                if self.activate_session(created.session_index) {
+                    self.reference_navigation_entered_canvas(ctx);
+                }
+                self.schedule_session_save();
+                self.claim_enter_for_prompt_recall();
+                self.return_focus_to_terminal(ctx);
+                self.set_status(format!("Opened {} in a new tab", launch.label));
+            }
+            Err(error) => self.set_status(format!("Could not start {}: {error}", launch.label)),
+        }
+    }
+
     fn spawn_ready_agent_session(
         &mut self,
         session: AgentSession,

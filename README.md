@@ -42,8 +42,20 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 ## Codex IDE
 
 点击左侧搜索下方的 [Codex IDE 对话图标](docs/codex-conversation.md#native-codex-ide)，确认项目并启动会话。
+从私密标签新打开 Codex IDE 时，项目路径留空，请手动选择目录。
+也可按 `Ctrl+Shift+P`，输入 `codex ide`，选择 **Show Codex IDE**。可自定义快捷键 `codex_ide:show`。搜索 `codex cli` 则定位到 CLI 会话列表。
 在 **会话文件 → 按提问** 中搜索提问或路径，打开当时的变更，按 `Esc` 返回。
 要连续审查最新变更，选择 **仅变更 → 下一未阅**，然后点 **已阅并下一项**。
+
+## 在新标签打开 Codex CLI 或 agy CLI
+
+在非私密的本地终端按 `Ctrl+Shift+P`，搜索 `open codex` 或 `open agy`，选择 **Open Codex CLI in new tab** 或 **Open agy CLI in new tab**。
+如果当前显示的是 Codex IDE、聊天或任务，请先返回目标终端。
+新标签使用当前终端进程的本地工作目录，直接启动已安装的 `codex` 或 `agy`。不会发送提问，也不会向原终端写入命令。
+如找不到程序，请把安装目录以绝对路径加入桌面应用的 `PATH`。远程会话或无法核实本地目录时不会启动。
+可自行绑定 `agent:launch:codex` 和 `agent:launch:agy`，默认不占用快捷键。
+
+若想继续最近一次对话，在命令面板搜 `resume codex` 或 `resume agy`。**Resume Codex CLI in new tab** 和 **Resume agy CLI in new tab** 分别在当前本地目录运行 `codex resume --last` 和 `agy --continue`。由 CLI 按自身规则选择会话，可能要求登录或提示没有记录。不会自动发送草稿。可绑定 `agent:resume:codex` 和 `agent:resume:agy`。
 
 ## Agent Workspace
 
@@ -2107,6 +2119,18 @@ library** button opens or focuses the manager; it never closes it. The existing
 Agent and Tasks surfaces remain available.
 
 
+### Antigravity CLI 主屏阅读
+
+在本地终端运行 `agy` 开始对话。用 `agy --continue`（或 `agy -c`）继续最近的会话，
+用 `agy --resume <ID>` 或 `agy --conversation <ID>` 恢复指定会话。带初始问题启动可用
+`agy -i "解释这个项目的测试入口"`。主屏会话支持滚轮、`PageUp` / `PageDown` 和选取复制。
+翻到顶部时只显示本次命令的输出。
+切到备用屏后，翻页由 agy 处理。未登录时，agy 1.6.4 会先显示登录选项。
+可以用上下键移动，按两次 `Ctrl+C` 退出。`agy agentview --needs-you` 使用原生会话导航。
+`agy -p`、`--print`、`--prompt`、`--hub` 和管理子命令均不启用对话阅读。
+缩放窗口时，打印任务和 Agent View 会直接更新尺寸，不等待主屏对话的重绘间隔。
+用 `JTERM_AGENT_SCROLLBACK=0` 启动终端可关闭主屏阅读适配。
+
 ### Claude / Codex CLI 会话滚动
 
 本地终端默认让 Claude 使用 classic renderer。Codex 按自己的 `[tui]` 设置选择渲染模式，
@@ -2140,7 +2164,8 @@ Agent and Tasks surfaces remain available.
 
 本机前台运行 Codex CLI 时，鼠标移到回复中的 `sandbox:/mnt/data/…` 路径上会显示手形指针。单击路径即可用系统默认应用打开图片、报告、表格或 ZIP 文件，无需按 Ctrl。拖选文字不会打开文件。文件必须仍在本机的 `/mnt/data` 目录内，远程会话和指向目录外的符号链接不会触发打开。
 
-在本地全屏 Codex 中，单击文件链接即可预览。按 `Ctrl+X` 再按 `s` 聚焦侧栏。当底栏同时显示 `c copy path` 和 `p show path` 时，可以使用下表中的快捷键。已在 Codex CLI 0.179.0 验证。提示被截断时，按 `Ctrl+X` 再按 `z` 放大预览。
+在本地全屏 Codex 中，单击文件链接即可预览。按 `Ctrl+X` 再按 `s` 聚焦侧栏。当底栏同时显示 `c copy path` 和 `p show path` 时，可以使用下表中的快捷键。
+按 `Ctrl+X` 再按 `z` 放大预览。在 Codex CLI 0.179.0 中，即使窗口仅有 20–24 列，只要放大后底部两行分别显示 `esc close` 和 `c copy path …`，快捷键仍可用。窗口更窄时请先加宽。没有路径视图的旧版（如 0.172.0-alpha.2）保留原生按键。
 
 | 操作 | 效果 |
 | --- | --- |
@@ -2167,9 +2192,11 @@ Agent and Tasks surfaces remain available.
 
 五个插件快捷键和 `e` 采用相同的文件规则，沿用 `~/.vimrc`。缺少对应命令时仍可直接编辑。Git 视图需要已跟踪的文件。
 Vim9 优先定位到高亮首行，临时标出可见的高亮范围。开始插入或切换文件时，标记自动消失。没有高亮时，滚动后定位到首个可见行号。
-如果 Codex 标出了具体字符，Vim9 会在核对原文后跳到该列。窄栏隐藏行号时会匹配连续多行，包括折行。无法确定行号时由 Vim 自行恢复，`y` 只复制文件链接。
+如果 Codex 标出了具体字符，Vim9 会在核对原文后跳到该列。窄栏隐藏行号时，滚动到首行右侧出现 `↑`。即使首行在文件中重复，`e` 和 `y` 也会用后续可见行核对位置。唯一匹配时直接定位到首行，底部带 `↓` 的未完折行也可用于定位。无法确认时由 Vim 自行恢复，`y` 只复制文件链接。
 
-`x` 和 `r` 优先复制当前可见的高亮代码。没有高亮时，复制从首个可见行号开始的代码。窄栏隐藏行号时，优先使用可唯一定位的高亮内容。没有高亮时，可在文件顶端复制至少两个非空屏幕行，要求可见内容与文件开头唯一匹配。
+`x` 和 `r` 优先复制当前可见的高亮代码。没有高亮时，复制从首个可见行号开始的代码。窄栏隐藏行号时，优先使用可唯一定位的高亮内容。
+既没有行号也没有高亮时，至少显示两个非空屏幕行，且可见内容须在原文中唯一匹配。在文件顶端，匹配须从第一行开始。
+滚动后，确认首行右侧有 `↑`，并让首行从一条完整的非空代码行开始，即可用 `x`、`r` 复制或按 `a` 收集。若首行可能是折行的后半段，请加宽预览以显示行号。
 复制前会核对本地 UTF-8 原文，文件上限为 1 MiB，选区上限为 256 个屏幕行和 64 KiB 源码。如果最后一行没显示完整、内容已变或路径指向符号链接，剪贴板保持不变。
 
 **跨文件收集**　在实现文件和测试文件的预览中各按一次 `a`。想让 Codex 定位这两处代码时按 `l`，需要附上代码时按 `w`。两种格式都包含本地绝对路径，对外分享前请检查。

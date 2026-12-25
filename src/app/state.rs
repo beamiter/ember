@@ -186,6 +186,8 @@ pub(crate) struct ReferenceInspectorState {
     pub narrow_drawer: bool,
     /// Temporary left overlay; responsive presentation never rewrites preferences.
     pub navigation_drawer: bool,
+    /// Sampled before layout so nested input/geometry queries never relock a terminal.
+    pub alternate_owner: Option<u64>,
     pub selected_tab: ReferenceInspectorTab,
     /// Apply panel ownership changes before any panel is allocated next frame.
     pub pending: Option<ReferenceInspectorRequest>,
@@ -198,6 +200,7 @@ impl Default for ReferenceInspectorState {
             open: false,
             narrow_drawer: false,
             navigation_drawer: false,
+            alternate_owner: None,
             selected_tab: ReferenceInspectorTab::Agent,
             pending: None,
         }
