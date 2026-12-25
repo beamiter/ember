@@ -145,23 +145,7 @@ fn batch(events: &[Event], mut held: Vec<Key>) -> Option<Batch> {
                 && (!repeat || held.contains(key))
                 && !matches!(first, Some(Gesture::Click(_))) =>
             {
-                // Enter has no Text event. Only a standalone physical
-                // press may open the chooser selection.
-                if *key == Key::Enter {
-                    if first.is_some() {
-                        return None;
-                    }
-                    if *repeat {
-                        first = Some(Gesture::Held);
-                    } else {
-                        first = Some(Gesture::Key(Action::Enter));
-                        if !held.contains(key) {
-                            held.push(*key);
-                        }
-                    }
-                } else {
-                    pressed = Some((*key, *repeat));
-                }
+                pressed = Some((*key, *repeat));
             }
             Event::Key {
                 key,
@@ -476,14 +460,13 @@ pub(crate) fn route(
     };
     // Most keys in Command Center belong to Codex. Avoid projecting and
     // flattening the grid without a tab or the chooser's +.
-    let marker = if action == Action::Enter { '+' } else { '×' };
     if !terminal
         .vt
         .screen
         .grid
         .row_slice(0)?
         .iter()
-        .any(|c| c.character == marker)
+        .any(|c| c.character == '×' || (action == Action::Edit && c.character == '+'))
     {
         return None;
     }
