@@ -1911,6 +1911,12 @@ fn draw_block_workspace(
                 ))
                 .min_size(egui::vec2(0.0, BLOCK_WORKSPACE_ROW_HEIGHT));
                 let response = row.push_id("Go live", |ui| ui.add_enabled(true, btn)).inner;
+                // Keep the action discoverable by its stable name while the
+                // visible badge and its spoken description track new output.
+                row.ctx().accesskit_node_builder(response.id, |node| {
+                    node.set_label("Go live");
+                    node.set_description(format!("{} new", snapshot.unseen_completed));
+                });
                 focus.controls.push(response.id);
                 if response.enabled() {
                     focus.control_rects.push(response.rect);
@@ -8823,6 +8829,64 @@ mod tests {
         // its original frame even after focus has changed.
         let _clean = run_frame(&ctx, input, render);
         assert!(!block_workspace_has_focus(&ctx));
+    }
+
+    #[test]
+    fn go_live_remains_accessible_when_the_unread_count_changes() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let frame = |unseen_completed, events| {
+            let mut action = None;
+            let output = run_frame(
+                &ctx,
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(900.0, BLOCK_WORKSPACE_HEIGHT),
+                        egui::Sense::hover(),
+                    );
+                    action = draw_block_workspace(
+                        ui,
+                        rect,
+                        &BlockWorkspaceSnapshot {
+                            in_history: true,
+                            unseen_completed,
+                            ..Default::default()
+                        },
+                        &mut BlockWorkspaceFocus::default(),
+                        &crate::keybindings::KeyBindings::default_bindings(),
+                        egui::Color32::WHITE,
+                        crate::config::DEFAULT_FONT_SIZE,
+                    );
+                },
+            );
+            let tree = output.platform_output.accesskit_update.unwrap();
+            let mut controls = tree.nodes.iter().filter(|(_, node)| {
+                node.role() == egui::accesskit::Role::Button && node.label() == Some("Go live")
+            });
+            let (id, node) = controls.next().expect("Go live button");
+            assert!(controls.next().is_none());
+            assert!(node.supports_action(egui::accesskit::Action::Click));
+            if unseen_completed != 0 {
+                assert_eq!(
+                    node.description().unwrap(),
+                    format!("{unseen_completed} new")
+                );
+            }
+            (*id, action)
+        };
+        let (target_node, _) = frame(0, vec![]);
+        assert_eq!(frame(1, vec![]).0, target_node);
+        let click = egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node,
+            data: None,
+        });
+        assert_eq!(frame(2, vec![click]).1, Some(BlockWorkspaceAction::Live));
     }
 
     #[test]
