@@ -24,6 +24,8 @@ claimed.
 
 运行 `ember --terminal` 在当前目录直接进入 Shell，也可用 `ember --terminal "$HOME/项目"` 指定已有目录。目录名以 `-` 开头时用 `ember --terminal -- -demo`。这个窗口跳过欢迎页，不恢复或覆盖上次的会话布局。窗口里的本地 shell 运行 `vim` 时使用终端显示，仍会加载自己的 vimrc 和插件。随时可手动打开 Vim9 IDE。该选项单独使用，不改变已保存的设置。
 
+在本地交互式 shell 里执行 `jvide --tui 文件名`，兼容的 JVide 会把文件名与修改标记显示在标签页和窗口标题中。退出 Vim 后恢复原来的标题，手动重命名和隐藏标题仍优先。宿主通过 `JTERM_JVIDE_TUI=title-v1` 告知 JVide 可以保存和恢复窗口标题。该标记不会传给原生 IDE、远程连接启动器和一次性命令。要关闭标题同步，可在 `~/.vimrc.before` 中添加 `let g:jvide_terminal_title = 0`。
+
 打开空白 Block 终端就可以直接输入，第一条命令仍由底部的 Shell 处理。
 点击 **Use this shell** 可收起欢迎区，继续使用当前终端。**Connect over SSH**
 打开远程主机选择或配置提示，**New shell** 在新标签中打开终端。

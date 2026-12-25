@@ -3265,6 +3265,34 @@ fn xtwinops_matches_frozen_ember_reply_order_at_every_split() {
 }
 
 #[test]
+fn jvide_tui_title_and_focus_survive_shell_handoff() {
+    let mut terminal = TerminalState::new(40, 4);
+    terminal.set_host_window_focused(true);
+    // Replay Vim's paired saves and a :! command that changes OSC 2.
+    terminal.process_input(b"\x1b]0;shell\x07\x1b[?1049h\x1b[22;2t\x1b[?1004h\x1b[22;2t");
+    assert_eq!(terminal.get_output(), b"\x1b[I");
+    let dirty = "\x1b]2;JVide [+] · 测试.rs\x07".as_bytes();
+    for byte in dirty {
+        terminal.process_input(std::slice::from_ref(byte));
+    }
+    assert_eq!(terminal.titles.window_title, "JVide [+] · 测试.rs");
+    terminal.set_host_window_focused(false);
+    terminal.process_input(b"\x1b[?1004l\x1b[23;2t\x1b[?1049l");
+    assert_eq!(terminal.titles.window_title, "shell");
+    terminal.process_input(b"\x1b]2;child\x07\x1b[?1049h\x1b[22;2t\x1b[?1004h");
+    terminal.set_host_window_focused(true);
+    terminal.process_input(dirty);
+    assert_eq!(terminal.get_output(), b"\x1b[O\x1b[I");
+    assert_eq!(terminal.titles.window_title, "JVide [+] · 测试.rs");
+    terminal.process_input(b"\x1b[23;2t\x1b[?1004l\x1b[23;2t\x1b[?1049l");
+    assert_eq!(terminal.titles.window_title, "shell");
+    assert_eq!(terminal.titles.icon_title, "shell");
+    assert!(terminal.titles.title_stack.is_empty());
+    terminal.set_host_window_focused(false);
+    assert!(terminal.get_output().is_empty());
+}
+
+#[test]
 fn xtwinops_pushes_and_pops_the_title() {
     let mut terminal = TerminalState::new(20, 4);
     terminal.process_input(b"\x1b]2;before\x07");

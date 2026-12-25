@@ -21,6 +21,18 @@ pub(crate) use jterm_core::agent_task::pinned_dir::PinnedDirectory;
 
 pub use jterm_core::session_actor::{ReadOutcome, WriteOutcome};
 
+/// Only a local interactive shell owns the OSC 2 / XTWINOPS title stack.
+/// Remove stale capabilities inherited from a parent terminal before exec,
+/// including for an IDE bridge, a remote wrapper or an explicit command.
+#[cfg(unix)]
+fn jvide_title_environment(mut block: Vec<CString>, local_shell: bool) -> Vec<CString> {
+    block.retain(|entry| !entry.as_bytes().starts_with(b"JTERM_JVIDE_TUI="));
+    if local_shell {
+        block.push(c"JTERM_JVIDE_TUI=title-v1".to_owned());
+    }
+    block
+}
+
 #[cfg(unix)]
 mod unix_pty {
     use super::*;
@@ -284,6 +296,10 @@ mod unix_pty {
                 .or(configured_agent.as_deref())
                 .map(crate::agent_cli::inline_argv);
             let command_argv = inline_command.as_deref();
+            // A preferences reload must not switch routes halfway between
+            // preparing the jsh bootstrap and building this child's envp.
+            let local_shell = command_argv.is_none() && pinned_cwd.is_none();
+            let auto_gui = local_shell && AUTO_VIM_GUI.load(Ordering::Relaxed);
             {
                 // Before opening file descriptors, complete every fallible
                 // allocation, PATH lookup and CString conversion. This both
@@ -358,7 +374,7 @@ mod unix_pty {
                     };
 
                     if let Some(bash_path) = bash_path {
-                        let args = if AUTO_VIM_GUI.load(Ordering::Relaxed) {
+                        let args = if auto_gui {
                             let mut args = vec![
                                 CString::new("bash").unwrap(),
                                 CString::new("-ic").unwrap(),
@@ -426,10 +442,7 @@ mod unix_pty {
                 // 非异步信号安全的 setenv)。直接把构建好的 envp 传给 execve。
                 // 策略与变量集合由 jterm_core::child_env 持有,四个终端共用;这里
                 // 只声明 ember 的选择 —— LESS=FR、UTF-8 locale 修正、不接管 ls 颜色。
-                let shell_vim = if command_argv.is_none()
-                    && cwd_directory.is_none()
-                    && AUTO_VIM_GUI.load(Ordering::Relaxed)
-                {
+                let shell_vim = if auto_gui {
                     std::env::current_exe()
                         .and_then(|exe| jterm_core::vim9::Vim9ShellIntegration::prepare(&exe))
                         .inspect_err(|error| {
@@ -449,10 +462,7 @@ mod unix_pty {
                 };
                 if let Some(integration) = shell_vim {
                     command_environment.extend(integration.env());
-                } else if command_argv.is_none()
-                    && cwd_directory.is_none()
-                    && !AUTO_VIM_GUI.load(Ordering::Relaxed)
-                {
+                } else if local_shell && !auto_gui {
                     // A nested terminal may inherit its parent's shim and
                     // Bash function. Its own disabled setting still wins.
                     command_environment.push(("JTERM_VIM9_AUTO_GUI".into(), "0".into()));
@@ -470,6 +480,7 @@ mod unix_pty {
                 let env_cstrings =
                     jterm_core::child_env::envp(&child_environment(), &extra_environment)
                         .map(crate::agent_cli::environment)
+                        .map(|block| jvide_title_environment(block, local_shell))
                         .map_err(|error| anyhow!("Invalid child environment: {error}"))?;
                 let directory = match cwd_directory.as_ref() {
                     Some(directory) => WorkingDirectory::Descriptor(directory.as_fd()),
@@ -1067,6 +1078,57 @@ pub use windows_pty::Pty;
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn jvide_title_capability_is_owned_by_each_local_shell() {
+        let base = vec![
+            c"TERM_PROGRAM=ember-kitty".to_owned(),
+            c"JTERM_VIM9_AUTO_GUI=0".to_owned(),
+            c"JTERM_JVIDE_TUI_EXTRA=keep".to_owned(),
+        ];
+        let mut local = base.clone();
+        local.push(c"JTERM_JVIDE_TUI=title-v1".to_owned());
+        let mut inherited = local.clone();
+        inherited.push(c"JTERM_JVIDE_TUI=old".to_owned());
+        assert_eq!(super::jvide_title_environment(base.clone(), true), local);
+        assert_eq!(
+            super::jvide_title_environment(inherited.clone(), true),
+            local
+        );
+        assert_eq!(super::jvide_title_environment(inherited, false), base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jvide_capability_reaches_the_login_shell_but_not_an_explicit_command() {
+        use jterm_core::session_actor::SessionTransport;
+        use std::os::unix::fs::PermissionsExt;
+
+        // Launch the same executable through both real PTY paths. A shebang
+        // avoids sourcing user profiles or relying on a particular login shell.
+        let root = ShellTestDir::new("jvide");
+        let program = root.0.join("sh");
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+test "$TERM_PROGRAM" = "ember-kitty" && test "${JTERM_JVIDE_TUI-unset}" = "${1-title-v1}"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = program.to_str().unwrap();
+        let argv = [path.to_owned(), "unset".to_owned()];
+        for command in [None, Some(argv.as_slice())] {
+            let mut child =
+                super::Pty::new_with_cwd(80, 24, Some("/"), None, Some(path), command).unwrap();
+            assert_eq!(
+                SessionTransport::wait_timeout(&mut child, 5000).unwrap(),
+                0,
+                "{command:?}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn measured_native_resize_changes_pixels_for_the_existing_grid() {
