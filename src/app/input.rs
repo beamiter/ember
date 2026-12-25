@@ -600,6 +600,26 @@ pub(crate) fn routed_terminal_events(
     }
 }
 
+/// A click on empty chrome can clear the terminal widget's Tab lock while
+/// the PTY still owns input. Cancel only egui's pending traversal in that
+/// case, leaving the original key events intact for the terminal encoder.
+pub(crate) fn guard_terminal_tab(ctx: &egui::Context, events: &[egui::Event]) {
+    if events.iter().any(|event| {
+        matches!(
+            event,
+            egui::Event::Key { key: egui::Key::Tab, pressed: true, modifiers, .. }
+                if modifiers.is_none() || modifiers.shift_only()
+        )
+    }) && !egui::Popup::is_any_open(ctx)
+    {
+        ctx.memory_mut(|memory| {
+            if memory.focused().is_none() {
+                memory.move_focus(egui::FocusDirection::None);
+            }
+        });
+    }
+}
+
 /// A semantic Paste that opens confirmation or starts an asynchronous OSC 5522
 /// notification claims every later terminal event in the same OS batch. Keep
 /// only the prefix before the first Paste; fail closed if the claimed boundary
@@ -4482,6 +4502,49 @@ impl TerminalApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_tab_after_focus_loss_does_not_arm_the_next_control() {
+        use egui::{Key, Modifiers};
+        for modifiers in [Modifiers::NONE, Modifiers::SHIFT] {
+            let ctx = egui::Context::default();
+            let render = |events: Vec<egui::Event>| {
+                let input = egui::RawInput {
+                    events: events.clone(),
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| {
+                    guard_terminal_tab(&ctx, &events);
+                    let control = ui.button("Settings");
+                    assert!(!control.has_focus() && !control.clicked());
+                    assert_eq!(ui.input(|i| i.events.clone()), events);
+                })
+                .drop_without_applying_deltas();
+            };
+            render(vec![]);
+            render(vec![key_press(Key::Tab, modifiers)]);
+            render(vec![key_press(Key::Enter, Modifiers::NONE)]);
+        }
+    }
+
+    #[test]
+    fn terminal_tab_guard_preserves_existing_widget_navigation() {
+        let ctx = egui::Context::default();
+        ctx.run_ui(Default::default(), |ui| {
+            ui.button("First").request_focus();
+        })
+        .drop_without_applying_deltas();
+        let input = egui::RawInput {
+            events: vec![key_press(egui::Key::Tab, egui::Modifiers::NONE)],
+            ..Default::default()
+        };
+        ctx.run_ui(input.clone(), |ui| {
+            guard_terminal_tab(&ctx, &input.events);
+            assert!(!ui.button("First").has_focus());
+            assert!(ui.button("Second").has_focus());
+        })
+        .drop_without_applying_deltas();
+    }
 
     #[test]
     fn recent_tab_hold_keeps_modifier_release_repeats_out_of_the_new_pty() {

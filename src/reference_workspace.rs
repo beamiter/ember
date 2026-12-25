@@ -243,6 +243,16 @@ fn workspace_identity(
     }
 }
 
+fn window_control_button(glyph: &str) -> egui::Button<'static> {
+    // Keep pointer and AccessKit clicks, but never let terminal Space/Enter
+    // activate a window command through egui's keyboard focus.
+    egui::Button::new(RichText::new(glyph).size(16.0))
+        .sense(egui::Sense::CLICK)
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE)
+        .corner_radius(shell::CONTROL_RADIUS)
+}
+
 /// Paint the optional identity only when its measured glyph bounds fit before
 /// the actual right-hand controls. UI text and mode labels scale independently
 /// of the fixed icon hit areas, so width heuristics are insufficient here.
@@ -971,13 +981,7 @@ impl TerminalApp {
                                 visuals.widgets.hovered.bg_fill =
                                     shell::rgba(shell::token::BUTTON_HOVER);
                             }
-                            ui.put(
-                                r,
-                                egui::Button::new(RichText::new(glyph).size(16.0))
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE)
-                                    .corner_radius(shell::CONTROL_RADIUS),
-                            )
+                            ui.put(r, window_control_button(glyph))
                         })
                         .inner
                         .on_hover_text(tip);
@@ -2749,6 +2753,78 @@ mod reference_panel_tests {
         command_outcome, inspector_context_text, verified_local_directory, workspace_identity,
     };
     use crate::terminal::TerminalState;
+
+    fn key_press(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn window_controls_ignore_terminal_keys_even_with_stale_focus() {
+        for key in [egui::Key::Space, egui::Key::Enter] {
+            let ctx = egui::Context::default();
+            ctx.run_ui(Default::default(), |ui| {
+                ui.add(super::window_control_button("−")).request_focus();
+            })
+            .drop_without_applying_deltas();
+            let events = vec![key_press(key)];
+            let input = egui::RawInput {
+                events: events.clone(),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                let button = ui.add(super::window_control_button("−"));
+                assert!(!button.clicked(), "{key:?} activated Minimize");
+                assert!(!button.has_focus());
+                assert_eq!(ui.input(|i| i.events.clone()), events);
+            })
+            .drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn window_controls_skip_tab_navigation_but_accept_explicit_accessibility_clicks() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut target = None;
+        let input = egui::RawInput {
+            events: vec![key_press(egui::Key::Tab)],
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            for glyph in ["×", "−", "□"] {
+                let button = ui.add(super::window_control_button(glyph));
+                assert!(!button.has_focus(), "Tab focused {glyph}");
+                if glyph == "−" {
+                    target = Some(button.id.accesskit_id());
+                }
+            }
+            assert!(ui.button("Next").has_focus());
+        })
+        .drop_without_applying_deltas();
+        let input = egui::RawInput {
+            events: vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node: target.unwrap(),
+                data: None,
+            })],
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            for glyph in ["×", "−", "□"] {
+                let button = ui.add(super::window_control_button(glyph));
+                assert_eq!(button.clicked(), glyph == "−");
+            }
+        })
+        .drop_without_applying_deltas();
+    }
 
     #[test]
     fn topbar_identity_uses_measured_glyph_bounds_before_mode_controls() {

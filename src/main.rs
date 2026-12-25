@@ -8078,6 +8078,7 @@ impl eframe::App for TerminalApp {
             let mut key_flags = 0;
             let mut paste_events = Vec::new();
             if !terminal_input_blocked || semantic_paste_claims_rest {
+                app::input::guard_terminal_tab(ctx, &terminal_keyboard_events);
                 let (
                     (keyboard_enhancement_flags, keyboard_generation),
                     report_all_keys_mode,
