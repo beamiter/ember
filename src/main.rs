@@ -2009,6 +2009,64 @@ fn mouse_capture_accepts_new_press(capture_active: bool) -> bool {
     !capture_active
 }
 
+/// A slow render can batch the end of a click and the next press (and
+/// possibly its release). The normal capture path already handles the first
+/// release. Count only subsequent alternating edges at that exact point.
+/// A moved pointer or changed gesture needs a new hit test and owner.
+fn same_point_primary_tail(events: &[egui::Event], point: egui::Pos2, started_here: bool) -> usize {
+    // A new capture already consumed a down and an up. A capture from
+    // the previous frame consumed only the up. Never replay a stray up.
+    let mut expect_down = started_here;
+    let mut edges: usize = 0;
+    for event in events {
+        match event {
+            egui::Event::PointerButton {
+                button: egui::PointerButton::Primary,
+                pos,
+                pressed,
+                modifiers,
+            } if *pos == point && modifiers.is_none() && *pressed == expect_down => {
+                edges += 1;
+                expect_down = !expect_down;
+            }
+            egui::Event::PointerMoved(pos) if *pos == point => {}
+            // Wayland can interleave a zero raw delta with every button edge.
+            egui::Event::MouseMoved(delta) if *delta == egui::Vec2::ZERO => {}
+            egui::Event::PointerButton { .. } => return 0,
+            _ if edges > 0 => return 0,
+            _ => {}
+        }
+    }
+    edges.saturating_sub(if started_here { 2 } else { 1 })
+}
+
+/// Preserve the existing two-control retry queue. A batch ending in a
+/// second down is still a press for the purpose of capture lifetime. If a
+/// previous press has not reached the writer yet, append to that control.
+fn queue_click_tail(
+    controls: &mut std::collections::VecDeque<crate::app::state::PendingMouseControl>,
+    release: &[u8],
+    press: &[u8],
+    edges: usize,
+) -> bool {
+    use crate::app::state::PendingMouseControlKind::{Press, Release};
+    let held = edges % 2 == 1;
+    let mut bytes = release.to_vec();
+    for i in 0..edges {
+        bytes.extend_from_slice(if i % 2 == 0 { press } else { release });
+    }
+    if held {
+        if let Some(previous) = controls.back_mut().filter(|edge| edge.kind == Press) {
+            previous.bytes.extend(bytes);
+        } else {
+            queue_mouse_control(controls, Press, bytes);
+        }
+    } else {
+        queue_mouse_control(controls, Release, bytes);
+    }
+    held
+}
+
 #[cfg(test)]
 fn mouse_cell_for_current_dimensions(
     pointer: Option<egui::Pos2>,
@@ -9353,6 +9411,10 @@ impl eframe::App for TerminalApp {
                 .is_some_and(|capture| terminal_buttons_released.contains(&capture.button));
             let capture_finished = self.terminal_mouse_capture.is_some()
                 && (capture_button_explicitly_released || !pointer_any_down);
+            let first_primary_release = capture_button_explicitly_released
+                && self.terminal_mouse_capture.as_ref().is_some_and(|capture| {
+                    capture.button == 0 && !capture.release_observed && capture.reported_to_app
+                });
             if capture_finished {
                 if let Some(capture) = self.terminal_mouse_capture.as_mut() {
                     capture.release_observed = true;
@@ -9645,17 +9707,63 @@ impl eframe::App for TerminalApp {
                             capture.retire_reporting();
                             None
                         };
-                        if let Some(report) = release.and_then(|position| {
-                            modes.get_mouse_release_report_at(
-                                app_mouse_button(button, capture.last_modifiers),
-                                position,
-                            )
+                        if let Some((position, report)) = release.and_then(|position| {
+                            modes
+                                .get_mouse_release_report_at(
+                                    app_mouse_button(button, capture.last_modifiers),
+                                    position,
+                                )
+                                .map(|bytes| (position, bytes))
                         }) {
-                            queue_mouse_control(
-                                &mut capture.pending_controls,
-                                crate::app::state::PendingMouseControlKind::Release,
-                                report,
-                            );
+                            let tail = if first_primary_release
+                                && !only_release
+                                && mouse_enabled
+                                && !link_press_override
+                                && pointer_app_mouse_eligible
+                                && mouse_uses_active_projection
+                                && renderer.last_content_rect == Some(content_rect)
+                                && renderer.char_width == char_width
+                                && renderer.line_height == line_height
+                                && frame_route.current == Some(position)
+                            {
+                                pointer_pos.map_or(0, |point| {
+                                    ctx.input(|input| {
+                                        same_point_primary_tail(
+                                            &input.events,
+                                            point,
+                                            mouse_capture_started,
+                                        )
+                                    })
+                                })
+                            } else {
+                                0
+                            };
+                            if let Some(press) = (tail > 0)
+                                .then(|| modes.get_mouse_report_at(0, position))
+                                .flatten()
+                            {
+                                let held = queue_click_tail(
+                                    &mut capture.pending_controls,
+                                    &report,
+                                    &press,
+                                    tail,
+                                );
+                                if held {
+                                    // A delta from before the new press is not a drag.
+                                    if pending_motion.take().is_some() {
+                                        reports.pop();
+                                    }
+                                    self.last_terminal_mouse_motion = None;
+                                    capture.release_observed = false;
+                                    capture.last_position = Some(position);
+                                }
+                            } else {
+                                queue_mouse_control(
+                                    &mut capture.pending_controls,
+                                    crate::app::state::PendingMouseControlKind::Release,
+                                    report,
+                                );
+                            }
                         }
                     }
 
@@ -12506,6 +12614,97 @@ mod tests {
         assert_eq!(press, b"\x1b[<0;8;4M");
         assert_eq!(release_cell, (1, 2));
         assert_eq!(release, b"\x1b[<0;3;2m");
+    }
+
+    #[test]
+    fn mouse_same_point_clicks_can_straddle_frames() {
+        use super::same_point_primary_tail;
+
+        let pos = egui::pos2(35.5, 73.25);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (events, expected) in [
+            ("d", 0),
+            ("du", 0),
+            ("ud", 1),
+            ("dud", 1),
+            ("udu", 2),
+            ("dudu", 2),
+            ("ududu", 4),
+        ] {
+            let started_here = events.starts_with('d');
+            let events: Vec<_> = events.chars().map(|ch| button(ch == 'd')).collect();
+            assert_eq!(
+                same_point_primary_tail(&events, pos, started_here),
+                expected
+            );
+            assert_eq!(same_point_primary_tail(&events, pos, !started_here), 0);
+        }
+        let repeated = [true, false, true, false]
+            .map(|pressed| [egui::Event::MouseMoved(egui::Vec2::ZERO), button(pressed)]);
+        assert_eq!(same_point_primary_tail(&repeated.concat(), pos, true), 2);
+        for change in [
+            egui::Event::PointerGone,
+            egui::Event::MouseMoved(egui::vec2(1.0, 0.0)),
+            egui::Event::PointerMoved(egui::pos2(36.0, pos.y)),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::CTRL,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ] {
+            let events = [button(false), change.clone(), button(true), button(false)];
+            assert_eq!(same_point_primary_tail(&events, pos, false), 0);
+            let events = [button(false), button(true), change, button(false)];
+            assert_eq!(same_point_primary_tail(&events, pos, false), 0);
+        }
+    }
+
+    #[test]
+    fn mouse_click_tail_survives_backpressure_and_a_later_release() {
+        use super::queue_click_tail;
+        use crate::app::state::PendingMouseControlKind::{Press, Release};
+
+        for sent in [false, true] {
+            for edges in [1, 2] {
+                let mut controls = std::collections::VecDeque::new();
+                let mut admitted = Vec::new();
+                let mut accepted = sent;
+                if sent {
+                    admitted.push(b'd');
+                } else {
+                    queue_mouse_control(&mut controls, Press, b"d".to_vec());
+                }
+                let held = queue_click_tail(&mut controls, b"u", b"d", edges);
+                assert_eq!(held, edges == 1);
+                if held {
+                    queue_mouse_control(&mut controls, Release, b"u".to_vec());
+                }
+                assert!(controls.len() <= 2);
+                assert_eq!(
+                    flush_pending_mouse_controls(&mut controls, &mut accepted, |_| Err(())),
+                    Err(())
+                );
+                flush_pending_mouse_controls(&mut controls, &mut accepted, |bytes| {
+                    admitted.extend_from_slice(bytes);
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+                assert_eq!(admitted, b"dudu");
+                assert!(accepted && controls.is_empty());
+            }
+        }
     }
 
     #[test]
