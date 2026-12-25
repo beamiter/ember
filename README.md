@@ -533,7 +533,7 @@ offers an explicit continuation through the ordinary terminal CLI fallback.
 ## Build and run
 
 Cargo resolves the engine, protocol, media and session core from
-`jterm_core` revision `99921f853eb3413ff5f9c43ee6e07636b57326c1`.
+`jterm_core` revision `34ab04c08246ab92b148e731ab9aef6dd240371b`.
 The Python sender and test commands above assume a checkout of that revision
 in `../jterm_core`. Ember uses the shared session
 actor for terminal input and PTY output. Its native PTY adapter handles launch,
