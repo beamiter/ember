@@ -615,20 +615,22 @@ mod tests {
         let stream = audio_stream();
         let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(8., 8.));
         let offscreen = rect.translate(egui::vec2(8., 0.));
-        let _ = ctx.run_ui(Default::default(), |_| {
-            first.get(&ctx, &stream, rect, rect, 1.).unwrap();
+        let mut output = ctx.run_ui(Default::default(), |_| {
+            assert!(first.get(&ctx, &stream, rect, rect, 1.).is_some());
             audio.end_pass(&ctx, true);
         });
+        output.textures_delta.clear();
         drop(first);
         assert!(!audio.0.lock().is_empty());
-        let _ = ctx.run_ui(Default::default(), |_| {
+        let mut output = ctx.run_ui(Default::default(), |_| {
             audio.end_pass(&ctx, false);
         });
+        output.textures_delta.clear();
         assert!(!audio.0.lock().is_empty());
 
         for visible_on_last_pass in [true, false] {
             let mut passes = 0;
-            let _ = ctx.run_ui(Default::default(), |_| {
+            let mut output = ctx.run_ui(Default::default(), |_| {
                 let last = passes == 1;
                 let visible = last == visible_on_last_pass;
                 let placement = if visible { rect } else { offscreen };
@@ -643,6 +645,7 @@ mod tests {
                 assert_eq!(audio.0.lock().is_empty(), last && !visible);
                 passes += 1;
             });
+            output.textures_delta.clear();
             assert_eq!(passes, 2);
         }
     }
@@ -658,10 +661,11 @@ mod tests {
         let stream = audio_stream();
         let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(8., 8.));
         let mut paint = |input| {
-            let _ = ctx.run_ui(input, |_| {
-                pane.get(&ctx, &stream, rect, rect, 1.).unwrap();
+            let mut output = ctx.run_ui(input, |_| {
+                assert!(pane.get(&ctx, &stream, rect, rect, 1.).is_some());
                 audio.end_pass(&ctx, true);
             });
+            output.textures_delta.clear();
         };
         let mut root = egui::RawInput {
             focused: false,
@@ -679,7 +683,8 @@ mod tests {
         };
         child.viewports.entry(child_id).or_default().occluded = Some(true);
         audio.observe_visibility(&child);
-        let _ = ctx.run_ui(child.clone(), |_| audio.end_pass(&ctx, true));
+        let mut output = ctx.run_ui(child.clone(), |_| audio.end_pass(&ctx, true));
+        output.textures_delta.clear();
         assert!(!audio.0.lock().is_empty());
 
         root.viewports
