@@ -4096,6 +4096,18 @@ impl TerminalApp {
                 } else if self.dispatch_command(ctx, command.clone()) {
                     return OrderedPressOutcome::CloseViewport;
                 }
+                if command == keybindings::Command::CommandPaletteToggle
+                    && self.command_palette.is_open
+                    && focused
+                    && !ui_input_blocked
+                    && !terminal_input_blocked
+                {
+                    let first = paired_bound_text(&self.frame_events, press.event_index)
+                        .unwrap_or(press.event_index)
+                        + 1;
+                    self.command_palette
+                        .route_opening_edits(ctx, &self.frame_events, first);
+                }
                 self.sync_terminal_ime_owner(ctx, ctx.input(|input| input.focused));
                 if self.terminal_input_blocked(ctx) || self.block_chrome_owns_keyboard(ctx) {
                     // A new overlay must not adopt this terminal batch's IME

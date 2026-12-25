@@ -129,6 +129,7 @@ pub enum PaletteAction {
 
 enum Confirmation {
     Selected,
+    OpeningCli,
     Slot(usize),
     AllMatches,
 }
@@ -1112,6 +1113,107 @@ impl CommandPalette {
         candidate_held
     }
 
+    /// The shortcut runs after the palette's input handler. Hand only its
+    /// keyboard suffix to the first TextEdit pass, before focus would normally
+    /// be assigned. Never adopt another owner's paste, IME or pointer event.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "Native window palette input hook")
+    )]
+    pub(crate) fn route_opening_edits(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &[egui::Event],
+        first: usize,
+    ) {
+        use egui::{Event, Key};
+        let Some((prefix, edits)) = frame.split_at_checked(first) else {
+            return;
+        };
+        // Returning focus from the previous palette can put IME lifecycle
+        // notifications before the shortcut. They carry no composition text.
+        // Never admit a preedit or commit, or an IME event after the shortcut.
+        #[allow(deprecated)]
+        let clean_prefix = prefix.iter().all(|event| {
+            matches!(
+                event,
+                Event::Key { .. }
+                    | Event::Text(_)
+                    | Event::ModifiersChanged(_)
+                    | Event::Ime(egui::ImeEvent::Disabled | egui::ImeEvent::Enabled)
+            )
+        });
+        if !clean_prefix {
+            return;
+        }
+        let mut typed = false;
+        let mut confirm = false;
+        for (index, event) in edits.iter().enumerate() {
+            match event {
+                Event::Key { pressed: false, .. } | Event::ModifiersChanged(_) => {}
+                _ if confirm => return,
+                Event::Text(text) if !text.chars().any(char::is_control) => {
+                    typed |= !text.is_empty();
+                }
+                Event::Key {
+                    key: Key::Enter,
+                    modifiers,
+                    repeat: false,
+                    ..
+                } if modifiers.is_none() && typed => confirm = true,
+                Event::Key { key, modifiers, .. }
+                    if !modifiers.alt
+                        && !modifiers.mac_cmd
+                        && (matches!(
+                            key,
+                            Key::ArrowLeft
+                                | Key::ArrowRight
+                                | Key::Home
+                                | Key::End
+                                | Key::Backspace
+                                | Key::Delete
+                                | Key::ControlLeft
+                                | Key::ControlRight
+                                | Key::ShiftLeft
+                                | Key::ShiftRight
+                        ) || (modifiers.ctrl && *key == Key::A)
+                            || (!modifiers.command
+                                && !modifiers.ctrl
+                                && matches!(edits.get(index + 1), Some(Event::Text(_))))) => {}
+                _ => return,
+            }
+        }
+        if !typed
+            || !ctx.input_mut(|input| {
+                if input.events != frame {
+                    return false;
+                }
+                input.events.drain(..first);
+                input.events.retain(|event| {
+                    !matches!(
+                        event,
+                        Event::Key {
+                            key: Key::Enter,
+                            pressed: true,
+                            ..
+                        }
+                    )
+                });
+                true
+            })
+        {
+            return;
+        }
+        ctx.memory_mut(|memory| memory.request_focus(self.window_id().with("query")));
+        if confirm
+            && !edits
+                .iter()
+                .any(|e| matches!(e, Event::Text(t) if !t.is_ascii()))
+        {
+            self.confirm_requested = Some(Confirmation::OpeningCli);
+        }
+    }
+
     pub fn take_confirm_action(&mut self) -> Option<PaletteAction> {
         let confirmation = self.confirm_requested.take()?;
         if !self.is_open {
@@ -1120,10 +1222,19 @@ impl CommandPalette {
         if let Some((_, picker)) = &self.quick_select {
             let text = match confirmation {
                 Confirmation::Selected => picker.copy_at(self.selected_index),
+                Confirmation::OpeningCli => None,
                 Confirmation::Slot(position) => picker.copy_at(position),
                 Confirmation::AllMatches => picker.copy_all(),
             };
             return text.map(PaletteAction::QuickCopy);
+        }
+        if matches!(confirmation, Confirmation::OpeningCli) {
+            // Never run a recent command or fuzzy fallback on the opening
+            // shortcut. Require an explicit CLI query after native edits.
+            let command = preferred_cli_action(&self.search_query)?;
+            return (Self::launches_cli(&command)
+                && self.get_selected_command().as_ref() == Some(&command))
+            .then_some(PaletteAction::Command(command));
         }
         if !matches!(confirmation, Confirmation::Selected) {
             return None;
@@ -1137,8 +1248,10 @@ impl CommandPalette {
 
     /// Keep keyboard confirmation and pointer rows on the same normalized query.
     pub fn query_edit(&mut self, ui: &mut egui::Ui) -> egui::Response {
+        let id = self.window_id().with("query");
         let response = ui.add(
             egui::TextEdit::singleline(&mut self.search_query)
+                .id(id)
                 .hint_text(if self.quick_select.is_some() {
                     "Filter by text or type (URL, Path, Hash, Address, UUID)…"
                 } else {
@@ -1318,8 +1431,12 @@ impl CommandPalette {
     // Keep CLI actions discoverable without making Enter on an empty
     // palette start a process. Apply the same policy to older saved history.
     fn eligible_for_recents(command: &crate::keybindings::Command) -> bool {
+        !Self::launches_cli(command)
+    }
+
+    fn launches_cli(command: &crate::keybindings::Command) -> bool {
         use crate::keybindings::Command;
-        !matches!(
+        matches!(
             command,
             Command::AgentLaunchCodex
                 | Command::AgentLaunchAgy
@@ -1468,6 +1585,154 @@ mod tests {
         );
         output.textures_delta.clear();
         action
+    }
+
+    fn opening_frame(edits: Vec<egui::Event>) -> (String, Option<PaletteAction>) {
+        opening_frame_with_prefix(Vec::new(), edits)
+    }
+
+    fn opening_frame_with_prefix(
+        mut events: Vec<egui::Event>,
+        edits: Vec<egui::Event>,
+    ) -> (String, Option<PaletteAction>) {
+        let ctx = egui::Context::default();
+        let mut palette = CommandPalette::new();
+        // egui-winit includes the actual modifier transitions on either side
+        // of the shortcut, even when the whole sequence fits in one frame.
+        let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        let chord = ctrl | egui::Modifiers::SHIFT;
+        let first = events.len() + 3;
+        events.extend([
+            egui::Event::ModifiersChanged(ctrl),
+            egui::Event::ModifiersChanged(chord),
+            opening_key(egui::Key::P, chord),
+            egui::Event::ModifiersChanged(ctrl),
+            egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+        ]);
+        events.extend(edits);
+        let mut action = None;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                if !palette.is_open {
+                    palette.open();
+                    let frame = ui.input(|input| input.events.clone());
+                    palette.route_opening_edits(ui.ctx(), &frame, first);
+                }
+                egui::Window::new("Command Palette")
+                    .id(palette.window_id())
+                    .show(ui.ctx(), |ui| {
+                        palette.query_edit(ui);
+                    });
+                if let Some(resolved) = palette.take_confirm_action() {
+                    assert!(action.replace(resolved).is_none());
+                }
+            },
+        );
+        out.textures_delta.clear();
+        (palette.search_query, action)
+    }
+
+    fn opening_key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn reopening_accepts_ime_lifecycle_before_the_shortcut_but_not_composition() {
+        use egui::{Event, ImeEvent};
+        let edits = vec![Event::Text("resume agy".into())];
+        for prefix in [
+            vec![Event::Ime(ImeEvent::Disabled)],
+            vec![
+                Event::Ime(ImeEvent::Disabled),
+                Event::Ime(ImeEvent::Enabled),
+            ],
+        ] {
+            assert_eq!(
+                opening_frame_with_prefix(prefix, edits.clone()),
+                ("resume agy".into(), None)
+            );
+        }
+        let commit = Event::Ime(ImeEvent::Commit("中".into()));
+        assert_eq!(
+            opening_frame_with_prefix(vec![commit], edits),
+            (String::new(), None)
+        );
+        assert_eq!(
+            opening_frame(vec![
+                Event::Ime(ImeEvent::Enabled),
+                Event::Text("resume agy".into())
+            ]),
+            (String::new(), None)
+        );
+    }
+
+    #[test]
+    fn opening_edits_use_native_cursor_and_selection_before_cli_confirmation() {
+        use crate::keybindings::Command;
+        use egui::{Event::Text, Key, Modifiers};
+        for (query, missing, expected, command) in [
+            (
+                "resume codx",
+                "e",
+                "resume codex",
+                Command::AgentResumeCodex,
+            ),
+            ("resume ay", "g", "resume agy", Command::AgentResumeAgy),
+        ] {
+            let (result, action) = opening_frame(vec![
+                Text(query.into()),
+                opening_key(Key::ArrowLeft, Modifiers::NONE),
+                Text(missing.into()),
+                opening_key(Key::Enter, Modifiers::NONE),
+            ]);
+            assert_eq!(result, expected);
+            assert_eq!(action, Some(PaletteAction::Command(command)));
+        }
+        assert_eq!(
+            opening_frame(vec![
+                Text("temporary".into()),
+                opening_key(Key::A, Modifiers::COMMAND | Modifiers::CTRL),
+                Text("codex ie".into()),
+                opening_key(Key::ArrowLeft, Modifiers::NONE),
+                Text("d".into())
+            ]),
+            ("codex ide".into(), None)
+        );
+    }
+
+    #[test]
+    fn opening_edits_never_confirm_unrelated_actions_or_adopt_paste_and_ime() {
+        use egui::{Event, ImeEvent, Key, Modifiers};
+        let enter = opening_key(Key::Enter, Modifiers::NONE);
+        for event in [
+            Event::Paste("resume codex".into()),
+            Event::Ime(ImeEvent::Commit("中文".into())),
+            Event::WindowFocused(false),
+            opening_key(Key::V, Modifiers::CTRL),
+            enter.clone(),
+        ] {
+            assert_eq!(
+                opening_frame(vec![event, enter.clone()]),
+                (String::new(), None)
+            );
+        }
+        for text in ["Close Tab", "? run this", "中文", "resume c"] {
+            assert_eq!(
+                opening_frame(vec![Event::Text(text.into()), enter.clone()]),
+                (text.to_owned(), None)
+            );
+        }
     }
 
     #[test]
