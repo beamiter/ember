@@ -62,6 +62,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y pkg-config libfontconfig1-dev \
+            libglib2.0-dev libpango1.0-dev libcairo2-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxi-dev libxrandr-dev \
             libxkbcommon-dev libegl1-mesa-dev libgl1-mesa-dev xvfb openbox xdotool xclip \

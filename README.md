@@ -506,7 +506,8 @@ on both releases.
 ```bash
 sudo apt-get install --no-install-recommends \
   libxkbcommon-x11-0 libegl1 libegl-mesa0 libgl1 libglx-mesa0 \
-  libgl1-mesa-dri libvulkan1 mesa-vulkan-drivers
+  libgl1-mesa-dri libvulkan1 mesa-vulkan-drivers \
+  libpangocairo-1.0-0 libpango-1.0-0 libcairo2 fonts-noto-color-emoji
 ```
 
 Clipboard integration uses the first available backend:
