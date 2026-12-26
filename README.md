@@ -1402,7 +1402,8 @@ Defaults include:
 | Help | `Ctrl+Shift+/` |
 | Debug overlay | `F12` |
 
-**Quick Select** (`Ctrl+Shift+Space`, also in the command palette) freezes
+Press `Ctrl+Shift+Space` to open **Quick Select**. You can also press
+`Ctrl+Shift+P`, search for `Quick Select` and press `Enter`. The picker freezes
 matches from this pane when it opens. Filter by text or type, e.g. `path`,
 `url`, `address`, `hash` or `uuid`. Use ↑/↓ or Page Up/Down, then `Enter`
 to copy. `Alt+1` through `Alt+9` copy the corresponding filtered item.
@@ -1410,6 +1411,9 @@ to copy. `Alt+1` through `Alt+9` copy the corresponding filtered item.
 Use space-separated keywords in any order. For example, `type:path src .rs`
 matches only paths containing both `src` and `.rs`. Line anchors such as
 `lib.rs#L7-L9` and visible `sandbox:/mnt/data/…` paths are copied as displayed.
+Adjacent Markdown links appear as separate entries. For example, when the
+terminal displays `[source](./src/file name.rs#L1-L2)`, type `type:path file`,
+select the entry and press `Enter` to copy `./src/file name.rs#L1-L2`.
 The filter stays local, including queries beginning with `?`. Copying
 never runs a command, opens a link or types into the shell.
 
