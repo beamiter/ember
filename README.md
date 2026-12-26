@@ -24,7 +24,7 @@ claimed.
 
 运行 `ember --terminal` 在当前目录直接进入 Shell，也可用 `ember --terminal "$HOME/项目"` 指定已有目录。目录名以 `-` 开头时用 `ember --terminal -- -demo`。这个窗口跳过欢迎页，不恢复或覆盖上次的会话布局。窗口里的本地 shell 运行 `vim` 时使用终端显示，仍会加载自己的 vimrc 和插件。随时可手动打开 Vim9 IDE。该选项单独使用，不改变已保存的设置。
 
-在本地交互式 shell 里执行 `jvide --tui 文件名`，兼容的 JVide 会把文件名与修改标记显示在标签页和窗口标题中。空间不足时工作区标题优先显示修改标记和文件名末尾，悬停可看完整标题。退出 Vim 后恢复原来的标题，手动重命名和隐藏标题仍优先。宿主通过 `JTERM_JVIDE_TUI=title-v1` 告知 JVide 可以保存和恢复窗口标题。该标记不会传给原生 IDE、远程连接启动器和一次性命令。要关闭标题同步，可在 `~/.vimrc.before` 中添加 `let g:jvide_terminal_title = 0`。
+在本地交互式 shell 里执行 `jvide --tui 文件名`，兼容的 JVide 会把文件名与修改标记显示在标签页和窗口标题中。工作区标题和终端标签按实际字体宽度排版。窗口变窄时优先保留修改标记、文件名末尾和扩展名，悬停可看完整标题。退出 Vim 后恢复原来的标题，手动重命名和隐藏标题仍优先。宿主通过 `JTERM_JVIDE_TUI=title-v1` 告知 JVide 可以保存和恢复窗口标题。该标记不会传给原生 IDE、远程连接启动器和一次性命令。要关闭标题同步，可在 `~/.vimrc.before` 中添加 `let g:jvide_terminal_title = 0`。
 
 本地交互式 shell 启动时还会按终端配色设置 `JTERM_JVIDE_BACKGROUND=light` 或 `dark`。JVide 启动时据此选择浅色或深色背景。使用支持 OSC 回报的新版 Vim 和内置 Spacemacs 配色时，切回编辑窗口会重新读取当前窗格的明暗。旧版 Vim 可新开标签页获取更新。若希望固定背景，可在 `~/.vimrc.before` 中设置 `let g:vimrc_background = 'dark'` 或 `'light'`。
 

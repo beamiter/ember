@@ -1004,9 +1004,23 @@ impl TerminalApp {
                                 let mark = if flags.marked { "★" } else { "" };
                                 // 拖拽中的源 tab 略微淡化
                                 let dim = is_dragging_this && is_actually_dragging;
+                                let room =
+                                    ui.available_width() - 2.0 * ui.spacing().button_padding.x;
+                                let compact = crate::jvide_heading::compact(title, |label| {
+                                    ui.painter()
+                                        .layout_no_wrap(
+                                            format!("{marker}{pin}{mark} {label}"),
+                                            egui::TextStyle::Button.resolve(ui.style()),
+                                            ui.visuals().text_color(),
+                                        )
+                                        .size()
+                                        .x
+                                        <= room
+                                });
+                                let display = compact.as_deref().unwrap_or(title);
                                 let btn = egui::Button::selectable(
                                     is_active,
-                                    egui::RichText::new(format!("{marker}{pin}{mark} {title}"))
+                                    egui::RichText::new(format!("{marker}{pin}{mark} {display}"))
                                         .color(if dim {
                                             ui.visuals().weak_text_color()
                                         } else if is_active || flags.marked {
@@ -1971,11 +1985,18 @@ impl TerminalApp {
                 } else {
                     inactive_max_text
                 };
-                let display_text = abbreviate_path(&tab_title, max_text_w);
-                let ideal_width = if idx == active_idx_for_layout {
-                    (measure(&display_text) + tab_padding).max(active_min_width)
+                // Keep editor filenames intact until the strip has distributed
+                // available width between active and inactive tabs.
+                let display_text = if crate::jvide_heading::is_editor_label(&tab_title) {
+                    tab_title
                 } else {
-                    (measure(&display_text) + tab_padding).clamp(min_tab_width, max_tab_width)
+                    abbreviate_path(&tab_title, max_text_w)
+                };
+                let text_width = measure(&display_text).min(max_text_w);
+                let ideal_width = if idx == active_idx_for_layout {
+                    (text_width + tab_padding).max(active_min_width)
+                } else {
+                    (text_width + tab_padding).clamp(min_tab_width, max_tab_width)
                 };
                 (idx, display_text, ideal_width)
             })
@@ -2564,10 +2585,12 @@ impl TerminalApp {
                     ),
                 );
                 let text_painter = painter.with_clip_rect(text_clip.intersect(tab_clip_rect));
+                let room = text_clip.right() - text_left_x;
+                let compact = crate::jvide_heading::compact(display_text, |s| measure(s) <= room);
                 text_painter.text(
                     egui::pos2(text_left_x, tab_rect_item.center().y),
                     egui::Align2::LEFT_CENTER,
-                    display_text,
+                    compact.as_deref().unwrap_or(display_text),
                     egui::FontId::monospace(font_size),
                     if is_active {
                         tb_active_text

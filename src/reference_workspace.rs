@@ -2569,9 +2569,14 @@ impl TerminalApp {
                 .max(0.0);
             let title_rect =
                 egui::Rect::from_min_size(origin, egui::vec2(title_width, 18.0 * scale));
-            let cells =
-                (title_width / (shell::type_size::PAGE_TITLE * scale * 0.58).max(1.0)) as usize;
-            let compact = crate::jvide_heading::compact(&title, cells);
+            let font = FontId::proportional(shell::type_size::PAGE_TITLE * scale);
+            let compact = crate::jvide_heading::compact(&title, |label| {
+                ui.painter()
+                    .layout_no_wrap(label.to_owned(), font.clone(), rgb(color::CANVAS_TEXT))
+                    .size()
+                    .x
+                    <= title_width
+            });
             let mut heading = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(title_rect)
@@ -2581,7 +2586,7 @@ impl TerminalApp {
                 .add(
                     egui::Label::new(
                         RichText::new(compact.as_deref().unwrap_or(&full_title))
-                            .size(shell::type_size::PAGE_TITLE * scale)
+                            .font(font)
                             .strong(),
                     )
                     .truncate()
