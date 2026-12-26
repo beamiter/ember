@@ -20,6 +20,8 @@ pub(crate) struct FrameKeyboard {
     presses: SmallVec<[NativePress; 4]>,
     // Scoped to one batch, including backends without native key annotations.
     host_pastes: Vec<(EventPosition, String)>,
+    // Original native event index and bounded text for a possible palette handoff.
+    palette_paste: Option<(usize, String)>,
 }
 
 #[derive(Default)]
@@ -232,11 +234,35 @@ impl FrameKeyboard {
                 })
                 .collect(),
             host_pastes: Vec::new(),
+            palette_paste: None,
         }
     }
 
     pub fn discard_host_pastes(&mut self) {
         self.host_pastes.clear();
+        self.palette_paste = None;
+    }
+
+    /// Only the very same native press may transfer a paste to a just-opened
+    /// search field. Its anchor follows normalization and rejects ambiguity.
+    pub fn take_palette_paste(&mut self, events: &[Event]) -> Option<(usize, String)> {
+        let (first, text) = self.palette_paste.take()?;
+        let press = self
+            .presses
+            .iter()
+            .find(|press| press.key.first_event == first && press.key.event_count == 1)?;
+        let index = press.anchor.locate(events, true)?;
+        match events.get(index)? {
+            Event::Paste(actual) if actual == &text => Some((index, text)),
+            Event::Key {
+                key: egui::Key::V,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } if *modifiers == press.key.modifiers => Some((index, text)),
+            _ => None,
+        }
     }
 
     /// An EditPaste binding can consume only its own surviving host event.
@@ -260,7 +286,7 @@ impl FrameKeyboard {
         ui_owns_clipboard: bool,
     ) {
         use crate::app::events::normalize_terminal_shortcut_events_with_origin;
-        self.host_pastes.clear();
+        self.discard_host_pastes();
         let mut clipboard: SmallVec<[(usize, Option<usize>, &mut NativePress); 4]> = self
             .presses
             .iter_mut()
@@ -269,6 +295,14 @@ impl FrameKeyboard {
                 Some((position, None, press))
             })
             .collect();
+        // The palette shortcut may precede Ctrl+V in this terminal batch.
+        // Keep ordinary Ctrl+V out of the terminal EditPaste path, including
+        // when OSC 5522 leaves the semantic Paste event intact.
+        if let [(index, _, press)] = clipboard.as_slice() {
+            if !ui_owns_clipboard && restore {
+                self.palette_paste = press.palette_paste(events, *index);
+            }
+        }
         let mut pastes = Vec::new();
         normalize_terminal_shortcut_events_with_origin(
             events,
@@ -380,6 +414,28 @@ impl FrameKeyboard {
 }
 
 impl NativePress {
+    fn palette_paste(&self, events: &[Event], index: usize) -> Option<(usize, String)> {
+        let Event::Paste(text) = &events[index] else {
+            return None;
+        };
+        let key = &self.key;
+        if key.phase != NativeKeyPhase::Press
+            || !key.modifiers.ctrl
+            || !key.modifiers.command
+            || key.modifiers.alt
+            || key.super_key
+            || !matches!(key.kind, NativeKeyKind::Text(_))
+            || text.is_empty()
+            || text.len() > crate::command_palette::MAX_PALETTE_QUERY_BYTES
+        {
+            return None;
+        }
+        events[..index]
+            .iter()
+            .any(|e| matches!(e, Event::Key { key, pressed: true, .. } if !is_modifier_only_key(*key)))
+            .then(|| (key.first_event, text.clone()))
+    }
+
     fn clipboard_position(&self) -> Option<&EventPosition> {
         match &self.anchor {
             PressAnchor::Event(position)
@@ -1382,6 +1438,58 @@ mod tests {
         let mut events = vec![Event::Paste("old".into()), Event::WindowFocused(false)];
         batch.normalize_clipboard_shortcuts(&mut events, mods, true, false, false);
         assert!(batch.is_empty());
+    }
+
+    #[test]
+    fn palette_paste_follows_a_unique_native_press_across_terminal_normalization() {
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let capture = |text: &str, phase, preserve, ui| {
+            let input = egui::RawInput {
+                focused: true,
+                events: vec![key(Key::P), Event::Paste(text.into())],
+                ..Default::default()
+            };
+            let press = NativeKeyEvent {
+                kind: NativeKeyKind::Text(eframe::NativeTextKeyEvent {
+                    base: 'v',
+                    shifted: None,
+                    direct: Some('v'),
+                    physical_key: Some(Key::V),
+                }),
+                first_event: 1,
+                modifiers: ctrl,
+                phase,
+                ..named_press(NamedKey::Space, KeyCode::KeyV, 1)
+            };
+            let mut batch = FrameKeyboard::capture(
+                &input,
+                NativeKeyboardAnnotations {
+                    events: smallvec::smallvec![press],
+                },
+                false,
+            );
+            let mut events = input.events;
+            batch.normalize_clipboard_shortcuts(&mut events, ctrl, true, preserve, ui);
+            (batch, events)
+        };
+        for preserve in [true, false] {
+            let (mut batch, mut events) = capture("查询", NativeKeyPhase::Press, preserve, false);
+            assert_eq!(batch.take_host_paste(&events, 1), None);
+            events.insert(0, Event::WindowFocused(true));
+            assert_eq!(batch.take_palette_paste(&events), Some((2, "查询".into())));
+            assert_eq!(batch.take_palette_paste(&events), None);
+            let (mut batch, mut events) = capture("查询", NativeKeyPhase::Press, preserve, false);
+            events.push(events[1].clone());
+            assert_eq!(batch.take_palette_paste(&events), None);
+        }
+        let oversized = "x".repeat(crate::command_palette::MAX_PALETTE_QUERY_BYTES + 1);
+        for (mut batch, events) in [
+            capture(&oversized, NativeKeyPhase::Press, false, false),
+            capture("repeat", NativeKeyPhase::Repeat, false, false),
+            capture("other", NativeKeyPhase::Press, false, true),
+        ] {
+            assert_eq!(batch.take_palette_paste(&events), None);
+        }
     }
 
     #[test]

@@ -4137,15 +4137,23 @@ impl TerminalApp {
                 }
                 if command == keybindings::Command::CommandPaletteToggle
                     && self.command_palette.is_open
-                    && focused
-                    && !ui_input_blocked
-                    && !terminal_input_blocked
                 {
                     let first = paired_bound_text(&self.frame_events, press.event_index)
                         .unwrap_or(press.event_index)
                         + 1;
-                    self.command_palette
-                        .route_opening_edits(ctx, &self.frame_events, first);
+                    let can_edit = focused && !ui_input_blocked && !terminal_input_blocked;
+                    let paste = if can_edit && !self.terminal_ime.has_composition() {
+                        frame_keyboard.take_palette_paste(&self.frame_events)
+                    } else {
+                        None
+                    };
+                    self.command_palette.route_opening_edits(
+                        ctx,
+                        &self.frame_events,
+                        first,
+                        can_edit,
+                        paste,
+                    );
                 }
                 self.sync_terminal_ime_owner(ctx, ctx.input(|input| input.focused));
                 if self.terminal_input_blocked(ctx) || self.block_chrome_owns_keyboard(ctx) {

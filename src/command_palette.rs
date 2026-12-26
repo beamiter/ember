@@ -114,6 +114,8 @@ pub struct CommandPalette {
     scroll_to_selected: bool,
     /// Resolve Enter only after the query widget applies this frame's edits.
     confirm_requested: Option<Confirmation>,
+    /// A failed opening paste must not let next-frame Enter run a recent command.
+    awaiting_paste_edit: bool,
     /// Frozen results and the exact active-session generation that owns them.
     pub(crate) quick_select: Option<(u64, crate::quick_select::QuickSelect)>,
     query_preedit: bool,
@@ -143,9 +145,9 @@ fn preferred_agent_action(query: &str) -> Option<crate::keybindings::Command> {
         return None;
     }
     let lower = query.to_ascii_lowercase();
-    // Chinese verbs may touch the product name. Feed only the leading
-    // verb into the same exact grammar, leaving the search text intact.
-    let text = lower.trim_start_matches(' ');
+    // A Chinese verb can touch either end of the product name. Move only
+    // one verb to the front so the exact grammar still rejects extra words.
+    let text = lower.trim_matches(' ');
     let (verb, rest) = [
         ("打开", "open"),
         ("新建", "new"),
@@ -153,7 +155,11 @@ fn preferred_agent_action(query: &str) -> Option<crate::keybindings::Command> {
         ("继续", "resume"),
     ]
     .into_iter()
-    .find_map(|(prefix, verb)| text.strip_prefix(prefix).map(|rest| (Some(verb), rest)))
+    .find_map(|(word, verb)| {
+        text.strip_prefix(word)
+            .or_else(|| text.strip_suffix(word))
+            .map(|rest| (Some(verb), rest))
+    })
     .unwrap_or((None, text));
     let mut words = verb.into_iter().chain(rest.split_ascii_whitespace());
     let first = words.next()?;
@@ -176,7 +182,7 @@ fn preferred_agent_action(query: &str) -> Option<crate::keybindings::Command> {
     match (provider, action) {
         ("codex", "" | "sidebar") => Some(Command::ShowCodexCli),
         ("codex", "new" | "open") => Some(Command::AgentLaunchCodex),
-        ("codex", "resume" | "--last") => Some(Command::AgentResumeCodex),
+        ("codex", "resume" | "continue" | "--last") => Some(Command::AgentResumeCodex),
         ("agy" | "antigravity", "" | "new" | "open") => Some(Command::AgentLaunchAgy),
         ("agy" | "antigravity", "resume" | "continue" | "--continue") => {
             Some(Command::AgentResumeAgy)
@@ -207,6 +213,7 @@ impl CommandPalette {
             matcher,
             scroll_to_selected: true,
             confirm_requested: None,
+            awaiting_paste_edit: false,
             quick_select: None,
             query_preedit: false,
         }
@@ -1005,6 +1012,7 @@ impl CommandPalette {
         self.previous_focus = None;
         self.is_open = true;
         self.confirm_requested = None;
+        self.awaiting_paste_edit = false;
         self.quick_select = None;
         self.query_preedit = false;
         self.needs_focus = true;
@@ -1135,7 +1143,8 @@ impl CommandPalette {
 
     /// The shortcut runs after the palette's input handler. Hand only its
     /// keyboard suffix to the first TextEdit pass, before focus would normally
-    /// be assigned. Never adopt another owner's paste, IME or pointer event.
+    /// be assigned. Only a native paste tied to a surviving press after this
+    /// shortcut can join the edit. It can never authorize opening-frame Enter.
     #[cfg_attr(
         not(test),
         allow(dead_code, reason = "Native window palette input hook")
@@ -1145,11 +1154,28 @@ impl CommandPalette {
         ctx: &egui::Context,
         frame: &[egui::Event],
         first: usize,
+        can_edit: bool,
+        paste: Option<(usize, String)>,
     ) {
         use egui::{Event, Key};
         let Some((prefix, edits)) = frame.split_at_checked(first) else {
             return;
         };
+        // Arm before any rejection, including lost focus or an IME handoff.
+        // An empty clipboard can leave only V's release in the suffix.
+        self.awaiting_paste_edit = edits.iter().any(|event| match event {
+            Event::Paste(_) => true,
+            Event::Key {
+                key: Key::V,
+                pressed,
+                modifiers,
+                ..
+            } => !pressed || modifiers.ctrl || modifiers.command,
+            _ => false,
+        });
+        if !can_edit {
+            return;
+        }
         // Returning focus from the previous palette can put IME lifecycle
         // notifications before the shortcut. They carry no composition text.
         // On X11 a newly focused window can also report its pointer position
@@ -1171,12 +1197,31 @@ impl CommandPalette {
         if !clean_prefix {
             return;
         }
+        if let Some((index, text)) = &paste {
+            // One opener, no other command or text owner before it. The
+            // dispatch path has already verified focus and the binding.
+            let mut keys = prefix.iter().filter(|event| {
+                matches!(event, Event::Key { pressed: true, key, .. } if !crate::ui::is_modifier_only_key(*key))
+            });
+            if *index < first
+                || *index >= frame.len()
+                || text.chars().any(char::is_control)
+                || !matches!(keys.next(), Some(Event::Key { repeat: false, .. }))
+                || keys.next().is_some()
+                || prefix.iter().any(|e| matches!(e, Event::Text(_)))
+            {
+                return;
+            }
+        }
         let mut typed = false;
         let mut confirm = false;
         for (index, event) in edits.iter().enumerate() {
             match event {
                 Event::Key { pressed: false, .. } | Event::ModifiersChanged(_) => {}
                 _ if confirm => return,
+                _ if paste.as_ref().is_some_and(|(pos, _)| *pos == first + index) => {
+                    typed = true;
+                }
                 Event::Text(text) if !text.chars().any(char::is_control) => {
                     typed |= !text.is_empty();
                 }
@@ -1208,10 +1253,14 @@ impl CommandPalette {
                 _ => return,
             }
         }
+        let pasted = paste.is_some();
         if !typed
             || !ctx.input_mut(|input| {
                 if input.events != frame {
                     return false;
+                }
+                if let Some((index, text)) = paste {
+                    input.events[index] = Event::Paste(text);
                 }
                 input.events.drain(..first);
                 input.events.retain(|event| {
@@ -1231,6 +1280,7 @@ impl CommandPalette {
         }
         ctx.memory_mut(|memory| memory.request_focus(self.window_id().with("query")));
         if confirm
+            && !pasted
             && !edits
                 .iter()
                 .any(|e| matches!(e, Event::Text(t) if !t.is_ascii()))
@@ -1241,7 +1291,7 @@ impl CommandPalette {
 
     pub fn take_confirm_action(&mut self) -> Option<PaletteAction> {
         let confirmation = self.confirm_requested.take()?;
-        if !self.is_open {
+        if !self.is_open || self.awaiting_paste_edit {
             return None;
         }
         if let Some((_, picker)) = &self.quick_select {
@@ -1323,6 +1373,9 @@ impl CommandPalette {
         } else {
             bound_input_line(&query, MAX_PALETTE_QUERY_BYTES)
         };
+        if self.awaiting_paste_edit && !self.search_query.trim().is_empty() {
+            self.awaiting_paste_edit = false;
+        }
         self.selected_index = 0;
         self.scroll_to_selected = true;
         self.update_search_results();
@@ -1398,6 +1451,7 @@ impl CommandPalette {
     /// 选择下一个命令
     pub fn select_next(&mut self) {
         if self.result_count() > 0 {
+            self.awaiting_paste_edit = false;
             self.selected_index = (self.selected_index + 1) % self.result_count();
             self.scroll_to_selected = true;
         }
@@ -1406,6 +1460,7 @@ impl CommandPalette {
     /// 选择上一个命令
     pub fn select_prev(&mut self) {
         if self.result_count() > 0 {
+            self.awaiting_paste_edit = false;
             self.selected_index = if self.selected_index == 0 {
                 self.result_count() - 1
             } else {
@@ -1421,6 +1476,7 @@ impl CommandPalette {
             self.selected_index = 0;
             return;
         }
+        self.awaiting_paste_edit = false;
         self.selected_index = if delta >= 0 {
             self.selected_index
                 .saturating_add(delta as usize)
@@ -1433,6 +1489,7 @@ impl CommandPalette {
 
     pub fn select_first(&mut self) {
         if self.result_count() > 0 {
+            self.awaiting_paste_edit = false;
             self.selected_index = 0;
             self.scroll_to_selected = true;
         }
@@ -1440,6 +1497,7 @@ impl CommandPalette {
 
     pub fn select_last(&mut self) {
         if self.result_count() > 0 {
+            self.awaiting_paste_edit = false;
             self.selected_index = self.result_count() - 1;
             self.scroll_to_selected = true;
         }
@@ -1620,8 +1678,16 @@ mod tests {
     }
 
     fn opening_frame_with_prefix(
+        events: Vec<egui::Event>,
+        edits: Vec<egui::Event>,
+    ) -> (String, Option<PaletteAction>) {
+        opening_frame_with_paste(events, edits, None)
+    }
+
+    fn opening_frame_with_paste(
         mut events: Vec<egui::Event>,
         edits: Vec<egui::Event>,
+        paste: Option<(usize, &str)>,
     ) -> (String, Option<PaletteAction>) {
         let ctx = egui::Context::default();
         let mut palette = CommandPalette::new();
@@ -1637,6 +1703,7 @@ mod tests {
             egui::Event::ModifiersChanged(ctrl),
             egui::Event::ModifiersChanged(egui::Modifiers::NONE),
         ]);
+        let mut paste = paste.map(|(index, text)| (index + events.len(), text.to_owned()));
         events.extend(edits);
         let mut action = None;
         let mut out = ctx.run_ui(
@@ -1648,7 +1715,7 @@ mod tests {
                 if !palette.is_open {
                     palette.open();
                     let frame = ui.input(|input| input.events.clone());
-                    palette.route_opening_edits(ui.ctx(), &frame, first);
+                    palette.route_opening_edits(ui.ctx(), &frame, first, true, paste.take());
                 }
                 egui::Window::new("Command Palette")
                     .id(palette.window_id())
@@ -1889,6 +1956,117 @@ mod tests {
                 (text.into(), None)
             );
         }
+    }
+
+    #[test]
+    fn missed_opening_paste_blocks_later_enter_until_an_edit_or_navigation() {
+        use crate::keybindings::Command;
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut palette = CommandPalette::new();
+        palette.execute_command(Command::SessionClose);
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let open = opening_key(Key::P, ctrl | Modifiers::SHIFT);
+        for (can_edit, paste) in [
+            (true, opening_key(Key::V, ctrl)),
+            (true, Event::Paste("unattributed".into())),
+            (false, Event::Paste("lost focus".into())),
+            (
+                true,
+                Event::Key {
+                    key: Key::V,
+                    physical_key: Some(Key::V),
+                    pressed: false,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ),
+        ] {
+            palette.open();
+            assert_eq!(palette.get_selected_command(), Some(Command::SessionClose));
+            let frame = [open.clone(), paste];
+            palette.route_opening_edits(&ctx, &frame, 1, can_edit, None);
+            palette.request_confirm();
+            assert_eq!(palette.take_confirm_action(), None);
+            palette.set_query(" ");
+            palette.request_confirm();
+            assert_eq!(palette.take_confirm_action(), None);
+            palette.request_confirm();
+            palette.set_query("new agy");
+            assert_eq!(
+                palette.take_confirm_action(),
+                Some(PaletteAction::Command(Command::AgentLaunchAgy))
+            );
+
+            palette.open();
+            palette.route_opening_edits(&ctx, &frame, 1, can_edit, None);
+            palette.select_next();
+            palette.request_confirm();
+            assert!(palette.take_confirm_action().is_some());
+
+            palette.open();
+            palette.route_opening_edits(&ctx, &frame, 1, can_edit, None);
+            palette.close();
+            palette.open();
+            palette.request_confirm();
+            assert_eq!(
+                palette.take_confirm_action(),
+                Some(PaletteAction::Command(Command::SessionClose))
+            );
+        }
+    }
+
+    #[test]
+    fn opening_paste_edits_a_query_but_never_confirms_it() {
+        use egui::{Event, Key, Modifiers};
+        let paste = opening_key(Key::V, Modifiers::CTRL | Modifiers::COMMAND);
+        let enter = opening_key(Key::Enter, Modifiers::NONE);
+        for text in ["新建Codex CLI", "Open agy", "普通", "Close Tab", "半截搜"] {
+            let edits = vec![paste.clone(), enter.clone()];
+            assert_eq!(
+                opening_frame_with_paste(vec![], edits, Some((0, text))),
+                (text.to_owned(), None)
+            );
+        }
+        let edits = vec![
+            Event::Text("新建".into()),
+            paste,
+            Event::Text(" CLI".into()),
+            enter,
+        ];
+        assert_eq!(
+            opening_frame_with_paste(vec![], edits, Some((1, "Codex"))),
+            ("新建Codex CLI".to_owned(), None)
+        );
+    }
+
+    #[test]
+    fn opening_paste_rejects_focus_changes_composition_and_other_owners() {
+        use egui::{Event, ImeEvent, Key, Modifiers};
+        let paste = opening_key(Key::V, Modifiers::CTRL | Modifiers::COMMAND);
+        for event in [
+            Event::WindowFocused(false),
+            Event::Ime(ImeEvent::Commit("旧".into())),
+            Event::Copy,
+            opening_key(Key::V, Modifiers::CTRL | Modifiers::COMMAND),
+        ] {
+            assert_eq!(
+                opening_frame_with_paste(
+                    vec![event.clone()],
+                    vec![paste.clone()],
+                    Some((0, "new"))
+                ),
+                (String::new(), None)
+            );
+            assert_eq!(
+                opening_frame_with_paste(vec![], vec![paste.clone(), event], Some((0, "new"))),
+                (String::new(), None)
+            );
+        }
+        assert_eq!(
+            opening_frame_with_paste(vec![], vec![paste], Some((0, "new\ncommand"))),
+            (String::new(), None)
+        );
     }
 
     #[test]
@@ -2628,6 +2806,12 @@ mod tests {
     fn localized_agent_verbs_require_a_complete_destination() {
         for text in [
             "新建",
+            "新建Codex继续",
+            "Codex IDE恢复",
+            "Codex --continue",
+            "agy --continue打开",
+            "Codex\n新建",
+            "Codex CLI 新建 项目",
             "打开 Codex IDE extra",
             "继续 agy --continue",
             "恢复codex 项目",
@@ -2649,6 +2833,14 @@ mod tests {
             ("继续Antigravity CLI", Command::AgentResumeAgy),
             #[cfg(unix)]
             ("打开Codex IDE", Command::ShowCodexIde),
+            ("Codex CLI新建", Command::AgentLaunchCodex),
+            ("AGY 打开", Command::AgentLaunchAgy),
+            ("Codex继续", Command::AgentResumeCodex),
+            ("Antigravity CLI 恢复", Command::AgentResumeAgy),
+            #[cfg(unix)]
+            ("Codex IDE打开", Command::ShowCodexIde),
+            ("continue codex", Command::AgentResumeCodex),
+            ("codex cli continue", Command::AgentResumeCodex),
             ("new codex", Command::AgentLaunchCodex),
             ("codex new", Command::AgentLaunchCodex),
             ("new agy", Command::AgentLaunchAgy),
