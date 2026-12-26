@@ -47,6 +47,7 @@ mod history_picker;
 mod image_drop;
 mod immersive_command;
 mod jsh_ui;
+mod jvide_heading;
 mod observer;
 mod observer_identity;
 mod observer_window;

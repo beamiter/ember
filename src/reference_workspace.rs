@@ -2540,8 +2540,8 @@ impl TerminalApp {
         } else {
             self.tab_title(self.tabs.active_index())
         };
-        let title = if title.starts_with("Workspace / ") {
-            title
+        let full_title = if title.starts_with("Workspace / ") {
+            title.clone()
         } else {
             format!("Workspace / {title}")
         };
@@ -2569,6 +2569,9 @@ impl TerminalApp {
                 .max(0.0);
             let title_rect =
                 egui::Rect::from_min_size(origin, egui::vec2(title_width, 18.0 * scale));
+            let cells =
+                (title_width / (shell::type_size::PAGE_TITLE * scale * 0.58).max(1.0)) as usize;
+            let compact = crate::jvide_heading::compact(&title, cells);
             let mut heading = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(title_rect)
@@ -2577,14 +2580,14 @@ impl TerminalApp {
             heading
                 .add(
                     egui::Label::new(
-                        RichText::new(&title)
+                        RichText::new(compact.as_deref().unwrap_or(&full_title))
                             .size(shell::type_size::PAGE_TITLE * scale)
                             .strong(),
                     )
                     .truncate()
                     .halign(egui::Align::Min),
                 )
-                .on_hover_text(&title);
+                .on_hover_text(&full_title);
             let subtitle = egui::Rect::from_min_size(
                 origin + egui::vec2(0.0, 18.0 * scale),
                 egui::vec2(title_width, 13.0 * scale),
