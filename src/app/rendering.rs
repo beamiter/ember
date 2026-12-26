@@ -4529,7 +4529,11 @@ impl TerminalApp {
                                     if picker.len() == 0 {
                                         ui.add_space(24.0);
                                         ui.vertical_centered(|ui| {
-                                            ui.weak("No matching paths, URLs, addresses, hashes or UUIDs");
+                                            ui.weak(if picker.invalid_type() {
+                                                "Try type:path,url or -类型：地址、哈希"
+                                            } else {
+                                                "No matching paths, URLs, addresses, hashes or UUIDs"
+                                            });
                                         });
                                     }
                                     for (pos, (id, item)) in picker.results().enumerate() {

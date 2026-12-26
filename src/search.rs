@@ -508,8 +508,8 @@ impl SearchState {
 }
 
 /// Convert monotonic UTF-8 byte offsets without rescanning the line prefix
-/// for every match. Start and end use separate cursors so literal matches may
-/// overlap; escaped literals have fixed character length and monotonic ends.
+/// for every match. Regex matches are disjoint. For overlapping literals
+/// only the start needs a lookup because their scalar count is fixed.
 #[derive(Default)]
 struct CharOffsetCursor {
     byte: usize,
@@ -521,6 +521,31 @@ impl CharOffsetCursor {
         self.character += text[self.byte..byte].chars().count();
         self.byte = byte;
         self.character
+    }
+}
+
+/// Only escaped literals belong here. Unicode simple folding may change
+/// byte lengths (K → k) but keeps one scalar per query scalar.
+struct Literal<'a> {
+    query: &'a str,
+    folded: Option<&'a regex::Regex>,
+    chars: usize,
+}
+
+impl<'a> Literal<'a> {
+    fn new(query: &'a str, folded: Option<&'a regex::Regex>) -> Self {
+        Self {
+            query,
+            folded,
+            chars: query.chars().count(),
+        }
+    }
+
+    fn find_start(&self, text: &str, byte: usize) -> Option<usize> {
+        match self.folded {
+            Some(regex) => regex.find_at(text, byte).map(|found| found.start()),
+            None => text[byte..].find(self.query).map(|rel| byte + rel),
+        }
     }
 }
 
@@ -681,114 +706,50 @@ impl SearchEngine {
     ) -> (Vec<SearchMatch>, bool) {
         let mut matches = Vec::new();
 
-        // 大小写敏感时直接做子串查找(std 的 str::find 走 memmem),
-        // 连转义字面量正则的编译都省掉。
-        if case_sensitive {
-            let truncated = Self::for_each_line(
-                terminal,
-                scan_budget,
-                |line_id, line_str, col_map, total_cols| {
-                    Self::append_substring_matches(
-                        &mut matches,
-                        line_id,
-                        line_str,
-                        col_map,
-                        total_cols,
-                        query,
-                    )
-                },
-            );
-            return (matches, truncated);
-        }
-
-        // 大小写不敏感仍在原字符串上做 Unicode 匹配。整行 `to_lowercase()` 会让
-        // 某些字符展开成多个码位（例如 İ → i + 组合点），从而把后续匹配映射
-        // 到错误的终端列。转义后的字面量正则既保留原始字节偏移,也支持 Unicode;
-        // 编译结果经 RegexCache 在搜索面板打开期间跨刷新复用。
-        let regex = Self::cached_regex(regex_cache, &regex::escape(query), false)
-            .expect("an escaped literal must compile as a regex");
+        let folded = (!case_sensitive).then(|| {
+            Self::cached_regex(regex_cache, &regex::escape(query), false)
+                .expect("an escaped literal must compile as a regex")
+        });
+        let literal = Literal::new(query, folded);
         let truncated = Self::for_each_line(
             terminal,
             scan_budget,
             |line_id, line_str, col_map, total_cols| {
-                Self::append_plaintext_regex_matches(
+                Self::append_literal_matches(
                     &mut matches,
                     line_id,
                     line_str,
                     col_map,
                     total_cols,
-                    regex,
+                    &literal,
                 )
             },
         );
         (matches, truncated)
     }
 
-    fn append_substring_matches(
+    fn append_literal_matches(
         matches: &mut Vec<SearchMatch>,
         line_id: u64,
         line_str: &str,
         col_map: Option<&[usize]>,
         total_cols: usize,
-        query: &str,
+        literal: &Literal<'_>,
     ) -> bool {
         let mut start_byte = 0;
         let mut starts = CharOffsetCursor::default();
-        let mut ends = CharOffsetCursor::default();
-        while let Some(rel) = line_str[start_byte..].find(query) {
-            let found_start = start_byte + rel;
-            // 字节偏移 → 字符索引 → 网格列号(col_map 已跳过宽字符续接单元)。
-            let start_char = starts.advance(line_str, found_start);
-            let end_char = ends.advance(line_str, found_start + query.len());
+        while let Some(found) = literal.find_start(line_str, start_byte) {
+            let start_char = starts.advance(line_str, found);
             matches.push(SearchMatch {
                 line_id,
                 col_start: Self::column_of(col_map, total_cols, start_char),
-                col_end: Self::column_of(col_map, total_cols, end_char),
+                col_end: Self::column_of(col_map, total_cols, start_char + literal.chars),
             });
             if matches.len() >= MAX_SEARCH_MATCHES {
                 return true;
             }
-            // 前进到下一个字符边界:既能找到重叠匹配,又不会切到多字节字符中间导致 panic。
-            let step = line_str[found_start..]
-                .chars()
-                .next()
-                .map_or(1, |c| c.len_utf8());
-            start_byte = found_start + step;
-        }
-        false
-    }
-
-    // Only escaped literal regexes belong here. Their fixed scalar length keeps
-    // match ends monotonic even when Unicode case folding changes byte lengths.
-    fn append_plaintext_regex_matches(
-        matches: &mut Vec<SearchMatch>,
-        line_id: u64,
-        line_str: &str,
-        col_map: Option<&[usize]>,
-        total_cols: usize,
-        regex: &regex::Regex,
-    ) -> bool {
-        let mut start_byte = 0;
-        let mut starts = CharOffsetCursor::default();
-        let mut ends = CharOffsetCursor::default();
-        while let Some(found) = regex.find_at(line_str, start_byte) {
-            // 字节偏移 → 字符索引 → 网格列号(col_map 已跳过宽字符续接单元)。
-            let start_char = starts.advance(line_str, found.start());
-            let end_char = ends.advance(line_str, found.end());
-            matches.push(SearchMatch {
-                line_id,
-                col_start: Self::column_of(col_map, total_cols, start_char),
-                col_end: Self::column_of(col_map, total_cols, end_char),
-            });
-            if matches.len() >= MAX_SEARCH_MATCHES {
-                return true;
-            }
-            // 前进到下一个字符边界:既能找到重叠匹配,又不会切到多字节字符中间导致 panic。
-            let step = line_str[found.start()..]
-                .chars()
-                .next()
-                .map_or(1, |c| c.len_utf8());
-            start_byte = found.start() + step;
+            // Retain overlapping matches and stay on a UTF-8 boundary.
+            start_byte = line_str.ceil_char_boundary(found + 1);
         }
         false
     }
@@ -832,12 +793,10 @@ impl SearchEngine {
         total_cols: usize,
         regex: &regex::Regex,
     ) -> bool {
-        let mut starts = CharOffsetCursor::default();
-        let mut ends = CharOffsetCursor::default();
+        let mut cursor = CharOffsetCursor::default();
         for mat in regex.find_iter(line_str) {
-            // regex 返回字节偏移,需转成字符索引再映射到网格列号。
-            let start_char = starts.advance(line_str, mat.start());
-            let end_char = ends.advance(line_str, mat.end());
+            let start_char = cursor.advance(line_str, mat.start());
+            let end_char = cursor.advance(line_str, mat.end());
             matches.push(SearchMatch {
                 line_id,
                 col_start: Self::column_of(col_map, total_cols, start_char),
@@ -870,7 +829,7 @@ mod tests {
 
     #[test]
     fn incremental_match_columns_preserve_unicode_overlap_and_zero_width_results() {
-        let text = "雪İiKkΣς aaAa 界界界 e\u{301}";
+        let text = "雪İiKkKΣς aaAa 界界界 e\u{301}";
         // Exercise nonidentity terminal columns as well as plain scrollback.
         let columns: Vec<usize> = (0..text.chars().count()).map(|n| n * 2).collect();
         let total = text.chars().count() * 2;
@@ -883,7 +842,7 @@ mod tests {
             ),
             col_end: SearchEngine::column_of(Some(&columns), total, text[..end].chars().count()),
         };
-        for query in ["a", "aa", "界界", "k", "σ", "i", "e\u{301}"] {
+        for query in ["a", "aa", "界界", "k", "kk", "Kk", "σ", "i", "e\u{301}"] {
             for sensitive in [false, true] {
                 let regex = RegexBuilder::new(&regex::escape(query))
                     .case_insensitive(!sensitive)
@@ -896,25 +855,14 @@ mod tests {
                     byte = found.start() + text[found.start()..].chars().next().unwrap().len_utf8();
                 }
                 let mut actual = Vec::new();
-                let truncated = if sensitive {
-                    SearchEngine::append_substring_matches(
-                        &mut actual,
-                        17,
-                        text,
-                        Some(&columns),
-                        total,
-                        query,
-                    )
-                } else {
-                    SearchEngine::append_plaintext_regex_matches(
-                        &mut actual,
-                        17,
-                        text,
-                        Some(&columns),
-                        total,
-                        &regex,
-                    )
-                };
+                let truncated = SearchEngine::append_literal_matches(
+                    &mut actual,
+                    17,
+                    text,
+                    Some(&columns),
+                    total,
+                    &Literal::new(query, (!sensitive).then_some(&regex)),
+                );
                 assert!(!truncated);
                 assert_eq!(actual, expected, "query={query:?} sensitive={sensitive}");
             }
@@ -945,21 +893,13 @@ mod tests {
         for mode in 0..3 {
             let mut actual = Vec::new();
             let truncated = match mode {
-                0 => SearchEngine::append_substring_matches(
+                0 | 1 => SearchEngine::append_literal_matches(
                     &mut actual,
                     4,
                     &text,
                     None,
                     text.len(),
-                    "a",
-                ),
-                1 => SearchEngine::append_plaintext_regex_matches(
-                    &mut actual,
-                    4,
-                    &text,
-                    None,
-                    text.len(),
-                    &regex,
+                    &Literal::new("a", (mode == 1).then_some(&regex)),
                 ),
                 _ => SearchEngine::append_regex_matches(
                     &mut actual,
