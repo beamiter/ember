@@ -3607,6 +3607,9 @@ impl TerminalApp {
         let terminal = TerminalState::new_native_session(cols, rows);
 
         let configured_shell = std::env::var("EMBER_SHELL").ok().or(cfg.shell.clone());
+        // Resolve once before spawning the first shell and restoring saved panes.
+        let current_theme = theme::Theme::get_theme(&cfg.theme).unwrap_or_default();
+        let colors = session_manager::terminal_default_colors(&current_theme);
 
         let shell = match ShellSession::new_with_pinned_cwd(
             cols,
@@ -3616,6 +3619,7 @@ impl TerminalApp {
             configured_shell.as_deref(),
             startup_argv.as_deref(),
             None,
+            Some(colors.background),
             crate::runtime_wake::shell_wake(repaint_ctx.clone()),
         ) {
             Ok(session) => {
@@ -3631,13 +3635,15 @@ impl TerminalApp {
                     && ShellSession::failed_working_directory(&error) =>
             {
                 eprintln!("✗ Failed to start shell with saved cwd, falling back: {error:#}");
-                ShellSession::new_with_cwd(
+                ShellSession::new_with_pinned_cwd(
                     cols,
                     rows,
                     None,
                     Some(&first_session_id),
                     configured_shell.as_deref(),
                     None,
+                    None,
+                    Some(colors.background),
                     crate::runtime_wake::egui_wake(repaint_ctx.clone()),
                 )
                 .map_err(|retry| {
@@ -3667,6 +3673,7 @@ impl TerminalApp {
             session.entry = crate::session::EntryPhase::Welcome;
         }
         let mut session_manager = SessionManager::new(session, repaint_ctx, configured_shell);
+        session_manager.set_terminal_default_colors(colors);
 
         let mut pane_history = completed_history::PaneHistory::default();
         // Attach history only to pane IDs admitted by the restored layout.
@@ -3701,9 +3708,6 @@ impl TerminalApp {
                 keybindings::KeyBindings::default()
             }
         };
-
-        // Load theme
-        let current_theme = theme::Theme::get_theme(&cfg.theme).unwrap_or_default();
 
         let mut renderer = TerminalRenderer::new(
             cfg.font_size,

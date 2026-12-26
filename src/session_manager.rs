@@ -1288,6 +1288,7 @@ impl SessionManager {
             self.configured_shell.as_deref(),
             command_argv.as_deref(),
             pinned_cwd,
+            self.terminal_default_colors.map(|colors| colors.background),
             crate::runtime_wake::shell_wake(self.repaint_ctx.clone()),
         )
         .map_err(|error| format!("{error:#}"))?;
@@ -1553,6 +1554,7 @@ impl SessionManager {
                 self.configured_shell.as_deref(),
                 None,
                 None,
+                self.terminal_default_colors.map(|colors| colors.background),
                 crate::runtime_wake::shell_wake(self.repaint_ctx.clone()),
             );
             if let Err(error) = &shell_result {
@@ -1568,6 +1570,7 @@ impl SessionManager {
                         self.configured_shell.as_deref(),
                         None,
                         None,
+                        self.terminal_default_colors.map(|colors| colors.background),
                         crate::runtime_wake::shell_wake(self.repaint_ctx.clone()),
                     );
                 }

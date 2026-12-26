@@ -26,6 +26,10 @@ claimed.
 
 在本地交互式 shell 里执行 `jvide --tui 文件名`，兼容的 JVide 会把文件名与修改标记显示在标签页和窗口标题中。退出 Vim 后恢复原来的标题，手动重命名和隐藏标题仍优先。宿主通过 `JTERM_JVIDE_TUI=title-v1` 告知 JVide 可以保存和恢复窗口标题。该标记不会传给原生 IDE、远程连接启动器和一次性命令。要关闭标题同步，可在 `~/.vimrc.before` 中添加 `let g:jvide_terminal_title = 0`。
 
+本地交互式 shell 启动时还会按终端配色设置 `JTERM_JVIDE_BACKGROUND=light` 或 `dark`。JVide 启动时据此选择浅色或深色背景。切换终端主题后，请在新标签页或新分屏里启动 JVide 以使用新的明暗设置。若希望固定背景，可在 `~/.vimrc.before` 中设置 `let g:vimrc_background = 'dark'` 或 `'light'`。
+
+编辑本地文件时，按 `Space vt` 在项目根目录打开新的 Ember 窗口。按 `Space vT` 或执行 `:JVideTerminals` 可选择五个终端之一，按 `Tab` 切换项目根目录与当前文件目录，按回车打开，按 `Esc` 返回编辑。
+
 打开空白 Block 终端就可以直接输入，第一条命令仍由底部的 Shell 处理。
 点击 **Use this shell** 可收起欢迎区，继续使用当前终端。**Connect over SSH**
 打开远程主机选择或配置提示，**New shell** 在新标签中打开终端。

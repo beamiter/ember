@@ -25,10 +25,32 @@ pub use jterm_core::session_actor::{ReadOutcome, WriteOutcome};
 /// Remove stale capabilities inherited from a parent terminal before exec,
 /// including for an IDE bridge, a remote wrapper or an explicit command.
 #[cfg(unix)]
-fn jvide_title_environment(mut block: Vec<CString>, local_shell: bool) -> Vec<CString> {
-    block.retain(|entry| !entry.as_bytes().starts_with(b"JTERM_JVIDE_TUI="));
+fn jvide_environment(
+    mut block: Vec<CString>,
+    local_shell: bool,
+    background: Option<jterm_engine::colors::Rgb>,
+) -> Vec<CString> {
+    use jterm_engine::colors::{ColorState, TerminalDefaultColors};
+
+    block.retain(|entry| {
+        !entry.as_bytes().starts_with(b"JTERM_JVIDE_TUI=")
+            && !entry.as_bytes().starts_with(b"JTERM_JVIDE_BACKGROUND=")
+    });
     if local_shell {
         block.push(c"JTERM_JVIDE_TUI=title-v1".to_owned());
+        if let Some(background) = background {
+            // Match the terminal's CSI ? 996 n response at shell startup.
+            let colors = ColorState::new(TerminalDefaultColors {
+                background,
+                ..Default::default()
+            });
+            let hint = if colors.color_scheme_report() == 2 {
+                c"JTERM_JVIDE_BACKGROUND=light"
+            } else {
+                c"JTERM_JVIDE_BACKGROUND=dark"
+            };
+            block.push(hint.to_owned());
+        }
     }
     block
 }
@@ -264,9 +286,11 @@ mod unix_pty {
                 configured_shell,
                 command_argv,
                 None,
+                None,
             )
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub(crate) fn new_with_pinned_cwd(
             cols: usize,
             rows: usize,
@@ -275,6 +299,7 @@ mod unix_pty {
             configured_shell: Option<&str>,
             command_argv: Option<&[String]>,
             pinned_cwd: Option<PinnedDirectory>,
+            background: Option<jterm_engine::colors::Rgb>,
         ) -> Result<Self> {
             // A configured CLI is an application, not a login shell. Preserve
             // its executable argv[0] and apply the same inline renderer defaults
@@ -480,7 +505,7 @@ mod unix_pty {
                 let env_cstrings =
                     jterm_core::child_env::envp(&child_environment(), &extra_environment)
                         .map(crate::agent_cli::environment)
-                        .map(|block| jvide_title_environment(block, local_shell))
+                        .map(|block| jvide_environment(block, local_shell, background))
                         .map_err(|error| anyhow!("Invalid child environment: {error}"))?;
                 let directory = match cwd_directory.as_ref() {
                     Some(directory) => WorkingDirectory::Descriptor(directory.as_fd()),
@@ -1080,22 +1105,39 @@ pub use windows_pty::Pty;
 mod tests {
     #[cfg(unix)]
     #[test]
-    fn jvide_title_capability_is_owned_by_each_local_shell() {
+    fn jvide_hints_belong_to_each_local_shell_and_follow_the_terminal_palette() {
         let base = vec![
             c"TERM_PROGRAM=ember-kitty".to_owned(),
             c"JTERM_VIM9_AUTO_GUI=0".to_owned(),
             c"JTERM_JVIDE_TUI_EXTRA=keep".to_owned(),
+            c"JTERM_JVIDE_BACKGROUND_EXTRA=keep".to_owned(),
         ];
         let mut local = base.clone();
         local.push(c"JTERM_JVIDE_TUI=title-v1".to_owned());
         let mut inherited = local.clone();
         inherited.push(c"JTERM_JVIDE_TUI=old".to_owned());
-        assert_eq!(super::jvide_title_environment(base.clone(), true), local);
+        inherited.push(c"JTERM_JVIDE_BACKGROUND=stale".to_owned());
         assert_eq!(
-            super::jvide_title_environment(inherited.clone(), true),
+            super::jvide_environment(inherited.clone(), true, None),
             local
         );
-        assert_eq!(super::jvide_title_environment(inherited, false), base);
+        for (rgb, expected) in [
+            ((127, 127, 127), c"JTERM_JVIDE_BACKGROUND=dark"),
+            ((128, 128, 128), c"JTERM_JVIDE_BACKGROUND=light"),
+            ((0, 255, 0), c"JTERM_JVIDE_BACKGROUND=light"),
+            ((255, 0, 255), c"JTERM_JVIDE_BACKGROUND=dark"),
+        ] {
+            let mut expected_block = local.clone();
+            expected_block.push(expected.to_owned());
+            assert_eq!(
+                super::jvide_environment(inherited.clone(), true, Some(rgb)),
+                expected_block
+            );
+        }
+        assert_eq!(
+            super::jvide_environment(inherited, false, Some((0, 0, 0))),
+            base
+        );
     }
 
     #[cfg(unix)]
@@ -1111,7 +1153,8 @@ mod tests {
         std::fs::write(
             &program,
             r#"#!/bin/sh
-test "$TERM_PROGRAM" = "ember-kitty" && test "${JTERM_JVIDE_TUI-unset}" = "${1-title-v1}"
+test "$TERM_PROGRAM" = "ember-kitty" && test "${JTERM_JVIDE_TUI-unset}" = "${1-title-v1}" &&
+    test "${JTERM_JVIDE_BACKGROUND-unset}" = "${1-light}"
 "#,
         )
         .unwrap();
@@ -1119,8 +1162,17 @@ test "$TERM_PROGRAM" = "ember-kitty" && test "${JTERM_JVIDE_TUI-unset}" = "${1-t
         let path = program.to_str().unwrap();
         let argv = [path.to_owned(), "unset".to_owned()];
         for command in [None, Some(argv.as_slice())] {
-            let mut child =
-                super::Pty::new_with_cwd(80, 24, Some("/"), None, Some(path), command).unwrap();
+            let mut child = super::Pty::new_with_pinned_cwd(
+                80,
+                24,
+                Some("/"),
+                None,
+                Some(path),
+                command,
+                None,
+                Some((240, 240, 240)),
+            )
+            .unwrap();
             assert_eq!(
                 SessionTransport::wait_timeout(&mut child, 5000).unwrap(),
                 0,
@@ -1389,6 +1441,7 @@ test "$TERM_PROGRAM" = "ember-kitty" && test "${JTERM_JVIDE_TUI-unset}" = "${1-t
             None,
             Some(&argv),
             Some(pinned),
+            None,
         )
         .unwrap();
         let mut seen = String::new();

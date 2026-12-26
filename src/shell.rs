@@ -80,6 +80,7 @@ impl ShellSession {
             configured_shell,
             command_argv,
             None,
+            None,
             repaint_ctx,
         )
         .map_err(|error| format!("{error:#}"))
@@ -94,6 +95,7 @@ impl ShellSession {
         configured_shell: Option<&str>,
         command_argv: Option<&[String]>,
         pinned_cwd: Option<crate::pty::PinnedDirectory>,
+        background: Option<jterm_engine::colors::Rgb>,
         repaint_ctx: impl Into<crate::runtime_wake::ShellWake>,
     ) -> anyhow::Result<Self> {
         let (cols, rows) = clamp_terminal_dimensions(cols, rows);
@@ -111,6 +113,7 @@ impl ShellSession {
             spawn_shell,
             command_argv,
             pinned_cwd,
+            background,
         )
         .context("Failed to create shell session")?;
         let child_pid = pty.get_child_pid();
@@ -384,9 +387,18 @@ mod tests {
             "stty -echo; printf READY; read -r line; printf 'reply-%s' \"$line\"".into(),
         ];
         let wake = crate::runtime_wake::shell_wake(eframe::egui::Context::default());
-        let mut shell =
-            ShellSession::new_with_pinned_cwd(80, 24, None, None, None, Some(&command), None, wake)
-                .unwrap();
+        let mut shell = ShellSession::new_with_pinned_cwd(
+            80,
+            24,
+            None,
+            None,
+            None,
+            Some(&command),
+            None,
+            None,
+            wake,
+        )
+        .unwrap();
         wait_for_ready(&mut shell, deadline);
         // Silence after a non-echoing partial line must never fabricate input.
         shell.write(b"abc").unwrap();
@@ -417,9 +429,19 @@ mod tests {
         let argv = ["/bin/sh".into(), "-c".into(), "exit 0".into()];
         let wake = || crate::runtime_wake::egui_wake(eframe::egui::Context::default());
         let launch = |cwd, argv| {
-            ShellSession::new_with_pinned_cwd(80, 24, cwd, None, None, Some(argv), None, wake())
-                .err()
-                .expect("fixture launch must fail")
+            ShellSession::new_with_pinned_cwd(
+                80,
+                24,
+                cwd,
+                None,
+                None,
+                Some(argv),
+                None,
+                None,
+                wake(),
+            )
+            .err()
+            .expect("fixture launch must fail")
         };
 
         let error = launch(Some(missing), &argv);
