@@ -1388,7 +1388,7 @@ impl CommandPalette {
             egui::TextEdit::singleline(&mut self.search_query)
                 .id(id)
                 .hint_text(if self.quick_select.is_some() {
-                    "Filter, e.g. type:path ext:rs,md src…"
+                    "Filter, e.g. ext:rs -name:*test*…"
                 } else {
                     "Search commands... (? asks AI)"
                 })

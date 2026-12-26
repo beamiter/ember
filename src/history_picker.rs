@@ -8,7 +8,6 @@ use crate::review_text::{bound_input_line, contains_spoofing_or_replacement};
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use jterm_core::command_history::{self, CommandHistoryRecord};
-use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -165,6 +164,9 @@ pub struct HistoryPickerState {
     entries: Vec<CommandHistoryRecord>,
     matcher: SkimMatcherV2,
     linear_matcher: SkimMatcherV2,
+    // Keep every matching index, including rows outside the visible top 15.
+    // A longer query can promote any of them without reviving a non-match.
+    candidates: Vec<(i64, usize)>,
     results: Vec<usize>,
     scroll_to_selected: bool,
     confirm_requested: bool,
@@ -191,13 +193,14 @@ impl HistoryPickerState {
             entries,
             matcher: SkimMatcherV2::default(),
             linear_matcher: SkimMatcherV2::default().element_limit(1),
+            candidates: Vec::new(),
             results: Vec::new(),
             scroll_to_selected: true,
             confirm_requested: false,
             #[cfg(test)]
             rebuild_count: 0,
         };
-        state.rebuild_results();
+        state.rebuild_results(false);
         state
     }
 
@@ -285,7 +288,7 @@ impl HistoryPickerState {
         let selected = self.selected_command();
         self.entries = snapshot.value.records.clone();
         sanitize_entries(&mut self.entries);
-        self.rebuild_results();
+        self.rebuild_results(false);
         self.selected = selected
             .and_then(|selected| {
                 self.results
@@ -333,51 +336,71 @@ impl HistoryPickerState {
         if self.query == query {
             return;
         }
+        // Both Skim scorers require a subsequence. Appending can only
+        // narrow that set, including when an uppercase letter enables smart case.
+        let extending = !self.query.is_empty() && query.starts_with(&self.query);
         self.query = query;
         self.selected = 0;
         self.scroll_to_selected = true;
-        self.rebuild_results();
+        self.rebuild_results(extending);
     }
 
-    fn rebuild_results(&mut self) {
+    fn rebuild_results(&mut self, extending: bool) {
         #[cfg(test)]
         {
             self.rebuild_count += 1;
         }
-        if self.query.is_empty() {
-            self.results = (0..self.entries.len().min(MAX_RESULTS)).collect();
-            return;
-        }
-        if contains_spoofing_or_replacement(&self.query) {
+        if self.query.is_empty() || contains_spoofing_or_replacement(&self.query) {
+            self.candidates.clear();
             self.results.clear();
+            if self.query.is_empty() {
+                self.results.extend(0..self.entries.len().min(MAX_RESULTS));
+            }
             return;
         }
-        let mut scored: Vec<(i64, usize)> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(index, record)| {
-                let haystack = match record.cwd.as_deref() {
-                    Some(cwd) => Cow::Owned(format!("{} {cwd}", record.command)),
-                    None => Cow::Borrowed(record.command.as_str()),
-                };
-                let matcher = if use_linear_history_match(&haystack, &self.query) {
-                    &self.linear_matcher
-                } else {
-                    &self.matcher
-                };
-                matcher
-                    .fuzzy_match(&haystack, &self.query)
-                    .map(|score| (score, index))
-            })
-            .collect();
-        // Stable sort retains newest-first order for equal scores.
-        scored.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-        self.results = scored
-            .into_iter()
-            .take(MAX_RESULTS)
-            .map(|(_, index)| index)
-            .collect();
+        if !extending {
+            self.candidates.clear();
+            self.candidates
+                .extend((0..self.entries.len()).map(|index| (0, index)));
+        }
+
+        // Reuse one join buffer per edit. Preserve the literal space between
+        // command and cwd so a query can still match across the boundary.
+        let mut joined = String::new();
+        self.candidates.retain_mut(|(score, index)| {
+            let record = &self.entries[*index];
+            let haystack = if let Some(cwd) = &record.cwd {
+                joined.clear();
+                joined.reserve(record.command.len() + 1 + cwd.len());
+                joined.push_str(&record.command);
+                joined.push(' ');
+                joined.push_str(cwd);
+                joined.as_str()
+            } else {
+                record.command.as_str()
+            };
+            let matcher = if use_linear_history_match(haystack, &self.query) {
+                &self.linear_matcher
+            } else {
+                &self.matcher
+            };
+            let Some(value) = matcher.fuzzy_match(haystack, &self.query) else {
+                return false;
+            };
+            *score = value;
+            true
+        });
+        // Recompute every score. Explicit index ties preserve newest-first
+        // order even after the previous query partitioned the candidates.
+        let rank = |&(score, index): &(i64, usize)| (std::cmp::Reverse(score), index);
+        let visible = self.candidates.len().min(MAX_RESULTS);
+        if self.candidates.len() > visible {
+            self.candidates.select_nth_unstable_by_key(visible, rank);
+        }
+        self.candidates[..visible].sort_unstable_by_key(rank);
+        self.results.clear();
+        self.results
+            .extend(self.candidates[..visible].iter().map(|&(_, index)| index));
     }
 
     /// The input prepass records intent; the renderer confirms only after
@@ -736,6 +759,52 @@ mod tests {
             .map(|r| r.command.as_str())
             .collect();
         assert_eq!(commands, vec!["newest", "middle", "oldest"]);
+    }
+
+    #[test]
+    fn extending_history_query_can_promote_hits_beyond_the_visible_cap() {
+        let mut entries: Vec<_> = (0..MAX_RESULTS + 5)
+            .map(|i| record("build", Some("/home"), i as i32))
+            .collect();
+        entries.push(record("build", Some("/目标X"), 77));
+        entries.push(record("BUILD", Some("/目标X"), 88));
+        let mut picker = HistoryPickerState::new(entries);
+        picker.set_query("build");
+        assert_eq!(picker.results, (0..MAX_RESULTS).collect::<Vec<_>>());
+        assert_eq!(picker.candidates.len(), MAX_RESULTS + 7);
+        picker.set_query("build 目标");
+        assert_eq!(picker.candidates.len(), 2);
+        picker.set_query("build 目标X");
+        assert_eq!(picker.filtered().len(), 1);
+        assert_eq!(picker.filtered()[0].exit_code, 77);
+        picker.set_query("build 目标XYZ");
+        assert!(picker.filtered().is_empty());
+        picker.set_query("build");
+        assert_eq!(picker.results, (0..MAX_RESULTS).collect::<Vec<_>>());
+        picker.set_query("");
+        assert_eq!(picker.results, (0..MAX_RESULTS).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn history_refresh_replaces_empty_candidate_set_before_the_next_keystroke() {
+        let mut picker = HistoryPickerState::new(vec![record("old", None, 0)]);
+        picker.set_query("编");
+        assert!(picker.candidates.is_empty());
+        let path = PathBuf::from("/history.jsonl");
+        picker.begin_loading(path.clone(), 0);
+        let snapshot = jterm_core::workflows::RefreshSnapshot {
+            value: Arc::new(HistoryLibrary {
+                path: Some(path),
+                records: vec![record("编译", Some("/工作"), 0)],
+                ..Default::default()
+            }),
+            revision: 1,
+            loading: false,
+            error: None,
+        };
+        assert!(picker.apply_library_snapshot(&snapshot));
+        picker.set_query("编译 工");
+        assert_eq!(picker.selected_command().as_deref(), Some("编译"));
     }
 
     #[test]
