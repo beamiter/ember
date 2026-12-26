@@ -1459,6 +1459,12 @@ In Find (`Ctrl+Shift+F`), the selected result follows its row when nearby
 lines move. If the row is deleted or the terminal switches screens, use
 Next or Previous to pick a fresh result.
 
+Open the command palette with `Ctrl+Shift+P` and type `查找文本` (Find),
+`跨块搜索` (cross-block search), `命令历史` (command history) or `快速提取`
+(Quick Select). Press `Enter` to run the highlighted command. Use `左右分屏`
+for side-by-side panes and `上下分屏` for stacked panes. Complete phrases
+also match with spaces, including full-width spaces as in `左右　分屏`.
+
 Press `Ctrl+Shift+Space` to open **Quick Select**. You can also press
 `Ctrl+Shift+P`, search for `Quick Select` and press `Enter`. The picker freezes
 matches from this pane when it opens. Filter by text or type, e.g. `path`,

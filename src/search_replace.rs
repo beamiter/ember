@@ -38,7 +38,7 @@ impl SearchAndReplaceEngine {
         }
     }
 
-    /// 文字替换
+    /// Match the original selection once, without searching inserted text.
     fn literal_replace(
         text: &str,
         pattern: &str,
@@ -52,31 +52,18 @@ impl SearchAndReplaceEngine {
 
         let mut result = String::with_capacity(text.len());
         let mut count = 0;
-        let mut i = 0;
-
-        while i < text.len() {
-            let take_more = options.replace_all || count == 0;
-            if take_more {
-                if let Some(mlen) = match_len_at(text, i, pattern, config.case_sensitive) {
-                    if mlen > 0 && (!config.whole_word || is_whole_word(text, i, i + mlen)) {
-                        result.push_str(replacement);
-                        i += mlen;
-                        count += 1;
-                        continue;
-                    }
-                }
+        let needle = LiteralPattern::new(pattern, config.case_sensitive);
+        let mut consumed = 0;
+        for (start, end) in needle.matches(text, config.whole_word) {
+            result.push_str(&text[consumed..start]);
+            result.push_str(replacement);
+            count += 1;
+            consumed = end;
+            if !options.replace_all {
+                break;
             }
-            // Copy a single UTF-8 character from the original text.
-            // text.get 避免 i 落在非字符边界时的切片 panic(mlen 理论上总落边界,
-            // 但此处容错跳过一字节,绝不 panic)。
-            let Some(ch) = text.get(i..).and_then(|s| s.chars().next()) else {
-                i += 1;
-                continue;
-            };
-            result.push(ch);
-            i += ch.len_utf8();
         }
-
+        result.push_str(&text[consumed..]);
         Ok((result, count))
     }
 
@@ -102,20 +89,34 @@ impl SearchAndReplaceEngine {
             .build()
             .map_err(crate::search::safe_regex_error)?;
 
-        let result = if options.replace_all {
-            regex.replace_all(text, replacement).to_string()
+        let mut result = String::with_capacity(text.len());
+        let mut consumed = 0;
+        let mut count = 0;
+        if replacement.contains('$') {
+            for captures in regex.captures_iter(text) {
+                let hit = captures.get(0).expect("the full match is always present");
+                result.push_str(&text[consumed..hit.start()]);
+                captures.expand(replacement, &mut result);
+                consumed = hit.end();
+                count += 1;
+                if !options.replace_all {
+                    break;
+                }
+            }
         } else {
-            regex.replace(text, replacement).to_string()
-        };
-
-        let count = if options.replace_all {
-            regex.find_iter(text).count()
-        } else if regex.is_match(text) {
-            1
-        } else {
-            0
-        };
-
+            // Literal replacement text never needs capture groups or a
+            // template preflight. Count while writing the original matches.
+            for hit in regex.find_iter(text) {
+                result.push_str(&text[consumed..hit.start()]);
+                result.push_str(replacement);
+                consumed = hit.end();
+                count += 1;
+                if !options.replace_all {
+                    break;
+                }
+            }
+        }
+        result.push_str(&text[consumed..]);
         Ok((result, count))
     }
 }
@@ -142,30 +143,130 @@ fn is_whole_word(text: &str, start: usize, end: usize) -> bool {
     before_ok && after_ok
 }
 
-/// If `pattern` matches `text` at byte offset `idx`, returns the byte length of
-/// the match within `text`; otherwise `None`. Honors case sensitivity using
-/// Unicode-aware case folding.
-fn match_len_at(text: &str, idx: usize, pattern: &str, case_sensitive: bool) -> Option<usize> {
-    let mut chars = text[idx..].chars();
-    let mut consumed = 0;
-    for pc in pattern.chars() {
-        let tc = chars.next()?;
-        let eq = if case_sensitive {
-            tc == pc
-        } else {
-            tc.to_lowercase().eq(pc.to_lowercase())
+/// KMP prefix lengths are measured in original Unicode scalars. Folding
+/// each pair independently preserves the existing semantics for expansions
+/// such as İ, even when the matched UTF-8 byte lengths differ (K and K).
+struct LiteralPattern {
+    chars: Vec<char>,
+    prefix: Vec<usize>,
+    case_sensitive: bool,
+}
+
+impl LiteralPattern {
+    fn new(pattern: &str, case_sensitive: bool) -> Self {
+        let chars: Vec<_> = pattern.chars().collect();
+        let mut needle = Self {
+            prefix: vec![0; chars.len()],
+            chars,
+            case_sensitive,
         };
-        if !eq {
-            return None;
+        for i in 1..needle.chars.len() {
+            needle.prefix[i] = needle.advance(needle.prefix[i - 1], needle.chars[i]);
         }
-        consumed += tc.len_utf8();
+        needle
     }
-    Some(consumed)
+
+    fn advance(&self, mut matched: usize, ch: char) -> usize {
+        loop {
+            let expected = self.chars[matched];
+            if ch == expected
+                || (!self.case_sensitive && ch.to_lowercase().eq(expected.to_lowercase()))
+            {
+                return matched + 1;
+            }
+            if matched == 0 {
+                return 0;
+            }
+            matched = self.prefix[matched - 1];
+        }
+    }
+
+    fn matches<'a>(
+        &'a self,
+        text: &'a str,
+        whole_word: bool,
+    ) -> impl Iterator<Item = (usize, usize)> + 'a {
+        // A second cursor trails by the pattern's scalar length. It yields
+        // exact byte starts without storing an offset for every input scalar.
+        let mut starts = text.char_indices();
+        let mut matched = 0;
+        text.char_indices()
+            .enumerate()
+            .filter_map(move |(i, (byte, ch))| {
+                matched = self.advance(matched, ch);
+                if i + 1 < self.chars.len() {
+                    return None;
+                }
+                let (start, _) = starts.next()?;
+                if matched < self.chars.len() {
+                    return None;
+                }
+                let end = byte + ch.len_utf8();
+                if whole_word && !is_whole_word(text, start, end) {
+                    // A rejected candidate can overlap a valid later one.
+                    matched = self.prefix[matched - 1];
+                    return None;
+                }
+                matched = 0;
+                Some((start, end))
+            })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_prefix_fallback_preserves_utf8_whole_words_and_nonoverlap() {
+        for (text, pattern, whole_word, expected, count) in [
+            ("x---", "--", true, "x-X", 1),
+            ("KKk界Kk界", "KK界", false, "KXX", 2),
+            ("İ i i\u{307}", "i", false, "İ X X\u{307}", 2),
+            ("界界界界界", "界界", false, "XX界", 2),
+            ("aaaaaaa", "aaa", false, "XXa", 2),
+            ("AaAaB", "aab", false, "AaX", 1),
+            ("abc", "ABCDEFG", false, "abc", 0),
+        ] {
+            let result = SearchAndReplaceEngine::search_and_replace(
+                text,
+                pattern,
+                "X",
+                &SearchConfig {
+                    whole_word,
+                    ..Default::default()
+                },
+                &ReplaceOptions { replace_all: true },
+            )
+            .unwrap();
+            assert_eq!(
+                result,
+                (expected.to_owned(), count),
+                "{text:?} / {pattern:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_repeated_prefix_selects_first_or_all_without_rescanning_insertions() {
+        let prefix = "界".repeat(128);
+        let pattern = format!("{prefix}!");
+        let run = "界".repeat(16_384);
+        let text = format!("{run}{pattern}\n{pattern}");
+        for replace_all in [false, true] {
+            let (actual, count) = SearchAndReplaceEngine::search_and_replace(
+                &text,
+                &pattern,
+                "界!",
+                &SearchConfig::default(),
+                &ReplaceOptions { replace_all },
+            )
+            .unwrap();
+            let last = if replace_all { "界!" } else { &pattern };
+            assert_eq!(actual, format!("{run}界!\n{last}"));
+            assert_eq!(count, if replace_all { 2 } else { 1 });
+        }
+    }
 
     #[test]
     fn whole_word_literal_uses_unicode_regex_boundaries() {
@@ -203,6 +304,34 @@ mod tests {
                     (expected.to_owned(), count),
                     "text={text:?}, regex={use_regex}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn single_pass_regex_keeps_zero_width_captures_and_original_match_counts() {
+        let text = "é界\n🙂";
+        for pattern in ["^", "$", "a*", "(?P<letter>.)", "(é)?", "z"] {
+            let regex = regex::Regex::new(pattern).unwrap();
+            for replacement in ["", "X", "$0$0", "${letter}$$", "${1}", "$unknown", "界"] {
+                for replace_all in [false, true] {
+                    let expected = regex.replacen(text, usize::from(!replace_all), replacement);
+                    let count = regex.find_iter(text).count();
+                    let actual = SearchAndReplaceEngine::search_and_replace(
+                        text,
+                        pattern,
+                        replacement,
+                        &SearchConfig {
+                            use_regex: true,
+                            case_sensitive: true,
+                            ..Default::default()
+                        },
+                        &ReplaceOptions { replace_all },
+                    )
+                    .unwrap();
+                    assert_eq!(actual.0, expected);
+                    assert_eq!(actual.1, if replace_all { count } else { count.min(1) });
+                }
             }
         }
     }

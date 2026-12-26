@@ -89,6 +89,8 @@ pub struct CommandPalette {
     opening: u64,
     /// 所有可用的命令
     all_commands: Vec<CommandInfo>,
+    // Parallel to the immutable catalog. Build each fuzzy-search key once.
+    haystacks: Vec<String>,
     pub(crate) organism_target: Option<String>,
     pub(crate) query_widget_id: Option<egui::Id>,
     pub(crate) previous_focus: Option<egui::Id>,
@@ -134,6 +136,56 @@ enum Confirmation {
     OpeningAgent,
     Slot(usize),
     AllMatches,
+}
+
+// Only complete phrases promote an existing command. Name the visible
+// split layout, since toolkit axis names differ across the terminal family.
+fn chinese_terminal_action(query: &str) -> Option<crate::keybindings::Command> {
+    use crate::keybindings::Command;
+    if query.is_ascii() {
+        return None;
+    }
+    let text = query.replace([' ', '　'], "");
+    let text = text.strip_prefix('>').unwrap_or(&text);
+    match text {
+        "快速选择" | "快速提取" | "提取路径" | "复制路径" => {
+            Some(Command::QuickSelect)
+        }
+        "查找文本" | "查找终端" | "搜索终端" | "终端查找" | "终端搜索" => {
+            Some(Command::SearchOpen)
+        }
+        "跨块搜索" | "跨块查找" | "搜索命令块" | "查找命令块" => {
+            Some(Command::BlockSearchToggle)
+        }
+        "命令历史" | "历史命令" | "搜索命令历史" | "查找历史命令" => {
+            Some(Command::HistoryPickerToggle)
+        }
+        "新建标签" | "新建标签页" | "新标签页" => Some(Command::SessionNew),
+        "上一个标签" | "上一个标签页" | "上一标签页" => Some(Command::SessionPrev),
+        "下一个标签" | "下一个标签页" | "下一标签页" => Some(Command::SessionNext),
+        "最近标签" | "最近标签页" | "切回标签页" => Some(Command::SessionRecent),
+        "左右分屏" | "左右拆分" | "左右分栏" => Some(Command::TerminalSplitVertical),
+        "上下分屏" | "上下拆分" | "上下分栏" => Some(Command::TerminalSplitHorizontal),
+        "缩放窗格" | "缩放分屏" | "最大化窗格" => Some(Command::PaneZoomToggle),
+        "放大字体" | "增大字号" | "字体放大" => Some(Command::FontIncrease),
+        "缩小字体" | "减小字号" | "字体缩小" => Some(Command::FontDecrease),
+        "重置字体" | "重置字号" | "恢复字号" => Some(Command::FontReset),
+        "设置" | "打开设置" | "终端设置" => Some(Command::ConfigOpen),
+        _ => None,
+    }
+}
+
+// An IME can commit a whole phrase with ideographic spaces. Normalize
+// only recognized local commands, before the general review-text filter.
+// Keep prompt text, Quick Select values and other Unicode controls untouched.
+fn terminal_query(query: &str) -> String {
+    if query.len() <= MAX_PALETTE_QUERY_BYTES
+        && query.contains('　')
+        && chinese_terminal_action(query).is_some()
+    {
+        return query.replace('　', " ");
+    }
+    bound_input_line(query, MAX_PALETTE_QUERY_BYTES)
 }
 
 // A short, explicit agent query can put the provider before or after
@@ -195,10 +247,15 @@ impl CommandPalette {
     pub fn new() -> Self {
         let matcher = SkimMatcherV2::default();
         let all_commands = Self::build_commands();
+        let haystacks = all_commands
+            .iter()
+            .map(|cmd| format!("{} {}", cmd.name, cmd.description))
+            .collect();
 
         Self {
             opening: 0,
             all_commands,
+            haystacks,
             organism_target: None,
             query_widget_id: None,
             previous_focus: None,
@@ -1371,7 +1428,7 @@ impl CommandPalette {
                 bound_input_line(&format!("? {request}"), MAX_AI_QUERY_BYTES * 3 + 2)
             }
         } else {
-            bound_input_line(&query, MAX_PALETTE_QUERY_BYTES)
+            terminal_query(&query)
         };
         if self.awaiting_paste_edit && !self.search_query.trim().is_empty() {
             self.awaiting_paste_edit = false;
@@ -1426,14 +1483,14 @@ impl CommandPalette {
             if contains_spoofing_or_replacement(&self.search_query) {
                 return;
             }
-            let preferred = preferred_agent_action(&self.search_query);
-            for cmd in &self.all_commands {
+            let preferred = chinese_terminal_action(&self.search_query)
+                .or_else(|| preferred_agent_action(&self.search_query));
+            for (cmd, haystack) in self.all_commands.iter().zip(&self.haystacks) {
                 if preferred.as_ref() == Some(&cmd.command) {
                     self.search_results.push((cmd.clone(), i64::MAX));
                     continue;
                 }
-                let search_str = format!("{} {}", cmd.name, cmd.description);
-                if let Some(score) = self.matcher.fuzzy_match(&search_str, &self.search_query) {
+                if let Some(score) = self.matcher.fuzzy_match(haystack, &self.search_query) {
                     self.search_results.push((cmd.clone(), score));
                 }
             }
@@ -2819,6 +2876,58 @@ mod tests {
             "? 新建 agy",
         ] {
             assert_eq!(preferred_agent_action(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn chinese_terminal_phrases_select_existing_actions_by_layout() {
+        assert_eq!(terminal_query("上下　分屏"), "上下 分屏");
+        for text in [
+            "打开　Codex",
+            "?查询　文本",
+            "上下　分屏\u{200b}",
+            "新建　标签页 2",
+        ] {
+            assert_eq!(
+                terminal_query(text),
+                bound_input_line(text, MAX_PALETTE_QUERY_BYTES)
+            );
+        }
+        use crate::keybindings::Command;
+        let mut palette = CommandPalette::new();
+        for (text, action) in [
+            ("快速提取", Command::QuickSelect),
+            ("查找文本", Command::SearchOpen),
+            ("跨块 搜索", Command::BlockSearchToggle),
+            ("命令历史", Command::HistoryPickerToggle),
+            ("新建标签页", Command::SessionNew),
+            ("上一个标签页", Command::SessionPrev),
+            ("下一个标签", Command::SessionNext),
+            ("最近标签", Command::SessionRecent),
+            ("左右分屏", Command::TerminalSplitVertical),
+            ("上下　分屏", Command::TerminalSplitHorizontal),
+            ("缩放窗格", Command::PaneZoomToggle),
+            ("放大字体", Command::FontIncrease),
+            ("减小字号", Command::FontDecrease),
+            ("重置字号", Command::FontReset),
+            ("打开设置", Command::ConfigOpen),
+            ("> 快速选择", Command::QuickSelect),
+        ] {
+            palette.set_query(text);
+            assert_eq!(palette.get_selected_command(), Some(action), "{text}");
+        }
+        for text in [
+            "分屏",
+            "左右分屏 1",
+            "打开设置项",
+            "查找\n文本",
+            "跨块\u{200B}搜索",
+            "关闭标签页",
+            "?快速提取",
+            "@快速提取",
+            ":快速提取",
+        ] {
+            assert_eq!(chinese_terminal_action(text), None, "{text:?}");
         }
     }
 
