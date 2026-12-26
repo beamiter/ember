@@ -1941,8 +1941,7 @@ fn highlighted_code_job(code: &str, lang_tag: &str, pal: &PreviewPalette) -> egu
         if idx > 0 {
             job.append("\n", 0.0, base.clone());
         }
-        append_highlighted_line(&mut job, line, lang, state, pal.light, &[], None, &base);
-        let _ = tokenize_line_stateful(line, lang, &mut state);
+        state = append_highlighted_line(&mut job, line, lang, state, pal.light, &[], None, &base);
     }
     job
 }
@@ -2004,9 +2003,9 @@ fn append_highlighted_line(
     hits: &[crate::preview_navigation::Occurrence],
     active: Option<crate::preview_navigation::Occurrence>,
     base: &egui::TextFormat,
-) {
+) -> LineLexState {
     if line.is_empty() {
-        return;
+        return entry_state;
     }
     let tokens = tokenize_line_stateful(line, lang, &mut entry_state);
     let mut cursor = 0usize;
@@ -2070,6 +2069,7 @@ fn append_highlighted_line(
         job.append(&line[cursor..next], 0.0, fmt);
         cursor = next;
     }
+    entry_state
 }
 
 fn paint_checkerboard(

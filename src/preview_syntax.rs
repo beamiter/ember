@@ -103,9 +103,12 @@ impl Language {
             .trim()
             .split(|c: char| c.is_whitespace() || c == '{' || c == ',')
             .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let lang = match key.as_str() {
+            .unwrap_or("");
+        let lower = key
+            .bytes()
+            .any(|byte| byte.is_ascii_uppercase())
+            .then(|| key.to_ascii_lowercase());
+        let lang = match lower.as_deref().unwrap_or(key) {
             "rs" | "rust" => Self::Rust,
             "js" | "mjs" | "cjs" | "jsx" | "javascript" => Self::JavaScript,
             "ts" | "tsx" | "mts" | "cts" | "typescript" => Self::TypeScript,
@@ -330,12 +333,14 @@ pub(crate) fn precompute_line_states<'a>(
         return Vec::new();
     }
     let mut state = LineLexState::default();
-    let mut states = Vec::new();
-    for line in lines {
-        states.push(state);
-        let _ = tokenize_line_stateful(line, lang, &mut state);
-    }
-    states
+    // Only the entry state is needed until the renderer requests a visible line.
+    lines
+        .map(|line| {
+            let entry = state;
+            scan_line(line, lang, &mut state, |_| {});
+            entry
+        })
+        .collect()
 }
 
 pub(crate) fn format_byte_size(bytes: usize) -> String {
@@ -910,9 +915,15 @@ fn is_keyword(lang: Language, word: &str) -> bool {
                 | "source"
         ),
         Language::Sql => {
-            let lower = word.to_ascii_lowercase();
+            // "references" is the longest SQL keyword recognized below.
+            let mut buf = [0; "references".len()];
+            let Some(lower) = buf.get_mut(..word.len()) else {
+                return false;
+            };
+            lower.copy_from_slice(word.as_bytes());
+            lower.make_ascii_lowercase();
             matches!(
-                lower.as_str(),
+                std::str::from_utf8(lower).expect("ASCII case folding preserves UTF-8"),
                 "select"
                     | "from"
                     | "where"
@@ -1096,8 +1107,20 @@ pub(crate) fn tokenize_line_stateful(
     lang: Language,
     state: &mut LineLexState,
 ) -> Vec<TokenSpan> {
+    let mut out = Vec::new();
+    scan_line(line, lang, state, |token| out.push(token));
+    out
+}
+
+// Both preview passes use the same transitions, even inside Markdown fences.
+fn scan_line(
+    line: &str,
+    lang: Language,
+    state: &mut LineLexState,
+    mut emit: impl FnMut(TokenSpan),
+) {
     if line.is_empty() || matches!(lang, Language::Plain) {
-        return Vec::new();
+        return;
     }
     if matches!(lang, Language::Diff) {
         let kind = if line.starts_with("+++")
@@ -1115,63 +1138,64 @@ pub(crate) fn tokenize_line_stateful(
         } else {
             None
         };
-        return kind
-            .map(|kind| {
-                vec![TokenSpan {
-                    range: 0..line.len(),
-                    kind,
-                }]
-            })
-            .unwrap_or_default();
+        if let Some(kind) = kind {
+            emit(TokenSpan {
+                range: 0..line.len(),
+                kind,
+            });
+        }
+        return;
     }
     if matches!(lang, Language::Markdown) {
         let trimmed = line.trim_start();
         if let Some((fence_ch, fence_len, fence_lang)) = state.fence {
             if is_closing_fence_line(trimmed, fence_ch, usize::from(fence_len)) {
-                state.fence = None;
-                return vec![TokenSpan {
+                // Discard unfinished inner comments and strings at the fence.
+                *state = LineLexState::default();
+                return emit(TokenSpan {
                     range: 0..line.len(),
                     kind: TokenKind::Meta,
-                }];
+                });
             }
             if let Some(inner) =
                 fence_lang.filter(|l| !matches!(l, Language::Markdown | Language::Plain))
             {
-                let mut inner_state = LineLexState::default();
-                return tokenize_line_stateful(line, inner, &mut inner_state);
+                // Only Markdown reads the fence field. The inner lexer owns
+                // the other fields for the lifetime of this code block.
+                return scan_line(line, inner, state, emit);
             }
-            return vec![TokenSpan {
+            return emit(TokenSpan {
                 range: 0..line.len(),
                 kind: TokenKind::String,
-            }];
+            });
         }
         if let Some((ch, count, info)) = parse_opening_fence(trimmed) {
             state.fence = Some((ch, count.min(255) as u8, Language::from_fence_tag(info)));
-            return vec![TokenSpan {
+            return emit(TokenSpan {
                 range: 0..line.len(),
                 kind: TokenKind::Meta,
-            }];
+            });
         }
         if trimmed.starts_with('#')
             && trimmed.bytes().take_while(|b| *b == b'#').count() <= 6
             && trimmed.trim_start_matches('#').starts_with([' ', '\t'])
         {
-            return vec![TokenSpan {
+            return emit(TokenSpan {
                 range: 0..line.len(),
                 kind: TokenKind::Keyword,
-            }];
+            });
         }
         if trimmed.starts_with('>') {
-            return vec![TokenSpan {
+            return emit(TokenSpan {
                 range: 0..line.len(),
                 kind: TokenKind::Comment,
-            }];
+            });
         }
         if is_horizontal_rule(trimmed) {
-            return vec![TokenSpan {
+            return emit(TokenSpan {
                 range: 0..line.len(),
                 kind: TokenKind::Meta,
-            }];
+            });
         }
         let lead = line.len() - trimmed.len();
         if lead <= 3 {
@@ -1188,31 +1212,30 @@ pub(crate) fn tokenize_line_stateful(
                 } else {
                     0
                 };
-                return vec![TokenSpan {
+                return emit(TokenSpan {
                     range: 0..(lead + 2 + extra).min(line.len()),
                     kind: TokenKind::Number,
-                }];
+                });
             }
             let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
             if digits > 0
                 && matches!(trimmed.as_bytes().get(digits), Some(b'.' | b')'))
                 && trimmed.as_bytes().get(digits + 1) == Some(&b' ')
             {
-                return vec![TokenSpan {
+                return emit(TokenSpan {
                     range: 0..(lead + digits + 2),
                     kind: TokenKind::Number,
-                }];
+                });
             }
         }
-        return Vec::new();
+        return;
     }
     if matches!(lang, Language::Markup) {
-        return tokenize_markup_line(line, state);
+        return scan_markup_line(line, state, emit);
     }
 
     let bytes = line.as_bytes();
     let n = bytes.len();
-    let mut out = Vec::new();
     let mut i = 0;
 
     // Resume an open multiline string from a previous line.
@@ -1231,19 +1254,19 @@ pub(crate) fn tokenize_line_stateful(
                         end = (end + 2).min(n);
                         continue;
                     }
-                    if line[end..].starts_with(close) {
+                    if bytes[end..].starts_with(close.as_bytes()) {
                         end += 3;
                         found = true;
                         break;
                     }
                     end += 1;
                 }
-                out.push(TokenSpan {
+                emit(TokenSpan {
                     range: 0..end,
                     kind: TokenKind::String,
                 });
                 if !found {
-                    return out;
+                    return;
                 }
                 state.multiline_string = None;
                 i = end;
@@ -1265,30 +1288,30 @@ pub(crate) fn tokenize_line_stateful(
                     }
                     end += 1;
                 }
-                out.push(TokenSpan {
+                emit(TokenSpan {
                     range: 0..end,
                     kind: TokenKind::String,
                 });
                 if !found {
-                    return out;
+                    return;
                 }
                 state.multiline_string = None;
                 i = end;
             }
             MultilineString::RustRaw(hashes) => {
                 if let Some(end) = find_rust_raw_close(bytes, 0, usize::from(hashes)) {
-                    out.push(TokenSpan {
+                    emit(TokenSpan {
                         range: 0..end,
                         kind: TokenKind::String,
                     });
                     state.multiline_string = None;
                     i = end;
                 } else {
-                    out.push(TokenSpan {
+                    emit(TokenSpan {
                         range: 0..n,
                         kind: TokenKind::String,
                     });
-                    return out;
+                    return;
                 }
             }
         }
@@ -1306,13 +1329,13 @@ pub(crate) fn tokenize_line_stateful(
                 &mut state.block_depth,
             );
             if end > i {
-                out.push(TokenSpan {
+                emit(TokenSpan {
                     range: i..end,
                     kind: TokenKind::Comment,
                 });
             }
             if state.block_depth > 0 {
-                return out;
+                return;
             }
             i = end;
         } else {
@@ -1336,7 +1359,7 @@ pub(crate) fn tokenize_line_stateful(
                     lang.supports_nested_block_comment(),
                     &mut state.block_depth,
                 );
-                out.push(TokenSpan {
+                emit(TokenSpan {
                     range: i..end,
                     kind: TokenKind::Comment,
                 });
@@ -1349,7 +1372,7 @@ pub(crate) fn tokenize_line_stateful(
         if line_comment.is_some_and(|prefix| line[i..].starts_with(prefix))
             || (matches!(lang, Language::Toml) && bytes[i] == b';')
         {
-            out.push(TokenSpan {
+            emit(TokenSpan {
                 range: i..n,
                 kind: TokenKind::Comment,
             });
@@ -1388,7 +1411,7 @@ pub(crate) fn tokenize_line_stateful(
                 while end < n && bytes[end].is_ascii_alphabetic() {
                     end += 1;
                 }
-                out.push(TokenSpan {
+                emit(TokenSpan {
                     range: i..end,
                     kind: TokenKind::String,
                 });
@@ -1404,7 +1427,7 @@ pub(crate) fn tokenize_line_stateful(
                 if bytes.get(end) == Some(&b']') {
                     end += 1;
                 }
-                out.push(TokenSpan {
+                emit(TokenSpan {
                     range: i..end,
                     kind: TokenKind::Meta,
                 });
@@ -1425,7 +1448,7 @@ pub(crate) fn tokenize_line_stateful(
                 && is_line_lead_indent(bytes, i))
             || (matches!(lang, Language::C) && b == b'#' && is_line_lead_indent(bytes, i))
         {
-            out.push(TokenSpan {
+            emit(TokenSpan {
                 range: i..n,
                 kind: TokenKind::Meta,
             });
@@ -1438,19 +1461,19 @@ pub(crate) fn tokenize_line_stateful(
         {
             if let Some((after_open, hashes)) = parse_rust_raw_open(bytes, i) {
                 if let Some(end) = find_rust_raw_close(bytes, after_open, hashes) {
-                    out.push(TokenSpan {
+                    emit(TokenSpan {
                         range: i..end,
                         kind: TokenKind::String,
                     });
                     i = end;
                     continue;
                 }
-                out.push(TokenSpan {
+                emit(TokenSpan {
                     range: i..n,
                     kind: TokenKind::String,
                 });
                 state.multiline_string = Some(MultilineString::RustRaw(hashes.min(255) as u8));
-                return out;
+                return;
             }
         }
 
@@ -1471,20 +1494,20 @@ pub(crate) fn tokenize_line_stateful(
                     end = (end + 2).min(n);
                     continue;
                 }
-                if line[end..].starts_with(close) {
+                if bytes[end..].starts_with(close.as_bytes()) {
                     end += 3;
                     closed = true;
                     break;
                 }
                 end += 1;
             }
-            out.push(TokenSpan {
+            emit(TokenSpan {
                 range: i..end,
                 kind: TokenKind::String,
             });
             if !closed {
                 state.multiline_string = Some(delim);
-                return out;
+                return;
             }
             i = end;
             continue;
@@ -1507,7 +1530,7 @@ pub(crate) fn tokenize_line_stateful(
                 while end < n && is_ident_part(bytes[end]) {
                     end += 1;
                 }
-                out.push(TokenSpan {
+                emit(TokenSpan {
                     range: i..end,
                     kind: TokenKind::Type,
                 });
@@ -1545,7 +1568,7 @@ pub(crate) fn tokenize_line_stateful(
             } else {
                 TokenKind::String
             };
-            out.push(TokenSpan {
+            emit(TokenSpan {
                 range: i..end,
                 kind,
             });
@@ -1557,7 +1580,7 @@ pub(crate) fn tokenize_line_stateful(
                 )
             {
                 state.multiline_string = Some(MultilineString::Backtick);
-                return out;
+                return;
             }
             i = end;
             continue;
@@ -1573,7 +1596,7 @@ pub(crate) fn tokenize_line_stateful(
             while end < n && (is_ident_part(bytes[end]) || bytes[end] == b'-') {
                 end += 1;
             }
-            out.push(TokenSpan {
+            emit(TokenSpan {
                 range: i..end,
                 kind: TokenKind::Meta,
             });
@@ -1594,7 +1617,7 @@ pub(crate) fn tokenize_line_stateful(
                     break;
                 }
             }
-            out.push(TokenSpan {
+            emit(TokenSpan {
                 range: i..end,
                 kind: TokenKind::Number,
             });
@@ -1655,7 +1678,7 @@ pub(crate) fn tokenize_line_stateful(
                 }
             };
             if let Some(kind) = kind {
-                out.push(TokenSpan {
+                emit(TokenSpan {
                     range: i..end,
                     kind,
                 });
@@ -1671,7 +1694,6 @@ pub(crate) fn tokenize_line_stateful(
             break;
         }
     }
-    out
 }
 
 fn advance_block_comment(
@@ -1737,39 +1759,38 @@ fn find_rust_raw_close(bytes: &[u8], start: usize, hashes: usize) -> Option<usiz
     None
 }
 
-fn tokenize_markup_line(line: &str, state: &mut LineLexState) -> Vec<TokenSpan> {
+fn scan_markup_line(line: &str, state: &mut LineLexState, mut emit: impl FnMut(TokenSpan)) {
     let bytes = line.as_bytes();
     let n = bytes.len();
-    let mut out = Vec::new();
     let mut i = 0;
     if state.block_depth > 0 {
         if let Some(pos) = line.find("-->") {
             let end = pos + 3;
-            out.push(TokenSpan {
+            emit(TokenSpan {
                 range: 0..end,
                 kind: TokenKind::Comment,
             });
             state.block_depth = 0;
             i = end;
         } else {
-            out.push(TokenSpan {
+            emit(TokenSpan {
                 range: 0..n,
                 kind: TokenKind::Comment,
             });
-            return out;
+            return;
         }
     }
     while i < n {
         if line[i..].starts_with("<!--") {
             if let Some(pos) = line[i + 4..].find("-->") {
                 let end = i + 4 + pos + 3;
-                out.push(TokenSpan {
+                emit(TokenSpan {
                     range: i..end,
                     kind: TokenKind::Comment,
                 });
                 i = end;
             } else {
-                out.push(TokenSpan {
+                emit(TokenSpan {
                     range: i..n,
                     kind: TokenKind::Comment,
                 });
@@ -1813,7 +1834,7 @@ fn tokenize_markup_line(line: &str, state: &mut LineLexState) -> Vec<TokenSpan> 
             {
                 j += 1;
             }
-            out.push(TokenSpan {
+            emit(TokenSpan {
                 range: i..j,
                 kind: TokenKind::Keyword,
             });
@@ -1826,7 +1847,7 @@ fn tokenize_markup_line(line: &str, state: &mut LineLexState) -> Vec<TokenSpan> 
                         k += 1;
                     }
                     let stop = (k + 1).min(end + 1);
-                    out.push(TokenSpan {
+                    emit(TokenSpan {
                         range: j..stop,
                         kind: TokenKind::String,
                     });
@@ -1838,13 +1859,13 @@ fn tokenize_markup_line(line: &str, state: &mut LineLexState) -> Vec<TokenSpan> 
                     {
                         k += 1;
                     }
-                    out.push(TokenSpan {
+                    emit(TokenSpan {
                         range: j..k,
                         kind: TokenKind::Type,
                     });
                     j = k;
                 } else if c == b'>' || c == b'/' {
-                    out.push(TokenSpan {
+                    emit(TokenSpan {
                         range: j..j + 1,
                         kind: TokenKind::Keyword,
                     });
@@ -1862,7 +1883,6 @@ fn tokenize_markup_line(line: &str, state: &mut LineLexState) -> Vec<TokenSpan> 
             break;
         }
     }
-    out
 }
 
 /// Strictly inert inline Markdown span (never links, images, or HTML).
@@ -2571,6 +2591,136 @@ mod tests {
                 ("7_000", TokenKind::Number),
             ]
         );
+    }
+
+    #[test]
+    fn sql_keywords_ignore_ascii_case_without_matching_longer_names() {
+        for word in ["SeLeCt", "REFERENCES", "references", "reTURNing", "BY"] {
+            assert!(is_keyword(Language::Sql, word), "{word}");
+        }
+        for word in [
+            "References2",
+            "reference",
+            "select_id",
+            "select_more_columns",
+        ] {
+            assert!(!is_keyword(Language::Sql, word), "{word}");
+        }
+    }
+
+    #[test]
+    fn markdown_fences_carry_multiline_state_until_the_closing_fence() {
+        for (tag, open, body, next, expected) in [
+            (
+                "rust",
+                "/* outer",
+                "/* nested */ let x = 1;",
+                "let",
+                TokenKind::Comment,
+            ),
+            (
+                "python",
+                "s = \"\"\"开头",
+                "return 1",
+                "return",
+                TokenKind::String,
+            ),
+        ] {
+            let fence = format!("~~~{tag}");
+            let lines = [
+                fence.as_str(),
+                open,
+                "",
+                body,
+                "~~~",
+                "# Next",
+                &fence,
+                next,
+                "~~~",
+            ];
+            let states = precompute_line_states(lines.into_iter(), Language::Markdown);
+            let tokens = |i: usize| {
+                let mut state = states[i];
+                tokenize_line_stateful(lines[i], Language::Markdown, &mut state)
+            };
+            assert_eq!(
+                tokens(3),
+                [TokenSpan {
+                    range: 0..body.len(),
+                    kind: expected
+                }]
+            );
+            assert_eq!(tokens(4)[0].kind, TokenKind::Meta);
+            assert_eq!(states[5], LineLexState::default());
+            assert_eq!(tokens(5)[0].kind, TokenKind::Keyword);
+            assert_eq!(tokens(7)[0].kind, TokenKind::Keyword);
+        }
+    }
+
+    #[test]
+    fn fence_tags_preserve_ascii_case_and_ignore_parameters() {
+        for tag in [
+            "rust",
+            "RUST",
+            "Rs",
+            " rust linenos ",
+            "rUsT{1,2}",
+            "rs,ignore",
+        ] {
+            assert_eq!(Language::from_fence_tag(tag), Some(Language::Rust), "{tag}");
+        }
+        assert_eq!(
+            Language::from_fence_tag("TypeScript title=foo"),
+            Some(Language::TypeScript)
+        );
+        assert_eq!(Language::from_fence_tag("未知,rust"), None);
+        assert_eq!(Language::from_fence_tag("   "), None);
+    }
+
+    #[test]
+    fn preview_states_match_sequential_highlighting() {
+        for (lang, source) in [
+            (
+                Language::Rust,
+                "/* outer\n/* nested */ */ let s = r##\"raw\n\nend\"##;",
+            ),
+            (
+                Language::TypeScript,
+                "const url = /a\\/b/; const s = `start\n\\`end`; /*\n */",
+            ),
+            (Language::Markup, "<a title='>'><!--\n注释\n-->文本</a>"),
+            (Language::Markdown, "~~~python\nprint('hi')\n~~~\n# 标题\n"),
+            (Language::Python, "s = \"\"\"中文\n\n🙂\"\"\"\nreturn s"),
+        ] {
+            let states = precompute_line_states(source.split('\n'), lang);
+            let mut state = LineLexState::default();
+            assert_eq!(states.len(), source.split('\n').count());
+            for (i, line) in source.split('\n').enumerate() {
+                assert_eq!(states[i], state, "{lang:?} line {i}");
+                let mut entry = states[i];
+                assert_eq!(
+                    tokenize_line_stateful(line, lang, &mut entry),
+                    tokenize_line_stateful(line, lang, &mut state),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn python_docstrings_keep_unicode_and_close_before_following_code() {
+        let mut state = LineLexState::default();
+        for line in ["\"\"\"文档🙂", "続き", "结尾\"\"\"; return 1"] {
+            let tokens = tokenize_line_stateful(line, Language::Python, &mut state);
+            assert_eq!(tokens[0].kind, TokenKind::String);
+            assert_eq!(
+                &line[tokens[0].range.clone()],
+                line.split(';').next().unwrap()
+            );
+            if line.contains(';') {
+                assert_eq!(tokens[1].kind, TokenKind::Keyword);
+            }
+        }
+        assert_eq!(state, LineLexState::default());
     }
 
     #[test]
