@@ -129,15 +129,15 @@ pub enum PaletteAction {
 
 enum Confirmation {
     Selected,
-    OpeningCli,
+    OpeningAgent,
     Slot(usize),
     AllMatches,
 }
 
-// A short, explicit CLI query can put the provider before or after
+// A short, explicit agent query can put the provider before or after
 // the action. Avoid letting a word in a resume description outrank
 // the requested new session. All other queries keep their fuzzy order.
-fn preferred_cli_action(query: &str) -> Option<crate::keybindings::Command> {
+fn preferred_agent_action(query: &str) -> Option<crate::keybindings::Command> {
     use crate::keybindings::Command;
     let lower = query.to_ascii_lowercase();
     let mut words = lower.split_ascii_whitespace();
@@ -148,6 +148,11 @@ fn preferred_cli_action(query: &str) -> Option<crate::keybindings::Command> {
         return None;
     }
     let (provider, action) = match (first, second, third) {
+        ("codex", "resume", Some("--last")) => return Some(Command::AgentResumeCodex),
+        #[cfg(unix)]
+        ("codex", "ide", None) | ("open", "codex", Some("ide")) => {
+            return Some(Command::ShowCodexIde)
+        }
         ("new" | "open" | "resume" | "continue", provider, None | Some("cli")) => (provider, first),
         (provider, "cli", action) => (provider, action.unwrap_or("")),
         (provider, action, None) => (provider, action),
@@ -1132,6 +1137,9 @@ impl CommandPalette {
         };
         // Returning focus from the previous palette can put IME lifecycle
         // notifications before the shortcut. They carry no composition text.
+        // On X11 a newly focused window can also report its pointer position
+        // in the same frame as the shortcut. Discard these passive prefix
+        // notifications, but keep rejecting focus loss, clicks and composition.
         // Never admit a preedit or commit, or an IME event after the shortcut.
         #[allow(deprecated)]
         let clean_prefix = prefix.iter().all(|event| {
@@ -1140,6 +1148,8 @@ impl CommandPalette {
                 Event::Key { .. }
                     | Event::Text(_)
                     | Event::ModifiersChanged(_)
+                    | Event::WindowFocused(true)
+                    | Event::PointerMoved(_)
                     | Event::Ime(egui::ImeEvent::Disabled | egui::ImeEvent::Enabled)
             )
         });
@@ -1210,7 +1220,7 @@ impl CommandPalette {
                 .iter()
                 .any(|e| matches!(e, Event::Text(t) if !t.is_ascii()))
         {
-            self.confirm_requested = Some(Confirmation::OpeningCli);
+            self.confirm_requested = Some(Confirmation::OpeningAgent);
         }
     }
 
@@ -1222,19 +1232,22 @@ impl CommandPalette {
         if let Some((_, picker)) = &self.quick_select {
             let text = match confirmation {
                 Confirmation::Selected => picker.copy_at(self.selected_index),
-                Confirmation::OpeningCli => None,
+                Confirmation::OpeningAgent => None,
                 Confirmation::Slot(position) => picker.copy_at(position),
                 Confirmation::AllMatches => picker.copy_all(),
             };
             return text.map(PaletteAction::QuickCopy);
         }
-        if matches!(confirmation, Confirmation::OpeningCli) {
+        if matches!(confirmation, Confirmation::OpeningAgent) {
             // Never run a recent command or fuzzy fallback on the opening
-            // shortcut. Require an explicit CLI query after native edits.
-            let command = preferred_cli_action(&self.search_query)?;
-            return (Self::launches_cli(&command)
-                && self.get_selected_command().as_ref() == Some(&command))
-            .then_some(PaletteAction::Command(command));
+            // shortcut. Require an exact query after native edits. Browsing
+            // conversations or showing the IDE must not launch a new tab.
+            use crate::keybindings::Command;
+            let command = preferred_agent_action(&self.search_query)?;
+            let allowed = Self::launches_cli(&command)
+                || matches!(command, Command::ShowCodexCli | Command::ShowCodexIde);
+            return (allowed && self.get_selected_command().as_ref() == Some(&command))
+                .then_some(PaletteAction::Command(command));
         }
         if !matches!(confirmation, Confirmation::Selected) {
             return None;
@@ -1345,7 +1358,7 @@ impl CommandPalette {
             if contains_spoofing_or_replacement(&self.search_query) {
                 return;
             }
-            let preferred = preferred_cli_action(&self.search_query);
+            let preferred = preferred_agent_action(&self.search_query);
             for cmd in &self.all_commands {
                 if preferred.as_ref() == Some(&cmd.command) {
                     self.search_results.push((cmd.clone(), i64::MAX));
@@ -1709,6 +1722,158 @@ mod tests {
             ]),
             ("codex ide".into(), None)
         );
+    }
+
+    // Mirror native input instead of supplying the entire query as one Text.
+    // In particular each '-' has its own press, text and release.
+    fn corrected_resume_keys(typed: &str, missing: char) -> Vec<egui::Event> {
+        use egui::{Event, Key, Modifiers};
+        let mut events = Vec::new();
+        let mut stroke = |key: Key, text: Option<String>| {
+            events.push(opening_key(key, Modifiers::NONE));
+            if let Some(text) = text {
+                events.push(Event::Text(text));
+            }
+            events.push(Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+        };
+        for ch in typed.chars() {
+            let text = ch.to_string();
+            stroke(Key::from_name(&text).unwrap(), Some(text));
+        }
+        stroke(Key::ArrowLeft, None);
+        let text = missing.to_string();
+        stroke(Key::from_name(&text).unwrap(), Some(text));
+        stroke(Key::Enter, None);
+        events
+    }
+
+    #[test]
+    fn passive_startup_events_before_palette_preserve_corrected_resume_queries() {
+        use crate::keybindings::Command;
+        use egui::Event;
+        for (typed, missing, expected, command) in [
+            (
+                "codex resume --lat",
+                's',
+                "codex resume --last",
+                Command::AgentResumeCodex,
+            ),
+            (
+                "agy --contine",
+                'u',
+                "agy --continue",
+                Command::AgentResumeAgy,
+            ),
+        ] {
+            for prefix in [
+                vec![],
+                vec![Event::WindowFocused(true)],
+                vec![Event::PointerMoved(egui::pos2(12.0, 12.0))],
+                vec![
+                    Event::PointerMoved(egui::pos2(800.0, 512.0)),
+                    Event::WindowFocused(true),
+                    Event::ModifiersChanged(egui::Modifiers::NONE),
+                    Event::PointerMoved(egui::pos2(800.0, 512.0)),
+                ],
+            ] {
+                let result = opening_frame_with_prefix(
+                    prefix.clone(),
+                    corrected_resume_keys(typed, missing),
+                );
+                assert_eq!(
+                    result,
+                    (
+                        expected.to_owned(),
+                        Some(PaletteAction::Command(command.clone()))
+                    ),
+                    "{prefix:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn passive_prefix_does_not_bypass_focus_loss_composition_or_pointer_boundaries() {
+        use egui::{Event, ImeEvent, Modifiers, PointerButton};
+        let edits = corrected_resume_keys("agy --contine", 'u');
+        for boundary in [
+            Event::WindowFocused(false),
+            Event::PointerButton {
+                pos: egui::pos2(12.0, 12.0),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            Event::Paste("unrelated".into()),
+            Event::Ime(ImeEvent::Preedit {
+                text: "ni".into(),
+                active_range_chars: None,
+            }),
+            Event::Ime(ImeEvent::Commit("你".into())),
+        ] {
+            let prefix = vec![boundary.clone(), Event::WindowFocused(true)];
+            assert_eq!(
+                opening_frame_with_prefix(prefix, edits.clone()),
+                (String::new(), None),
+                "{boundary:?}"
+            );
+        }
+        for event in [
+            Event::WindowFocused(true),
+            Event::PointerMoved(egui::pos2(12.0, 12.0)),
+        ] {
+            let mut suffix = edits.clone();
+            suffix.insert(0, event.clone());
+            assert_eq!(opening_frame(suffix), (String::new(), None), "{event:?}");
+        }
+    }
+
+    #[test]
+    fn opening_enter_confirms_only_the_exact_agent_destination_after_edits() {
+        use crate::keybindings::Command;
+        use egui::{Event::Text, Key, Modifiers};
+        let enter = opening_key(Key::Enter, Modifiers::NONE);
+        for (query, expected) in [
+            ("codex resume --last", Command::AgentResumeCodex),
+            ("agy --continue", Command::AgentResumeAgy),
+            ("codex cli", Command::ShowCodexCli),
+            #[cfg(unix)]
+            ("open codex ide", Command::ShowCodexIde),
+        ] {
+            let (result, action) = opening_frame(vec![Text(query.into()), enter.clone()]);
+            assert_eq!(result, query);
+            assert_eq!(action, Some(PaletteAction::Command(expected)), "{query}");
+        }
+        #[cfg(unix)]
+        assert_eq!(
+            opening_frame(vec![
+                Text("codex ie".into()),
+                opening_key(Key::ArrowLeft, Modifiers::NONE),
+                Text("d".into()),
+                enter.clone(),
+            ]),
+            (
+                "codex ide".into(),
+                Some(PaletteAction::Command(Command::ShowCodexIde))
+            )
+        );
+        for text in [
+            "codex i",
+            "codex resume uuid",
+            "codex resume --last prompt",
+            "agy --continue extra",
+        ] {
+            assert_eq!(
+                opening_frame(vec![Text(text.into()), enter.clone()]),
+                (text.into(), None)
+            );
+        }
     }
 
     #[test]
