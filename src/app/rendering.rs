@@ -4548,16 +4548,21 @@ impl TerminalApp {
                             ui.separator();
                             ui.horizontal_wrapped(|ui| {
                                 ui.weak(picker.status());
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true), |ui| {
                                     if ui.add_enabled(picker.len() > 0, egui::Button::new("Copy matches"))
                                         .on_hover_text("Copy all filtered results, one per line (Ctrl+Enter)")
                                         .clicked() {
                                         quick_copy = picker.copy_all();
                                     }
+                                    if ui.add_enabled(picker.len() > 0, egui::Button::new("Copy JSON"))
+                                        .on_hover_text("Copy filtered values as a JSON array (Shift+Enter)")
+                                        .clicked() {
+                                        quick_copy = picker.copy_json();
+                                    }
                                 });
                             });
                             if !compact_palette {
-                                ui.small("↑↓ Navigate · Enter Copy · Ctrl+Enter Copy matches · Esc Close");
+                                ui.small("↑↓ Navigate · Enter Copy · Ctrl+Enter Copy matches · Shift+Enter JSON · Esc Close");
                             }
                         }
                         return;

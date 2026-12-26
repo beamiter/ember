@@ -3404,7 +3404,9 @@ impl TerminalApp {
                     if quick {
                         self.claim_enter_for_prompt_recall();
                     }
-                    if quick && ctrl_only {
+                    if quick && *modifiers == egui::Modifiers::SHIFT {
+                        self.command_palette.request_copy_json();
+                    } else if quick && ctrl_only {
                         self.command_palette.request_copy_matches();
                     } else if !quick || modifiers.is_none() {
                         self.command_palette.request_confirm();

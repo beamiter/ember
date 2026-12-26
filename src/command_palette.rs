@@ -136,6 +136,7 @@ enum Confirmation {
     OpeningAgent,
     Slot(usize),
     AllMatches,
+    JsonMatches,
 }
 
 // Only complete phrases promote an existing command. Name the visible
@@ -1145,6 +1146,12 @@ impl CommandPalette {
         }
     }
 
+    pub fn request_copy_json(&mut self) {
+        if self.quick_select.is_some() {
+            self.confirm_requested = Some(Confirmation::JsonMatches);
+        }
+    }
+
     pub fn request_copy_matches(&mut self) {
         if self.quick_select.is_some() {
             self.confirm_requested = Some(Confirmation::AllMatches);
@@ -1357,6 +1364,7 @@ impl CommandPalette {
                 Confirmation::OpeningAgent => None,
                 Confirmation::Slot(position) => picker.copy_at(position),
                 Confirmation::AllMatches => picker.copy_all(),
+                Confirmation::JsonMatches => picker.copy_json(),
             };
             return text.map(PaletteAction::QuickCopy);
         }
@@ -1664,6 +1672,17 @@ mod tests {
             palette.take_confirm_action(),
             Some(PaletteAction::QuickCopy("/tmp/a\n./b".into()))
         );
+        palette.request_copy_json();
+        palette.set_query("type:url");
+        assert_eq!(
+            palette.take_confirm_action(),
+            Some(PaletteAction::QuickCopy(
+                r#"["https://example.test/?x=1"]"#.into()
+            ))
+        );
+        palette.request_copy_json();
+        palette.set_query("-name:");
+        assert_eq!(palette.take_confirm_action(), None);
         palette.request_confirm();
         palette.set_query("no hits");
         assert_eq!(palette.take_confirm_action(), None);
