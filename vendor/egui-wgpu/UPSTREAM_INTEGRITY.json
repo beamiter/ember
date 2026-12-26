@@ -38,7 +38,7 @@
     },
     "src/egui.wgsl": {
       "upstream_sha256": "3f29892e50fa5363a1945d0d969f130ab5b61add4280d9d711d7902499857a9f",
-      "local_sha256": "5bf11e7f74f57e271c1dbbf20acbf1e93c0cb0e75f3b41ff4976417eb8e75f6e"
+      "local_sha256": "2b5b0f7fbbe6bb802c62aae5ac7c6bdf57367a63afeac417ca0cac8ba0261514"
     },
     "src/lib.rs": {
       "upstream_sha256": "91cdd2d78b4a6b4fd9f6fccd1414a0c1fed8972660a0df2c8ef0bf73077f2b7c",
@@ -46,7 +46,7 @@
     },
     "src/renderer.rs": {
       "upstream_sha256": "f12f5b914c3fe042d025f9ec11e6890607bf774125772b0ae900677cb63465f4",
-      "local_sha256": "657cf8c5bd81650729b4767b9859c86ad7e66c4732e55ec67fada2c626bfafe8"
+      "local_sha256": "bc3234082f1af96e6bcfa0483729be465f91a93ed6218c8453c529baf5d9cbab"
     },
     "src/setup.rs": {
       "upstream_sha256": "c438389fc2b4e8a4d5dfe2eef57c76caed3cb2c199f9f15d7f80b105cf4246bf",
@@ -58,11 +58,11 @@
     },
     "src/winit.rs": {
       "upstream_sha256": "700364b7fe1fe2b8f6b1fc28f1a8cf58b6c78bf63e7849cdfded18461470fe2e",
-      "local_sha256": "f22897e9ac9c2cbb22acf60ad587d10ba00a346b6e76b7d761f377c5bbc1e0c4"
+      "local_sha256": "2ac2130f0daaf1ae2412a0d8bc34747025bc8b05bbf9c413fb8d8952703abb3d"
     },
     "src/winit/stream_layer.rs": {
       "upstream_sha256": null,
-      "local_sha256": "80a8f9527bc4b9e94b5e8d2e6fc0f7b13448fabb08ff9ed77164a39e66123e93"
+      "local_sha256": "c40d659ec7dbfc55dc6f47cefd34f900ea1742721a88e02dc845d0e29c6e7853"
     }
   }
 }

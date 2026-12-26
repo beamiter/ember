@@ -169,3 +169,30 @@ fn fs_main_gamma_framebuffer(in: VertexOutput) -> @location(0) vec4<f32> {
 fn fs_vertex_color(in: VertexOutput) -> @location(0) vec4<f32> {
     return gamma_output(in, in.color);
 }
+
+// Limited-range NV12. Chroma is horizontally cosited on MPEG-2 content,
+// centered in JPEG. Offsets use full-resolution luma pixel units.
+@group(2) @binding(0) var r_chroma: texture_2d<f32>;
+@group(2) @binding(1) var<uniform> nv12: vec4<f32>;
+
+fn nv12_output(in: VertexOutput) -> vec4<f32> {
+    let coord = in.tex_coord + nv12.zw / vec2<f32>(textureDimensions(r_tex_color, 0));
+    let y = (textureSample(r_tex_color, r_tex_sampler, in.tex_coord).r * 255.0 - 16.0) / 219.0;
+    let uv = (textureSample(r_chroma, r_tex_sampler, coord).rg * 255.0 - 128.0) / 224.0;
+    let r = y + 2.0 * (1.0 - nv12.x) * uv.y;
+    let b = y + 2.0 * (1.0 - nv12.y) * uv.x;
+    let g = (y - nv12.x * r - nv12.y * b) / (1.0 - nv12.x - nv12.y);
+    let rgb = clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
+    return gamma_output(in, in.color * vec4<f32>(rgb, 1.0));
+}
+
+@fragment
+fn fs_nv12_gamma(in: VertexOutput) -> @location(0) vec4<f32> {
+    return nv12_output(in);
+}
+
+@fragment
+fn fs_nv12_linear(in: VertexOutput) -> @location(0) vec4<f32> {
+    let color = nv12_output(in);
+    return vec4<f32>(linear_from_gamma_rgb(color.rgb), color.a);
+}

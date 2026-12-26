@@ -415,8 +415,13 @@ reuses its texture cache and requests a redraw at each visible frame deadline.
 For a longer video, run the matching `stream_media.py` sender **inside Ember**.
 It sends a sequence of bounded JTS packets to a single cell placement. The
 receiver decodes in the background, samples the audio clock and drops late
-frames. A hidden stream loses its audio lease. For video without sound pass
-`--mute`. The sender uses FFmpeg and ffprobe on the machine holding the file.
+frames. In the built-in FFmpeg player, hiding the last visible placement
+suspends sound. If decoding continues to progress and the stream is still
+live, reopening it within 60 seconds can resume audio at the current position.
+The five-second visibility watchdog covers missed renewals without explicit
+suspension. The optional VA and host-provided paths manage their own clocks.
+For video without an audio track pass `--mute`. The sender uses FFmpeg and
+ffprobe on the machine holding the file.
 
 On WGPU, a visible stream uses one persistent texture and one upload for each
 new software-decoded frame. Repaints reuse the binding. The Glow fallback
@@ -441,11 +446,42 @@ DMA-BUF features. If the request fails, the normal WGPU device is opened on
 that adapter. The VA decoder and postprocessor must share its Vulkan render
 node. On little-endian systems Ember checks linear AR24 (BGRA) and AB24
 (RGBA) independently for DMA-BUF import and linear filtering. It accepts
-one full-size plane with the negotiated dimensions, format and stride. Tiled
-and multi-plane exports are unsupported. The VA postprocessor converts YUV
-on the GPU. WGPU samples its exported surface without a CPU readback or upload.
-A successful import logs `VA Vulkan DMA-BUF import active` and the format.
-Ember retains each surface until the queue releases ownership. Compressed
+one full-size plane with the negotiated dimensions, format and stride. The
+VA postprocessor converts YUV on the GPU. WGPU samples its exported surface
+without a CPU readback or upload.
+
+For experimental direct sampling, set `JTERM_MEDIA_EMBER=vaapi-nv12` instead.
+This path needs Vulkan 1.2, WGPU NV12 support and a VA decoder that can
+export linear, progressive NV12 with both planes in **one DMA-BUF**. It
+accepts even dimensions, limited-range BT.601 or BT.709 SDR and declared
+MPEG-2 or JPEG chroma siting. The final egui draw samples Y and CbCr directly
+and converts to RGB in its fragment shader. There is no separate
+`vapostproc` surface or CPU pixel upload in this path. Driver-internal copies
+cannot be ruled out. Tiled modifiers and separate plane fds are unsupported.
+If preflight fails, Ember tries the regular VA path before claiming the stream.
+
+Use this opt-in only with an exporter that guarantees exclusive access until
+the client releases the buffer. Ember waits for outstanding read and write
+fences and rejects duplicate imports of an active DMA-BUF. Neither check can
+rule out a *future* decoder read of a reference picture in the decoded picture
+buffer (DPB). If the exporter's DPB behavior is unknown, use the separate
+`vapostproc` output with `JTERM_MEDIA_EMBER=vaapi`.
+
+Use `RUST_LOG=info` to check the selected path and match events by `revision`.
+`VA Vulkan DMA-BUF import active` reports the format and dimensions.
+`VA Vulkan stream path` adds the render node, codec and conversion path.
+Only `NV12` with `converter=shader` identifies the direct path.
+`converter=vapostproc` identifies GPU color conversion to BGRA or RGBA.
+The playback clock starts after the owning viewport submits the first video
+draw through WGPU. Look for `VA Vulkan DMA-BUF first frame submitted`.
+`VA Vulkan stream stopped` reports the stop reason, imported frames, unique
+texture submissions as of worker shutdown, replacements, fence retries
+and skipped duplicate surfaces.
+The retained final frame can be submitted later. These events establish
+native submission only. They cannot establish compositor or monitor scanout.
+
+Ember retains each surface through queue completion. Transient producer
+fence delays are retried while the playback lease remains live. Compressed
 input is read directly into GStreamer buffers. The appsrc queue is limited
 to eight buffers and 128 KiB of payload, whichever is reached first. The optional
 audio branch uses GStreamer's audio sink on the same clock when
@@ -456,10 +492,12 @@ stops because consumed packets cannot be replayed. Each renderer limits VA
 probing and playback to four concurrent workers. A completed stream retained
 in scrollback releases its worker slot.
 
-To test device fallback on X11, run
+To test device fallback and the first-draw submission gate on X11, run
 `cargo test --locked --features vaapi-dmabuf --bin ember native_device_decline_preserves_the_surface_adapter -- --ignored`.
-This test checks the adapter and surface selection. Hardware playback still
-requires a compatible VA device.
+To check both NV12 color matrices using synthetic planes and GPU pixel readback, run
+`cargo test --locked --features vaapi-dmabuf --bin ember nv12_shader_pixels_and_following_rgba_draw -- --ignored --nocapture`.
+Both tests can use a software Vulkan adapter. Hardware playback still requires
+a compatible VA device and real DMA-BUF exports.
 
 Run these sender commands inside Ember.
 
@@ -553,7 +591,7 @@ offers an explicit continuation through the ordinary terminal CLI fallback.
 ## Build and run
 
 Cargo resolves the engine, protocol, media and session core from
-`jterm_core` revision `f7b3eb60321d3fd0f27f973977cd6ddcc0af9b77`.
+`jterm_core` revision `5288f388f6f7984c29dcdf3f96d28688d764d766`.
 The Python sender and test commands above assume a checkout of that revision
 in `../jterm_core`. Ember uses the shared session
 actor for terminal input and PTY output. Its native PTY adapter handles launch,

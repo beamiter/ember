@@ -113,16 +113,17 @@ impl Native {
     }
 
     fn bind(state: &RenderState, source: NativeSource) -> Self {
-        let texture = match &source {
-            NativeSource::Upload(texture) | NativeSource::Host(texture) => texture,
+        let id = match &source {
+            NativeSource::Upload(texture) | NativeSource::Host(texture) => {
+                state.renderer.write().register_native_texture(
+                    &state.device,
+                    &texture.create_view(&Default::default()),
+                    wgpu::FilterMode::Linear,
+                )
+            }
             #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
-            NativeSource::DmaBuf(lease) => &lease.texture,
+            NativeSource::DmaBuf(lease) => lease.bind(state),
         };
-        let id = state.renderer.write().register_native_texture(
-            &state.device,
-            &texture.create_view(&Default::default()),
-            wgpu::FilterMode::Linear,
-        );
         Self {
             renderer: Arc::downgrade(&state.renderer),
             id,
@@ -450,9 +451,14 @@ impl Cache {
                 if let Some(frame) = self.vaapi.poll(image, owner.then_some((state, ctx))) {
                     // A worker owns this stream. While waiting, retain the last
                     // image, including the final frame after pipeline shutdown.
-                    if let Some(lease) = frame {
+                    if let Some(frame) = frame {
                         self.evict(key);
-                        let view = Native::bind(state, NativeSource::DmaBuf(lease));
+                        let view = Native::bind(state, NativeSource::DmaBuf(frame.lease));
+                        state.renderer.write().track_video_submission(
+                            view.id,
+                            ctx.viewport_id(),
+                            frame.submitted,
+                        );
                         self.insert(image, key, 0, Texture::Native(view));
                     }
                     return self

@@ -237,6 +237,10 @@ impl Default for RendererOptions {
 pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
     vertex_color_pipeline: Option<wgpu::RenderPipeline>,
+    #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+    nv12_pipeline: wgpu::RenderPipeline,
+    #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+    nv12_chroma: HashMap<epaint::TextureId, wgpu::BindGroup>,
 
     index_buffer: SlicedBuffer,
     vertex_buffer: SlicedBuffer,
@@ -256,6 +260,14 @@ pub struct Renderer {
     pub(crate) managed_revision: Option<u64>,
     #[cfg(feature = "winit")]
     pub(crate) stream_pass: Option<(egui::ViewportId, u64, epaint::TextureId)>,
+    #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf", feature = "winit"))]
+    pub(crate) pending_video: HashMap<
+        epaint::TextureId,
+        (
+            egui::ViewportId,
+            std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        ),
+    >,
     samplers: HashMap<epaint::textures::TextureOptions, wgpu::Sampler>,
 
     options: RendererOptions,
@@ -557,11 +569,11 @@ impl Renderer {
                 bias: wgpu::DepthBiasState::default(),
             });
 
-        let create_pipeline = |vertex_colors: bool| {
+        let create_pipeline = |layout: &wgpu::PipelineLayout, vertex_colors: bool, video: bool| {
             profiling::scope!("create_render_pipeline");
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("egui_pipeline"),
-                layout: Some(&pipeline_layout),
+                layout: Some(layout),
                 vertex: wgpu::VertexState {
                     entry_point: Some("vs_main"),
                     module: &module,
@@ -593,7 +605,9 @@ impl Renderer {
 
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
-                    entry_point: Some(if vertex_colors {
+                    entry_point: Some(if video {
+                        if output_color_format.is_srgb() { "fs_nv12_linear" } else { "fs_nv12_gamma" }
+                    } else if vertex_colors {
                         "fs_vertex_color"
                     } else if output_color_format.is_srgb() {
                         log::warn!("Detected a linear (sRGBA aware) framebuffer {output_color_format:?}. egui prefers Rgba8Unorm or Bgra8Unorm");
@@ -631,9 +645,51 @@ impl Renderer {
             (core::mem::size_of::<u32>() * 1024 * 3) as _;
 
         Self {
-            pipeline: create_pipeline(false),
+            pipeline: create_pipeline(&pipeline_layout, false, false),
             vertex_color_pipeline: (software && !output_color_format.is_srgb())
-                .then(|| create_pipeline(true)),
+                .then(|| create_pipeline(&pipeline_layout, true, false)),
+            #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+            nv12_pipeline: {
+                // Group 1 uses the ordinary native texture and sampler for Y.
+                // Group 2 is only consumed while drawing the NV12 binding.
+                let chroma = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("NV12 chroma and matrix"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                multisampled: false,
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Buffer {
+                                has_dynamic_offset: false,
+                                min_binding_size: NonZeroU64::new(16),
+                                ty: wgpu::BufferBindingType::Uniform,
+                            },
+                            count: None,
+                        },
+                    ],
+                });
+                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("egui NV12"),
+                    bind_group_layouts: &[
+                        Some(&uniform_bind_group_layout),
+                        Some(&texture_bind_group_layout),
+                        Some(&chroma),
+                    ],
+                    immediate_size: 0,
+                });
+                create_pipeline(&layout, false, true)
+            },
+            #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+            nv12_chroma: HashMap::default(),
             vertex_buffer: SlicedBuffer {
                 buffer: create_vertex_buffer(device, VERTEX_BUFFER_START_CAPACITY),
                 slices: Vec::with_capacity(64),
@@ -655,6 +711,8 @@ impl Renderer {
             managed_revision: Some(0),
             #[cfg(feature = "winit")]
             stream_pass: None,
+            #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf", feature = "winit"))]
+            pending_video: HashMap::default(),
             samplers: HashMap::default(),
             options,
             callback_resources: CallbackResources::default(),
@@ -674,6 +732,21 @@ impl Renderer {
         self.stream_pass = Some((id, pass, texture));
     }
 
+    /// Count this native texture once, after a draw in its owning viewport
+    /// reaches Queue::present. Replacing or freeing the binding cancels it.
+    /// Submission does not guarantee visibility or compositor scanout.
+    #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf", feature = "winit"))]
+    pub fn track_video_submission(
+        &mut self,
+        id: epaint::TextureId,
+        owner: egui::ViewportId,
+        submitted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        if matches!(id, epaint::TextureId::User(_)) && self.textures.contains_key(&id) {
+            self.pending_video.insert(id, (owner, submitted));
+        }
+    }
+
     /// Executes the egui renderer onto an existing wgpu renderpass.
     ///
     /// Note that the lifetime of `render_pass` is `'static` which requires a call to [`wgpu::RenderPass::forget_lifetime`].
@@ -690,7 +763,7 @@ impl Renderer {
         paint_jobs: &[epaint::ClippedPrimitive],
         screen_descriptor: &ScreenDescriptor,
     ) {
-        self.render_from_mesh(render_pass, paint_jobs, screen_descriptor, 0);
+        self.render_from_mesh(render_pass, paint_jobs, screen_descriptor, 0, |_| {});
     }
 
     // update_buffers allocates slices only for meshes (including fully
@@ -701,6 +774,7 @@ impl Renderer {
         paint_jobs: &[epaint::ClippedPrimitive],
         screen_descriptor: &ScreenDescriptor,
         offset: usize,
+        mut drawn: impl FnMut(epaint::TextureId),
     ) {
         profiling::function_scope!();
 
@@ -777,6 +851,12 @@ impl Renderer {
                             }
                         }
                         render_pass.set_bind_group(1, bind_group, &[]);
+                        #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+                        if let Some(chroma) = self.nv12_chroma.get(&mesh.texture_id) {
+                            render_pass.set_pipeline(&self.nv12_pipeline);
+                            render_pass.set_bind_group(2, chroma, &[]);
+                            needs_reset = true;
+                        }
                         render_pass.set_index_buffer(
                             self.index_buffer.buffer.slice(
                                 index_buffer_slice.start as u64..index_buffer_slice.end as u64,
@@ -790,6 +870,9 @@ impl Renderer {
                             ),
                         );
                         render_pass.draw_indexed(0..mesh.indices.len() as u32, 0, 0..1);
+                        if mesh.indices.len() >= 3 {
+                            drawn(mesh.texture_id);
+                        }
                     } else {
                         log::warn!("Missing texture: {:?}", mesh.texture_id);
                     }
@@ -848,6 +931,10 @@ impl Renderer {
         image_delta: &epaint::ImageDelta,
     ) {
         profiling::function_scope!();
+        #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+        self.nv12_chroma.remove(&id);
+        #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf", feature = "winit"))]
+        self.pending_video.remove(&id);
 
         #[cfg(feature = "winit")]
         if matches!(id, epaint::TextureId::Managed(_)) {
@@ -990,6 +1077,10 @@ impl Renderer {
     }
 
     pub fn free_texture(&mut self, id: &epaint::TextureId) {
+        #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+        self.nv12_chroma.remove(id);
+        #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf", feature = "winit"))]
+        self.pending_video.remove(id);
         #[cfg(feature = "winit")]
         if matches!(id, epaint::TextureId::Managed(_)) {
             self.managed_revision = self.managed_revision.and_then(|n| n.checked_add(1));
@@ -1005,6 +1096,47 @@ impl Renderer {
     /// [`epaint::Context::load_texture`](https://docs.rs/egui/latest/egui/struct.Context.html#method.load_texture).
     pub fn texture(&self, id: &epaint::TextureId) -> Option<&Texture> {
         self.textures.get(id)
+    }
+
+    /// Bind limited-range SDR luma (R8) and interleaved CbCr (RG8) for
+    /// conversion in the final draw. The chroma plane has half the dimensions.
+    #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+    pub fn register_nv12(
+        &mut self,
+        device: &wgpu::Device,
+        y: &wgpu::TextureView,
+        uv: &wgpu::TextureView,
+        bt709: bool,
+        cosited_left: bool,
+    ) -> epaint::TextureId {
+        let id = self.register_native_texture(device, y, wgpu::FilterMode::Linear);
+        let (kr, kb) = if bt709 {
+            (0.2126_f32, 0.0722_f32)
+        } else {
+            (0.299, 0.114)
+        };
+        let shift = if cosited_left { 0.5 } else { 0.0 };
+        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("NV12 colorimetry"),
+            contents: bytemuck::cast_slice(&[kr, kb, shift, 0.0]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("NV12 chroma"),
+            layout: &self.nv12_pipeline.get_bind_group_layout(2),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(uv),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: params.as_entire_binding(),
+                },
+            ],
+        });
+        self.nv12_chroma.insert(id, group);
+        id
     }
 
     /// Registers a [`wgpu::Texture`] with a [`epaint::TextureId`].
@@ -1117,6 +1249,10 @@ impl Renderer {
         id: epaint::TextureId,
     ) {
         profiling::function_scope!();
+        #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+        self.nv12_chroma.remove(&id);
+        #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf", feature = "winit"))]
+        self.pending_video.remove(&id);
 
         // A foreign binding may change behind our back. If it replaces
         // a managed texture, stop caching for the rest of this renderer's life.

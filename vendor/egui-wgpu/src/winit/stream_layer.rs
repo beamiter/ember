@@ -29,6 +29,7 @@ pub(super) struct Cache {
     prefix: Vec<ClippedPrimitive>,
     texture: Option<CaptureState>,
     ready: bool,
+    stable: usize,
 }
 
 fn supported(screen: &ScreenDescriptor, extent: wgpu::Extent3d, format: TextureFormat) -> bool {
@@ -89,17 +90,24 @@ impl Cache {
         self.previous = None;
         self.prefix = Vec::new();
         self.ready = false;
+        self.stable = 0;
     }
 
-    // Only allocate and populate a texture on a repeated frame. For changing
-    // content, paint the entire frame directly and retain no stale pixels.
+    // A cursor or a status overlay can animate after a large static
+    // background. Cache only the leading meshes that still compare equal.
+    // Whenever the boundary changes, repaint the layer before sampling it.
     fn repeated(&mut self, key: Key, prefix: &[ClippedPrimitive]) -> bool {
-        if self.previous.as_ref() == Some(&key)
-            && self.prefix.len() == prefix.len()
-            && self.prefix.iter().zip(prefix).all(|(a, b)| identical(a, b))
+        let common = if self.previous.as_ref() == Some(&key)
+            && (self.ready || self.prefix.len() == prefix.len())
         {
-            return true;
-        }
+            self.prefix
+                .iter()
+                .zip(prefix)
+                .take_while(|(a, b)| identical(a, b))
+                .count()
+        } else {
+            0
+        };
         if self
             .previous
             .as_ref()
@@ -108,9 +116,11 @@ impl Cache {
             self.texture = None;
         }
         self.previous = Some(key);
-        self.prefix = prefix.to_vec();
-        self.ready = false;
-        false
+        self.prefix.truncate(common);
+        self.prefix.extend_from_slice(&prefix[common..]);
+        self.ready &= common > 0 && common == self.stable;
+        self.stable = common;
+        common > 0
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -164,13 +174,14 @@ impl Cache {
             "{:?} {} meshes={} jobs={}",
             viewport,
             if !repeated { "miss" } else if self.ready { "hit" } else { "populate" },
-            prefix.len(),
+            self.stable,
             jobs.len(),
         );
         if !repeated {
             return None;
         }
 
+        let prefix = &prefix[..self.stable];
         let layer = self
             .texture
             .get_or_insert_with(|| CaptureState::new(device, target));
@@ -278,6 +289,42 @@ mod tests {
             assert!(!cache.repeated(key(), &[other]), "changed geometry {test}");
             assert!(!cache.ready, "stale layer {test}");
         }
+    }
+
+    #[test]
+    fn changing_overlay_reuses_only_the_identical_background() {
+        let mut cache = Cache::default();
+        let mut jobs = [mesh(TextureId::Managed(0)), mesh(TextureId::Managed(1))];
+        assert!(!cache.repeated(key(), &jobs));
+        assert!(cache.repeated(key(), &jobs));
+        assert_eq!(cache.stable, 2);
+        cache.ready = true;
+
+        jobs[1].clip_rect.max.x -= 1.0;
+        assert!(cache.repeated(key(), &jobs));
+        assert_eq!(cache.stable, 1);
+        assert!(!cache.ready, "must erase the previous overlay");
+        cache.ready = true;
+        jobs[1].clip_rect.max.x -= 1.0;
+        assert!(cache.repeated(key(), &jobs));
+        assert!(cache.ready, "reuse just the static layer");
+        assert_eq!(cache.stable, 1);
+
+        assert!(cache.repeated(key(), &jobs));
+        assert_eq!(cache.stable, 2);
+        assert!(
+            !cache.ready,
+            "rebuild before skipping the now stable overlay"
+        );
+        cache.ready = true;
+        assert!(cache.repeated(key(), &jobs[..1]));
+        assert_eq!(cache.stable, 1);
+        assert!(!cache.ready);
+        cache.ready = true;
+        jobs[0].clip_rect.max.x -= 1.0;
+        assert!(!cache.repeated(key(), &jobs));
+        assert_eq!(cache.stable, 0);
+        assert!(!cache.ready);
     }
 
     #[test]

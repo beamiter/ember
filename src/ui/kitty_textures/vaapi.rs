@@ -9,7 +9,7 @@ use std::{
     collections::HashMap,
     io::{self, Read},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, Weak,
     },
     thread,
@@ -19,13 +19,21 @@ use std::{
 mod vulkan;
 pub(super) use vulkan::Lease;
 
+fn direct_requested() -> bool {
+    std::env::var_os("JTERM_MEDIA_EMBER").is_some_and(|v| v == "vaapi-nv12")
+}
+
 fn requested() -> bool {
-    std::env::var_os("JTERM_MEDIA_EMBER").is_some_and(|v| v == "vaapi")
+    std::env::var_os("JTERM_MEDIA_EMBER").is_some_and(|v| v == "vaapi" || v == "vaapi-nv12")
         && std::env::var_os("JTERM_MEDIA_HWACCEL").is_none_or(|v| v == "auto" || v == "vaapi")
 }
 
 pub(crate) fn setup(default: &WgpuSetup) -> Option<WgpuSetup> {
-    if !requested() || !std::path::Path::new("/dev/dri").is_dir() {
+    if !requested() {
+        return None;
+    }
+    if !std::path::Path::new("/dev/dri").is_dir() {
+        log::info!("VA Vulkan unavailable: no /dev/dri, using the regular player");
         return None;
     }
     let WgpuSetup::CreateNew(config) = default else {
@@ -49,7 +57,7 @@ struct Player {
 
 struct Mailbox {
     visible: Instant,
-    presented: bool,
+    submitted: Arc<AtomicUsize>,
     pending: Option<Lease>,
     // Before stream ownership transfers, failure leaves FFmpeg available.
     fallback: bool,
@@ -61,12 +69,32 @@ impl Mailbox {
         if !attached {
             return false;
         }
-        if !self.presented {
+        if self.submitted.load(Ordering::Acquire) == 0 {
             // Keep both sinks paused while a cold compositor starts up.
             return now.saturating_duration_since(progress) < Duration::from_secs(60);
         }
         now.saturating_duration_since(self.visible) < Duration::from_secs(5)
             && (!playing || now.saturating_duration_since(progress) < Duration::from_secs(10))
+    }
+}
+
+pub(super) struct Frame {
+    pub(super) lease: Lease,
+    pub(super) submitted: Arc<AtomicUsize>,
+}
+
+struct Wake {
+    ctx: egui::Context,
+    viewport: egui::ViewportId,
+    revision: u64,
+}
+
+impl Wake {
+    fn notify(&self) {
+        // The frame is already ready. A zero delay also schedules a second,
+        // redundant settling pass. Target the owner even during a child pass.
+        self.ctx
+            .request_repaint_after_for(Duration::from_nanos(1), self.viewport);
     }
 }
 
@@ -89,7 +117,7 @@ impl Streams {
         &mut self,
         image: &KittyImage,
         owner: Option<(&RenderState, &egui::Context)>,
-    ) -> Option<Option<Lease>> {
+    ) -> Option<Option<Frame>> {
         let Some((state, ctx)) = owner else {
             // A hidden root or observer may reuse an existing VA binding, but
             // cannot start a worker, renew visibility or consume its preroll.
@@ -112,7 +140,7 @@ impl Streams {
             let permit = self.reserve_worker()?;
             let shared = Arc::new(Mutex::new(Mailbox {
                 visible: Instant::now(),
-                presented: false,
+                submitted: Arc::default(),
                 pending: None,
                 fallback: false,
                 ended: false,
@@ -122,17 +150,27 @@ impl Streams {
             let worker_source = weak.clone();
             let device = state.device.clone();
             let queue = state.queue.clone();
-            let repaint = ctx.clone();
+            let repaint = Wake {
+                ctx: ctx.clone(),
+                viewport: ctx.viewport_id(),
+                revision: image.revision,
+            };
             thread::Builder::new()
                 .name("ember-vaapi".to_owned())
                 .spawn(move || {
                     let claimed = play(&worker_source, &mailbox, &device, &queue, &repaint, size);
+                    if claimed.is_none() {
+                        log::info!(
+                            "VA Vulkan probe declined before stream claim: revision={}",
+                            repaint.revision
+                        );
+                    }
                     if let Ok(mut status) = mailbox.lock() {
                         status.fallback = claimed.is_none();
                         status.ended = true;
                     }
                     drop(permit);
-                    repaint.request_repaint();
+                    repaint.notify();
                 })
                 .ok()?;
             self.players.insert(
@@ -158,15 +196,19 @@ impl Streams {
                 .pending
                 .take()
                 .filter(|lease| lease.belongs_to(state));
-            status.presented |= ready.is_some();
-            ready
+            // Handing a texture to egui does not submit it. An offscreen or
+            // discarded pass must not start either sink's playback clock.
+            ready.map(|lease| Frame {
+                lease,
+                submitted: status.submitted.clone(),
+            })
         };
         Some(sample)
     }
 }
 
-// Keep VA surfaces through color conversion. Only offer single-plane
-// linear layouts that the selected Vulkan device can import and filter.
+// Direct VA exports have a separate caps path. Never let negotiation
+// silently add a converter or supply CPU memory instead of a DMA-BUF.
 fn launch(av1: bool, audio: bool, (w, h): (u32, u32), formats: &[vulkan::Format]) -> String {
     let format_list = formats
         .iter()
@@ -174,12 +216,22 @@ fn launch(av1: bool, audio: bool, (w, h): (u32, u32), formats: &[vulkan::Format]
         .collect::<Vec<_>>()
         .join(",");
     let codec = if av1 { "av1" } else { "h264" };
+    let direct = formats == [vulkan::Format::Nv12];
+    let (convert, color) = if direct {
+        (String::new(), ",colorimetry=(string){bt601,bt709},chroma-site=(string){mpeg2,jpeg},interlace-mode=progressive")
+    } else {
+        (
+            format!(
+                "video/x-raw(memory:VAMemory),width={w},height={h} ! vapostproc name=convert ! "
+            ),
+            "",
+        )
+    };
     let queue = "queue max-size-buffers=12 max-size-bytes=524288 max-size-time=300000000";
     let mut pipeline = format!(
         "appsrc name=input format=bytes block=true max-buffers=8 max-bytes=131072 ! matroskademux name=d \
          d.video_0 ! video/x-{codec},width={w},height={h} ! {queue} ! {codec}parse ! \
-         va{codec}dec name=decoder ! video/x-raw(memory:VAMemory),width={w},height={h} ! \
-         vapostproc name=convert ! video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=(string){{{format_list}}},width={w},height={h} ! \
+         va{codec}dec name=decoder ! {convert}video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=(string){{{format_list}}},width={w},height={h}{color} ! \
          appsink name=video sync=true max-buffers=2 drop=true wait-on-eos=false enable-last-sample=false"
     );
     if audio {
@@ -199,20 +251,32 @@ impl Drop for Running {
     }
 }
 
-fn play(
-    source: &Weak<Playback>,
-    mailbox: &Arc<Mutex<Mailbox>>,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    ctx: &egui::Context,
+fn supports_direct(available: &gst::CapsRef, wanted: &gst::CapsRef) -> bool {
+    // A wildcard source-pad template says nothing about the actual driver's
+    // DMA-BUF formats. Test the explicit structure together with its features.
+    !wanted.is_any()
+        && available.iter_with_features().any(|(s, features)| {
+            !features.is_any()
+                && features.contains("memory:DMABuf")
+                && s.has_field("drm-format")
+                && gst::Caps::builder_full()
+                    .structure_with_features(s.to_owned(), features.to_owned())
+                    .build()
+                    .can_intersect(wanted)
+        })
+}
+
+fn prepare(
+    av1: bool,
+    audio: bool,
     size: (u32, u32),
-) -> Option<()> {
-    let supported = vulkan::compatible_device(device, size)?;
-    let playback = source.upgrade()?;
-    let info = media::stream_info(playback.raster())?;
-    let audio = info.has_audio && std::env::var_os("JTERM_MEDIA_AUDIO").is_some_and(|v| v == "1");
-    gst::init().ok()?;
-    let description = launch(info.av1, audio, size, &supported.formats);
+    formats: &[vulkan::Format],
+    render_node: (u32, u32),
+) -> Option<(Running, AppSrc, AppSink)> {
+    if formats.is_empty() {
+        return None;
+    }
+    let description = launch(av1, audio, size, formats);
     let pipeline = gst::parse::launch(&description)
         .ok()?
         .downcast::<gst::Pipeline>()
@@ -229,26 +293,65 @@ fn play(
             })
             .build(),
     );
-    let bus = pipeline.bus()?;
+
     pipeline.set_state(gst::State::Ready).ok()?;
     for name in ["decoder", "convert"] {
+        if name == "convert" && formats == [vulkan::Format::Nv12] {
+            continue;
+        }
         use std::os::unix::fs::MetadataExt;
         let element = pipeline.by_name(name)?;
         element.find_property("device-path")?;
         let path = element.property::<Option<String>>("device-path")?;
         let node = std::fs::metadata(path).ok()?.rdev();
-        if (libc::major(node), libc::minor(node)) != supported.node {
+        if (libc::major(node), libc::minor(node)) != render_node {
             return None;
         }
         let pad = element.static_pad("src")?;
         let available = pad.query_caps(None);
-        if available.is_any() || !available.can_intersect(&pad.peer_query_caps(None)) {
+        let wanted = pad.peer_query_caps(None);
+        if available.is_any()
+            || !available.can_intersect(&wanted)
+            || (formats == [vulkan::Format::Nv12] && !supports_direct(&available, &wanted))
+        {
             return None;
         }
     }
     // All allocations and plugin discovery are on a worker. Both sinks use
     // the same GStreamer clock, including for variable-rate video.
     pipeline.set_state(gst::State::Paused).ok()?;
+    Some((running, input, sink))
+}
+
+fn play(
+    source: &Weak<Playback>,
+    mailbox: &Arc<Mutex<Mailbox>>,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    wake: &Wake,
+    size: (u32, u32),
+) -> Option<()> {
+    let supported = vulkan::compatible_device(device, size)?;
+    let playback = source.upgrade()?;
+    let info = media::stream_info(playback.raster())?;
+    let audio = info.has_audio && std::env::var_os("JTERM_MEDIA_AUDIO").is_some_and(|v| v == "1");
+    gst::init().ok()?;
+    // No compressed bytes have been consumed yet. If the requested VA
+    // decoder cannot export NV12, retain the original postprocessor path.
+    let direct = [vulkan::Format::Nv12];
+    let ((running, input, sink), formats) = [direct.as_slice(), supported.formats.as_slice()]
+        .into_iter()
+        .filter(|f| *f != direct || supported.direct_nv12)
+        .find_map(|formats| {
+            prepare(info.av1, audio, size, formats, supported.node).map(|ready| (ready, formats))
+        })?;
+    let pipeline = &running.0;
+    let bus = pipeline.bus()?;
+    let converter = if formats == direct {
+        "shader"
+    } else {
+        "vapostproc"
+    };
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let stopped = running.1.clone();
     thread::Builder::new()
@@ -269,45 +372,63 @@ fn play(
     // Count the visible surface, the mailbox and all in-flight releases.
     // One reference stays on this worker and at most four belong to frames.
     let slots = Arc::new(());
-    let mut imported = false;
+    let mut imported = 0_u64;
+    let mut replaced = 0_u64;
+    let mut superseded = 0_u64;
+    let mut fence_retries = 0_u64;
+    let mut repeated = 0_u64;
+    let revision = wake.revision;
     let mut playing = false;
     let mut eos = false;
     let mut preroll: Option<gst::Sample> = None;
     let mut deferred = None;
-    loop {
+    let reason = 'playback: loop {
         // Drain the bus even when there is no GLib main loop.
         for msg in bus.iter() {
             match msg.view() {
                 gst::MessageView::Error(e) => {
                     log::warn!("VA stream ended: {}", e.error());
-                    return Some(());
+                    break 'playback "pipeline-error";
                 }
                 gst::MessageView::Eos(_) => eos = true,
                 _ => {}
             }
         }
         let Ok(status) = mailbox.lock() else {
-            break;
+            break "mailbox-error";
         };
         let attached = source.strong_count() > 0 && Arc::strong_count(mailbox) > 1;
         if !status.live(Instant::now(), last, attached, playing) {
-            break;
+            break if attached {
+                "lease-expired"
+            } else {
+                "detached"
+            };
         }
-        let presented = status.presented;
+        let presented = status.submitted.load(Ordering::Acquire) > 0;
         drop(status);
         if !playing && presented {
             if pipeline.set_state(gst::State::Playing).is_err() {
-                break;
+                break "clock-error";
             }
+            log::info!(
+                "VA Vulkan DMA-BUF first frame submitted: revision={revision} audio={audio}"
+            );
             last = Instant::now();
             playing = true;
         }
-        let timeout = gst::ClockTime::from_mseconds(50);
+        let timeout = if deferred.is_some() {
+            gst::ClockTime::ZERO
+        } else {
+            gst::ClockTime::from_mseconds(50)
+        };
         let next = if playing {
             sink.try_pull_sample(timeout)
-        } else if imported {
+        } else if imported != 0 {
             thread::sleep(Duration::from_millis(8));
             continue;
+        } else if deferred.is_some() {
+            None // Retry the exact preroll surface until it becomes readable.
         } else {
             sink.try_pull_preroll(timeout)
         };
@@ -328,7 +449,9 @@ fn play(
             }
             // Never stall the compressed/audio queues behind a late paint.
             // Retain only the newest sample, including the final one at EOS.
-            deferred = Some(sample);
+            if deferred.replace(sample).is_some() {
+                superseded += 1;
+            }
         }
         if deferred.is_some() {
             if Arc::strong_count(&slots) > 4 {
@@ -339,44 +462,96 @@ fn play(
                 }
             }
             let sample = deferred.take().expect("one deferred sample");
-            let Some(lease) = Lease::import(
-                device,
-                queue,
-                sample,
-                size,
-                slots.clone(),
-                &supported.formats,
-            ) else {
-                log::warn!("VA producer returned an incompatible or unsignalled DMA-BUF");
-                break;
+            let lease = match Lease::import(device, queue, &sample, size, slots.clone(), formats) {
+                Ok(lease) => lease,
+                Err(vulkan::ImportError::Pending) => {
+                    deferred = Some(sample);
+                    fence_retries += 1;
+                    continue;
+                }
+                Err(vulkan::ImportError::AlreadyAcquired) if playing => {
+                    // Repeated presentations can reference the same surface
+                    // via a distinct buffer or fd. Keep the current picture
+                    // and let queued releases run instead of reacquiring.
+                    repeated += 1;
+                    let _ = device.poll(wgpu::PollType::Poll);
+                    continue;
+                }
+                Err(error) => {
+                    log::warn!("VA producer returned a rejected DMA-BUF: revision={revision} stage={error:?}");
+                    break "import-error";
+                }
             };
-            if !imported {
+            if imported == 0 {
                 log::info!(
                     "VA Vulkan DMA-BUF import active: linear {:?} {}x{}",
                     lease.texture.format(),
                     size.0,
-                    size.1
+                    size.1,
                 );
-                imported = true;
+                log::info!(
+                    "VA Vulkan stream path: revision={revision} codec={} format={:?} node={}:{} converter={converter}",
+                    if info.av1 { "av1" } else { "h264" },
+                    lease.texture.format(),
+                    supported.node.0,
+                    supported.node.1,
+                );
             }
+            imported += 1;
             last = Instant::now();
             let Ok(mut status) = mailbox.lock() else {
-                break;
+                break "mailbox-error";
             };
             let retired = status.pending.replace(lease);
             drop(status);
+            if retired.is_some() {
+                replaced += 1;
+            }
             drop(retired);
-            ctx.request_repaint();
+            wake.notify();
         } else if sink.is_eos() {
             // The last video frame can precede the final Opus packets. Keep
             // the audio clock running until both sinks report completion.
             if eos || !audio {
-                break;
+                break "eos";
             }
             thread::sleep(Duration::from_millis(10));
         }
+    };
+    // The final texture can outlive the pipeline and be submitted later.
+    if let Ok(status) = mailbox.lock() {
+        let submitted = status.submitted.load(Ordering::Acquire);
+        log::info!("VA Vulkan stream stopped: revision={revision} reason={reason} imported={imported} submitted_at_stop={submitted} pending_replaced={replaced} deferred_replaced={superseded} fence_retries={fence_retries} duplicate_surface={repeated}");
     }
     Some(())
+}
+
+#[test]
+fn frame_ready_requests_one_pass_in_the_owning_viewport() {
+    let wake = Wake {
+        ctx: egui::Context::default(),
+        viewport: egui::ViewportId::from_hash_of("video"),
+        revision: 1,
+    };
+    let paint = |notify| {
+        let mut input = egui::RawInput {
+            viewport_id: wake.viewport,
+            ..Default::default()
+        };
+        input.viewports.insert(wake.viewport, Default::default());
+        let mut output = wake.ctx.run_ui(input, |_| {
+            if notify {
+                wake.notify();
+            }
+        });
+        output.textures_delta.clear();
+        output.viewport_output[&wake.viewport].repaint_delay
+    };
+    for _ in 0..4 {
+        paint(false);
+    }
+    assert_eq!(paint(true), Duration::ZERO);
+    assert_eq!(paint(false), Duration::MAX);
 }
 
 #[test]
@@ -390,7 +565,7 @@ fn passive_poll_preserves_va_binding_and_never_claims_the_stream() {
     let last = Instant::now() - Duration::from_secs(1);
     let shared = Arc::new(Mutex::new(Mailbox {
         visible: last,
-        presented: false,
+        submitted: Arc::default(),
         pending: None,
         fallback: false,
         ended: false,
@@ -406,13 +581,15 @@ fn passive_poll_preserves_va_binding_and_never_claims_the_stream() {
     for (presented, ended) in [(false, false), (true, false), (true, true)] {
         {
             let mut status = shared.lock().unwrap();
-            status.presented = presented;
+            status
+                .submitted
+                .store(usize::from(presented), Ordering::Release);
             status.ended = ended;
         }
         assert!(matches!(streams.poll(&image, None), Some(None)));
         let status = shared.lock().unwrap();
         assert_eq!(status.visible, last);
-        assert_eq!(status.presented, presented);
+        assert_eq!(status.submitted.load(Ordering::Acquire) > 0, presented);
     }
 
     shared.lock().unwrap().fallback = true;
@@ -427,7 +604,7 @@ fn lease_allows_cold_preroll_and_transient_stalls_but_not_detach() {
     let start = Instant::now();
     let mut mailbox = Mailbox {
         visible: start,
-        presented: false,
+        submitted: Arc::default(),
         pending: None,
         ended: false,
         fallback: false,
@@ -436,7 +613,7 @@ fn lease_allows_cold_preroll_and_transient_stalls_but_not_detach() {
     assert!(mailbox.live(at(59), start, true, false));
     assert!(!mailbox.live(at(60), start, true, false));
     assert!(!mailbox.live(at(1), start, false, false));
-    mailbox.presented = true;
+    mailbox.submitted.store(1, Ordering::Release);
     assert!(mailbox.live(at(4), start, true, true));
     assert!(!mailbox.live(at(5), start, true, true));
     assert!(!mailbox.live(at(1), start, false, true));
@@ -496,6 +673,38 @@ fn appsrc_owns_the_original_packet_allocation() {
 }
 
 #[test]
+fn direct_caps_exclude_unsupported_layouts_before_stream_claim() {
+    gst::init().unwrap();
+    for av1 in [false, true] {
+        let text = launch(av1, true, (320, 180), &[vulkan::Format::Nv12]);
+        assert!(!text.contains("vapostproc"));
+        assert!(!text.contains("memory:VAMemory"));
+        let wanted: gst::Caps = text
+            .split(" ! ")
+            .find(|s| s.starts_with("video/x-raw(memory:DMABuf)"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let prefix = "video/x-raw(memory:DMABuf),format=DMA_DRM";
+        let source = |tail: &str| format!("{prefix}{tail}").parse::<gst::Caps>().unwrap();
+        assert!(supports_direct(
+            &source(",drm-format=(string){NV12,AB24}"),
+            &wanted
+        ));
+        assert!(!supports_direct(&gst::Caps::new_any(), &wanted));
+        for tail in [
+            "",
+            ",drm-format=P010",
+            ",drm-format=NV12:0x0100000000000002",
+            ",drm-format=NV12,colorimetry=bt2020",
+            ",drm-format=NV12,width=640",
+        ] {
+            assert!(!supports_direct(&source(tail), &wanted));
+        }
+    }
+}
+
+#[test]
 fn va_chain_is_explicit_and_never_admits_system_memory() {
     gst::init().unwrap();
     let formats = [vulkan::Format::Ar24, vulkan::Format::Ab24];
@@ -537,7 +746,7 @@ fn completed_streams_and_failed_probes_do_not_consume_worker_permits() {
                 source: Weak::new(),
                 shared: Arc::new(Mutex::new(Mailbox {
                     visible: Instant::now(),
-                    presented: id % 2 == 0,
+                    submitted: Arc::new(AtomicUsize::new(usize::from(id % 2 == 0))),
                     pending: None,
                     fallback: id % 2 != 0,
                     ended: true,

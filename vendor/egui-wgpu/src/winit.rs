@@ -677,6 +677,8 @@ impl Painter {
         };
 
         let mut capture_buffer = None;
+        #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+        let mut video_draws = ahash::HashMap::default();
         {
             let renderer = render_state.renderer.read();
 
@@ -773,17 +775,29 @@ impl Painter {
             // Since we don't pass it on to the renderer, we should be perfectly safe against this mistake here!
             {
                 let mut pass = render_pass.forget_lifetime();
-                if let Some((layer, count)) = copied {
+                let offset = if let Some((layer, count)) = copied {
                     layer.blit(&mut pass);
-                    renderer.render_from_mesh(
-                        &mut pass,
-                        &clipped_primitives[count..],
-                        &screen_descriptor,
-                        count,
-                    );
+                    count
                 } else {
-                    renderer.render(&mut pass, clipped_primitives, &screen_descriptor);
-                }
+                    0
+                };
+                #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+                let drawn = |id| {
+                    if let Some((owner, counter)) = renderer.pending_video.get(&id)
+                        && *owner == viewport_id
+                    {
+                        video_draws.insert(id, counter.clone());
+                    }
+                };
+                #[cfg(not(all(target_os = "linux", feature = "vaapi-dmabuf")))]
+                let drawn = |_| {};
+                renderer.render_from_mesh(
+                    &mut pass,
+                    &clipped_primitives[offset..],
+                    &screen_descriptor,
+                    offset,
+                    drawn,
+                );
             }
 
             if capture && let Some(capture_state) = &mut self.screen_capture_state {
@@ -874,6 +888,21 @@ impl Painter {
                 window.finish_native_frame_feedback(pass, published);
             }
             self.last_presented_viewport = Some(viewport_id);
+            // Count only the actual on-screen pass, once per registered
+            // texture. Updates, frees and other viewports cannot acknowledge it.
+            #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+            if !video_draws.is_empty() {
+                let mut renderer = render_state.renderer.write();
+                for (id, counter) in video_draws {
+                    if let Some((owner, pending)) = renderer.pending_video.get(&id)
+                        && *owner == viewport_id
+                        && Arc::ptr_eq(pending, &counter)
+                    {
+                        renderer.pending_video.remove(&id);
+                        counter.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            }
             let elapsed = start.elapsed();
             vsync_sec += elapsed.as_secs_f32();
             trace_workspace_wait(&self.context, "wgpu_present_and_publication", elapsed);

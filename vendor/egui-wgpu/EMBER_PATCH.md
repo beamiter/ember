@@ -32,6 +32,18 @@ this feature. Existing devices and adapter selection are unchanged.
 On upgrades, exercise the surface-compatible fallback from Ember under X11
 and check the optional hardware path on a matching VA and Vulkan render node.
 
+With the same Linux feature, register_nv12 accepts a pair of filterable
+R8 and RG8 views. The final paint uses the native texture sampler and a
+second bind group for chroma and colorimetry. It resets the pipeline before
+the following mesh. Exercise the red, blue, gray and ordinary RGBA readback
+test on both gamma and sRGB framebuffers.
+
+Each VA texture can register a one-shot owning viewport and submission
+counter. Record only nonempty indexed draws that pass the scissor and
+binding checks. Acknowledge after Queue::present, once per registered
+texture. Replacing or freeing the binding cancels a pending registration.
+An offscreen render or another viewport cannot start the video clock.
+
 ## Software adapter drawing
 
 For CPU adapters on a gamma framebuffer, use the interpolated vertex color
@@ -49,17 +61,20 @@ release when rebasing this modification.
 ## Stream playback on software GL
 
 During active inline playback, the winit painter can reuse one background
-across frames. On the second identical pass it rasterizes the leading managed
-meshes to a single-sample texture. It draws that texture at pixel coordinates
-and continues with the first user texture or callback in original order. A
+across frames. It rasterizes the identical leading managed meshes from
+consecutive passes to a single-sample texture. It draws that texture at
+pixel coordinates and continues at the first changed mesh, user texture
+or callback in original order. An animated overlay can change without
+invalidating a stable background. A shift in the boundary repopulates
+the layer before use. A
 fresh drawable is fully painted on every frame. Video uploads, callbacks and
 the publication hooks stay on their original paths.
 
 A pass-local texture hint ties this optimization to the active viewport and
 video. The renderer tracks all managed texture changes. Only opt in when
 managed pixels are updated through the renderer. Changes to the device,
-viewport, clear color, scale, format, dimensions, clips, vertices, indices or
-texture IDs force a full redraw. The snapshot is limited to 2 MiB and 2048
+viewport, clear color, scale, format or dimensions force a full redraw.
+Clips, vertices, indices and texture IDs must match throughout the prefix. The snapshot is limited to 2 MiB and 2048
 jobs, with at most 2,097,152 pixels of RGBA or BGRA storage. Screenshots,
 explicit native feedback, depth or MSAA, unsupported formats, oversized
 passes and non-CPU GL adapters use the ordinary renderer.

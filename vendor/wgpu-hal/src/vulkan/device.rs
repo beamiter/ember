@@ -385,7 +385,12 @@ impl super::Device {
                     .iter()
                     .map(|f| self.shared.private_caps.map_texture_format(*f))
                     .collect();
-                vk_view_formats.push(original_format)
+                // VUID-VkImageCreateInfo-pNext-10062: a mutable multi-planar
+                // image accepts plane-compatible view formats only. The parent
+                // NV12 format is not a valid R8 or RG8 view.
+                if drm_modifier_info.is_none() || !desc.format.is_multi_planar_format() {
+                    vk_view_formats.push(original_format);
+                }
             }
         }
         if desc.format.is_multi_planar_format() {
@@ -530,6 +535,29 @@ impl super::Device {
         stride: u64,
         offset: u64,
     ) -> Result<super::Texture, crate::DeviceError> {
+        let plane = vk::SubresourceLayout::default()
+            .offset(offset)
+            .row_pitch(stride);
+        // SAFETY: same single-plane contract as this function.
+        unsafe { self.texture_from_dmabuf_planes(fd, desc, drm_modifier, &[plane], u64::MAX) }
+    }
+
+    /// Import one non-disjoint DMA-BUF with explicit memory-plane layouts.
+    ///
+    /// # Safety
+    ///
+    /// The requirements of [`Self::texture_from_dmabuf_fd`] apply to every
+    /// plane. The caller must validate the exact modifier, plane count, image
+    /// flags, view formats and allocation size against the exporting device.
+    #[cfg(unix)]
+    pub unsafe fn texture_from_dmabuf_planes(
+        &self,
+        fd: std::os::unix::io::OwnedFd,
+        desc: &crate::TextureDescriptor,
+        drm_modifier: u64,
+        planes: &[vk::SubresourceLayout],
+        allocation_bytes: u64,
+    ) -> Result<super::Texture, crate::DeviceError> {
         use std::os::unix::io::IntoRawFd;
 
         if !self
@@ -557,16 +585,9 @@ impl super::Device {
         let mut external_memory_image_info = vk::ExternalMemoryImageCreateInfo::default()
             .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
 
-        let plane_layout = vk::SubresourceLayout {
-            offset,
-            row_pitch: stride,
-            size: 0,
-            array_pitch: 0,
-            depth_pitch: 0,
-        };
         let mut drm_modifier_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
             .drm_format_modifier(drm_modifier)
-            .plane_layouts(core::slice::from_ref(&plane_layout));
+            .plane_layouts(planes);
 
         let image = self.create_image_without_memory_with_tiling(
             desc,
@@ -574,6 +595,11 @@ impl super::Device {
             Some(&mut external_memory_image_info),
             Some(&mut drm_modifier_info),
         )?;
+        if image.requirements.size > allocation_bytes {
+            // The fd is still owned by Rust. No memory is bound to the image.
+            unsafe { self.shared.raw.destroy_image(image.raw, None) };
+            return Err(crate::DeviceError::Unexpected);
+        }
 
         // Convert to raw fd. We must close it ourselves if any operation below
         // fails, since Vulkan only takes ownership on successful vkAllocateMemory.
