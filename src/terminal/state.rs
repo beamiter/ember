@@ -1838,7 +1838,7 @@ impl super::TerminalState {
     /// anchor is the O(1) common path (including full-screen scroll into
     /// history); the bounded live-grid fallback covers identity-preserving
     /// partial-region IL/DL/RI moves without scanning deep scrollback.
-    fn retained_raw_row_absolute(
+    pub(crate) fn retained_raw_row_absolute(
         &self,
         row_id: RawRowId,
         preferred: Option<BufferAnchor>,

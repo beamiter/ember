@@ -4383,16 +4383,7 @@ impl TerminalApp {
                         let accent =
                             crate::glass_shell::paint_color(crate::glass_shell::color::ACCENT);
                         if !self.search_state.matches.is_empty() {
-                            let count_str = format!(
-                                "{}/{}{}",
-                                self.search_state.current_match_index + 1,
-                                self.search_state.matches.len(),
-                                if self.search_state.results_truncated {
-                                    "+"
-                                } else {
-                                    ""
-                                }
-                            );
+                            let count_str = self.search_state.match_count_label();
                             egui::Frame::NONE
                                 .fill(accent.gamma_multiply(0.18))
                                 .stroke(egui::Stroke::new(1.0, accent.gamma_multiply(0.45)))
@@ -4529,11 +4520,9 @@ impl TerminalApp {
                                     if picker.len() == 0 {
                                         ui.add_space(24.0);
                                         ui.vertical_centered(|ui| {
-                                            ui.weak(if picker.invalid_type() {
-                                                "Try type:path,url or -类型：地址、哈希"
-                                            } else {
-                                                "No matching paths, URLs, addresses, hashes or UUIDs"
-                                            });
+                                            ui.weak(picker.filter_hint().unwrap_or(
+                                                "No matching paths, URLs, addresses, hashes or UUIDs",
+                                            ));
                                         });
                                     }
                                     for (pos, (id, item)) in picker.results().enumerate() {

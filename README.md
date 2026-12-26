@@ -1455,6 +1455,10 @@ Defaults include:
 | Help | `Ctrl+Shift+/` |
 | Debug overlay | `F12` |
 
+In Find (`Ctrl+Shift+F`), the selected result follows its row when nearby
+lines move. If the row is deleted or the terminal switches screens, use
+Next or Previous to pick a fresh result.
+
 Press `Ctrl+Shift+Space` to open **Quick Select**. You can also press
 `Ctrl+Shift+P`, search for `Quick Select` and press `Enter`. The picker freezes
 matches from this pane when it opens. Filter by text or type, e.g. `path`,
@@ -1469,6 +1473,13 @@ Use `type:path,url src` or `类型：路径，网址 src` to find paths and URLs
 Chinese labels are `路径`, `网址` (or `链接`), `地址`, `哈希` and `标识符` (UUID).
 Use `,`, `，` or `、` without spaces inside a list. Separate terms must all
 match. An empty or unknown type displays `Invalid type` and disables copying.
+
+A displayed path such as `“./monthly report.pdf”` stays in one piece. Use
+`type:path "monthly report"` to match that sequence, including the space.
+Quoted phrases search only the value you would copy, ignoring case. Use
+double quotes, `“”`, `「」` or `『』` and separate terms with spaces. Empty or
+unfinished phrases display `Invalid phrase` and disable copying.
+
 Adjacent Markdown links appear as separate entries. For example, when the
 terminal displays `[source](./src/file name.rs#L1-L2)`, type `type:path file`,
 select the entry and press `Enter` to copy `./src/file name.rs#L1-L2`.

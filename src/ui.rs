@@ -8076,8 +8076,7 @@ impl TerminalRenderer {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             search_candidates.hash(&mut h);
-            let index = search_state.current_match_index % search_state.matches.len();
-            search_state.matches[index].hash(&mut h);
+            search_state.current_match().hash(&mut h);
             h.finish()
         });
         let block_backdrop_hash = {
@@ -8437,10 +8436,7 @@ impl TerminalRenderer {
                 .get(row_idx)
                 .map(Vec::as_slice)
                 .unwrap_or_default(),
-            search_state
-                .matches
-                .get(search_state.current_match_index)
-                .copied(),
+            search_state.current_match(),
         );
 
         for (col_idx, cell) in grid[row_idx].iter().enumerate().take(cols) {
@@ -8672,10 +8668,7 @@ impl TerminalRenderer {
         } else {
             Vec::new()
         };
-        let active_match = search_state
-            .matches
-            .get(search_state.current_match_index)
-            .copied();
+        let active_match = search_state.current_match();
         let row_highlights = |row: usize| {
             RowHighlights::new(
                 search_map.get(row).map(Vec::as_slice).unwrap_or_default(),

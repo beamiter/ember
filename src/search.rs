@@ -139,6 +139,9 @@ pub struct SearchState {
     pub regex_cache: Option<RegexCache>,
     results_criteria: Option<(String, bool, bool)>,
     navigation_pending: bool,
+    // A line number can be reused in a scroll region or on the other screen.
+    // Remember just the selected physical row, not one ID per search result.
+    current_match_anchor: Option<(crate::terminal::RawRowId, SearchMatch)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -211,6 +214,26 @@ impl SearchState {
             && self.results_current(terminal, session_idx, session_id)
     }
 
+    /// When a selected row disappears, index zero is only a navigation
+    /// fallback. Do not highlight or reveal it until the next navigation.
+    pub fn current_match(&self) -> Option<SearchMatch> {
+        if self.navigation_pending {
+            return None;
+        }
+        self.matches.get(self.current_match_index).copied()
+    }
+
+    pub fn match_count_label(&self) -> String {
+        let position = self
+            .current_match()
+            .map_or(0, |_| self.current_match_index + 1);
+        format!(
+            "{position}/{}{}",
+            self.matches.len(),
+            if self.results_truncated { "+" } else { "" }
+        )
+    }
+
     /// Recheck an explicit action under the same terminal lock used to apply it.
     /// Do not follow the index-zero fallback when the user's chosen hit is gone.
     pub fn validated_match(
@@ -225,7 +248,7 @@ impl SearchState {
         {
             return None;
         }
-        self.matches.get(self.current_match_index).copied()
+        self.current_match()
     }
 
     pub fn refresh_for_terminal(
@@ -244,7 +267,7 @@ impl SearchState {
             self.navigation_pending = false;
         }
         let selected_match = (same_session && !criteria_changed)
-            .then(|| self.matches.get(self.current_match_index).copied())
+            .then(|| self.current_match())
             .flatten();
         let (matches, error, truncated) = SearchEngine::search(
             terminal,
@@ -258,12 +281,20 @@ impl SearchState {
         self.error_message = error;
         self.results_truncated = truncated;
         let retained_index = selected_match.and_then(|selected| {
-            // SearchEngine restores buffer order even when the scan is capped.
+            let (row_id, _) = self
+                .current_match_anchor
+                .filter(|(_, hit)| *hit == selected)?;
+            // Ordinary scrollback transfer preserves the line number. Insert
+            // and delete lines can move a surviving row within the live grid.
+            let (absolute, _) =
+                terminal.retained_raw_row_absolute(row_id, Some(selected.anchor()))?;
+            let line_id = terminal
+                .absolute_to_buffer_anchor((absolute, selected.col_start))?
+                .line_id;
             self.matches
-                .binary_search_by_key(
-                    &(selected.line_id, selected.col_start, selected.col_end),
-                    |hit| (hit.line_id, hit.col_start, hit.col_end),
-                )
+                .binary_search_by_key(&(line_id, selected.col_start, selected.col_end), |hit| {
+                    (hit.line_id, hit.col_start, hit.col_end)
+                })
                 .ok()
         });
         self.current_match_index = retained_index.unwrap_or(0);
@@ -274,6 +305,7 @@ impl SearchState {
             // still enter the results at its own directional edge.
             self.navigation_pending = true;
         }
+        self.remember_current_match(terminal);
         if !selected_survived || self.projection_policy_revision != Some(policy_revision) {
             self.clear_projection_diagnostic();
         }
@@ -311,6 +343,15 @@ impl SearchState {
         } else {
             self.next_match();
         }
+        self.remember_current_match(terminal);
+    }
+
+    fn remember_current_match(&mut self, terminal: &crate::terminal::TerminalState) {
+        self.current_match_anchor = self.current_match().and_then(|hit| {
+            let (absolute, _) = terminal.buffer_anchor_to_absolute(hit.anchor())?;
+            let row_id = terminal.raw_row_id_at_absolute(absolute)?;
+            row_id.is_tracked().then_some((row_id, hit))
+        });
     }
 
     /// 创建新的搜索状态
@@ -338,6 +379,7 @@ impl SearchState {
             regex_cache: None,
             results_criteria: None,
             navigation_pending: false,
+            current_match_anchor: None,
         }
     }
 
@@ -389,8 +431,16 @@ impl SearchState {
             self.query = bounded;
             self.history_nav_index = None;
             self.history_draft = None;
-            self.current_match_index = 0;
+            self.reset_query_selection();
         }
+    }
+
+    fn reset_query_selection(&mut self) {
+        // History and its draft can have identical criteria. Treat recall as
+        // a fresh search so index zero never inherits a different hit's row.
+        self.current_match_index = 0;
+        self.current_match_anchor = None;
+        self.results_criteria = None;
     }
 
     /// 移动到下一个匹配项
@@ -472,7 +522,7 @@ impl SearchState {
                 } else {
                     self.query.clear();
                 }
-                self.current_match_index = 0;
+                self.reset_query_selection();
             }
         }
     }
@@ -488,7 +538,7 @@ impl SearchState {
         self.use_regex = entry.is_regex;
         self.case_sensitive = entry.case_sensitive;
         self.history_nav_index = Some(idx);
-        self.current_match_index = 0;
+        self.reset_query_selection();
     }
 
     /// The mode buttons edit public flags directly. Treat those edits like
@@ -968,6 +1018,87 @@ mod tests {
     }
 
     #[test]
+    fn find_tracks_a_moved_wide_hit_and_rejects_its_replacement_at_the_same_columns() {
+        let mut terminal = crate::terminal::TerminalState::new(24, 5);
+        terminal.process_batch("甲界\r\n乙界\r\n丙界".as_bytes());
+        let mut state = SearchState::new();
+        state.set_query("界");
+        state.refresh_for_terminal(&terminal, 0, "one", 4);
+        state.navigate_in_terminal(&terminal, 0, "one", 4, false);
+        let original = terminal.raw_row_id_at_absolute(1).unwrap();
+        // Insert a blank row above 乙界, then delete 乙界. 丙界 now occupies
+        // exactly the same cells; a stale reveal must not follow it.
+        terminal.process_batch(b"\x1b[2;1H\x1b[L");
+        assert_eq!(terminal.raw_row_id_at_absolute(2), Some(original));
+        let moved = state.validated_match(&terminal, 0, "one", 4).unwrap();
+        assert_eq!((moved.line_id, moved.col_start, moved.col_end), (2, 2, 4));
+        state.hidden_projection_zone = Some(7);
+        state.projection_policy_revision = Some(4);
+        terminal.process_batch(b"\x1b[3;1H\x1b[M");
+        assert_ne!(terminal.raw_row_id_at_absolute(2), Some(original));
+        assert_eq!(state.validated_match(&terminal, 0, "one", 4), None);
+        assert_eq!(state.hidden_projection_zone, None);
+        assert_eq!(state.matches.len(), 2);
+        state.navigate_in_terminal(&terminal, 0, "one", 4, false);
+        assert_eq!(state.current_match_index, 0);
+    }
+
+    #[test]
+    fn background_refresh_does_not_select_or_reveal_a_fallback_until_navigation() {
+        for previous in [false, true] {
+            let mut terminal = crate::terminal::TerminalState::new(24, 5);
+            terminal.process_batch("甲界\r\n乙界\r\n丙界".as_bytes());
+            let mut state = SearchState::new();
+            state.set_query("界");
+            state.refresh_for_terminal(&terminal, 0, "one", 0);
+            state.navigate_in_terminal(&terminal, 0, "one", 0, false);
+            assert_eq!(state.match_count_label(), "2/3");
+            terminal.process_batch(b"\x1b[2;1H\x1b[M");
+            // A deferred refresh can run before a block fold asks to reveal
+            // the selection. Further output must not promote index zero.
+            for revision in [1, 2] {
+                assert!(!state.refresh_for_terminal(&terminal, 0, "one", revision));
+                assert_eq!(state.current_match(), None);
+                assert_eq!(state.match_count_label(), "0/2");
+                assert_eq!(
+                    state.validated_match(&terminal, 0, "one", revision + 1),
+                    None
+                );
+                terminal.process_batch(b"\x1b[4;1Hfiller");
+            }
+            state.navigate_in_terminal(&terminal, 0, "one", 3, previous);
+            let expected = state.matches[usize::from(previous)];
+            assert_eq!(state.current_match(), Some(expected));
+            assert_eq!(
+                state.validated_match(&terminal, 0, "one", 3),
+                Some(expected)
+            );
+            assert_eq!(
+                state.match_count_label(),
+                if previous { "2/2" } else { "1/2" }
+            );
+        }
+    }
+
+    #[test]
+    fn find_does_not_carry_a_hit_between_identical_primary_and_alternate_screens() {
+        let mut terminal = crate::terminal::TerminalState::new(24, 4);
+        terminal.process_batch("甲界\r\n乙界".as_bytes());
+        let mut state = SearchState::new();
+        state.set_query("界");
+        state.refresh_for_terminal(&terminal, 0, "one", 0);
+        terminal.process_batch("\x1b[?1049h\x1b[H甲界\r\n乙界".as_bytes());
+        assert!(terminal.is_alt_buffer());
+        assert_eq!(state.validated_match(&terminal, 0, "one", 0), None);
+        state.navigate_in_terminal(&terminal, 0, "one", 0, true);
+        assert_eq!(state.current_match_index, 1);
+        terminal.process_batch(b"\x1b[?1049l");
+        assert!(!terminal.is_alt_buffer());
+        assert_eq!(state.validated_match(&terminal, 0, "one", 0), None);
+        assert_eq!(state.matches.len(), 2);
+    }
+
+    #[test]
     fn reveal_revalidates_the_chosen_match_without_following_a_replacement() {
         let mut terminal = crate::terminal::TerminalState::new(24, 4);
         terminal.process_batch(b"needle A\r\nneedle B");
@@ -1126,6 +1257,30 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn recalling_identical_history_and_draft_restarts_at_the_first_hit() {
+        let mut terminal = crate::terminal::TerminalState::new(24, 4);
+        terminal.process_batch("甲界\r\n乙界\r\n丙界".as_bytes());
+        let mut state = SearchState::new();
+        state.open();
+        state.set_query("界");
+        state.refresh_for_terminal(&terminal, 0, "one", 0);
+        state.navigate_in_terminal(&terminal, 0, "one", 0, false);
+        state.close();
+        state.open();
+        state.refresh_for_terminal(&terminal, 0, "one", 0);
+        assert_eq!(state.match_count_label(), "2/3");
+
+        for recall in [SearchState::history_prev, SearchState::history_next] {
+            recall(&mut state);
+            state.refresh_for_terminal(&terminal, 0, "one", 0);
+            assert_eq!(state.match_count_label(), "1/3");
+            assert_eq!(state.current_match(), Some(state.matches[0]));
+            state.navigate_in_terminal(&terminal, 0, "one", 0, false);
+            assert_eq!(state.match_count_label(), "2/3");
+        }
+    }
 
     #[test]
     fn history_navigation_restores_draft_and_modes() {

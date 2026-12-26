@@ -2957,10 +2957,7 @@ impl TerminalApp {
                     policy.revision(),
                     matches!(step, FindStep::Previous),
                 );
-                self.search_state
-                    .matches
-                    .get(self.search_state.current_match_index)
-                    .copied()
+                self.search_state.current_match()
             } else {
                 self.search_state.validated_match(
                     &terminal,
