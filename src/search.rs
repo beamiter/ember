@@ -599,6 +599,40 @@ impl<'a> Literal<'a> {
     }
 }
 
+/// Reuse one text buffer and one scalar-to-column map for the duration of a
+/// scan. Streaming encoded rows avoids materializing a full padded cell array.
+#[derive(Default)]
+struct HistorySearchRow {
+    text: String,
+    columns: Vec<usize>,
+}
+
+impl HistorySearchRow {
+    fn load(&mut self, line: &crate::terminal::ScrollbackLine) -> usize {
+        self.text.clear();
+        self.columns.clear();
+        let mut end = (0, 0, 0);
+        line.visit_search_cells(|column, cell| {
+            if !cell.flags.wide_continuation() {
+                self.text.push(cell.character);
+                self.columns.push(column);
+            }
+            // Match searchable_line_text: foreground alone doesn't make
+            // padding searchable, but a wide continuation extends the span.
+            if cell.character != ' '
+                || cell.background != crate::terminal::Color::Default
+                || cell.flags.wide()
+                || cell.flags.wide_continuation()
+            {
+                end = (self.text.len(), self.columns.len(), column + 1);
+            }
+        });
+        self.text.truncate(end.0);
+        self.columns.truncate(end.1);
+        end.2
+    }
+}
+
 /// 搜索引擎（用于在完整终端缓冲区中进行搜索）
 pub struct SearchEngine;
 
@@ -714,6 +748,7 @@ impl SearchEngine {
         }
 
         if !terminal.is_alt_buffer() {
+            let mut scratch = HistorySearchRow::default();
             let first_line_id = terminal
                 .total_lines_scrolled
                 .saturating_sub(terminal.scrollback.len() as u64);
@@ -721,12 +756,27 @@ impl SearchEngine {
                 if scanned >= scan_budget {
                     return true;
                 }
-                let (line_str, col_map, total_cols) = compressed.search_text();
+                let plain;
+                let (line_str, col_map, total_cols) = match compressed.content() {
+                    crate::terminal::ScrollbackContent::Plain(..) => {
+                        let (text, _, width) = compressed.search_text();
+                        plain = text;
+                        (plain.as_ref(), None, width)
+                    }
+                    crate::terminal::ScrollbackContent::Encoded(_) => {
+                        let width = scratch.load(compressed);
+                        (
+                            scratch.text.as_str(),
+                            Some(scratch.columns.as_slice()),
+                            width,
+                        )
+                    }
+                };
                 scanned = scanned.saturating_add(line_str.len());
                 if f(
                     first_line_id.saturating_add(line_idx as u64),
-                    &line_str,
-                    col_map.as_deref(),
+                    line_str,
+                    col_map,
                     total_cols,
                 ) {
                     return true;
@@ -1531,6 +1581,61 @@ mod tests {
                 col_end: 2,
             }]
         );
+    }
+
+    #[test]
+    fn streamed_history_rows_reuse_storage_and_match_decompressed_columns() {
+        use crate::terminal::{searchable_line_text, ScrollbackContent, TerminalState};
+
+        let mut terminal = TerminalState::new(120, 2);
+        let dense = "宽".repeat(48);
+        let rows = [
+            "\x1b[31m中文命令输出\x1b[0m  结束",
+            "\x1b[34mshort  \x1b[0m",
+            "\x1b[41marea  \x1b[0m",
+            "plain",
+            dense.as_str(),
+        ];
+        terminal.process_batch(format!("{}\r\n\r\n", rows.join("\r\n")).as_bytes());
+        assert_eq!(terminal.scrollback.len(), rows.len());
+        let mut scratch = HistorySearchRow::default();
+        let longest = &terminal.scrollback[rows.len() - 1];
+        scratch.load(longest);
+        let storage = (scratch.text.as_ptr(), scratch.columns.as_ptr());
+        let mut encoded = 0;
+        for line in &terminal.scrollback {
+            if matches!(line.content(), ScrollbackContent::Encoded(_)) {
+                encoded += 1;
+                let width = scratch.load(line);
+                let expected = searchable_line_text(&line.decompress());
+                assert_eq!(scratch.text, expected.0);
+                assert_eq!(scratch.columns, expected.1);
+                assert_eq!(width, expected.2);
+                assert_eq!((scratch.text.as_ptr(), scratch.columns.as_ptr()), storage);
+            }
+        }
+        assert_eq!(encoded, 4);
+        let mut seen = 0;
+        let truncated = SearchEngine::for_each_line(
+            &terminal,
+            MAX_SEARCH_SCAN_BYTES,
+            |line, text, columns, width| {
+                if let Some(row) = terminal.scrollback.get(line as usize) {
+                    let expected = searchable_line_text(&row.decompress());
+                    assert_eq!(text, expected.0);
+                    assert_eq!(width, expected.2);
+                    if text == "plain" {
+                        assert_eq!(columns, None);
+                    } else {
+                        assert_eq!(columns, Some(expected.1.as_slice()));
+                    }
+                    seen += 1;
+                }
+                false
+            },
+        );
+        assert!(!truncated);
+        assert_eq!(seen, rows.len());
     }
 
     #[test]
