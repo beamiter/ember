@@ -1,3 +1,6 @@
+// Apply the same byte bound to native text events and external helper reads.
+pub const MAX_CLIPBOARD_READ_BYTES: usize = 32 * 1024 * 1024;
+
 #[cfg(unix)]
 mod unix_clipboard {
     use anyhow::Result;
@@ -27,9 +30,7 @@ mod unix_clipboard {
         "STRING",
     ];
 
-    /// Clipboard owners are external processes and can stream indefinitely.
-    /// Keep reads within the same bound enforced by OSC 5522 responses.
-    const MAX_CLIPBOARD_READ_BYTES: usize = 32 * 1024 * 1024;
+    use super::MAX_CLIPBOARD_READ_BYTES;
     const MAX_CLIPBOARD_MIME_TYPES: usize = 256;
     const MAX_CLIPBOARD_MIME_LEN: usize = 256;
     /// A user-visible copy/paste action gets one deadline shared by every

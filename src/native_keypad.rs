@@ -16,7 +16,11 @@ use smallvec::SmallVec;
 use winit::keyboard::{Key as NativeKey, KeyCode, NamedKey, PhysicalKey};
 
 #[derive(Default)]
-pub(crate) struct FrameKeyboard(SmallVec<[NativePress; 4]>);
+pub(crate) struct FrameKeyboard {
+    presses: SmallVec<[NativePress; 4]>,
+    // Scoped to one batch, including backends without native key annotations.
+    host_pastes: Vec<(EventPosition, String)>,
+}
 
 #[derive(Default)]
 pub(crate) struct KittyKeyboardState {
@@ -102,11 +106,11 @@ enum EventIdentity {
 
 impl FrameKeyboard {
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.presses.is_empty() && self.host_pastes.is_empty()
     }
 
     pub fn has_modifier_press(&self) -> bool {
-        self.0.iter().any(|press| match press.key.kind {
+        self.presses.iter().any(|press| match press.key.kind {
             NativeKeyKind::Named(key) => modifier_key(key, press.key.physical_key).is_some(),
             _ => false,
         })
@@ -115,7 +119,7 @@ impl FrameKeyboard {
     /// egui can represent a non-Latin shortcut by its physical US key. Match
     /// the layout symbol to the surviving press, including restored Copy/Cut.
     pub fn layout_shortcuts(&self, events: &[Event]) -> SmallVec<[(usize, char); 4]> {
-        self.0
+        self.presses
             .iter()
             .filter_map(|press| {
                 let NativeKeyKind::Text(text) = &press.key.kind else {
@@ -145,7 +149,7 @@ impl FrameKeyboard {
 
     /// Match text by the native event group, independent of PTY mode.
     pub fn paired_text(&self, events: &[Event], key: usize) -> Option<usize> {
-        self.0.iter().find_map(|press| {
+        self.presses.iter().find_map(|press| {
             let text = press.text.as_ref()?;
             if press.anchor.locate(events, true)? != key {
                 return None;
@@ -159,7 +163,7 @@ impl FrameKeyboard {
         events: &[Event],
         state: &KittyKeyboardState,
     ) -> SmallVec<[usize; 4]> {
-        self.0
+        self.presses
             .iter()
             .filter(|press| {
                 press.key.phase == NativeKeyPhase::Release
@@ -187,8 +191,8 @@ impl FrameKeyboard {
             .iter()
             .rposition(|event| matches!(event, Event::WindowFocused(false)))
             .map_or(0, |last| last + 1);
-        Self(
-            native
+        Self {
+            presses: native
                 .events
                 .into_iter()
                 .filter_map(|native| {
@@ -227,7 +231,22 @@ impl FrameKeyboard {
                     })
                 })
                 .collect(),
-        )
+            host_pastes: Vec::new(),
+        }
+    }
+
+    pub fn discard_host_pastes(&mut self) {
+        self.host_pastes.clear();
+    }
+
+    /// An EditPaste binding can consume only its own surviving host event.
+    /// Never use the last clipboard value for a different key or a later frame.
+    pub fn take_host_paste(&mut self, events: &[Event], index: usize) -> Option<String> {
+        let slot = self
+            .host_pastes
+            .iter()
+            .position(|(anchor, _)| anchor.locate(events) == Some(index))?;
+        Some(self.host_pastes.swap_remove(slot).1)
     }
 
     /// Transfer physical identity only when the host actually restores the
@@ -240,34 +259,27 @@ impl FrameKeyboard {
         preserve_paste: bool,
         ui_owns_clipboard: bool,
     ) {
-        use crate::app::events::{
-            normalize_terminal_shortcut_events, normalize_terminal_shortcut_events_with_origin,
-        };
+        use crate::app::events::normalize_terminal_shortcut_events_with_origin;
+        self.host_pastes.clear();
         let mut clipboard: SmallVec<[(usize, Option<usize>, &mut NativePress); 4]> = self
-            .0
+            .presses
             .iter_mut()
             .filter_map(|press| {
                 let position = press.clipboard_position()?.locate(events)?;
                 Some((position, None, press))
             })
             .collect();
-        if clipboard.is_empty() {
-            normalize_terminal_shortcut_events(
-                events,
-                modifiers,
-                restore,
-                preserve_paste,
-                ui_owns_clipboard,
-            );
-            return;
-        }
+        let mut pastes = Vec::new();
         normalize_terminal_shortcut_events_with_origin(
             events,
             modifiers,
             restore,
             preserve_paste,
             ui_owns_clipboard,
-            |source, destination| {
+            |source, destination, text| {
+                if let Some(text) = text {
+                    pastes.push((destination, text));
+                }
                 if let Some((_, mapped, _)) =
                     clipboard.iter_mut().find(|(index, _, _)| *index == source)
                 {
@@ -275,6 +287,19 @@ impl FrameKeyboard {
                 }
             },
         );
+        if !pastes.is_empty() {
+            let start = events
+                .iter()
+                .rposition(|e| matches!(e, Event::WindowFocused(false)))
+                .map_or(0, |index| index + 1);
+            for (index, text) in pastes {
+                if index >= start {
+                    if let Some(anchor) = EventPosition::capture(events, index) {
+                        self.host_pastes.push((anchor, text));
+                    }
+                }
+            }
+        }
         for (_, destination, press) in clipboard {
             if let Some(position) =
                 destination.and_then(|index| EventPosition::capture(events, index))
@@ -295,7 +320,7 @@ impl FrameKeyboard {
         let report_associated = report_all && flags & KITTY_REPORT_ASSOCIATED_TEXT != 0;
         let report_events = flags & KITTY_REPORT_EVENT_TYPES != 0;
         let ordered = report_events || report_all;
-        for press in self.0 {
+        for press in self.presses {
             if press.clipboard_position().is_some() {
                 continue;
             }
@@ -1292,6 +1317,71 @@ mod tests {
             ],
         );
         assert!(capture().route(&raw.events, false, 1).is_empty());
+    }
+
+    #[test]
+    fn restored_host_pastes_keep_their_own_text_and_are_consumed_once() {
+        let modifiers = Modifiers {
+            ctrl: true,
+            shift: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+        let mut batch = FrameKeyboard::default();
+        let mut events = vec![
+            Event::Paste("中文路径".into()),
+            Event::Copy,
+            Event::Paste("a\nb".into()),
+        ];
+        batch.normalize_clipboard_shortcuts(&mut events, modifiers, true, true, false);
+        assert!(!batch.is_empty());
+        assert_eq!(batch.take_host_paste(&events, 1), None);
+        assert_eq!(batch.take_host_paste(&events, 2).as_deref(), Some("a\nb"));
+        assert_eq!(batch.take_host_paste(&events, 2), None);
+        assert_eq!(
+            batch.take_host_paste(&events, 0).as_deref(),
+            Some("中文路径")
+        );
+        assert!(batch.is_empty());
+    }
+
+    #[test]
+    fn host_paste_never_crosses_owners_or_ambiguous_keys() {
+        let mods = Modifiers {
+            ctrl: true,
+            shift: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+        let mut batch = FrameKeyboard::default();
+        let mut events = vec![Event::Paste("one".into()), Event::Paste("two".into())];
+        batch.normalize_clipboard_shortcuts(&mut events, mods, true, true, false);
+        let mut previous = FrameKeyboard::default();
+        let mut copy = vec![Event::Copy, Event::Paste("stale".into())];
+        previous.normalize_clipboard_shortcuts(&mut copy, mods, true, true, false);
+        previous.discard_host_pastes();
+        assert_eq!(previous.take_host_paste(&copy, 1), None);
+        events.remove(0);
+        assert_eq!(batch.take_host_paste(&events, 0), None);
+        for (shift, ui, restore) in [
+            (false, false, true),
+            (true, true, true),
+            (true, false, false),
+        ] {
+            let mut events = vec![Event::Paste("editor".into())];
+            batch.normalize_clipboard_shortcuts(
+                &mut events,
+                Modifiers { shift, ..mods },
+                restore,
+                true,
+                ui,
+            );
+            assert!(matches!(&events[..], [Event::Paste(_)]));
+            assert!(batch.is_empty());
+        }
+        let mut events = vec![Event::Paste("old".into()), Event::WindowFocused(false)];
+        batch.normalize_clipboard_shortcuts(&mut events, mods, true, false, false);
+        assert!(batch.is_empty());
     }
 
     #[test]

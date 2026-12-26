@@ -1188,7 +1188,16 @@ fn write_paste_to_session(
 fn clipboard_paste(
     clipboard: Option<&ClipboardManager>,
     session: &Session,
+    host_text: Option<String>,
 ) -> Result<TerminalPaste, String> {
+    if let Some(text) = host_text {
+        // The platform already read this paste. A second lookup could block,
+        // fail without command-line helpers, or read a newer selection.
+        if text.len() > clipboard::MAX_CLIPBOARD_READ_BYTES {
+            return Err("Paste failed: clipboard text exceeds the size limit".into());
+        }
+        return Ok(TerminalPaste::Text(text));
+    }
     let image_shortcut = session.terminal.lock().codex_image_paste_flags().is_some();
     clipboard
         .ok_or("Clipboard is unavailable")?
@@ -7591,7 +7600,7 @@ impl eframe::App for TerminalApp {
                 ui_input_blocked || overlay_owned_input,
                 terminal_input_blocked || overlay_owned_input,
                 overlay_owned_input,
-                &frame_keyboard,
+                &mut frame_keyboard,
                 &mut deferred_pastes,
             );
             if keybinding_requested_close {
@@ -13040,7 +13049,7 @@ mod tests {
             ..Default::default()
         };
 
-        let event = shortcut_event_to_key_event(egui::Event::Copy, modifiers)
+        let event = shortcut_event_to_key_event(&egui::Event::Copy, modifiers)
             .expect("copy event should map to a key event");
 
         assert_eq!(

@@ -139,8 +139,23 @@ enum Confirmation {
 // the requested new session. All other queries keep their fuzzy order.
 fn preferred_agent_action(query: &str) -> Option<crate::keybindings::Command> {
     use crate::keybindings::Command;
+    if query.chars().any(char::is_control) {
+        return None;
+    }
     let lower = query.to_ascii_lowercase();
-    let mut words = lower.split_ascii_whitespace();
+    // Chinese verbs may touch the product name. Feed only the leading
+    // verb into the same exact grammar, leaving the search text intact.
+    let text = lower.trim_start_matches(' ');
+    let (verb, rest) = [
+        ("打开", "open"),
+        ("新建", "new"),
+        ("恢复", "resume"),
+        ("继续", "resume"),
+    ]
+    .into_iter()
+    .find_map(|(prefix, verb)| text.strip_prefix(prefix).map(|rest| (Some(verb), rest)))
+    .unwrap_or((None, text));
+    let mut words = verb.into_iter().chain(rest.split_ascii_whitespace());
     let first = words.next()?;
     let second = words.next().unwrap_or("");
     let third = words.next();
@@ -2610,10 +2625,30 @@ mod tests {
     }
 
     #[test]
+    fn localized_agent_verbs_require_a_complete_destination() {
+        for text in [
+            "新建",
+            "打开 Codex IDE extra",
+            "继续 agy --continue",
+            "恢复codex 项目",
+            "恢复\ncodex",
+            "? 新建 agy",
+        ] {
+            assert_eq!(preferred_agent_action(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
     fn fresh_cli_tabs_require_an_explicit_launch_action() {
         use crate::keybindings::Command;
         let mut palette = CommandPalette::new();
         for (query, expected) in [
+            ("新建Codex CLI", Command::AgentLaunchCodex),
+            ("恢复 Codex", Command::AgentResumeCodex),
+            ("打开 AGY", Command::AgentLaunchAgy),
+            ("继续Antigravity CLI", Command::AgentResumeAgy),
+            #[cfg(unix)]
+            ("打开Codex IDE", Command::ShowCodexIde),
             ("new codex", Command::AgentLaunchCodex),
             ("codex new", Command::AgentLaunchCodex),
             ("new agy", Command::AgentLaunchAgy),

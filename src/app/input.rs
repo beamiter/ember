@@ -1313,7 +1313,7 @@ impl DeferredPastes {
     ) {
         // Snapshot before a later Copy in the same frame can replace the text.
         // Bound both the number of reads and all retained clipboard text.
-        const LIMIT: usize = 32 * 1024 * 1024;
+        const LIMIT: usize = crate::clipboard::MAX_CLIPBOARD_READ_BYTES;
         self.session_id.get_or_insert_with(|| session_id.to_owned());
         let result = if self.presses.len() >= 8 || self.bytes >= LIMIT {
             Err("Too much pending clipboard input".into())
@@ -2098,13 +2098,13 @@ impl TerminalApp {
         }
     }
 
-    fn paste_active_clipboard(&mut self) -> bool {
+    fn paste_active_clipboard(&mut self, host_text: Option<String>) -> bool {
         if self.active_terminal_is_read_only() {
             self.set_status("Exited Agent terminals are read-only");
             return false;
         }
         let session = self.session_manager.get_active_session_mut();
-        let paste = match crate::clipboard_paste(self.clipboard.as_ref(), session) {
+        let paste = match crate::clipboard_paste(self.clipboard.as_ref(), session, host_text) {
             Ok(paste) => paste,
             Err(error) => {
                 self.set_status_for(error, std::time::Duration::from_secs(4));
@@ -2288,7 +2288,7 @@ impl TerminalApp {
             keybindings::Command::EditCopy => self.copy_active_selection(),
             keybindings::Command::QuickSelect => self.open_quick_select(ctx),
             keybindings::Command::EditPaste => {
-                self.paste_active_clipboard();
+                self.paste_active_clipboard(None);
             }
             keybindings::Command::SearchOpen => {
                 self.search_state.open();
@@ -3735,7 +3735,7 @@ impl TerminalApp {
         ui_input_blocked: bool,
         terminal_input_blocked: bool,
         overlay_owned_input: bool,
-        frame_keyboard: &crate::native_keypad::FrameKeyboard,
+        frame_keyboard: &mut crate::native_keypad::FrameKeyboard,
         deferred_pastes: &mut DeferredPastes,
     ) -> (bool, bool, bool) {
         if self.terminal_close_confirmation_pending() {
@@ -4048,6 +4048,11 @@ impl TerminalApp {
                 }
                 let terminal_paste =
                     command == keybindings::Command::EditPaste && !terminal_input_blocked;
+                let host_text = if terminal_paste {
+                    frame_keyboard.take_host_paste(&self.frame_events, press.event_index)
+                } else {
+                    None
+                };
                 if terminal_paste && terminal_input_seen {
                     // A printable binding can have an associated Text even
                     // when the terminal has no enhanced keyboard protocol.
@@ -4058,7 +4063,7 @@ impl TerminalApp {
                     }
                     let session = self.session_manager.get_active_session_mut();
                     deferred_pastes.record(&session.metadata.session_id, position, || {
-                        crate::clipboard_paste(self.clipboard.as_ref(), session)
+                        crate::clipboard_paste(self.clipboard.as_ref(), session, host_text)
                     });
                     terminal_input_seen = true;
                     selection_postdates_terminal_input = false;
@@ -4102,7 +4107,7 @@ impl TerminalApp {
                 if terminal_paste {
                     // Successful leading pastes leave later host shortcuts
                     // available. A rejected paste owns the remaining input.
-                    if !self.paste_active_clipboard() {
+                    if !self.paste_active_clipboard(host_text) {
                         withheld_at = Some(press.event_index);
                         if self.pending_paste_confirm.is_none() {
                             let active = self.session_manager.get_active_session_mut();
@@ -4113,8 +4118,22 @@ impl TerminalApp {
                             );
                         }
                     }
-                } else if self.dispatch_command(ctx, command.clone()) {
-                    return OrderedPressOutcome::CloseViewport;
+                } else {
+                    // A preceding host Copy can change the clipboard after
+                    // winit has already collected the entire input batch.
+                    if matches!(
+                        command,
+                        keybindings::Command::EditCopy
+                            | keybindings::Command::BlockCopyCommand
+                            | keybindings::Command::BlockCopyOutput
+                            | keybindings::Command::BlockCopyBlock
+                            | keybindings::Command::BlockCopyMarkdown
+                    ) {
+                        frame_keyboard.discard_host_pastes();
+                    }
+                    if self.dispatch_command(ctx, command.clone()) {
+                        return OrderedPressOutcome::CloseViewport;
+                    }
                 }
                 if command == keybindings::Command::CommandPaletteToggle
                     && self.command_palette.is_open

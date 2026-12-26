@@ -188,7 +188,7 @@ pub fn semantic_paste_modifiers(
 
 /// 将快捷键事件转换为按键事件
 pub fn shortcut_event_to_key_event(
-    event: egui::Event,
+    event: &egui::Event,
     modifiers: egui::Modifiers,
 ) -> Option<egui::Event> {
     let key = match event {
@@ -200,7 +200,7 @@ pub fn shortcut_event_to_key_event(
             crate::debug_log!("[EVENT] converting Cut to Key::X");
             egui::Key::X
         }
-        egui::Event::Paste(ref _content) => {
+        egui::Event::Paste(_content) => {
             crate::debug_log!("[EVENT] converting Paste to Key::V (content: {} bytes, modifiers: ctrl={} shift={} alt={})",
                              _content.len(), modifiers.ctrl, modifiers.shift, modifiers.alt);
             egui::Key::V
@@ -218,6 +218,7 @@ pub fn shortcut_event_to_key_event(
 }
 
 /// 规范化终端快捷键事件
+#[cfg(test)]
 pub fn normalize_terminal_shortcut_events(
     events: &mut Vec<egui::Event>,
     modifiers: egui::Modifiers,
@@ -231,7 +232,7 @@ pub fn normalize_terminal_shortcut_events(
         restore_shortcuts,
         preserve_paste_event,
         ui_owns_clipboard,
-        |_, _| {},
+        |_, _, _| {},
     );
 }
 
@@ -241,7 +242,7 @@ pub(crate) fn normalize_terminal_shortcut_events_with_origin(
     restore_shortcuts: bool,
     preserve_paste_event: bool,
     ui_owns_clipboard: bool,
-    mut restored_key: impl FnMut(usize, usize),
+    mut restored_key: impl FnMut(usize, usize, Option<String>),
 ) {
     crate::debug_log!(
         "[NORMALIZE] input: {} events, restore_shortcuts={}, preserve_paste_event={}, ui_owns_clipboard={}",
@@ -350,9 +351,15 @@ pub(crate) fn normalize_terminal_shortcut_events_with_origin(
                 egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_)
             )
         {
-            if let Some(key_event) = shortcut_event_to_key_event(event, event_modifiers) {
+            if let Some(key_event) = shortcut_event_to_key_event(&event, event_modifiers) {
                 crate::debug_log!("[NORMALIZE] converted to Key event via restore_shortcuts");
-                restored_key(original_index, normalized_events.len());
+                // Carry the host text only with the restored Ctrl+Shift+V.
+                // The application still owns ordinary Ctrl+V (including OSC 5522).
+                let text = match event {
+                    egui::Event::Paste(text) if explicit_text_paste => Some(text),
+                    _ => None,
+                };
+                restored_key(original_index, normalized_events.len(), text);
                 normalized_events.push(key_event);
             }
             continue;
