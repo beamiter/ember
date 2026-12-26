@@ -16,7 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod final_frame;
 mod vulkan;
+use final_frame::{Finished, Hidden, Retained};
 pub(super) use vulkan::Lease;
 
 fn direct_requested() -> bool {
@@ -48,6 +50,7 @@ pub(crate) fn setup(default: &WgpuSetup) -> Option<WgpuSetup> {
 pub(super) struct Streams {
     players: HashMap<u64, Player>,
     workers: Arc<()>,
+    retained: Arc<Retained>,
 }
 
 struct Player {
@@ -58,7 +61,7 @@ struct Player {
 // Record only a flag per visible player. The window must never keep a
 // retired player, compressed reader, or Vulkan lease alive.
 struct Visit {
-    hidden: Arc<AtomicBool>,
+    hidden: Arc<Hidden>,
     marked: bool,
 }
 
@@ -66,7 +69,7 @@ struct Visit {
 pub(super) struct Visibility(Arc<parking_lot::Mutex<Vec<Visit>>>);
 
 impl Visibility {
-    fn mark(&self, hidden: &Arc<AtomicBool>) {
+    fn mark(&self, hidden: &Arc<Hidden>) {
         let mut visits = self.0.lock();
         if let Some(visit) = visits.iter_mut().find(|v| Arc::ptr_eq(&v.hidden, hidden)) {
             visit.marked = true;
@@ -87,7 +90,7 @@ impl Visibility {
     pub(super) fn finish(&self) {
         self.0.lock().retain_mut(|visit| {
             let visible = std::mem::take(&mut visit.marked);
-            visit.hidden.store(!visible, Ordering::Release);
+            visit.hidden.set(!visible);
             visible
         });
     }
@@ -95,7 +98,7 @@ impl Visibility {
 
 struct Mailbox {
     visible: Instant,
-    hidden: Arc<AtomicBool>,
+    hidden: Arc<Hidden>,
     submitted: Arc<AtomicUsize>,
     pending: Option<Lease>,
     // Before stream ownership transfers, failure leaves FFmpeg available.
@@ -112,12 +115,12 @@ impl Mailbox {
             // Keep both sinks paused while a cold compositor starts up.
             return now.saturating_duration_since(progress) < Duration::from_secs(60);
         }
-        let visibility_lease = if self.hidden.load(Ordering::Acquire) {
-            60
+        let visibility_lease = if self.hidden.get() {
+            final_frame::HIDDEN_LEASE
         } else {
-            5
+            Duration::from_secs(5)
         };
-        now.saturating_duration_since(self.visible) < Duration::from_secs(visibility_lease)
+        now.saturating_duration_since(self.visible) < visibility_lease
             && (!playing || now.saturating_duration_since(progress) < Duration::from_secs(10))
     }
 }
@@ -183,9 +186,10 @@ impl Streams {
         let size = (image.width, image.height);
         if !self.players.contains_key(&image.revision) {
             let permit = self.reserve_worker()?;
+            let retained = self.retained.clone();
             let shared = Arc::new(Mutex::new(Mailbox {
                 visible: Instant::now(),
-                hidden: Arc::new(AtomicBool::new(visibility.is_some())),
+                hidden: Arc::new(Hidden::new(visibility.is_some())),
                 submitted: Arc::default(),
                 pending: None,
                 fallback: false,
@@ -205,18 +209,29 @@ impl Streams {
                 .name("ember-vaapi".to_owned())
                 .spawn(move || {
                     let claimed = play(&worker_source, &mailbox, &device, &queue, &repaint, size);
-                    if claimed.is_none() {
+                    // play() has already stopped the pipeline and released its
+                    // audio sink. Waiting for a tab must not occupy a decoder.
+                    drop(permit);
+                    let fallback = claimed.is_none();
+                    if fallback {
                         log::info!(
                             "VA Vulkan probe declined before stream claim: revision={}",
                             repaint.revision
                         );
                     }
-                    if let Ok(mut status) = mailbox.lock() {
-                        status.fallback = claimed.is_none();
-                        status.ended = true;
+                    if let Some(Finished::Hidden(frame)) = claimed {
+                        frame.restore(&retained, &worker_source, &mailbox, &device, &queue, size);
                     }
-                    drop(permit);
-                    repaint.notify();
+                    let Ok(mut status) = mailbox.lock() else {
+                        return;
+                    };
+                    status.fallback = fallback;
+                    status.ended = true;
+                    let notify = fallback || !status.hidden.get();
+                    drop(status);
+                    if notify {
+                        repaint.notify();
+                    }
                 })
                 .ok()?;
             self.players.insert(
@@ -375,14 +390,14 @@ fn prepare(
 // The decoder worker owns all calls into GStreamer. Re-read visibility after
 // pulling a sample because the sink may have waited across a tab switch.
 struct Outputs {
-    hidden: Arc<AtomicBool>,
+    hidden: Arc<Hidden>,
     gate: Option<gst::Element>,
     muted: bool,
 }
 
 impl Outputs {
     fn hidden(&mut self) -> bool {
-        let hidden = self.hidden.load(Ordering::Acquire);
+        let hidden = self.hidden.get();
         if self.muted != hidden {
             if let Some(gate) = &self.gate {
                 gate.set_property("mute", hidden);
@@ -408,7 +423,7 @@ fn play(
     queue: &wgpu::Queue,
     wake: &Wake,
     size: (u32, u32),
-) -> Option<()> {
+) -> Option<Finished> {
     let supported = vulkan::compatible_device(device, size)?;
     let playback = source.upgrade()?;
     let info = media::stream_info(playback.raster())?;
@@ -474,6 +489,7 @@ fn play(
     let mut eos = false;
     let mut preroll: Option<gst::Sample> = None;
     let mut deferred = None;
+    let mut finished = Finished::Done;
     let reason = 'playback: loop {
         // Drain the bus even when there is no GLib main loop.
         for msg in bus.iter() {
@@ -498,6 +514,7 @@ fn play(
             };
         }
         let presented = status.submitted.load(Ordering::Acquire) > 0;
+        let last_visible = status.visible;
         drop(status);
         let hidden = outputs.hidden();
         if !playing && presented {
@@ -553,6 +570,12 @@ fn play(
         // is the most recent one, including at EOS. Do not wait on fences,
         // allocate an imported surface or wake the renderer for it.
         if outputs.hidden() {
+            if playing && sink.is_eos() && (eos || !audio) {
+                // There is no more decoder progress to renew the watchdog.
+                // Carry only the last producer-owned sample out of play().
+                finished = Finished::at_eos(deferred, &slots, formats, last_visible);
+                break "hidden-eos";
+            }
             if !playing || sink.is_eos() {
                 thread::sleep(Duration::from_millis(8));
             }
@@ -635,7 +658,7 @@ fn play(
         let submitted = status.submitted.load(Ordering::Acquire);
         log::info!("VA Vulkan stream stopped: revision={revision} reason={reason} imported={imported} submitted_at_stop={submitted} pending_replaced={replaced} deferred_replaced={superseded} fence_retries={fence_retries} duplicate_surface={repeated}");
     }
-    Some(())
+    Some(finished)
 }
 
 #[test]
@@ -715,8 +738,8 @@ fn passive_poll_preserves_va_binding_and_never_claims_the_stream() {
 #[test]
 fn only_committed_visible_placements_enable_import_and_audio() {
     let window = Visibility::default();
-    let hidden = Arc::new(AtomicBool::new(true));
-    let other = Arc::new(AtomicBool::new(true));
+    let hidden = Arc::new(Hidden::new(true));
+    let other = Arc::new(Hidden::new(true));
     let mut outputs = Outputs {
         hidden: hidden.clone(),
         gate: None,
@@ -730,12 +753,12 @@ fn only_committed_visible_placements_enable_import_and_audio() {
     assert!(outputs.take_visible(&mut frame).is_none());
     assert!(outputs.muted);
     assert_eq!(frame, Some(1));
-    assert!(!other.load(Ordering::Acquire));
+    assert!(!other.get());
 
     window.mark(&hidden);
     window.mark(&hidden);
     window.finish();
-    assert!(other.load(Ordering::Acquire));
+    assert!(other.get());
     assert_eq!(outputs.take_visible(&mut frame), Some(1));
     assert!(!outputs.muted);
     window.discard();
@@ -763,14 +786,14 @@ fn gstreamer_volume_follows_hidden_and_resumed_video() {
         .property("mute", true)
         .build()
         .unwrap();
-    let hidden = Arc::new(AtomicBool::new(true));
+    let hidden = Arc::new(Hidden::new(true));
     let mut outputs = Outputs {
         hidden: hidden.clone(),
         gate: Some(gate.clone()),
         muted: true,
     };
     for muted in [true, false, true, true, false] {
-        hidden.store(muted, Ordering::Release);
+        hidden.set(muted);
         assert_eq!(outputs.hidden(), muted);
         assert_eq!(gate.property::<bool>("mute"), muted);
     }
@@ -794,12 +817,12 @@ fn lease_allows_cold_preroll_and_transient_stalls_but_not_detach() {
     mailbox.submitted.store(1, Ordering::Release);
     assert!(mailbox.live(at(4), start, true, true));
     assert!(!mailbox.live(at(5), start, true, true));
-    mailbox.hidden.store(true, Ordering::Release);
+    mailbox.hidden.set(true);
     assert!(mailbox.live(at(59), at(58), true, true));
     assert!(!mailbox.live(at(60), at(59), true, true));
     assert!(!mailbox.live(at(12), start, true, true));
     assert!(!mailbox.live(at(1), start, false, true));
-    mailbox.hidden.store(false, Ordering::Release);
+    mailbox.hidden.set(false);
     mailbox.visible = at(59);
     assert!(mailbox.live(at(59), start, true, false));
     assert!(!mailbox.live(at(59), start, true, true));

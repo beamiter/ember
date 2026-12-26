@@ -498,7 +498,12 @@ devices use the regular player. Set `JTERM_MEDIA_HWACCEL=off` to disable VA.
 If negotiation fails after the compressed stream has been claimed, playback
 stops because consumed packets cannot be replayed. Each renderer limits VA
 probing and playback to four concurrent workers. A completed stream retained
-in scrollback releases its worker slot.
+in scrollback releases its worker slot. If playback ends in a hidden tab,
+Ember stops the pipeline and audio sink. Per renderer, up to four final
+samples can wait separately for the remainder of the 60-second visibility
+lease. Returning to the tab allows the worker to import the retained
+DMA-BUF without a CPU pixel copy. If the limit or deadline is exceeded,
+the last displayed picture remains.
 
 To test device fallback and the first-draw submission gate on X11, run
 `cargo test --locked --features vaapi-dmabuf --bin ember native_device_decline_preserves_the_surface_adapter -- --ignored`.
