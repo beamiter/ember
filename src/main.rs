@@ -48,6 +48,7 @@ mod image_drop;
 mod immersive_command;
 mod jsh_ui;
 mod jvide_heading;
+mod jvide_title;
 mod observer;
 mod observer_identity;
 mod observer_window;

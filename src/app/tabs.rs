@@ -539,7 +539,8 @@ impl TerminalApp {
                 }
                 let cwd = {
                     let terminal = session.terminal.lock();
-                    let title = jterm_core::title_bar::tab_label(&terminal.titles.window_title, "");
+                    let reported = crate::jvide_title::for_display(&terminal.titles.window_title);
+                    let title = jterm_core::title_bar::tab_label(reported, "");
                     if !title.is_empty() {
                         return title;
                     }

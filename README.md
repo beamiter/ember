@@ -26,6 +26,8 @@ claimed.
 
 在本地交互式 shell 里执行 `jvide --tui 文件名`，兼容的 JVide 会把文件名与修改标记显示在标签页和窗口标题中。工作区标题和终端标签按实际字体宽度排版。窗口变窄时优先保留修改标记、文件名末尾和扩展名，悬停可看完整标题。退出 Vim 后恢复原来的标题，手动重命名和隐藏标题仍优先。宿主通过 `JTERM_JVIDE_TUI=title-v1` 告知 JVide 可以保存和恢复窗口标题。该标记不会传给原生 IDE、远程连接启动器和一次性命令。要关闭标题同步，可在 `~/.vimrc.before` 中添加 `let g:jvide_terminal_title = 0`。
 
+Ember 会复核 JVide 自动标题。收到以点开头的文件名、`id_ed25519` 等凭据名或 `client.pem` 等密钥文件名时，只显示 `JVide`。如果传来的文件名带有目录、不可见格式字符或超过 48 个 Unicode 字符，也会隐藏文件名和修改标记。普通 Shell 标题和手动命名保持原样。
+
 本地交互式 shell 启动时还会按终端配色设置 `JTERM_JVIDE_BACKGROUND=light` 或 `dark`。JVide 启动时据此选择浅色或深色背景。使用支持 OSC 回报的新版 Vim 和内置 Spacemacs 配色时，切回编辑窗口会重新读取当前窗格的明暗。旧版 Vim 可新开标签页获取更新。若希望固定背景，可在 `~/.vimrc.before` 中设置 `let g:vimrc_background = 'dark'` 或 `'light'`。
 
 编辑本地文件时，按 `Space vt` 在项目根目录打开新的 Ember 窗口。按 `Space vT` 或执行 `:JVideTerminals` 可选择五个终端之一，按 `Tab` 切换项目根目录与当前文件目录，按回车打开新窗口，按 `Esc` 返回编辑。也可按 `s` 在 Vim 内打开该目录的本地 shell，用 `F8` 隐藏或恢复会话。
@@ -1986,6 +1988,7 @@ Important modules:
 cargo fmt --all -- --check
 cargo clippy -p ember --all-targets -- -D warnings
 cargo test -p ember --all-targets
+cargo test --locked --bin ember jvide_title  # 单独验证 JVide 自动标题的隐私规则
 cargo build -p ember --release
 bash scripts/test-install-paths.sh
 bash scripts/security-check.sh
