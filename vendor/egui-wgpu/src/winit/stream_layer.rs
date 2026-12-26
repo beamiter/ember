@@ -123,19 +123,24 @@ impl Cache {
         common > 0
     }
 
+    // A hit skips both the draw and the buffer upload for the managed prefix.
+    // A changed prefix still needs all its vertices for the offscreen pass.
+    pub(super) fn cached_meshes(&self) -> usize {
+        if self.ready { self.stable } else { 0 }
+    }
+
     #[expect(clippy::too_many_arguments)]
-    pub(super) fn prepare(
+    pub(super) fn plan(
         &mut self,
         state: &RenderState,
         renderer: &Renderer,
-        encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::Texture,
         screen: &ScreenDescriptor,
         jobs: &[ClippedPrimitive],
         clear: [f32; 4],
         viewport: egui::ViewportId,
         video: Option<TextureId>,
-    ) -> Option<(&CaptureState, usize)> {
+    ) -> Option<usize> {
         let device = &state.device;
         if video.is_some() && self.adapter.as_ref().is_none_or(|(old, _)| old != device) {
             self.clear();
@@ -180,11 +185,20 @@ impl Cache {
         if !repeated {
             return None;
         }
-
-        let prefix = &prefix[..self.stable];
-        let layer = self
-            .texture
+        self.texture
             .get_or_insert_with(|| CaptureState::new(device, target));
+        Some(self.stable)
+    }
+
+    pub(super) fn paint(
+        &mut self,
+        renderer: &Renderer,
+        encoder: &mut wgpu::CommandEncoder,
+        screen: &ScreenDescriptor,
+        prefix: &[ClippedPrimitive],
+        clear: [f32; 4],
+    ) -> &CaptureState {
+        let layer = self.texture.as_ref().expect("a planned stream layer");
         if !self.ready {
             let view = layer.texture.create_view(&Default::default());
             let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -209,7 +223,7 @@ impl Cache {
             renderer.render(&mut pass.forget_lifetime(), prefix, screen);
             self.ready = true;
         }
-        Some((layer, prefix.len()))
+        layer
     }
 }
 
@@ -298,16 +312,21 @@ mod tests {
         assert!(!cache.repeated(key(), &jobs));
         assert!(cache.repeated(key(), &jobs));
         assert_eq!(cache.stable, 2);
+        assert_eq!(cache.cached_meshes(), 0, "populate from the full upload");
         cache.ready = true;
+        assert!(cache.repeated(key(), &jobs));
+        assert_eq!(cache.cached_meshes(), 2, "the prefix is already on the GPU");
 
         jobs[1].clip_rect.max.x -= 1.0;
         assert!(cache.repeated(key(), &jobs));
         assert_eq!(cache.stable, 1);
         assert!(!cache.ready, "must erase the previous overlay");
+        assert_eq!(cache.cached_meshes(), 0, "shrink requires full upload");
         cache.ready = true;
         jobs[1].clip_rect.max.x -= 1.0;
         assert!(cache.repeated(key(), &jobs));
         assert!(cache.ready, "reuse just the static layer");
+        assert_eq!(cache.cached_meshes(), 1, "upload the live overlay");
         assert_eq!(cache.stable, 1);
 
         assert!(cache.repeated(key(), &jobs));
@@ -316,6 +335,7 @@ mod tests {
             !cache.ready,
             "rebuild before skipping the now stable overlay"
         );
+        assert_eq!(cache.cached_meshes(), 0, "growth requires full upload");
         cache.ready = true;
         assert!(cache.repeated(key(), &jobs[..1]));
         assert_eq!(cache.stable, 1);

@@ -904,6 +904,22 @@ fn verify_surface_submission(window: Arc<winit::window::Window>, state: RenderSt
             primitive: egui::epaint::Primitive::Mesh(mesh),
         }
     };
+    // No compressed frames: a real poster draw can warm the stream layer,
+    // but cannot acknowledge the software player's first picture.
+    use super::super::{tests::unopened_audio_stream, Cache, Key, WindowStreamAudio};
+    let image = unopened_audio_stream();
+    let raster = image.playback.as_ref().unwrap().raster();
+    drop(jterm_core::inline_media::take_stream_input(raster).unwrap());
+    let mut cache = Cache {
+        provider: Some(Arc::new(|_, _, _| None)),
+        stream_audio: Some(WindowStreamAudio::default()),
+        ..Default::default()
+    };
+    let poster = cache
+        .for_paint(&Default::default(), &image, rect, rect, 1., Some(&state))
+        .unwrap();
+    let key = Key::for_scale(&image, 1., 2048).unwrap();
+    let first = cache.first_submission(key, &state).unwrap().clone();
     let mut paint = |viewport, jobs: &[ClippedPrimitive]| {
         painter.paint_and_update_textures(
             viewport,
@@ -916,7 +932,22 @@ fn verify_surface_submission(window: Arc<winit::window::Window>, state: RenderSt
         );
         painter.last_presented_viewport()
     };
+    assert_eq!(paint(root, &[draw(poster.id, rect)]), Some(root));
+    assert_eq!(first.load(Ordering::Acquire), 0, "transparent poster");
+    let picture = cache.upload(&image, key, &state, 1, &image.data);
+    assert_eq!(picture, poster.id, "same persistent texture");
+    assert!(Arc::ptr_eq(
+        &first,
+        cache.first_submission(key, &state).unwrap()
+    ));
+    state
+        .renderer
+        .write()
+        .track_video_submission(picture, root, first.clone());
     assert_eq!(paint(other, &[draw(foreign, rect)]), None, "no surface");
+    assert_eq!(first.load(Ordering::Acquire), 0);
+    assert_eq!(paint(root, &[draw(picture, rect)]), Some(root));
+    assert_eq!(first.load(Ordering::Acquire), 1);
     let clipped = Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO);
     assert_eq!(
         paint(

@@ -260,7 +260,7 @@ pub struct Renderer {
     pub(crate) managed_revision: Option<u64>,
     #[cfg(feature = "winit")]
     pub(crate) stream_pass: Option<(egui::ViewportId, u64, epaint::TextureId)>,
-    #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf", feature = "winit"))]
+    #[cfg(feature = "winit")]
     pub(crate) pending_video: HashMap<
         epaint::TextureId,
         (
@@ -711,7 +711,7 @@ impl Renderer {
             managed_revision: Some(0),
             #[cfg(feature = "winit")]
             stream_pass: None,
-            #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf", feature = "winit"))]
+            #[cfg(feature = "winit")]
             pending_video: HashMap::default(),
             samplers: HashMap::default(),
             options,
@@ -735,7 +735,7 @@ impl Renderer {
     /// Count this native texture once, after a draw in its owning viewport
     /// reaches Queue::present. Replacing or freeing the binding cancels it.
     /// Submission does not guarantee visibility or compositor scanout.
-    #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf", feature = "winit"))]
+    #[cfg(feature = "winit")]
     pub fn track_video_submission(
         &mut self,
         id: epaint::TextureId,
@@ -933,7 +933,7 @@ impl Renderer {
         profiling::function_scope!();
         #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
         self.nv12_chroma.remove(&id);
-        #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf", feature = "winit"))]
+        #[cfg(feature = "winit")]
         self.pending_video.remove(&id);
 
         #[cfg(feature = "winit")]
@@ -1079,7 +1079,7 @@ impl Renderer {
     pub fn free_texture(&mut self, id: &epaint::TextureId) {
         #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
         self.nv12_chroma.remove(id);
-        #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf", feature = "winit"))]
+        #[cfg(feature = "winit")]
         self.pending_video.remove(id);
         #[cfg(feature = "winit")]
         if matches!(id, epaint::TextureId::Managed(_)) {
@@ -1251,7 +1251,7 @@ impl Renderer {
         profiling::function_scope!();
         #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
         self.nv12_chroma.remove(&id);
-        #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf", feature = "winit"))]
+        #[cfg(feature = "winit")]
         self.pending_video.remove(&id);
 
         // A foreign binding may change behind our back. If it replaces

@@ -424,7 +424,11 @@ For video without an audio track pass `--mute`. The sender uses FFmpeg and
 ffprobe on the machine holding the file.
 
 On WGPU, a visible stream uses one persistent texture and one upload for each
-new software-decoded frame. Repaints reuse the binding. The Glow fallback
+new software-decoded frame. Repaints reuse the binding. In Ember's native
+window, playback waits for the first decoded picture to reach WGPU present.
+An empty poster, discarded layout or observer viewport cannot start the clock.
+On software OpenGL, a matching static background also skips its vertex and
+index uploads. The Glow fallback
 keeps a managed texture and updates its pixels in place. Embedded hosts can
 install `TerminalRenderer::set_video_texture_provider` before playback, claim
 `jterm_core::inline_media::take_stream_input` in the callback, and return a
@@ -484,8 +488,12 @@ Ember retains each surface through queue completion. Transient producer
 fence delays are retried while the playback lease remains live. Compressed
 input is read directly into GStreamer buffers. The appsrc queue is limited
 to eight buffers and 128 KiB of payload, whichever is reached first. The optional
-audio branch uses GStreamer's audio sink on the same clock when
-`JTERM_MEDIA_AUDIO=1`. Software adapters, missing plugins and incompatible
+audio branch uses GStreamer's `volume` plugin and audio sink on the same
+clock when `JTERM_MEDIA_AUDIO=1`. Completing a pass without the placement
+mutes its audio. While hidden, the worker continues draining the decoder
+and retains the latest sample without starting new surface imports. Returning
+within 60 seconds can resume a live stream at the current position.
+Software adapters, missing plugins and incompatible
 devices use the regular player. Set `JTERM_MEDIA_HWACCEL=off` to disable VA.
 If negotiation fails after the compressed stream has been claimed, playback
 stops because consumed packets cannot be replayed. Each renderer limits VA

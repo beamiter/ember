@@ -7,7 +7,10 @@ use egui_wgpu::RenderState;
 use image::{GenericImageView, Rgba};
 use lru::LruCache;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Weak};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Weak,
+};
 
 #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
 pub(crate) mod vaapi;
@@ -20,6 +23,7 @@ const MAX_ENTRIES: usize = 100;
 #[derive(Clone, Default)]
 pub(crate) struct WindowStreamAudio(
     Arc<parking_lot::Mutex<jterm_core::inline_media::VisibleStreamAudio<()>>>,
+    #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))] vaapi::Visibility,
 );
 
 #[allow(dead_code, reason = "The native workspace drives the pass lifecycle")]
@@ -32,6 +36,11 @@ impl WindowStreamAudio {
             let mut audio = self.0.lock();
             audio.discard_frame();
             audio.finish_frame();
+            #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+            {
+                self.1.discard();
+                self.1.finish();
+            }
         }
     }
 
@@ -41,8 +50,12 @@ impl WindowStreamAudio {
         }
         if !complete || ctx.will_discard() {
             self.0.lock().discard_frame();
+            #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+            self.1.discard();
         } else {
             self.0.lock().finish_frame();
+            #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
+            self.1.finish();
         }
     }
 }
@@ -78,7 +91,10 @@ struct Native {
 // The binding retains exactly one source. A DMA-BUF must keep its VA lease
 // alive, and only our own upload texture may ever receive CPU writes.
 enum NativeSource {
-    Upload(wgpu::Texture),
+    Upload {
+        texture: wgpu::Texture,
+        first_submission: Arc<AtomicUsize>,
+    },
     Host(wgpu::Texture),
     #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
     DmaBuf(vaapi::Lease),
@@ -109,12 +125,18 @@ impl Native {
             view_formats: &[],
         });
         Self::upload(state, &texture, pixels);
-        Self::bind(state, NativeSource::Upload(texture))
+        Self::bind(
+            state,
+            NativeSource::Upload {
+                texture,
+                first_submission: Arc::default(),
+            },
+        )
     }
 
     fn bind(state: &RenderState, source: NativeSource) -> Self {
         let id = match &source {
-            NativeSource::Upload(texture) | NativeSource::Host(texture) => {
+            NativeSource::Upload { texture, .. } | NativeSource::Host(texture) => {
                 state.renderer.write().register_native_texture(
                     &state.device,
                     &texture.create_view(&Default::default()),
@@ -359,6 +381,19 @@ impl Cache {
         id
     }
 
+    fn first_submission(&self, key: Key, state: &RenderState) -> Option<&Arc<AtomicUsize>> {
+        let Texture::Native(view) = &self.entries.peek(&key)?.texture else {
+            return None;
+        };
+        let NativeSource::Upload {
+            first_submission, ..
+        } = &view.source
+        else {
+            return None;
+        };
+        view.belongs_to(state).then_some(first_submission)
+    }
+
     fn upload(
         &mut self,
         image: &KittyImage,
@@ -370,7 +405,7 @@ impl Cache {
         if let Some(entry) = self.entries.get_mut(&key) {
             if let Texture::Native(
                 view @ Native {
-                    source: NativeSource::Upload(texture),
+                    source: NativeSource::Upload { texture, .. },
                     ..
                 },
             ) = &entry.texture
@@ -448,7 +483,11 @@ impl Cache {
             key.height = image.height;
             #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
             if self.provider.is_none() {
-                if let Some(frame) = self.vaapi.poll(image, owner.then_some((state, ctx))) {
+                if let Some(frame) = self.vaapi.poll(
+                    image,
+                    owner.then_some((state, ctx)),
+                    self.stream_audio.as_ref().map(|a| &a.1),
+                ) {
                     // A worker owns this stream. While waiting, retain the last
                     // image, including the final frame after pipeline shutdown.
                     if let Some(frame) = frame {
@@ -499,10 +538,23 @@ impl Cache {
             key.width = image.width;
             key.height = image.height;
         }
+        // A cold surface or shader compilation can take several frame periods.
+        // Keep video and audio at zero until the root actually submits decoded
+        // pixels. Standalone renderers have no native presentation callback.
+        let preroll = owner
+            && self.stream_audio.is_some()
+            && native.is_some_and(|state| {
+                self.first_submission(key, state)
+                    .is_none_or(|count| count.load(Ordering::Acquire) == 0)
+            });
         let stream = stream_raster.and_then(|raster| {
             // Only visible placements reaching the built-in decoder count.
             // Host textures and VA-API have independent playback owners.
-            let sample = jterm_core::inline_media::sample_stream(raster, now, owner)?;
+            let sample = if preroll {
+                jterm_core::inline_media::preroll_stream(raster, now)
+            } else {
+                jterm_core::inline_media::sample_stream(raster, now, owner)
+            }?;
             if let Some(audio) = self.stream_audio.as_ref().filter(|_| owner) {
                 audio.0.lock().mark((), raster);
             }
@@ -535,10 +587,18 @@ impl Cache {
         };
         if let (Some(state), Some(_)) = (native, stream.as_ref()) {
             let id = self.upload(image, key, state, frame, data);
-            if frame != 0 && next.is_some() {
+            if next.is_some() {
                 let viewport = ctx.viewport_id();
                 let pass = ctx.cumulative_pass_nr_for(viewport);
-                state.renderer.write().note_stream_pass(viewport, pass, id);
+                let mut renderer = state.renderer.write();
+                // Prime the static background even on the transparent poster.
+                // The poster must never acknowledge a decoded frame.
+                renderer.note_stream_pass(viewport, pass, id);
+                if preroll && frame != 0 {
+                    if let Some(submitted) = self.first_submission(key, state) {
+                        renderer.track_video_submission(id, viewport, submitted.clone());
+                    }
+                }
             }
             return painted(id);
         }

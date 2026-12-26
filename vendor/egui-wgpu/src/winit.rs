@@ -597,7 +597,7 @@ impl Painter {
         };
 
         let stream_pass;
-        let user_cmd_bufs = {
+        let early_upload = {
             let mut renderer = render_state.renderer.write();
             stream_pass = renderer.stream_pass.take();
             #[expect(clippy::iter_over_hash_type)] // Order doesn't matter here
@@ -624,13 +624,17 @@ impl Painter {
                 return vsync_sec;
             }
 
-            renderer.update_buffers(
-                &render_state.device,
-                &render_state.queue,
-                &mut encoder,
-                clipped_primitives,
-                &screen_descriptor,
-            )
+            // Only the software GL cache can elide uploads. It needs the
+            // acquired surface to validate the exact size and format first.
+            (stream_pass.is_none() || self.stream_layer.cached_meshes() == 0).then(|| {
+                renderer.update_buffers(
+                    &render_state.device,
+                    &render_state.queue,
+                    &mut encoder,
+                    clipped_primitives,
+                    &screen_descriptor,
+                )
+            })
         };
 
         if surface_state.needs_reconfigure {
@@ -677,11 +681,9 @@ impl Painter {
         };
 
         let mut capture_buffer = None;
-        #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
         let mut video_draws = ahash::HashMap::default();
+        let user_cmd_bufs;
         {
-            let renderer = render_state.renderer.read();
-
             let target_texture = if capture {
                 let capture_state = self.screen_capture_state.get_or_insert_with(|| {
                     CaptureState::new(&render_state.device, &output_frame.texture)
@@ -710,17 +712,50 @@ impl Painter {
                     && self.options.depth_stencil_format.is_none())
                 .then_some(texture)
             });
-            let copied = self.stream_layer.prepare(
-                render_state,
-                &renderer,
-                &mut encoder,
-                target_texture,
-                &screen_descriptor,
-                clipped_primitives,
-                clear_color,
-                viewport_id,
-                stream,
-            );
+            // Keep the atlas revision and bindings fixed from comparison
+            // through draw, including when a cached prefix shrinks or grows.
+            let mut plan = |renderer: &crate::Renderer| {
+                self.stream_layer.plan(
+                    render_state,
+                    renderer,
+                    target_texture,
+                    &screen_descriptor,
+                    clipped_primitives,
+                    clear_color,
+                    viewport_id,
+                    stream,
+                )
+            };
+            let read;
+            let mut write;
+            let (prefix, skipped, renderer) = if let Some(commands) = early_upload {
+                read = render_state.renderer.read();
+                user_cmd_bufs = commands;
+                (plan(&read), 0, &*read)
+            } else {
+                write = render_state.renderer.write();
+                let prefix = plan(&write);
+                // No callback or live video mesh may be in the skipped range.
+                let skipped = self.stream_layer.cached_meshes();
+                user_cmd_bufs = write.update_buffers(
+                    &render_state.device,
+                    &render_state.queue,
+                    &mut encoder,
+                    &clipped_primitives[skipped..],
+                    &screen_descriptor,
+                );
+                (prefix, skipped, &*write)
+            };
+            let copied = prefix.map(|count| {
+                let layer = self.stream_layer.paint(
+                    renderer,
+                    &mut encoder,
+                    &screen_descriptor,
+                    &clipped_primitives[..count],
+                    clear_color,
+                );
+                (layer, count)
+            });
 
             let render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("egui_render"),
@@ -781,21 +816,19 @@ impl Painter {
                 } else {
                     0
                 };
-                #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
                 let drawn = |id| {
-                    if let Some((owner, counter)) = renderer.pending_video.get(&id)
+                    if !renderer.pending_video.is_empty()
+                        && let Some((owner, counter)) = renderer.pending_video.get(&id)
                         && *owner == viewport_id
                     {
                         video_draws.insert(id, counter.clone());
                     }
                 };
-                #[cfg(not(all(target_os = "linux", feature = "vaapi-dmabuf")))]
-                let drawn = |_| {};
                 renderer.render_from_mesh(
                     &mut pass,
                     &clipped_primitives[offset..],
                     &screen_descriptor,
-                    offset,
+                    offset - skipped,
                     drawn,
                 );
             }
@@ -890,7 +923,6 @@ impl Painter {
             self.last_presented_viewport = Some(viewport_id);
             // Count only the actual on-screen pass, once per registered
             // texture. Updates, frees and other viewports cannot acknowledge it.
-            #[cfg(all(target_os = "linux", feature = "vaapi-dmabuf"))]
             if !video_draws.is_empty() {
                 let mut renderer = render_state.renderer.write();
                 for (id, counter) in video_draws {
