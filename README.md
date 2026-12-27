@@ -83,6 +83,8 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 
 程序原地更新含旗帜或表情的路径后，按 `F5` 读取新行号和列号。例如，可粘贴 `name:✈️.rs` 筛选并复制 `./✈️.rs:86:9`。本地路径会保留使图形从一格变为两格的表情选择符。孤立或重复的选择符、零宽连接符和双向控制符仍会使整条路径被跳过。
 
+键帽表情按原文匹配。`name:*️⃣.rs` 只匹配文件名 `*️⃣.rs`，`name:**️⃣.rs` 也匹配 `a*️⃣.rs`。普通 `name:*.rs` 仍匹配所有以 `.rs` 结尾的文件。若字体没有显示键帽外框，可查看结果行的 `* keycap (VS16)` 提示。粘贴或用输入法一次提交完整键帽，可避免输入中途的选择符被判为无效。
+
 有多条查找结果时，在查找框按 `Alt+G` 或点击 **Go to…**，输入编号并按回车即可定位。编号从 1 开始，也支持全角数字。按 `Esc` 返回查找框。总数后有 **+** 时，编号仅涵盖已收集的结果。
 
 在命令历史里输入 `under:/work/ember -under:/work/ember/target cargo` 可查找项目及子目录中的 cargo 相关命令，同时排除构建目录。目录名含空格时可写成 `目录树：「/work/我的 项目」`。按 `Enter` 仅回填到提示符，按 `Ctrl+Enter` 复制。
@@ -1915,6 +1917,12 @@ press `F5` to pick up the new line and column numbers. For example, paste
 selector when it changes a pictograph from one cell to two. A stray or
 repeated selector, zero-width joiner or bidi control still excludes the
 whole path.
+
+Keycaps match literally. The filter `name:*️⃣.rs` matches only `*️⃣.rs`,
+while `name:**️⃣.rs` also matches `a*️⃣.rs`. A plain `name:*.rs` still
+matches every filename ending in `.rs`. If the font shows only the base
+character, check the result hint for `* keycap (VS16)`. Paste or commit
+each keycap as one unit so its selector is valid when the filter checks it.
 
 A **Limited snapshot** can also mean a line was clipped or had hidden
 text. Links are matched by visible text. The picker never copies an

@@ -1161,3 +1161,13 @@ query answers, control handling and resize.
 218. **Quick Select input** — pasting or committing `name:✈️.rs` with an
      input method preserves the filter. Misplaced selectors, invisible
      controls and truncated exclusions still block copying.
+
+219. **Keycap redraws** — keep digits, hash and star keycaps aligned when
+     they overwrite two-cell glyphs, even if a read ends after the ASCII
+     base. A number wrapping onto a fresh row at the bottom margin keeps
+     the same Chat view.
+
+220. **Literal keycaps in Quick Select** — the star in `*️⃣` belongs to the
+     filename. A separate `*` still works as a wildcard. The hash in `#️⃣`
+     also stays part of the name when filtering by line or column. The
+     result hint identifies the first keycap and counts any others.

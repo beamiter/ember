@@ -33,11 +33,29 @@ impl Item {
             Origin::Grid => "",
             Origin::History => "  ·  History",
         };
-        if position < 9 {
+        let mut hint = if position < 9 {
             format!("Alt+{}  ·  {}{suffix}", position + 1, self.kind)
         } else {
             format!("{}{suffix}", self.kind)
+        };
+        // Some label fonts draw only the keycap's base. Identify the
+        // sequence separately, leaving the displayed and copied path intact.
+        let mut keycaps = self.value.match_indices('\u{20e3}').filter_map(|(i, _)| {
+            let prefix = &self.value[..i];
+            let base = prefix.strip_suffix('\u{fe0f}').unwrap_or(prefix);
+            let key = base.chars().next_back()?;
+            matches!(key, '#' | '*' | '0'..='9').then_some((key, base.len() != prefix.len()))
+        });
+        if let Some((key, vs16)) = keycaps.next() {
+            hint.push_str("  ·  ");
+            hint.push(key);
+            hint.push_str(if vs16 { " keycap (VS16)" } else { " keycap" });
+            let more = keycaps.count();
+            if more > 0 {
+                hint.push_str(&format!(" +{more}"));
+            }
         }
+        hint
     }
 }
 
@@ -435,7 +453,7 @@ fn local_file_parts(mut leaf: &str) -> (&str, Option<SourceSpan>) {
         if let Some(span) = SourceSpan::anchor(fragment) {
             return (
                 name,
-                (!name.is_empty() && !name.contains('#')).then_some(span),
+                (!name.is_empty() && !has_fragment_marker(name)).then_some(span),
             );
         }
     }
@@ -462,7 +480,8 @@ fn local_file_parts(mut leaf: &str) -> (&str, Option<SourceSpan>) {
     }
     if !valid
         || leaf.is_empty()
-        || leaf.contains([':', '#', '?'])
+        || leaf.contains([':', '?'])
+        || has_fragment_marker(leaf)
         || (column.is_some() && leaf.parse::<IpAddr>().is_ok())
     {
         line = None;
@@ -496,29 +515,46 @@ fn directory_matches(kind: &str, parent: &str, pattern: &str) -> bool {
         .any(|part| !matches!(part, "" | "." | "..") && filename_matches(part, pattern))
 }
 
-// Anchor both ends before consuming the middle fragments from left to
-// right. '*' is the only metacharacter. No regex or backtracking is needed.
+const KEYCAP_SUFFIX: &str = "\u{fe0f}\u{20e3}";
+
+// A keycap's base character belongs to the filename. It cannot also be
+// the start of a fragment or a wildcard in a filename filter.
+fn plain_symbols(text: &str, symbol: char) -> impl Iterator<Item = usize> + '_ {
+    text.match_indices(symbol).filter_map(move |(i, _)| {
+        let rest = &text[i + symbol.len_utf8()..];
+        (!rest.starts_with(KEYCAP_SUFFIX) && !rest.starts_with('\u{20e3}')).then_some(i)
+    })
+}
+
+fn has_fragment_marker(text: &str) -> bool {
+    plain_symbols(text, '#').next().is_some()
+}
+
+// Match the anchored prefix, then consume the earliest possible instance
+// of each middle fragment. The remaining text must end with the suffix.
 fn filename_matches(leaf: &str, pattern: &str) -> bool {
     if leaf.is_empty() {
         return false;
     }
-    let Some((prefix, rest)) = pattern.split_once('*') else {
+    let mut wildcards = plain_symbols(pattern, '*');
+    let Some(mut last) = wildcards.next() else {
         return leaf == pattern;
     };
-    let (middle, suffix) = rest.rsplit_once('*').unwrap_or(("", rest));
-    let Some(mut text) = leaf
-        .strip_prefix(prefix)
-        .and_then(|s| s.strip_suffix(suffix))
-    else {
+    let Some(mut text) = leaf.strip_prefix(&pattern[..last]) else {
         return false;
     };
-    for fragment in middle.split('*').filter(|part| !part.is_empty()) {
+    for next in wildcards {
+        let fragment = &pattern[last + 1..next];
+        last = next;
+        if fragment.is_empty() {
+            continue;
+        }
         let Some((_, after)) = text.split_once(fragment) else {
             return false;
         };
         text = after;
     }
-    true
+    text.ends_with(&pattern[last + 1..])
 }
 
 // Both standalone phrases and name:"two words" consume one entire term.
@@ -1522,9 +1558,18 @@ fn unsafe_path_text(text: &str) -> bool {
             let Some((start, head)) = previous else {
                 return true;
             };
+            let end = if text[at..].starts_with(KEYCAP_SUFFIX) {
+                if !matches!(head, '#' | '*' | '0'..='9') {
+                    return true;
+                }
+                at + KEYCAP_SUFFIX.len()
+            } else {
+                at + ch.len_utf8()
+            };
+            let cluster = &text[start..end];
             if UnicodeWidthChar::width(head) != Some(1)
-                || text[start..at + ch.len_utf8()].width() != 2
-                || !jterm_engine::native_graphemes::prefers_emoji_font(head, None, true)
+                || cluster.width() != 2
+                || !jterm_engine::native_graphemes::prefers_emoji_font(head, Some(cluster), true)
             {
                 return true;
             }
@@ -1541,7 +1586,8 @@ fn diagnostic_file(name: &str) -> bool {
         return false;
     };
     !stem.is_empty()
-        && !name.contains([':', '#', '?', '='])
+        && !name.contains([':', '?', '='])
+        && !has_fragment_marker(name)
         && extension.bytes().any(|b| b.is_ascii_alphabetic())
         && extension
             .bytes()
@@ -1582,7 +1628,8 @@ fn grep_location(token: &str) -> Option<&str> {
         || matches!(first, b':' | b'+' | b'-')
         || path.starts_with(['(', '[', '{'])
         || (path.starts_with(r"\\") && !windows_path(path))
-        || path.contains(['=', '#', '?'])
+        || path.contains(['=', '?'])
+        || has_fragment_marker(path)
         || !diagnostic_file(path.rsplit_once(['/', '\\'])?.1)
         // Do not turn either side of an inadmissible token into a match.
         || unsafe_path_text(token)
@@ -2666,11 +2713,57 @@ mod tests {
     }
 
     #[test]
+    fn keycap_bases_are_literal_filename_characters() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./*️⃣.rs:44 ./#️⃣.rs:45 ./1️⃣.rs:46 ./a*️⃣.rs:47 ./demo.rs:48");
+        picker.filter("name:*️⃣.rs");
+        assert_eq!(picker.copy_all().as_deref(), Some("./*️⃣.rs:44"));
+        picker.filter("name:#️⃣.rs line:45");
+        assert_eq!(picker.copy_all().as_deref(), Some("./#️⃣.rs:45"));
+        picker.filter("name:**️⃣.rs");
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("./*️⃣.rs:44\n./a*️⃣.rs:47")
+        );
+        picker.filter("name:*.rs");
+        assert_eq!(picker.len(), 5);
+        picker.filter("-name:*️⃣.rs");
+        assert_eq!(picker.len(), 4);
+        picker.scan("./*\u{20e3}.rs:49 ./#\u{20e3}.rs:50");
+        picker.filter("name:*\u{20e3}.rs");
+        assert_eq!(picker.copy_all().as_deref(), Some("./*\u{20e3}.rs:49"));
+        picker.filter("name:#\u{20e3}.rs line:50");
+        assert_eq!(picker.copy_all().as_deref(), Some("./#\u{20e3}.rs:50"));
+    }
+
+    #[test]
+    fn keycap_hints_distinguish_spellings_without_changing_the_path() {
+        for (path, hint) in [
+            ("./*️⃣.rs", "Path  ·  * keycap (VS16)"),
+            ("./*\u{20e3}.rs", "Path  ·  * keycap"),
+            ("./#\u{20e3}/1️⃣/2️⃣.rs", "Path  ·  # keycap +2"),
+            ("./1️⃣.rs", "Path  ·  1 keycap (VS16)"),
+            ("./demo1.rs", "Path"),
+        ] {
+            let mut picker = QuickSelect::new();
+            picker.scan(path);
+            let item = picker.results().next().unwrap().1;
+            assert_eq!(item.hint(0), format!("Alt+1  ·  {hint}"));
+            assert_eq!(item.hint(9), hint);
+            assert_eq!(picker.copy_all().as_deref(), Some(path));
+        }
+    }
+
+    #[test]
     fn stray_selectors_and_non_path_formats_never_become_copyable() {
         for value in [
             "./\u{fe0f}file.rs",
             "./a\u{fe0f}.rs",
             "./1\u{fe0f}.rs",
+            "./*\u{fe0f}.rs",
+            "./#\u{fe0f}.rs",
+            "./x\u{fe0f}\u{20e3}.rs",
+            "./✈️\u{20e3}.rs",
             "./✈️\u{fe0f}.rs",
             "./中\u{fe0f}.rs",
             "./✈\u{fe0e}.rs",

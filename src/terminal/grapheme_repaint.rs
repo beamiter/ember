@@ -20,6 +20,9 @@ impl TerminalState {
         let mut total = FeedReport::default();
         let mut from = 0;
         let mut feed = |term: &mut Self, rich: &mut NativeRichState, end: usize| {
+            if end == from {
+                return false;
+            }
             let report = NativeTerminal::feed_ember_graphemes(
                 term,
                 &bytes[from..end],
@@ -57,21 +60,108 @@ impl TerminalState {
                         in_string = !ch.is_ascii_control();
                         continue;
                     }
-                    if !ch.is_ascii() && may_grow(rich, ch) {
-                        if feed(self, rich, offset + i + ch.len_utf8() - 1) {
+                    let at = offset + i;
+                    if ch.is_ascii() {
+                        // A keycap grows only with VS16 (EF B8 8F). Avoid
+                        // splitting runs of ordinary numbers or CSI parameters.
+                        if keycap_base(ch)
+                            && bytes.get(at + 1) == Some(&0xef)
+                            && self.prepare_keycap(rich, &bytes[..at], ch, &mut feed)
+                        {
                             return total;
                         }
-                        in_string = matches!(self.vt.parser.pending_kind(), PendingKind::String(_));
-                        if !in_string {
-                            self.prepare_wide_repaint(rich, ch);
-                        }
+                        continue;
+                    }
+                    if !may_grow(rich, ch) {
+                        continue;
+                    }
+                    let end = at + ch.len_utf8() - 1;
+                    if end > 0 && feed(self, rich, end) {
+                        return total;
+                    }
+                    in_string = matches!(self.vt.parser.pending_kind(), PendingKind::String(_));
+                    if !in_string {
+                        self.prepare_wide_repaint(rich, ch);
                     }
                 }
                 offset += chunk.valid().len() + chunk.invalid().len();
             }
         }
+        // VS16 can start in the next read. For pure ASCII only the last
+        // byte needs consideration, even for a screen full of numbers.
+        if let Some((&last, prefix)) = bytes.split_last() {
+            let ch = char::from(last);
+            if keycap_base(ch) && self.prepare_keycap(rich, prefix, ch, &mut feed) {
+                return total;
+            }
+        }
         feed(self, rich, bytes.len());
         total
+    }
+
+    /// The engine observes Chat takeover once per printable ASCII run.
+    /// Splitting one just before a digit can expose a transient cursor
+    /// after scrolling. Leave runs that cannot hit a wide cell intact.
+    fn prepare_keycap(
+        &mut self,
+        rich: &mut NativeRichState,
+        prefix: &[u8],
+        ch: char,
+        feed: &mut impl FnMut(&mut Self, &mut NativeRichState, usize) -> bool,
+    ) -> bool {
+        let mut run = prefix
+            .iter()
+            .rposition(|b| !matches!(b, 0x20..=0x7e))
+            .map_or(0, |at| at + 1);
+        if feed(self, rich, run) {
+            return true;
+        }
+        // A preceding ESC can start a control inside that ASCII suffix.
+        // Let the VT parser consume it. After a printable byte inside a
+        // string, the remaining printable bytes cannot end the string.
+        while run < prefix.len() {
+            // Within this printable suffix, parameters and intermediates
+            // cannot end a CSI or ESC sequence. Feed them in one batch,
+            // including when the parser is discarding an oversized control.
+            let first_final = match self.vt.parser.pending_kind() {
+                PendingKind::None => break,
+                PendingKind::Csi => 0x40,
+                PendingKind::Escape => 0x30,
+                _ => 0x20,
+            };
+            let Some(offset) = prefix[run..].iter().position(|&b| b >= first_final) else {
+                return false;
+            };
+            run += offset + 1;
+            if feed(self, rich, run) {
+                return true;
+            }
+            if matches!(
+                self.vt.parser.pending_kind(),
+                PendingKind::String(_) | PendingKind::DiscardApc
+            ) {
+                return false;
+            }
+        }
+        let screen = &self.vt.screen;
+        let (row, col) = (screen.cursor_row, screen.cursor_col);
+        let count = prefix.len() - run;
+        if self.vt.parser.retained_bytes() == 0 && !screen.pending_wrap {
+            if count < screen.grid.cols() - col {
+                if !screen.grid.get(row, col + count).flags.wide() {
+                    return false;
+                }
+            } else if row == screen.scroll_region_bottom {
+                // The next glyph reaches a fresh row, or stays at the last
+                // column if autowrap is disabled. Neither can hold a pair.
+                return false;
+            }
+        }
+        if feed(self, rich, prefix.len()) {
+            return true;
+        }
+        self.prepare_wide_repaint(rich, ch);
+        false
     }
 
     /// Complete a UTF-8 prefix retained across PTY reads. Never snapshot a
@@ -115,8 +205,9 @@ impl TerminalState {
         let bytes = ch.encode_utf8(&mut buf).as_bytes();
         let n = bytes.len() - 1;
         if usize::from(carry.utf8_len) != n
-            || usize::from(carry.utf8_expected) != bytes.len()
+            || (n != 0 && usize::from(carry.utf8_expected) != bytes.len())
             || carry.utf8_buf[..n] != bytes[..n]
+            || screen.translate_char(ch) != ch
             || !matches!(rich.input.admit(rich.scope, screen, ch), Admission::Scalar)
         {
             return;
@@ -132,6 +223,10 @@ impl TerminalState {
 
 fn may_grow(rich: &mut NativeRichState, ch: char) -> bool {
     ch.width() == Some(1) && rich.input.presentation_can_change(ch, 1)
+}
+
+fn keycap_base(ch: char) -> bool {
+    matches!(ch, '#' | '*' | '0'..='9')
 }
 
 #[cfg(test)]
@@ -170,6 +265,50 @@ mod tests {
             assert_eq!(line(&term), "🇨🇳!");
             assert_eq!(term.get_cursor_pos(), (0, 2));
             assert_eq!(term.native_grapheme_report(), Some((0, 0)));
+        }
+    }
+
+    #[test]
+    fn a_number_wrapping_at_the_scroll_margin_does_not_trigger_chat_takeover() {
+        for prefix in ["", "\x1b[0m", "\x1b]2;title\x07", "\x1b]2;title\x1b\\"] {
+            let mut term = TerminalState::new_native_session(10, 3);
+            assert!(term.enable_native_grapheme_model());
+            term.process_batch(
+                b"\x1b[2;3r\x1b]133;A\x07$ \x1b]133;B\x07echo\x1b[3;5H\x1b]133;C\x07",
+            );
+            term.process_batch(format!("{prefix}xxxxxxxxx1").as_bytes());
+            assert_eq!(term.get_cursor_pos(), (2, 4));
+            assert!(!term.chat_native_takeover(), "{prefix:?}");
+        }
+    }
+
+    #[test]
+    fn long_parameters_are_not_printable_keycaps() {
+        for intro in ["\x1b[", "\x1b[1;?"] {
+            let mut term = terminal("界!\r");
+            let params = format!("{intro}{}", "1".repeat(4096));
+            term.process_input(params.as_bytes());
+            assert_eq!(line(&term), "界!");
+            assert_eq!(term.get_cursor_pos(), (0, 0));
+            term.process_input("m1️⃣".as_bytes());
+            assert_eq!(line(&term), "1️⃣!");
+            assert_eq!(term.native_grapheme_report(), Some((0, 0)));
+        }
+    }
+
+    #[test]
+    fn keycaps_repaint_an_existing_pair_even_when_split_after_ascii() {
+        for glyph in ["1️⃣", "#️⃣", "*️⃣"] {
+            let input = format!("\r{glyph}:58");
+            for split in 0..=input.len() {
+                let mut term = terminal("界:47");
+                let (first, second) = input.as_bytes().split_at(split);
+                term.process_input(first);
+                term.process_input(second);
+                assert_eq!(line(&term), format!("{glyph}:58"), "split {split}");
+                assert_eq!(term.get_cursor_pos(), (0, 5));
+                assert_eq!(term.native_grapheme_report(), Some((0, 0)));
+            }
         }
     }
 
