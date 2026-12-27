@@ -190,12 +190,49 @@ fn bench_dense_search(c: &mut Criterion) {
     group.finish();
 }
 
+/// Measure a complete Find refresh with the native grapheme model enabled.
+/// The missing query forces a full scan without allocating a result list.
+fn bench_find_refresh(c: &mut Criterion) {
+    use ember::search::SearchState;
+
+    let mut group = c.benchmark_group("find_refresh");
+    for (name, height, count, row) in [
+        ("live", 512, 511, "x".repeat(120)),
+        ("history", 32, 4_000, "x".repeat(120)),
+        (
+            "combined",
+            32,
+            4_000,
+            format!("{}e\u{301}界", "x".repeat(110)),
+        ),
+    ] {
+        let mut terminal = TerminalState::new(128, height);
+        assert!(terminal.enable_native_grapheme_model());
+        terminal.set_max_scrollback(4_000);
+        terminal.process_batch(format!("{row}\r\n").repeat(count).as_bytes());
+        assert_eq!(
+            terminal.scrollback_len(),
+            (count + 1).saturating_sub(height)
+        );
+        let mut find = SearchState::new();
+        find.case_sensitive = true;
+        find.set_query("needle");
+        find.refresh_for_terminal(&terminal, 0, "bench", 0);
+        assert!(find.matches.is_empty() && find.error_message.is_none() && !find.results_truncated);
+        group.bench_function(name, |b| {
+            b.iter(|| black_box(find.refresh_for_terminal(black_box(&terminal), 0, "bench", 0)));
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_ansi_parsing,
     bench_grid_operations,
     bench_link_detection,
-    bench_dense_search
+    bench_dense_search,
+    bench_find_refresh
 );
 
 criterion_main!(benches);

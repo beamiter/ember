@@ -1225,6 +1225,12 @@ state is stored beside the config:
 - `keybindings.toml` — user binding overrides
 - `themes/*.toml` — custom themes
 
+Ember checks `ui_history.json` against the version loaded or last saved by
+this window. If a second window changes the file, a conflicting save preserves
+the disk copy and pauses palette and Find history saves in the stale window.
+Restart that window to load the saved history. This does not affect the shared
+shell command history used by `Ctrl+Shift+H`.
+
 Only the first running ember instance owns and updates the shared session
 snapshot, preventing a secondary window from overwriting the primary state.
 Restore is capped at 64 sessions and 4 MiB of snapshot data. Malformed or
@@ -1424,6 +1430,7 @@ Defaults include:
 | Last active session | `Ctrl+\`` |
 | Copy / paste | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
 | Search | `Ctrl+Shift+F` |
+| Recall a command from history | `Ctrl+Shift+H` |
 | Find and replace selection | `Ctrl+Alt+R` |
 | Command palette | `Ctrl+Shift+P` |
 | Quick Select to copy a path, URL, address, hash or UUID | `Ctrl+Shift+Space` |
@@ -1457,7 +1464,22 @@ Defaults include:
 
 In Find (`Ctrl+Shift+F`), the selected result follows its row when nearby
 lines move. If the row is deleted or the terminal switches screens, use
-Next or Previous to pick a fresh result.
+Next or Previous to pick a fresh result. With native grapheme handling on,
+Find searches the original text in live rows and scrollback. Matching part of a
+combined character highlights the whole cell, including both columns of a wide
+glyph. Command output capture and Block Search also keep the original text.
+Input checks for invisible formatting characters still apply.
+
+Press `Ctrl+Shift+H` to browse the most recent 2,000 available shell commands.
+Type part of a command or working directory to narrow the list. Toggle **Failed**
+with `F2` to see only commands with a nonzero exit status. The range shows your
+position among all matching records in the loaded history.
+
+- Use **Prev** and **Next** or `Alt+PageUp` and `Alt+PageDown` to move between
+  pages of 15 results. Changing the query or filter returns to the first page.
+- Within a page, use the arrow keys or `PageUp` and `PageDown` to select a row.
+  Click a row or press `Enter` to fill the prompt for review. The command
+  stays unexecuted until you submit it in the shell. Press `Esc` to cancel.
 
 Select text and press `Ctrl+Alt+R` to replace text in a copy of the selection.
 Turn on **Word** to match a whole term such as `--help` or `C++` without

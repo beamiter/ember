@@ -107,3 +107,12 @@ search engine on one dense Unicode terminal row, up to the supported 1,024-colum
 are outside timing. Line extraction, matching, UTF-8-to-cell mapping, and result
 allocation are included. This detects repeated-prefix scans without presenting
 microbenchmark timings as complete UI frame-rate measurements.
+
+## Find refresh
+
+Run `cargo bench --bench terminal_benchmark -- find_refresh` to measure repeated
+case-sensitive searches for an absent literal with native graphemes enabled.
+`live` fills a 128×512 grid. `history` and `combined` feed 4,000 lines into a
+32-row grid with plain ASCII or with combining marks and wide characters.
+Each iteration reuses the same Find state after one warm-up scan. The cost of
+constructing the terminal and the first scan are excluded.

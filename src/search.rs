@@ -1,5 +1,7 @@
 /// 搜索功能模块
 use crate::review_text::{bound_input_line, contains_spoofing_or_replacement};
+use crate::terminal::{ScrollbackLine, TerminalCell, TerminalState};
+use jterm_engine::native_rich_text::NativeRichRow;
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -161,6 +163,7 @@ pub struct SearchState {
     pub results_refreshed_at: Option<std::time::Instant>,
     /// 编译后的正则缓存;pattern 与大小写标志不变时跨刷新复用。
     pub regex_cache: Option<RegexCache>,
+    history_clusters: HistoryClusters,
     results_criteria: Option<(String, bool, bool)>,
     navigation_pending: bool,
     // A line number can be reused in a scroll region or on the other screen.
@@ -326,12 +329,14 @@ impl SearchState {
         let selected_match = (same_session && !criteria_changed)
             .then(|| self.current_match())
             .flatten();
-        let (matches, error, truncated) = SearchEngine::search(
+        let (matches, error, truncated) = SearchEngine::search_with_scan_budget(
             terminal,
             &self.query,
             self.use_regex,
             self.case_sensitive,
             &mut self.regex_cache,
+            MAX_SEARCH_SCAN_BYTES,
+            Some(&mut self.history_clusters),
         );
         let grid_version = terminal.get_grid_version();
         self.matches = matches;
@@ -434,6 +439,7 @@ impl SearchState {
             results_session_id: None,
             results_refreshed_at: None,
             regex_cache: None,
+            history_clusters: HistoryClusters::default(),
             results_criteria: None,
             navigation_pending: false,
             current_match_anchor: None,
@@ -477,6 +483,7 @@ impl SearchState {
         self.save_to_history();
         self.history_nav_index = None;
         self.history_draft = None;
+        self.history_clusters = HistoryClusters::default();
     }
 
     /// Replace the find query. Control characters are dropped and the byte
@@ -705,34 +712,137 @@ impl<'a> Literal<'a> {
     }
 }
 
-/// Reuse one text buffer and one scalar-to-column map for the duration of a
-/// scan. Streaming encoded rows avoids materializing a full padded cell array.
+/// One flag per scanned history row, newest first. An ordinary scalar row
+/// only needs to be checked for annotations once while Find stays open.
+/// Never keep text, matches or live grid rows here.
+#[derive(Clone, Debug, Default)]
+struct HistoryClusters {
+    epoch: u64,
+    end: u64,
+    rows: VecDeque<Option<bool>>,
+}
+
+impl HistoryClusters {
+    fn prepare(&mut self, terminal: &TerminalState) -> bool {
+        let Some(epoch) = terminal.find_scrollback_epoch() else {
+            self.rows.clear();
+            return false;
+        };
+        let end = terminal.total_lines_scrolled;
+        let retained = terminal.scrollback.len();
+        if self.epoch != epoch || end < self.end {
+            self.rows.clear();
+        } else {
+            let added = usize::try_from(end - self.end).unwrap_or(usize::MAX);
+            self.rows.truncate(retained.saturating_sub(added));
+            if !self.rows.is_empty() {
+                for _ in 0..added {
+                    self.rows.push_front(None);
+                }
+            }
+        }
+        self.epoch = epoch;
+        self.end = end;
+        true
+    }
+
+    fn row(&mut self, offset: usize, line: &ScrollbackLine) -> bool {
+        // Scans always start at the newest row and never skip a row.
+        if offset == self.rows.len() {
+            self.rows.push_back(None);
+        }
+        *self.rows[offset].get_or_insert_with(|| Self::contains_clusters(line))
+    }
+
+    fn contains_clusters(line: &ScrollbackLine) -> bool {
+        (0..line.reflow_content_len())
+            .any(|column| NativeRichRow::retained_cluster(line, column).is_some())
+    }
+}
+
+/// Reuse one text buffer and one scalar-to-column map across live and
+/// archived rows. Every scalar of an original cluster points to its head.
 #[derive(Default)]
-struct HistorySearchRow {
+struct SearchRow {
     text: String,
     columns: Vec<usize>,
 }
 
-impl HistorySearchRow {
-    fn load(&mut self, line: &crate::terminal::ScrollbackLine) -> usize {
+impl SearchRow {
+    fn padding(cell: &TerminalCell) -> bool {
+        cell.character == ' '
+            && cell.background == crate::terminal::Color::Default
+            && !cell.flags.wide()
+            && !cell.flags.wide_continuation()
+    }
+
+    fn push(&mut self, column: usize, cell: &TerminalCell, cluster: Option<&str>) {
+        if cell.flags.wide_continuation() {
+            return;
+        }
+        if let Some(text) = cluster {
+            self.text.push_str(text);
+            self.columns
+                .extend(std::iter::repeat_n(column, text.chars().count()));
+        } else {
+            self.text.push(cell.character);
+            self.columns.push(column);
+        }
+    }
+
+    fn load_live(&mut self, terminal: &TerminalState, row: usize, cells: &[TerminalCell]) -> usize {
+        self.text.clear();
+        self.columns.clear();
+        let absolute = terminal.scrollback.len() + row;
+        let rich = terminal.native_grapheme_model_enabled();
+        let cluster = |column| {
+            if rich {
+                terminal.native_cluster_at(absolute, column)
+            } else {
+                None
+            }
+        };
+        let mut width = cells.len();
+        while width > 0 && Self::padding(&cells[width - 1]) && cluster(width - 1).is_none() {
+            width -= 1;
+        }
+        self.text.reserve(width);
+        self.columns.reserve(width);
+        for (column, cell) in cells[..width].iter().enumerate() {
+            self.push(column, cell, cluster(column));
+        }
+        width
+    }
+
+    fn load_history(&mut self, line: &ScrollbackLine, rich: bool) -> usize {
         self.text.clear();
         self.columns.clear();
         let mut end = (0, 0, 0);
-        line.visit_search_cells(|column, cell| {
-            if !cell.flags.wide_continuation() {
-                self.text.push(cell.character);
-                self.columns.push(column);
-            }
+        let mut append = |column, cell: TerminalCell| {
+            let cluster = if rich {
+                NativeRichRow::retained_cluster(line, column)
+            } else {
+                None
+            };
+            self.push(column, &cell, cluster);
             // Match searchable_line_text: foreground alone doesn't make
             // padding searchable, but a wide continuation extends the span.
-            if cell.character != ' '
-                || cell.background != crate::terminal::Color::Default
-                || cell.flags.wide()
-                || cell.flags.wide_continuation()
-            {
+            if cluster.is_some() || !Self::padding(&cell) {
                 end = (self.text.len(), self.columns.len(), column + 1);
             }
+        };
+        let mut visited = 0;
+        line.visit_search_cells(|column, cell| {
+            append(column, cell);
+            visited = column + 1;
         });
+        // The codec can omit trailing spaces. An annotation on such a space
+        // extends the retained geometry even when no cell bytes were stored.
+        if rich {
+            for column in visited..line.reflow_content_len() {
+                append(column, TerminalCell::default());
+            }
+        }
         self.text.truncate(end.0);
         self.columns.truncate(end.1);
         end.2
@@ -745,6 +855,7 @@ pub struct SearchEngine;
 impl SearchEngine {
     /// Search recent rows first so live output remains searchable within the
     /// budget. Results use monotonic line ids and remain in buffer order.
+    #[allow(dead_code)] // Stateless library API. The native window reuses its history cache.
     pub fn search(
         terminal: &crate::terminal::TerminalState,
         query: &str,
@@ -759,21 +870,32 @@ impl SearchEngine {
             case_sensitive,
             regex_cache,
             MAX_SEARCH_SCAN_BYTES,
+            None,
         )
     }
 
-    pub(crate) fn search_with_scan_budget(
+    fn search_with_scan_budget(
         terminal: &crate::terminal::TerminalState,
         query: &str,
         use_regex: bool,
         case_sensitive: bool,
         regex_cache: &mut Option<RegexCache>,
         scan_budget: usize,
+        history: Option<&mut HistoryClusters>,
     ) -> (Vec<SearchMatch>, Option<String>, bool) {
         if query.is_empty() {
             return (Vec::new(), None, false);
         }
-        if contains_spoofing_or_replacement(query) {
+        if query.len() > MAX_SEARCH_QUERY_BYTES {
+            return (
+                Vec::new(),
+                Some(format!(
+                    "Query exceeds {MAX_SEARCH_QUERY_BYTES} UTF-8 bytes"
+                )),
+                false,
+            );
+        }
+        if query.chars().any(char::is_control) || contains_spoofing_or_replacement(query) {
             return (
                 Vec::new(),
                 Some("Query contains control or visual-spoofing characters".to_string()),
@@ -782,11 +904,23 @@ impl SearchEngine {
         }
 
         let (mut matches, error, truncated) = if use_regex {
-            Self::search_regex(terminal, query, case_sensitive, regex_cache, scan_budget)
+            Self::search_regex(
+                terminal,
+                query,
+                case_sensitive,
+                regex_cache,
+                scan_budget,
+                history,
+            )
         } else {
-            let (matches, truncated) =
-                Self::search_plaintext(terminal, query, case_sensitive, regex_cache, scan_budget);
-            (matches, None, truncated)
+            Self::search_plaintext(
+                terminal,
+                query,
+                case_sensitive,
+                regex_cache,
+                scan_budget,
+                history,
+            )
         };
         // Scanning starts with the newest row, but each row is matched from
         // left to right. Restore the usual row and column order for navigation.
@@ -828,25 +962,27 @@ impl SearchEngine {
     }
 
     /// Visit the live grid and then retained history, newest rows first.
-    /// Plain history rows lend their strings without decompression.
+    /// Plain history rows without cluster annotations lend their strings.
     fn for_each_line(
         terminal: &crate::terminal::TerminalState,
         scan_budget: usize,
+        history: Option<&mut HistoryClusters>,
         mut f: impl FnMut(u64, &str, Option<&[usize]>, usize) -> bool,
     ) -> bool {
         let mut scanned = 0usize;
+        let mut scratch = SearchRow::default();
         for (line_idx, line) in terminal.vt.screen.grid.iter().enumerate().rev() {
             if scanned >= scan_budget {
                 return true;
             }
-            let (line_str, col_map, total_cols) = crate::terminal::searchable_line_text(line);
-            scanned = scanned.saturating_add(line_str.len());
+            let total_cols = scratch.load_live(terminal, line_idx, line);
+            scanned = scanned.saturating_add(scratch.text.len());
             if f(
                 terminal
                     .total_lines_scrolled
                     .saturating_add(line_idx as u64),
-                &line_str,
-                Some(&col_map),
+                &scratch.text,
+                Some(&scratch.columns),
                 total_cols,
             ) {
                 return true;
@@ -854,7 +990,9 @@ impl SearchEngine {
         }
 
         if !terminal.is_alt_buffer() {
-            let mut scratch = HistorySearchRow::default();
+            let rich = terminal.native_grapheme_model_enabled();
+            let mut history =
+                history.and_then(|cache| (rich && cache.prepare(terminal)).then_some(cache));
             let first_line_id = terminal
                 .total_lines_scrolled
                 .saturating_sub(terminal.scrollback.len() as u64);
@@ -862,15 +1000,22 @@ impl SearchEngine {
                 if scanned >= scan_budget {
                     return true;
                 }
+                let has_clusters = rich
+                    && match &mut history {
+                        Some(cache) => {
+                            cache.row(terminal.scrollback.len() - line_idx - 1, compressed)
+                        }
+                        None => HistoryClusters::contains_clusters(compressed),
+                    };
                 let plain;
                 let (line_str, col_map, total_cols) = match compressed.content() {
-                    crate::terminal::ScrollbackContent::Plain(..) => {
+                    crate::terminal::ScrollbackContent::Plain(..) if !has_clusters => {
                         let (text, _, width) = compressed.search_text();
                         plain = text;
                         (plain.as_ref(), None, width)
                     }
-                    crate::terminal::ScrollbackContent::Encoded(_) => {
-                        let width = scratch.load(compressed);
+                    _ => {
+                        let width = scratch.load_history(compressed, has_clusters);
                         (
                             scratch.text.as_str(),
                             Some(scratch.columns.as_slice()),
@@ -902,6 +1047,39 @@ impl SearchEngine {
         }
     }
 
+    fn append_match(
+        matches: &mut Vec<SearchMatch>,
+        line_id: u64,
+        col_map: Option<&[usize]>,
+        total_cols: usize,
+        mut chars: std::ops::Range<usize>,
+    ) -> bool {
+        if let Some(columns) = col_map {
+            // End a partial-cluster hit after its last cell, including a
+            // wide tail. An empty regex hit has no position inside a cell.
+            while chars.end > 0
+                && chars.end < columns.len()
+                && columns[chars.end] == columns[chars.end - 1]
+            {
+                if chars.is_empty() {
+                    return false;
+                }
+                chars.end += 1;
+            }
+        }
+        let hit = SearchMatch {
+            line_id,
+            col_start: Self::column_of(col_map, total_cols, chars.start),
+            col_end: Self::column_of(col_map, total_cols, chars.end),
+        };
+        // Regex '.' can match every scalar of a single glyph. Navigating
+        // repeatedly to exactly the same terminal span is not useful.
+        if matches.last() != Some(&hit) {
+            matches.push(hit);
+        }
+        matches.len() >= MAX_SEARCH_MATCHES
+    }
+
     /// 普通文本搜索
     fn search_plaintext(
         terminal: &crate::terminal::TerminalState,
@@ -909,17 +1087,23 @@ impl SearchEngine {
         case_sensitive: bool,
         regex_cache: &mut Option<RegexCache>,
         scan_budget: usize,
-    ) -> (Vec<SearchMatch>, bool) {
+        history: Option<&mut HistoryClusters>,
+    ) -> (Vec<SearchMatch>, Option<String>, bool) {
         let mut matches = Vec::new();
 
-        let folded = (!case_sensitive).then(|| {
-            Self::cached_regex(regex_cache, &regex::escape(query), false)
-                .expect("an escaped literal must compile as a regex")
-        });
+        let folded = if case_sensitive {
+            None
+        } else {
+            match Self::cached_regex(regex_cache, &regex::escape(query), false) {
+                Ok(regex) => Some(regex),
+                Err(error) => return (matches, Some(error), false),
+            }
+        };
         let literal = Literal::new(query, folded);
         let truncated = Self::for_each_line(
             terminal,
             scan_budget,
+            history,
             |line_id, line_str, col_map, total_cols| {
                 Self::append_literal_matches(
                     &mut matches,
@@ -931,7 +1115,7 @@ impl SearchEngine {
                 )
             },
         );
-        (matches, truncated)
+        (matches, None, truncated)
     }
 
     fn append_literal_matches(
@@ -952,12 +1136,13 @@ impl SearchEngine {
             |byte| literal.find_range(line_str, byte),
             |found| {
                 let start_char = starts.advance(line_str, found);
-                matches.push(SearchMatch {
+                Self::append_match(
+                    matches,
                     line_id,
-                    col_start: Self::column_of(col_map, total_cols, start_char),
-                    col_end: Self::column_of(col_map, total_cols, start_char + literal.chars),
-                });
-                matches.len() >= MAX_SEARCH_MATCHES
+                    col_map,
+                    total_cols,
+                    start_char..start_char + literal.chars,
+                )
             },
         )
     }
@@ -969,6 +1154,7 @@ impl SearchEngine {
         case_sensitive: bool,
         regex_cache: &mut Option<RegexCache>,
         scan_budget: usize,
+        history: Option<&mut HistoryClusters>,
     ) -> (Vec<SearchMatch>, Option<String>, bool) {
         let mut matches = Vec::new();
 
@@ -979,6 +1165,7 @@ impl SearchEngine {
         let truncated = Self::for_each_line(
             terminal,
             scan_budget,
+            history,
             |line_id, line_str, col_map, total_cols| {
                 Self::append_regex_matches(
                     &mut matches,
@@ -1005,12 +1192,7 @@ impl SearchEngine {
         for mat in regex.find_iter(line_str) {
             let start_char = cursor.advance(line_str, mat.start());
             let end_char = cursor.advance(line_str, mat.end());
-            matches.push(SearchMatch {
-                line_id,
-                col_start: Self::column_of(col_map, total_cols, start_char),
-                col_end: Self::column_of(col_map, total_cols, end_char),
-            });
-            if matches.len() >= MAX_SEARCH_MATCHES {
+            if Self::append_match(matches, line_id, col_map, total_cols, start_char..end_char) {
                 return true;
             }
         }
@@ -1731,6 +1913,23 @@ mod tests {
     }
 
     #[test]
+    fn direct_find_rejects_controls_and_over_budget_queries_before_compiling() {
+        let terminal = TerminalState::new(8, 1);
+        let long = "界".repeat(MAX_SEARCH_QUERY_BYTES / 3 + 1);
+        for query in ["ok\r", long.as_str()] {
+            for (regex, sensitive) in [(false, true), (false, false), (true, true)] {
+                let mut cache = None;
+                let (hits, error, truncated) =
+                    SearchEngine::search(&terminal, query, regex, sensitive, &mut cache);
+                assert!(hits.is_empty());
+                assert!(error.is_some());
+                assert!(!truncated);
+                assert!(cache.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn restored_find_history_drops_empty_and_rewrites_spoofing() {
         let mut state = SearchState::new();
         state.restore_history([
@@ -1870,15 +2069,15 @@ mod tests {
         ];
         terminal.process_batch(format!("{}\r\n\r\n", rows.join("\r\n")).as_bytes());
         assert_eq!(terminal.scrollback.len(), rows.len());
-        let mut scratch = HistorySearchRow::default();
+        let mut scratch = SearchRow::default();
         let longest = &terminal.scrollback[rows.len() - 1];
-        scratch.load(longest);
+        scratch.load_history(longest, false);
         let storage = (scratch.text.as_ptr(), scratch.columns.as_ptr());
         let mut encoded = 0;
         for line in &terminal.scrollback {
             if matches!(line.content(), ScrollbackContent::Encoded(_)) {
                 encoded += 1;
-                let width = scratch.load(line);
+                let width = scratch.load_history(line, false);
                 let expected = searchable_line_text(&line.decompress());
                 assert_eq!(scratch.text, expected.0);
                 assert_eq!(scratch.columns, expected.1);
@@ -1891,6 +2090,7 @@ mod tests {
         let truncated = SearchEngine::for_each_line(
             &terminal,
             MAX_SEARCH_SCAN_BYTES,
+            None,
             |line, text, columns, width| {
                 if let Some(row) = terminal.scrollback.get(line as usize) {
                     let expected = searchable_line_text(&row.decompress());
@@ -1908,6 +2108,161 @@ mod tests {
         );
         assert!(!truncated);
         assert_eq!(seen, rows.len());
+    }
+
+    #[test]
+    fn live_rows_reuse_storage_and_preserve_scalar_width_and_padding() {
+        let mut terminal = TerminalState::new(64, 5);
+        terminal.process_batch(
+            "界界界界界界\r\n\x1b[41mab  \x1b[0m\r\n\x1b[34mfg  \x1b[0m\r\nx".as_bytes(),
+        );
+        let mut scratch = SearchRow::default();
+        let mut storage = None;
+        for (row, cells) in terminal.vt.screen.grid.iter().enumerate() {
+            let width = scratch.load_live(&terminal, row, cells);
+            let expected = crate::terminal::searchable_line_text(cells);
+            assert_eq!(scratch.text, expected.0);
+            assert_eq!(scratch.columns, expected.1);
+            assert_eq!(width, expected.2);
+            let pointers = (scratch.text.as_ptr(), scratch.columns.as_ptr());
+            assert_eq!(*storage.get_or_insert(pointers), pointers);
+        }
+    }
+
+    #[test]
+    fn native_find_uses_original_clusters_and_physical_spans_in_grid_and_history() {
+        let mut terminal = TerminalState::new(24, 2);
+        assert!(terminal.enable_native_grapheme_model());
+        terminal.process_batch("e\u{301}👍🏽X\r\ne\u{301}👍🏽X".as_bytes());
+        for archived in [false, true] {
+            if archived {
+                terminal.process_batch(b"\r\n\r\n");
+                assert_eq!(terminal.scrollback.len(), 2);
+            }
+            for (query, regex, spans) in [
+                ("e\u{301}👍🏽X", false, vec![(0, 4)]),
+                ("\u{301}", false, vec![(0, 1)]),
+                ("👍", false, vec![(1, 3)]),
+                ("🏽X", false, vec![(1, 4)]),
+                ("X", false, vec![(3, 4)]),
+                ("e👍", false, vec![]),
+                (r"\p{M}", true, vec![(0, 1)]),
+                (".", true, vec![(0, 1), (1, 3), (3, 4)]),
+            ] {
+                for sensitive in [true, false] {
+                    let (hits, error, truncated) =
+                        SearchEngine::search(&terminal, query, regex, sensitive, &mut None);
+                    assert_eq!(error, None);
+                    assert!(!truncated);
+                    let expected: Vec<_> = (0..2)
+                        .flat_map(|line_id| {
+                            spans.iter().map(move |&(col_start, col_end)| SearchMatch {
+                                line_id,
+                                col_start,
+                                col_end,
+                            })
+                        })
+                        .collect();
+                    assert_eq!(hits, expected, "query={query:?} archived={archived}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_find_cache_tracks_appends_eviction_and_replacement_without_reusing_live_rows() {
+        let mut terminal = TerminalState::new(12, 1);
+        assert!(terminal.enable_native_grapheme_model());
+        terminal.set_max_scrollback(2);
+        terminal.process_batch("a\r\ne\u{301}\r\nz".as_bytes());
+        let mut state = SearchState::new();
+        state.open();
+        state.set_query("\u{301}");
+        state.refresh_for_terminal(&terminal, 0, "one", 0);
+        assert_eq!(state.matches.len(), 1);
+        assert_eq!(state.history_clusters.rows, [Some(true), Some(false)]);
+        let epoch = state.history_clusters.epoch;
+
+        terminal.process_batch(b"\r\n");
+        assert!(state.history_clusters.prepare(&terminal));
+        assert_eq!(state.history_clusters.epoch, epoch);
+        assert_eq!(state.history_clusters.rows, [None, Some(true)]);
+        state.refresh_for_terminal(&terminal, 0, "one", 0);
+        assert_eq!(state.history_clusters.rows, [Some(false), Some(true)]);
+        assert_eq!(state.matches.len(), 1);
+        assert_eq!(state.matches[0].line_id, 1);
+
+        // Identical session index, ID, line count and sequence, different PTY.
+        let mut replacement = TerminalState::new(12, 1);
+        assert!(replacement.enable_native_grapheme_model());
+        replacement.set_max_scrollback(2);
+        replacement.process_batch("z\r\na\r\ne\u{301}\r\n".as_bytes());
+        state.refresh_for_terminal(&replacement, 0, "one", 0);
+        assert_ne!(state.history_clusters.epoch, epoch);
+        assert_eq!(state.history_clusters.rows, [Some(true), Some(false)]);
+        assert_eq!(state.matches.len(), 1);
+        assert_eq!(state.matches[0].line_id, 2);
+        state.close();
+        assert!(state.history_clusters.rows.is_empty());
+    }
+
+    #[test]
+    fn native_find_preserves_annotated_trailing_spaces_and_real_cursor_boundaries() {
+        let mut terminal = TerminalState::new(12, 1);
+        assert!(terminal.enable_native_grapheme_model());
+        terminal.process_batch("A  \u{301}\r\nA  \u{301}".as_bytes());
+        let (hits, _, _) = SearchEngine::search(&terminal, "\u{301}", false, true, &mut None);
+        assert_eq!(hits.len(), 2);
+        assert!(hits
+            .iter()
+            .all(|hit| (hit.col_start, hit.col_end) == (2, 3)));
+        let (hits, _, _) = SearchEngine::search(&terminal, "x?", true, true, &mut None);
+        let positions: Vec<_> = hits.iter().map(|hit| hit.col_start).collect();
+        assert_eq!(positions, [0, 1, 2, 3, 0, 1, 2, 3]);
+        assert!(hits.iter().all(|hit| hit.col_start == hit.col_end));
+    }
+
+    #[test]
+    fn native_find_reads_annotated_plain_history_and_charges_original_utf8_bytes() {
+        let mut terminal = TerminalState::new(12, 1);
+        assert!(terminal.enable_native_grapheme_model());
+        terminal.process_batch("e\u{301}X\r\ne\u{301}X".as_bytes());
+        assert!(matches!(
+            terminal.scrollback[0].content(),
+            crate::terminal::ScrollbackContent::Plain(..)
+        ));
+        let (hits, error, truncated) = SearchEngine::search_with_scan_budget(
+            &terminal,
+            "e\u{301}",
+            false,
+            true,
+            &mut None,
+            "e\u{301}X".len(),
+            None,
+        );
+        assert!(error.is_none());
+        assert!(truncated);
+        assert_eq!(
+            hits,
+            vec![SearchMatch {
+                line_id: 1,
+                col_start: 0,
+                col_end: 1
+            }]
+        );
+        let (hits, error, truncated) =
+            SearchEngine::search(&terminal, "e\u{301}X", false, true, &mut None);
+        assert!(error.is_none());
+        assert!(!truncated);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(
+            hits[0],
+            SearchMatch {
+                line_id: 0,
+                col_start: 0,
+                col_end: 2
+            }
+        );
     }
 
     #[test]
@@ -2123,6 +2478,7 @@ mod tests {
                 case_sensitive,
                 &mut None,
                 21,
+                None,
             );
             assert!(error.is_none());
             assert!(truncated);
@@ -2135,8 +2491,9 @@ mod tests {
             );
         }
 
-        let (matches, error, truncated) =
-            SearchEngine::search_with_scan_budget(&terminal, "old123", false, true, &mut None, 21);
+        let (matches, error, truncated) = SearchEngine::search_with_scan_budget(
+            &terminal, "old123", false, true, &mut None, 21, None,
+        );
         assert!(error.is_none());
         assert!(truncated);
         assert!(matches.is_empty());
