@@ -312,16 +312,19 @@ pub(super) fn route_workflow_events(
             if *key == egui::Key::Escape {
                 *args = None;
                 *picker = None;
+            } else if *key == egui::Key::Tab {
+                // Leave Tab for egui. Moving away from Reset or Cancel must
+                // not turn a preceding Enter into a submit on the next field.
+                // Enter after Tab still targets the destination.
+                if let Some(state) = args.as_mut() {
+                    state.take_confirm_request();
+                } else if let Some(state) = picker.as_mut() {
+                    state.take_confirm_request();
+                }
             } else if args.is_none() {
                 if let Some(state) = picker.as_mut() {
                     let ctrl_only = modifiers.ctrl && !modifiers.alt && !modifiers.shift;
                     match key {
-                        egui::Key::Tab => {
-                            // Keep Tab for egui, but Enter before Tab cannot
-                            // activate a control that has yet to gain focus.
-                            state.take_confirm_request();
-                            return true;
-                        }
                         egui::Key::ArrowUp => state.select_prev(),
                         egui::Key::ArrowDown => state.select_next(),
                         egui::Key::PageUp => state.select_page(-6),
@@ -5118,6 +5121,38 @@ mod tests {
         route_workflow_events(&mut picker, &mut None, &mut held, &mut events);
         assert_eq!(events, [tab]);
         assert!(!picker.as_mut().unwrap().take_confirm_request());
+    }
+
+    #[test]
+    fn workflow_argument_tab_only_cancels_an_earlier_enter() {
+        for modifiers in [egui::Modifiers::NONE, egui::Modifiers::SHIFT] {
+            let tab = egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            };
+            for tab_first in [false, true] {
+                let mut args = Some(crate::workflow_picker::WorkflowArgsState::new(
+                    confirm_test_workflow(),
+                ));
+                let mut held = PromptFillEnterLatch::Idle;
+                let mut events = vec![workflow_enter(true, false), tab.clone()];
+                if tab_first {
+                    events.reverse();
+                }
+                assert!(route_workflow_events(
+                    &mut None,
+                    &mut args,
+                    &mut held,
+                    &mut events
+                ));
+                assert_eq!(events.as_slice(), std::slice::from_ref(&tab));
+                assert_eq!(held, PromptFillEnterLatch::Held);
+                assert_eq!(args.as_mut().unwrap().take_confirm_request(), tab_first);
+            }
+        }
     }
 
     #[test]
