@@ -1471,45 +1471,71 @@ impl CommandPalette {
     /// intact and report only a candidate press still held at batch end.
     #[cfg_attr(not(test), allow(dead_code, reason = "Native window IME input hook"))]
     pub(crate) fn guard_ime_confirmation(&mut self, events: &mut Vec<egui::Event>) -> bool {
-        let mut candidate_in_batch = self.query_preedit;
-        let mut candidate_held = false;
-        events.retain(|event| {
-            match event {
-                egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
-                    self.query_preedit = !text.is_empty();
-                    candidate_in_batch |= self.query_preedit;
+        use egui::{Event, ImeEvent, Key};
+
+        // Some backends deliver the confirming Enter before the IME commit.
+        // Resolve the entire gesture before removing presses. A key release
+        // or a blur ends it, so a later fresh Enter can still confirm.
+        let boundary = |event: &Event| {
+            matches!(
+                event,
+                Event::WindowFocused(false)
+                    | Event::Key {
+                        key: Key::Enter,
+                        pressed: false,
+                        ..
+                    }
+            )
+        };
+        let mut candidate = self.query_preedit;
+        let mut held = false;
+        let mut offset = 0;
+        let mut consumed = Vec::new();
+        for gesture in events.split_inclusive(boundary) {
+            for event in gesture {
+                match event {
+                    Event::Ime(ImeEvent::Preedit { text, .. }) => {
+                        self.query_preedit = !text.is_empty();
+                        candidate |= self.query_preedit;
+                    }
+                    Event::Ime(ImeEvent::Commit(text)) => {
+                        self.query_preedit = false;
+                        candidate |= !text.is_empty();
+                    }
+                    _ => {}
                 }
-                egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
-                    self.query_preedit = false;
-                    candidate_in_batch |= !text.is_empty();
-                }
-                // Disabling the IME or blurring the window does not commit
-                // the draft in a TextEdit. The field owns that state.
-                egui::Event::WindowFocused(false) => {
-                    candidate_in_batch = false;
-                    candidate_held = false;
-                }
-                egui::Event::Key {
-                    key: egui::Key::Enter,
-                    pressed: true,
-                    ..
-                } if candidate_in_batch => {
-                    candidate_held = true;
-                    return false;
-                }
-                egui::Event::Key {
-                    key: egui::Key::Enter,
-                    pressed: false,
-                    ..
-                } => {
-                    candidate_in_batch = self.query_preedit;
-                    candidate_held = false;
-                }
-                _ => {}
             }
-            true
-        });
-        candidate_held
+            if candidate {
+                for (index, event) in gesture.iter().enumerate() {
+                    if matches!(
+                        event,
+                        Event::Key {
+                            key: Key::Enter,
+                            pressed: true,
+                            ..
+                        }
+                    ) {
+                        consumed.push(offset + index);
+                        held = true;
+                    }
+                }
+            }
+            offset += gesture.len();
+            if let Some(last) = gesture.last().filter(|event| boundary(event)) {
+                held = false;
+                candidate = self.query_preedit && !matches!(last, Event::WindowFocused(false));
+            }
+        }
+        if !consumed.is_empty() {
+            let mut indices = consumed.into_iter().peekable();
+            let mut index = 0;
+            events.retain(|_| {
+                let keep = indices.next_if_eq(&index).is_none();
+                index += 1;
+                keep
+            });
+        }
+        held
     }
 
     /// The shortcut runs after the palette's input handler. Hand only its
@@ -2486,7 +2512,44 @@ mod tests {
 
         let mut commits = vec![commit.clone(), enter(true), enter(false), enter(true)];
         assert!(!palette.guard_ime_confirmation(&mut commits));
-        assert_eq!(commits, vec![commit, enter(false), enter(true)]);
+        assert_eq!(commits, vec![commit.clone(), enter(false), enter(true)]);
+
+        let mut late = vec![enter(true), commit.clone(), enter(false), enter(true)];
+        assert!(!palette.guard_ime_confirmation(&mut late));
+        assert_eq!(late, vec![commit.clone(), enter(false), enter(true)]);
+
+        let mut held = vec![enter(true), commit.clone()];
+        assert!(palette.guard_ime_confirmation(&mut held));
+        assert_eq!(held, vec![commit]);
+    }
+
+    #[test]
+    fn quick_select_late_commit_edits_the_filter_without_copying() {
+        use egui::{Event, ImeEvent, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut palette = CommandPalette::new();
+        palette.open();
+        let mut picker = crate::quick_select::QuickSelect::new();
+        picker.scan("./main.rs ./main.rb");
+        palette.set_quick_select(1, picker);
+        query_frame(&ctx, &mut palette, vec![]);
+        query_frame(&ctx, &mut palette, vec![Event::Text("ext:r".into())]);
+        let enter = opening_key(Key::Enter, Modifiers::NONE);
+        let mut release = enter.clone();
+        if let Event::Key { pressed, .. } = &mut release {
+            *pressed = false;
+        }
+        let commit = Event::Ime(ImeEvent::Commit("s".into()));
+        let mut events = vec![enter, commit.clone(), release.clone()];
+        assert!(!palette.guard_ime_confirmation(&mut events));
+        assert_eq!(events, vec![commit, release]);
+        assert_eq!(query_frame(&ctx, &mut palette, events), None);
+        assert_eq!(palette.search_query, "ext:rs");
+        palette.request_confirm();
+        assert_eq!(
+            query_frame(&ctx, &mut palette, vec![]),
+            Some(PaletteAction::QuickCopy("./main.rs".into()))
+        );
     }
 
     fn query_frame(
