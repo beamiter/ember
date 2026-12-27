@@ -41,7 +41,7 @@ pub mod output_batch;
 pub mod pane_header;
 pub mod persistence_file;
 mod preview_navigation;
-mod preview_syntax;
+use jterm_core::preview_syntax;
 pub mod pty;
 #[allow(dead_code)] // Capture and presentation live in the native binary.
 mod quick_select;

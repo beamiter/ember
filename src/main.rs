@@ -77,7 +77,7 @@ mod output_batch;
 mod pane_header;
 mod persistence_file;
 mod preview_navigation;
-mod preview_syntax;
+use jterm_core::preview_syntax;
 mod pty;
 mod quick_select;
 mod quick_select_screen;
