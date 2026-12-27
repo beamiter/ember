@@ -90,6 +90,11 @@ const QUICK_SELECT_KEYS: &[ContextHint] = &[
         &["勾选或取消勾选当前项"],
     ),
     (
+        "Alt+Shift+M",
+        "Mark or unmark the range from the last toggled match to the highlighted match. With no starting point, toggle this match.",
+        &["范围勾选。将上次勾选或取消的状态应用到当前项，未设起点时切换当前项"],
+    ),
+    (
         "Alt+Enter",
         "Copy only marked matches in the current filter",
         &["复制可见勾选项"],
@@ -190,6 +195,7 @@ impl ShortcutIndex {
             .get(&Command::HelpToggle.to_string())
             .cloned()
             .unwrap_or_default();
+        let range_binding = bindings.bindings.get("shift+alt+m");
         let mut rows: Vec<_> = palette
             .all_commands()
             .iter()
@@ -198,6 +204,9 @@ impl ShortcutIndex {
                 let keys = labels.remove(&id).unwrap_or_default();
                 let aliases = chinese_aliases(&command.command);
                 let mut search = format!("{}\n{id}\n{keys}", command.name).to_ascii_lowercase();
+                if range_binding == Some(&id) {
+                    search.push_str("\nalt+shift+m");
+                }
                 for alias in aliases {
                     search.push('\n');
                     search.push_str(alias);
@@ -241,6 +250,7 @@ impl ShortcutIndex {
                 .copied()
                 .filter(|(keys, _, _)| match *keys {
                     "Alt+M" => !bindings.bindings.contains_key("alt+m"),
+                    "Alt+Shift+M" => range_binding.is_none(),
                     // The binding router normalizes Enter to "return".
                     "Alt+Enter" => !bindings.bindings.contains_key("alt+return"),
                     _ => true,
@@ -318,6 +328,9 @@ impl<'a> ShortcutFilter<'a> {
                     }
                     filter.ids.push(value);
                 }
+                // Match the human-facing order without indexing Shift+Alt+M
+                // as context text, which would also match a search for Alt+M.
+                None if word == "shift+alt+m" => filter.words.push("alt+shift+m"),
                 _ => filter.words.push(word),
             }
         }
@@ -928,6 +941,9 @@ mod tests {
             ("快速提取 复制 JSON", "Shift+Enter"),
             ("quick select alt+9", "Alt+1..9"),
             ("分类：编辑 快速提取 勾选 Alt+M", "Alt+M"),
+            ("快速提取 范围勾选", "Alt+Shift+M"),
+            ("quick select mark range", "Alt+Shift+M"),
+            ("quick select Shift+Alt+M", "Alt+Shift+M"),
             ("快速提取 勾选 复制", "Alt+Enter"),
         ] {
             let rows = matches(&index, query);
@@ -969,7 +985,7 @@ mod tests {
 
         let opener = bindings.bindings.remove("ctrl+shift+space").unwrap();
         bindings.bindings.insert("ctrl+alt+q".into(), opener);
-        for (i, key) in ["Alt+M", "Alt+Enter"].iter().enumerate() {
+        for (i, key) in ["Alt+M", "Alt+Shift+M", "Alt+Enter"].iter().enumerate() {
             let canonical = jterm_core::keybindings::parse(key).unwrap().canonical();
             bindings.bindings.insert(canonical, "block:clear".into());
             let index = ShortcutIndex::new(&catalog, &bindings);
@@ -982,6 +998,10 @@ mod tests {
         }
         bindings.bindings.insert("f5".into(), "block:clear".into());
         let index = ShortcutIndex::new(&catalog, &bindings);
+        assert_eq!(
+            matching_ids(&index, "bound:yes Shift+Alt+M"),
+            ["block:clear"]
+        );
         assert_eq!(matches(&index, "快速提取 刷新 F5").len(), 1);
         assert!(matches(&index, "快速提取 Ctrl+Shift+Space").is_empty());
         assert_eq!(

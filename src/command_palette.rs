@@ -213,7 +213,7 @@ pub struct CommandPalette {
     /// Frozen results and the exact active-session generation that owns them.
     pub(crate) quick_select: Option<(u64, crate::quick_select::QuickSelect)>,
     quick_generation: u64,
-    /// Keep Alt+M repeats out of TextEdit even when Alt lifts before M.
+    /// Keep mark shortcut repeats out of TextEdit even when modifiers lift first.
     pub(crate) quick_mark_held: bool,
     pub(crate) quick_copy_failed: bool,
     query_preedit: bool,
@@ -236,7 +236,7 @@ enum Confirmation {
     Slot(usize),
     AllMatches,
     JsonMatches,
-    ToggleMark,
+    Mark { range: bool },
     MarkedMatches,
 }
 
@@ -1456,7 +1456,19 @@ impl CommandPalette {
 
     pub fn request_toggle_mark(&mut self) {
         if self.can_refresh_quick_select() {
-            self.confirm_requested = Some(Confirmation::ToggleMark);
+            self.confirm_requested = Some(Confirmation::Mark { range: false });
+        }
+    }
+
+    pub fn request_mark_range(&mut self) {
+        if self.can_refresh_quick_select() {
+            self.confirm_requested = Some(Confirmation::Mark { range: true });
+        }
+    }
+
+    pub fn cancel_quick_confirmation(&mut self) {
+        if self.quick_select.is_some() {
+            self.confirm_requested = None;
         }
     }
 
@@ -1700,9 +1712,13 @@ impl CommandPalette {
                 Confirmation::AllMatches => picker.copy_all(),
                 Confirmation::JsonMatches => picker.copy_json(),
                 Confirmation::MarkedMatches => picker.copy_marked(),
-                Confirmation::ToggleMark => {
+                Confirmation::Mark { range } => {
                     let (id, _) = picker.results().nth(self.selected_index)?;
-                    picker.toggle_mark(id);
+                    if range {
+                        picker.mark_range(id);
+                    } else {
+                        picker.toggle_mark(id);
+                    }
                     None
                 }
             };
@@ -1767,7 +1783,7 @@ impl CommandPalette {
         // filter's own focus and a settled IME, including the commit frame.
         let marking = matches!(
             self.confirm_requested,
-            Some(Confirmation::ToggleMark | Confirmation::MarkedMatches)
+            Some(Confirmation::Mark { .. } | Confirmation::MarkedMatches)
         );
         if !self.query_ready(ui.ctx())
             || (self.quick_select.is_some()
@@ -1801,9 +1817,9 @@ impl CommandPalette {
             let query = std::mem::take(&mut self.search_query);
             self.set_query(query);
         }
-        // Toggle the final filtered row before the list is painted. This
+        // Mark the final filtered row or range before the list is painted. This
         // consumes the gesture without dispatching a copy or moving focus.
-        if matches!(self.confirm_requested, Some(Confirmation::ToggleMark)) {
+        if matches!(self.confirm_requested, Some(Confirmation::Mark { .. })) {
             let _ = self.take_confirm_action();
         }
         if self.needs_focus {
@@ -2395,6 +2411,71 @@ mod tests {
     }
 
     #[test]
+    fn quick_range_uses_snapshot_ids_after_edits_and_keeps_the_editor_focused() {
+        let ctx = egui::Context::default();
+        let mut palette = CommandPalette::new();
+        palette.open();
+        let mut picker = crate::quick_select::QuickSelect::new();
+        picker.scan("./skip.md ./first.rs ./other.md ./last.rs");
+        palette.set_quick_select(1, picker);
+        query_frame(&ctx, &mut palette, vec![]);
+        palette.select_last();
+        palette.request_mark_range();
+        let edit = egui::Event::Text("ext:rs".into());
+        assert_eq!(query_frame(&ctx, &mut palette, vec![edit]), None);
+        let picker = &palette.quick_select.as_ref().unwrap().1;
+        assert_eq!(picker.mark_anchor(), Some(1));
+        assert_eq!(picker.copy_marked().as_deref(), Some("./first.rs"));
+        palette.select_last();
+        palette.request_mark_range();
+        assert_eq!(query_frame(&ctx, &mut palette, vec![]), None);
+        let picker = &palette.quick_select.as_ref().unwrap().1;
+        assert_eq!(picker.marked_count(), 2);
+        assert_eq!(
+            picker.copy_marked().as_deref(),
+            Some("./first.rs\n./last.rs")
+        );
+        palette.request_toggle_mark();
+        assert_eq!(query_frame(&ctx, &mut palette, vec![]), None);
+        palette.select_first();
+        palette.request_mark_range();
+        assert_eq!(query_frame(&ctx, &mut palette, vec![]), None);
+        assert_eq!(palette.quick_select.as_ref().unwrap().1.marked_count(), 0);
+        assert!(palette.is_open);
+        assert_eq!(ctx.memory(|m| m.focused()), palette.query_widget_id);
+    }
+
+    #[test]
+    fn pointer_marks_cancel_pending_quick_actions_only() {
+        let mut palette = CommandPalette::new();
+        palette.open();
+        palette.set_query("session:new");
+        palette.request_confirm();
+        palette.cancel_quick_confirmation();
+        assert!(matches!(
+            palette.take_confirm_action(),
+            Some(PaletteAction::Command(_))
+        ));
+        let mut picker = crate::quick_select::QuickSelect::new();
+        picker.scan("./one.rs ./two.rs");
+        palette.set_query("");
+        palette.set_quick_select(1, picker);
+        palette.request_mark_range();
+        palette.cancel_quick_confirmation();
+        assert_eq!(palette.take_confirm_action(), None);
+        assert_eq!(palette.quick_select.as_ref().unwrap().1.marked_count(), 0);
+        palette.request_confirm();
+        palette.quick_select.as_mut().unwrap().1.toggle_mark(1);
+        palette.cancel_quick_confirmation();
+        assert_eq!(palette.take_confirm_action(), None);
+        assert_eq!(
+            palette.quick_select.as_ref().unwrap().1.mark_anchor(),
+            Some(1)
+        );
+        assert!(palette.is_open);
+    }
+
+    #[test]
     #[allow(deprecated)]
     fn quick_marks_survive_ime_lifecycle_but_never_confirm_an_edit() {
         use egui::{Event, ImeEvent};
@@ -2411,7 +2492,7 @@ mod tests {
                 Event::Ime(ImeEvent::Enabled),
             ]
         };
-        palette.request_toggle_mark();
+        palette.request_mark_range();
         assert_eq!(query_frame(&ctx, &mut palette, notices()), None);
         assert_eq!(palette.quick_select.as_ref().unwrap().1.marked_count(), 1);
         palette.note_quick_copy_failure(&ctx);
@@ -2451,7 +2532,7 @@ mod tests {
         };
         palette.set_quick_select(1, snapshot());
         query_frame(&ctx, &mut palette, vec![]);
-        palette.request_toggle_mark();
+        palette.request_mark_range();
         palette.set_quick_select(1, snapshot());
         query_frame(&ctx, &mut palette, vec![]);
         for events in [
@@ -2472,12 +2553,12 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }],
         ] {
-            palette.request_toggle_mark();
+            palette.request_mark_range();
             assert_eq!(query_frame(&ctx, &mut palette, events), None);
             assert_eq!(palette.quick_select.as_ref().unwrap().1.marked_count(), 0);
         }
         ctx.memory_mut(|m| m.request_focus(egui::Id::new("copy button")));
-        palette.request_toggle_mark();
+        palette.request_mark_range();
         query_frame(&ctx, &mut palette, vec![]);
         assert_eq!(palette.quick_select.as_ref().unwrap().1.marked_count(), 0);
         palette.request_toggle_mark();

@@ -535,6 +535,8 @@ pub(crate) struct QuickSelect {
     seen: HashSet<Arc<str>>,
     visible: Vec<usize>,
     marked: u128,
+    anchor: Option<usize>,
+    filter_query: String,
     remaining: usize,
     limited: bool,
     error: Option<FilterError>,
@@ -547,6 +549,8 @@ impl QuickSelect {
             seen: HashSet::new(),
             visible: Vec::new(),
             marked: 0,
+            anchor: None,
+            filter_query: String::new(),
             remaining: MAX_BYTES,
             limited: false,
             error: None,
@@ -724,6 +728,12 @@ impl QuickSelect {
         self.visible.clear();
         if self.error == Some(FilterError::Unavailable) {
             return;
+        }
+        // An editor repaint can reapply the exact same filter. An actual
+        // edit starts a new range, even if it matches the very same rows.
+        if self.filter_query != query {
+            self.anchor = None;
+            query.clone_into(&mut self.filter_query);
         }
         self.error = None;
         if query.starts_with('\u{fffd}') {
@@ -983,17 +993,60 @@ impl QuickSelect {
             return false;
         }
         self.marked ^= 1 << id;
+        self.anchor = Some(id);
+        true
+    }
+
+    fn anchor_position(&self) -> Option<usize> {
+        self.visible.binary_search(&self.anchor?).ok()
+    }
+
+    /// The anchor is a stable snapshot ID, even when the row was unchecked.
+    pub fn mark_anchor(&self) -> Option<usize> {
+        self.anchor_position()
+            .map(|position| self.visible[position])
+    }
+
+    fn mark_mask(ids: &[usize]) -> u128 {
+        ids.iter().fold(0, |mask, &id| mask | (1 << id))
+    }
+
+    /// Apply the anchor's current state to an inclusive range in display
+    /// order. A repeated range is valid and leaves the anchor in place.
+    pub fn mark_range(&mut self, id: usize) -> bool {
+        let Some(start) = self.anchor_position() else {
+            return self.toggle_mark(id);
+        };
+        let Ok(end) = self.visible.binary_search(&id) else {
+            return false;
+        };
+        let mask = Self::mark_mask(&self.visible[start.min(end)..=start.max(end)]);
+        if self.is_marked(self.visible[start]) {
+            self.marked |= mask;
+        } else {
+            self.marked &= !mask;
+        }
         true
     }
 
     pub fn mark_visible(&mut self) {
-        for &id in &self.visible {
-            self.marked |= 1 << id;
-        }
+        self.marked |= Self::mark_mask(&self.visible);
+        self.anchor = None;
+    }
+
+    pub fn invert_visible(&mut self) {
+        self.marked ^= Self::mark_mask(&self.visible);
+        self.anchor = None;
+    }
+
+    pub fn clear_visible_marks(&mut self) {
+        self.marked &= !Self::mark_mask(&self.visible);
+        self.anchor = None;
     }
 
     pub fn clear_marks(&mut self) {
         self.marked = 0;
+        self.anchor = None;
     }
 
     /// Combine with the snapshot and filter identity for pointer gestures.
@@ -1996,7 +2049,11 @@ mod tests {
             assert_eq!(picker.status(), "Snapshot unavailable");
             assert!(picker.filter_hint().unwrap().contains("F5"));
             picker.mark_visible();
+            picker.invert_visible();
+            picker.clear_visible_marks();
             assert!(!picker.toggle_mark(0));
+            assert!(!picker.mark_range(0));
+            assert_eq!(picker.mark_anchor(), None);
             assert_eq!(picker.marked_count(), 0);
             assert_eq!(picker.copy_marked(), None);
             assert_eq!(picker.copy_marked_json(), None);
@@ -2060,6 +2117,112 @@ mod tests {
     }
 
     #[test]
+    fn ranges_apply_the_anchors_state_in_both_directions_across_visible_rows() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./a.rs ./hidden.txt ./b.rs ./skip.txt ./c.rs ./d.rs");
+        assert!(picker.toggle_mark(1));
+        picker.filter("ext:rs");
+        assert_eq!(picker.mark_anchor(), None);
+
+        // A range without an anchor toggles just its target. The snapshot
+        // ID here differs from the target's position in the filtered list.
+        assert!(picker.mark_range(2));
+        assert_eq!(picker.mark_anchor(), Some(2));
+        assert_eq!(picker.copy_marked().as_deref(), Some("./b.rs"));
+        for id in [1, 3, MAX_ITEMS, usize::MAX] {
+            assert!(!picker.toggle_mark(id));
+            assert!(!picker.mark_range(id));
+            assert_eq!(picker.mark_anchor(), Some(2));
+        }
+        assert!(picker.mark_range(5));
+        assert!(picker.mark_range(5));
+        assert!(picker.mark_range(2));
+        assert_eq!(picker.mark_anchor(), Some(2));
+        assert_eq!(picker.visible_marked_count(), 3);
+        assert!(picker.mark_range(0));
+        assert_eq!(picker.mark_anchor(), Some(2));
+        assert_eq!(
+            picker.copy_marked_json().as_deref(),
+            Some(r#"["./a.rs","./b.rs","./c.rs","./d.rs"]"#)
+        );
+        assert!(picker.is_marked(1));
+        assert!(!picker.is_marked(3));
+
+        assert!(picker.toggle_mark(4));
+        assert!(!picker.is_marked(4));
+        assert!(picker.mark_range(0));
+        assert_eq!(picker.mark_anchor(), Some(4));
+        assert_eq!(picker.copy_marked().as_deref(), Some("./d.rs"));
+        assert!(picker.mark_range(5));
+        assert_eq!(picker.copy_marked(), None);
+        assert_eq!(picker.marked_count(), 1);
+        picker.filter("");
+        assert_eq!(picker.copy_marked().as_deref(), Some("./hidden.txt"));
+    }
+
+    #[test]
+    fn identical_filter_keeps_the_anchor_but_a_real_edit_always_restarts_the_range() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./a.rs ./b.rs ./c.rs");
+        assert!(picker.toggle_mark(0));
+        picker.filter("");
+        assert_eq!(picker.mark_anchor(), Some(0));
+        picker.filter("后缀：rs");
+        assert_eq!(picker.mark_anchor(), None);
+        assert!(picker.mark_range(2));
+        assert_eq!(picker.marked_count(), 2);
+        picker.filter("后缀：rs");
+        assert_eq!(picker.mark_anchor(), Some(2));
+        assert!(picker.mark_range(0));
+        assert_eq!(picker.marked_count(), 3);
+
+        // Even when every ID is still visible, the new range must not
+        // inherit an old anchor. The fallback can uncheck a marked item.
+        picker.filter("后缀：RS");
+        assert_eq!(picker.mark_anchor(), None);
+        assert!(picker.mark_range(0));
+        picker.filter("后缀：RS");
+        assert_eq!(picker.mark_anchor(), Some(0));
+        assert_eq!(picker.marked_count(), 2);
+        assert!(picker.mark_range(2));
+        assert_eq!(picker.marked_count(), 0);
+    }
+
+    #[test]
+    fn visible_bulk_edits_spare_hidden_marks_and_reset_even_an_unchanged_anchor() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./keep.md ./a.rs ./b.rs ./c.rs ./skip.md");
+        assert!(picker.toggle_mark(0));
+        picker.filter("ext:rs");
+        assert!(picker.toggle_mark(1));
+        assert!(picker.mark_range(2));
+        picker.invert_visible();
+        assert_eq!(picker.mark_anchor(), None);
+        assert_eq!(picker.marked_count(), 2);
+        assert_eq!(picker.copy_marked().as_deref(), Some("./c.rs"));
+        assert!(picker.mark_range(1));
+        assert_eq!(picker.visible_marked_count(), 2);
+        picker.clear_visible_marks();
+        assert_eq!(picker.mark_anchor(), None);
+        assert_eq!(picker.marked_count(), 1);
+        assert_eq!(picker.copy_marked_json(), None);
+        assert!(picker.is_marked(0));
+        assert!(!picker.is_marked(4));
+
+        picker.mark_visible();
+        assert!(picker.toggle_mark(1));
+        assert!(picker.toggle_mark(1));
+        let key = picker.mark_key();
+        picker.mark_visible();
+        assert_eq!(picker.mark_key(), key);
+        assert_eq!(picker.mark_anchor(), None);
+        assert!(picker.toggle_mark(3));
+        picker.clear_marks();
+        assert_eq!(picker.mark_anchor(), None);
+        assert_eq!(picker.marked_count(), 0);
+    }
+
+    #[test]
     fn mark_key_distinguishes_equal_counts_without_changing_on_filter_edits() {
         let mut picker = QuickSelect::new();
         picker.scan("./one ./two");
@@ -2084,6 +2247,11 @@ mod tests {
         for query in ["-source:typo", "name:?", "“unfinished", "�", "type:uuid"] {
             picker.filter(query);
             assert_eq!(picker.len(), 0, "{query}");
+            assert_eq!(picker.mark_anchor(), None);
+            assert!(!picker.mark_range(0));
+            assert!(!picker.mark_range(1));
+            picker.invert_visible();
+            picker.clear_visible_marks();
             picker.mark_visible();
             assert!(!picker.toggle_mark(0));
             assert!(!picker.toggle_mark(1));
@@ -2101,6 +2269,7 @@ mod tests {
         // Reusing the same IDs in a fresh snapshot cannot transfer marks.
         let mut fresh = QuickSelect::new();
         fresh.scan("./second ./first");
+        assert_eq!(fresh.mark_anchor(), None);
         assert_eq!(fresh.marked_count(), 0);
         assert_eq!(fresh.copy_marked(), None);
         assert_eq!(fresh.copy_marked_json(), None);
@@ -2648,6 +2817,16 @@ mod tests {
         assert!(picker.toggle_mark(MAX_ITEMS - 1));
         assert!(picker.is_marked(MAX_ITEMS - 1));
         assert_eq!(picker.copy_marked(), values.last().cloned());
+        assert!(picker.mark_range(0));
+        assert_eq!(picker.mark_key(), u128::MAX);
+        assert_eq!(picker.mark_anchor(), Some(MAX_ITEMS - 1));
+        assert!(picker.toggle_mark(0));
+        assert!(picker.mark_range(MAX_ITEMS - 1));
+        assert_eq!(picker.mark_key(), 0);
+        picker.invert_visible();
+        assert_eq!(picker.mark_key(), u128::MAX);
+        picker.clear_visible_marks();
+        assert_eq!(picker.mark_key(), 0);
         picker.mark_visible();
         assert_eq!(picker.marked_count(), MAX_ITEMS);
         assert_eq!(picker.visible_marked_count(), MAX_ITEMS);

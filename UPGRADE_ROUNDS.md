@@ -1116,3 +1116,18 @@ query answers, control handling and resize.
      within the same gesture and frame cannot fill or copy a command.
      While the editor has a pending draft, F2, F3, F4, F6 and F7 leave the
      filters unchanged. F5 can still reload history in the focused window.
+
+210. **Quick Select ranges** — use Alt+M on a starting row and Alt+Shift+M
+     on the last row, or Shift-click the second checkbox. The starting
+     checkbox determines whether to mark or unmark the visible range.
+     Changing the filter retires the starting point but preserves marks.
+
+211. **Filtered selection controls** — Invert and Clear visible preserve
+     hidden marks. Clear all removes them too. Narrow layouts move controls
+     into More or Marks. Shortcut help includes both common spellings of the
+     range shortcut and respects user bindings.
+
+212. **Quick Select focus** — an open menu closes when the window loses
+     focus or the editor starts composing. An old pointer release cannot
+     modify a different range after the filter or starting row changes.
+     Enter on a menu item activates that item and returns to the filter.
