@@ -340,11 +340,7 @@ fn transformed_next_command_returns_to_bottom(
 /// F5 is the picker's refresh shortcut; modified function-key chords are not
 /// reinterpreted as refresh, and key auto-repeat must not run another bounded
 /// index rebuild for every repeated event.
-fn is_plain_block_search_refresh_key(
-    key: egui::Key,
-    modifiers: egui::Modifiers,
-    repeat: bool,
-) -> bool {
+fn is_plain_picker_refresh_key(key: egui::Key, modifiers: egui::Modifiers, repeat: bool) -> bool {
     key == egui::Key::F5 && modifiers == egui::Modifiers::NONE && !repeat
 }
 
@@ -422,7 +418,7 @@ fn block_search_key_route(
         } else {
             BlockSearchKeyRoute::CloseToggle
         }
-    } else if is_plain_block_search_refresh_key(key, modifiers, repeat) {
+    } else if is_plain_picker_refresh_key(key, modifiers, repeat) {
         BlockSearchKeyRoute::ManualRefresh
     } else if key == egui::Key::Enter && !intent_control_owns_enter {
         BlockSearchKeyRoute::Confirm {
@@ -515,7 +511,8 @@ fn find_ime_owns_navigation(ctx: &egui::Context, id: egui::Id) -> bool {
         && ctx.data(|data| data.get_temp::<bool>(preedit).unwrap_or_default());
     let mut busy = composing;
     ctx.input(|input| {
-        for event in &input.events {
+        let events = crate::search_replace_panel::focused_find_events(&input.events, input.focused);
+        for event in events.iter() {
             match event {
                 egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
                     composing = !text.is_empty();
@@ -532,6 +529,7 @@ fn find_ime_owns_navigation(ctx: &egui::Context, id: egui::Id) -> bool {
                 _ => {}
             }
         }
+        composing &= input.focused;
     });
     ctx.data_mut(|data| data.insert_temp(preedit, composing));
     busy
@@ -1526,7 +1524,15 @@ fn take_palette_keys(
                 pending_digit = quick_select_digit(event)
                     .filter(|_| quick)
                     .map(|slot| b'1' + slot as u8);
-                if pending_digit.is_some() || command_palette_owns_key(event) {
+                let refresh = quick
+                    && matches!(
+                        event,
+                        Event::Key {
+                            key: egui::Key::F5,
+                            ..
+                        }
+                    );
+                if refresh || pending_digit.is_some() || command_palette_owns_key(event) {
                     take(event);
                     return false;
                 }
@@ -2785,9 +2791,8 @@ impl TerminalApp {
         });
     }
 
-    fn open_quick_select(&mut self, ctx: &egui::Context) {
-        let picker = self
-            .session_manager
+    fn quick_select_snapshot(&self) -> Option<crate::quick_select::QuickSelect> {
+        self.session_manager
             .sessions()
             .get(self.session_manager.active_index())
             .filter(|session| session.shell.view_attached())
@@ -2804,24 +2809,49 @@ impl TerminalApp {
                     &frame.viewport,
                     &terminal,
                 ))
-            });
-        let Some(picker) = picker else {
+            })
+    }
+
+    fn open_quick_select(&mut self, ctx: &egui::Context) {
+        let Some(picker) = self.quick_select_snapshot() else {
             self.set_status("Quick Select needs a displayed terminal frame. Try again.");
             return;
         };
         self.open_command_palette(ctx);
-        self.command_palette.quick_select = Some((self.active_session_epoch, picker));
-        self.command_palette.update_search_results();
+        self.command_palette
+            .set_quick_select(self.active_session_epoch, picker);
         ctx.request_repaint();
     }
 
-    pub(crate) fn finish_quick_select(&mut self, ctx: &egui::Context, text: String) {
-        let current = self.palette_source_is_current()
+    fn quick_select_source_is_current(&self) -> bool {
+        self.palette_source_is_current()
             && self
                 .command_palette
                 .quick_select
                 .as_ref()
-                .is_some_and(|(epoch, _)| *epoch == self.active_session_epoch);
+                .is_some_and(|(epoch, _)| *epoch == self.active_session_epoch)
+    }
+
+    pub(crate) fn refresh_quick_select(&mut self, ctx: &egui::Context) {
+        if !self.command_palette.can_refresh_quick_select() {
+            return;
+        }
+        if !self.quick_select_source_is_current() {
+            self.command_palette.close();
+            self.restore_palette_focus(ctx);
+            self.set_status("The source pane changed. Reopen Quick Select.");
+            return;
+        }
+        let picker = self
+            .quick_select_snapshot()
+            .unwrap_or_else(crate::quick_select::QuickSelect::unavailable);
+        self.command_palette
+            .set_quick_select(self.active_session_epoch, picker);
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn finish_quick_select(&mut self, ctx: &egui::Context, text: String) {
+        let current = self.quick_select_source_is_current();
         self.command_palette.close();
         self.restore_palette_focus(ctx);
         if !current {
@@ -2919,11 +2949,16 @@ impl TerminalApp {
         let session_idx = self.session_manager.active_index();
         let session = self.session_manager.get_active_session_mut();
         let terminal = session.terminal.lock();
-        self.search_state.refresh_for_terminal(
+        self.search_state.refresh_preview(
             &terminal,
             session_idx,
             &session.metadata.session_id,
             session.projection_policy.revision(),
+            session
+                .terminal_presentation
+                .last_frame
+                .as_ref()
+                .map(|frame| &frame.viewport),
         );
     }
 
@@ -3288,7 +3323,10 @@ impl TerminalApp {
         if !self.search_state.is_open {
             return;
         }
-        let events = self.frame_events.clone();
+        let window_focused = ctx.input(|input| input.focused);
+        let events =
+            crate::search_replace_panel::focused_find_events(&self.frame_events, window_focused)
+                .into_owned();
         let escape_in_batch = events.iter().any(|event| {
             matches!(
                 event,
@@ -3314,7 +3352,7 @@ impl TerminalApp {
             && !self
                 .find_query_focus_id
                 .is_some_and(|id| find_ime_owns_navigation(ctx, id))
-            && ctx.input(|input| input.focused)
+            && window_focused
             && !egui::Popup::is_any_open(ctx);
         let f3 = FindF3::unbound(&self.keybindings);
         dispatch_search_panel_keys(
@@ -3376,6 +3414,13 @@ impl TerminalApp {
                 continue;
             };
             let ctrl_only = modifiers.ctrl && !modifiers.alt && !modifiers.shift;
+            if quick && is_plain_picker_refresh_key(*key, *modifiers, *repeat) {
+                self.refresh_quick_select(ctx);
+                if !self.command_palette.is_open {
+                    return (false, true);
+                }
+                continue;
+            }
             if let Some(index) = quick_select_digit(evt).filter(|_| quick && !*repeat) {
                 self.command_palette.request_quick_slot(index);
                 break;
@@ -4779,6 +4824,26 @@ mod tests {
     }
 
     #[test]
+    fn quick_select_owns_refresh_key_only_in_its_own_palette() {
+        use egui::{Event, Key, Modifiers};
+        let refresh = Event::Key {
+            key: Key::F5,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let edit = Event::Text("界".into());
+        let mut events = vec![refresh.clone(), edit.clone()];
+        take_palette_keys(&mut events, false, |_| panic!("command palette took F5"));
+        assert_eq!(events, vec![refresh.clone(), edit.clone()]);
+        let mut taken = Vec::new();
+        take_palette_keys(&mut events, true, |event| taken.push(event.clone()));
+        assert_eq!(taken, vec![refresh]);
+        assert_eq!(events, vec![edit]);
+    }
+
+    #[test]
     fn quick_select_removes_only_the_shortcuts_paired_digit() {
         use egui::{Event, Key, Modifiers};
         let digit = |modifiers| Event::Key {
@@ -5421,12 +5486,12 @@ mod tests {
 
     #[test]
     fn block_search_refresh_owns_only_plain_non_repeated_f5() {
-        assert!(is_plain_block_search_refresh_key(
+        assert!(is_plain_picker_refresh_key(
             egui::Key::F5,
             egui::Modifiers::NONE,
             false
         ));
-        assert!(!is_plain_block_search_refresh_key(
+        assert!(!is_plain_picker_refresh_key(
             egui::Key::F5,
             egui::Modifiers::NONE,
             true
@@ -5439,13 +5504,13 @@ mod tests {
                 mac_cmd: mask & 8 != 0,
                 command: mask & 16 != 0,
             };
-            assert!(!is_plain_block_search_refresh_key(
+            assert!(!is_plain_picker_refresh_key(
                 egui::Key::F5,
                 modifiers,
                 false
             ));
         }
-        assert!(!is_plain_block_search_refresh_key(
+        assert!(!is_plain_picker_refresh_key(
             egui::Key::F4,
             egui::Modifiers::NONE,
             false
@@ -7350,6 +7415,68 @@ mod tests {
         assert!(frame(vec![Event::Ime(ImeEvent::Commit("你".into()))]));
         assert!(!frame(vec![search_key(egui::Key::F3, true)]));
         assert_eq!(query, "你");
+    }
+
+    #[test]
+    fn find_blurred_preedit_cannot_claim_future_navigation_or_dismiss_find() {
+        use egui::{Event, ImeEvent};
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("find-blur");
+        let mut query = "草稿".to_owned();
+        let preedit = || {
+            Event::Ime(ImeEvent::Preedit {
+                text: "迟".into(),
+                active_range_chars: None,
+            })
+        };
+        let f3 = FindF3::unbound(&keybindings::KeyBindings::default());
+        let mut actions = Vec::new();
+        for (focused, events) in [
+            (true, vec![]),
+            (
+                false,
+                vec![
+                    Event::WindowFocused(false),
+                    preedit(),
+                    search_key(egui::Key::Escape, true),
+                ],
+            ),
+            (false, vec![preedit()]),
+            (true, vec![Event::WindowFocused(true)]),
+            (true, vec![search_key(egui::Key::F3, true)]),
+        ] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    focused,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.memory_mut(|m| m.request_focus(id));
+                    let busy = find_ime_owns_navigation(ui.ctx(), id);
+                    ui.input(|input| {
+                        let events = crate::search_replace_panel::focused_find_events(
+                            &input.events,
+                            input.focused,
+                        );
+                        dispatch_search_panel_keys(
+                            &events,
+                            true,
+                            focused && !busy,
+                            f3,
+                            |key, _| {
+                                actions.push(key);
+                            },
+                        );
+                    });
+                    let edit = egui::TextEdit::singleline(&mut query).id(id);
+                    crate::search_replace_panel::show_find_editor(ui, edit);
+                },
+            );
+            output.textures_delta.clear();
+        }
+        assert_eq!(query, "草稿");
+        assert_eq!(actions, [egui::Key::F3]);
     }
 
     #[test]

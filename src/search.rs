@@ -75,6 +75,30 @@ impl SearchMatch {
             .buffer_anchor_to_viewport(self.anchor())
             .map(|(row, _)| row)
     }
+
+    /// Use the same visible range for painting and the initial Find preview.
+    /// A projected hit can be hidden even when its raw row is on screen.
+    pub(crate) fn projected_span(
+        self,
+        terminal: &crate::terminal::TerminalState,
+        viewport: &crate::terminal::ProjectedViewport,
+    ) -> Option<(usize, usize, usize)> {
+        if terminal.projection_unavailable().is_some() || !viewport.is_available() {
+            return None;
+        }
+        if !viewport.is_transformed() {
+            return Some((self.viewport_row(terminal)?, self.col_start, self.col_end));
+        }
+        let start = terminal.buffer_anchor_to_projected(viewport, self.anchor())?;
+        let mut end_anchor = self.anchor();
+        end_anchor.column = self.col_end.checked_sub(1)?;
+        let end = terminal.buffer_anchor_to_projected(viewport, end_anchor)?;
+        (start.row == end.row && start.column <= end.column).then_some((
+            start.row,
+            start.column,
+            end.column + 1,
+        ))
+    }
 }
 
 /// 搜索功能的完整状态
@@ -214,8 +238,8 @@ impl SearchState {
             && self.results_current(terminal, session_idx, session_id)
     }
 
-    /// When a selected row disappears, index zero is only a navigation
-    /// fallback. Do not highlight or reveal it until the next navigation.
+    /// When a selected row disappears or the first hit can't be previewed,
+    /// index zero is only a fallback until the next explicit navigation.
     pub fn current_match(&self) -> Option<SearchMatch> {
         if self.navigation_pending {
             return None;
@@ -249,6 +273,39 @@ impl SearchState {
             return None;
         }
         self.current_match()
+    }
+
+    /// Typing must not move the viewport. Only advance past the first hit
+    /// when it was visible in the pane's published frame. A selected hit
+    /// that survived a live refresh keeps its place even after manual scroll.
+    #[allow(dead_code)] // Called by the binary workspace.
+    pub(crate) fn refresh_preview(
+        &mut self,
+        terminal: &crate::terminal::TerminalState,
+        session_idx: usize,
+        session_id: &str,
+        policy_revision: u64,
+        viewport: Option<&crate::terminal::ProjectedViewport>,
+    ) {
+        if self.refresh_for_terminal(terminal, session_idx, session_id, policy_revision) {
+            return;
+        }
+        let Some(hit) = self.current_match() else {
+            return;
+        };
+        let visible = viewport.is_some_and(|viewport| {
+            terminal.search_projection_source_is_current(viewport)
+                // Identity mapping uses the terminal's current scroll offset.
+                // Scrolling can leave an older frame with the same grid version.
+                && (viewport.is_transformed() || viewport.scroll_offset() == terminal.scroll_offset)
+                && hit
+                    .projected_span(terminal, viewport)
+                    .is_some_and(|(row, _, _)| row < viewport.visible_rows())
+        });
+        if !visible {
+            self.navigation_pending = true;
+            self.current_match_anchor = None;
+        }
     }
 
     pub fn refresh_for_terminal(
@@ -574,6 +631,52 @@ impl CharOffsetCursor {
     }
 }
 
+/// Consecutive byte-identical overlaps or adjacent hits give a period.
+/// If the next suffix repeats, the whole interval is identical, including
+/// the lack of an earlier hit. Fall back to the matcher at any gap.
+/// Only nonempty literals have this property. In particular, a folded
+/// equivalent with different bytes must go through the ordinary matcher.
+fn visit_overlapping_literals(
+    text: &str,
+    mut find: impl FnMut(usize) -> Option<std::ops::Range<usize>>,
+    mut visit: impl FnMut(usize) -> bool,
+) -> bool {
+    let mut previous = 0..0;
+    let mut offset = 0;
+    while let Some(mut found) = find(offset) {
+        debug_assert!(!found.is_empty());
+        if visit(found.start) {
+            return true;
+        }
+        if found.start <= previous.end && text[previous.clone()] == text[found.clone()] {
+            let period = found.start - previous.start;
+            while text[found.end..].starts_with(&text[found.end - period..found.end]) {
+                found.start += period;
+                found.end += period;
+                if visit(found.start) {
+                    return true;
+                }
+            }
+        }
+        offset = text.ceil_char_boundary(found.start + 1);
+        previous = found;
+    }
+    false
+}
+
+/// On long rows, rule out exact matches cheaply if their last byte
+/// never occurs. Short rows generally cost less to search directly.
+fn may_contain_literal_bytes(text: &str, query: &str) -> bool {
+    const PREFILTER_BYTES: usize = 256;
+    let Some(last) = query.as_bytes().last() else {
+        return false;
+    };
+    text.len() >= query.len()
+        && (text.len() < PREFILTER_BYTES
+            || query.len() == 1
+            || text.as_bytes()[query.len() - 1..].contains(last))
+}
+
 /// Only escaped literals belong here. Unicode simple folding may change
 /// byte lengths (K → k) but keeps one scalar per query scalar.
 struct Literal<'a> {
@@ -591,10 +694,13 @@ impl<'a> Literal<'a> {
         }
     }
 
-    fn find_start(&self, text: &str, byte: usize) -> Option<usize> {
+    fn find_range(&self, text: &str, byte: usize) -> Option<std::ops::Range<usize>> {
         match self.folded {
-            Some(regex) => regex.find_at(text, byte).map(|found| found.start()),
-            None => text[byte..].find(self.query).map(|rel| byte + rel),
+            Some(regex) => regex.find_at(text, byte).map(|found| found.range()),
+            None => {
+                let start = byte + text[byte..].find(self.query)?;
+                Some(start..start + self.query.len())
+            }
         }
     }
 }
@@ -836,22 +942,24 @@ impl SearchEngine {
         total_cols: usize,
         literal: &Literal<'_>,
     ) -> bool {
-        let mut start_byte = 0;
-        let mut starts = CharOffsetCursor::default();
-        while let Some(found) = literal.find_start(line_str, start_byte) {
-            let start_char = starts.advance(line_str, found);
-            matches.push(SearchMatch {
-                line_id,
-                col_start: Self::column_of(col_map, total_cols, start_char),
-                col_end: Self::column_of(col_map, total_cols, start_char + literal.chars),
-            });
-            if matches.len() >= MAX_SEARCH_MATCHES {
-                return true;
-            }
-            // Retain overlapping matches and stay on a UTF-8 boundary.
-            start_byte = line_str.ceil_char_boundary(found + 1);
+        // Unicode folding can change the bytes and their length (K vs k).
+        if literal.folded.is_none() && !may_contain_literal_bytes(line_str, literal.query) {
+            return false;
         }
-        false
+        let mut starts = CharOffsetCursor::default();
+        visit_overlapping_literals(
+            line_str,
+            |byte| literal.find_range(line_str, byte),
+            |found| {
+                let start_char = starts.advance(line_str, found);
+                matches.push(SearchMatch {
+                    line_id,
+                    col_start: Self::column_of(col_map, total_cols, start_char),
+                    col_end: Self::column_of(col_map, total_cols, start_char + literal.chars),
+                });
+                matches.len() >= MAX_SEARCH_MATCHES
+            },
+        )
     }
 
     /// 正则表达式搜索
@@ -913,6 +1021,58 @@ impl SearchEngine {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn dense_overlaps_reuse_the_suffix_and_resume_after_a_gap() {
+        for (unit, repeats) in [("界", 1), ("ab", 1), ("界", 64), ("ab", 64), ("🙂x", 64)] {
+            let text = format!("{}◇{}", unit.repeat(256), unit.repeat(256));
+            let query = unit.repeat(repeats);
+            let mut probes = 0;
+            let mut starts = Vec::new();
+            let stopped = visit_overlapping_literals(
+                &text,
+                |offset| {
+                    probes += 1;
+                    let start = offset + text[offset..].find(&query)?;
+                    Some(start..start + query.len())
+                },
+                |start| {
+                    starts.push(start);
+                    false
+                },
+            );
+            assert!(!stopped);
+            let expected: Vec<_> = text
+                .char_indices()
+                .filter_map(|(byte, _)| text[byte..].starts_with(&query).then_some(byte))
+                .collect();
+            assert_eq!(starts, expected);
+            // Two probes per run and one final miss.
+            assert_eq!(probes, 5);
+        }
+    }
+
+    #[test]
+    fn folded_literals_can_match_shorter_rows_and_different_final_bytes() {
+        let regex = regex::RegexBuilder::new("KK")
+            .case_insensitive(true)
+            .build()
+            .unwrap();
+        let literal = Literal::new("KK", Some(&regex));
+        for text in ["kk".to_string(), "k".repeat(300)] {
+            let mut matches = Vec::new();
+            assert!(!SearchEngine::append_literal_matches(
+                &mut matches,
+                1,
+                &text,
+                None,
+                text.len(),
+                &literal,
+            ));
+            assert_eq!(matches.len(), text.len() - 1);
+            assert_eq!(matches.last().unwrap().col_end, text.len());
+        }
+    }
+
+    #[test]
     fn monotonic_offsets_match_prefix_counts_with_unicode_and_repeated_positions() {
         let text = "a雪İK界e\u{301}";
         let mut cursor = CharOffsetCursor::default();
@@ -929,7 +1089,7 @@ mod tests {
 
     #[test]
     fn incremental_match_columns_preserve_unicode_overlap_and_zero_width_results() {
-        let text = "雪İiKkKΣς aaAa 界界界 e\u{301}";
+        let text = "雪İiKkKKKKKkKkΣς aaAa 界界界界界 e\u{301}";
         // Exercise nonidentity terminal columns as well as plain scrollback.
         let columns: Vec<usize> = (0..text.chars().count()).map(|n| n * 2).collect();
         let total = text.chars().count() * 2;
@@ -1287,6 +1447,118 @@ mod tests {
             .get(state.current_match_index)
             .copied()
             .is_some());
+    }
+
+    #[test]
+    fn first_navigation_keeps_an_unseen_hit_and_advances_from_a_visible_one() {
+        use crate::terminal::{HistoryProjection, TerminalState};
+        for padding in [0, 5, 384] {
+            let mut terminal = TerminalState::new(40, 4);
+            terminal.set_max_scrollback(512);
+            terminal.process_batch(
+                format!(
+                    "第一命中\r\n第二命中\r\n{}第三命中",
+                    "filler\r\n".repeat(padding)
+                )
+                .as_bytes(),
+            );
+            let viewport = terminal.projected_viewport(HistoryProjection::identity(), false);
+            let offset = terminal.scroll_offset;
+            for previous in [false, true] {
+                let mut state = SearchState::new();
+                state.open();
+                state.set_query("命中");
+                state.refresh_preview(&terminal, 0, "one", 0, Some(&viewport));
+                assert_eq!(terminal.scroll_offset, offset);
+                assert_eq!(state.matches.len(), 3);
+                assert_eq!(state.current_match().is_some(), padding == 0);
+                let first = if previous {
+                    2
+                } else {
+                    usize::from(padding == 0)
+                };
+                state.navigate_in_terminal(&terminal, 0, "one", 0, previous);
+                assert_eq!(state.current_match(), Some(state.matches[first]));
+                state.navigate_in_terminal(&terminal, 0, "one", 0, previous);
+                let second = (first + if previous { 2 } else { 1 }) % 3;
+                assert_eq!(state.current_match(), Some(state.matches[second]));
+            }
+        }
+    }
+
+    #[test]
+    fn collapsed_output_is_not_previewed_and_an_explicit_hit_survives_refresh() {
+        use crate::terminal::{
+            HistoryProjection, ProjectionPolicy, ProjectionViewState, TerminalState,
+        };
+        let mut terminal = TerminalState::new(40, 8);
+        terminal.process_input(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07needle A\r\n\x1b]133;D;0\x07needle B",
+        );
+        let zone = terminal.command_records().back().unwrap().sequence;
+        let mut policy = ProjectionPolicy::new();
+        assert!(policy.collapse(zone));
+        let mut view = ProjectionViewState::new();
+        let viewport = terminal.projected_viewport_with_state(
+            HistoryProjection::identity(),
+            true,
+            &policy,
+            &mut view,
+        );
+        assert!(viewport.is_transformed());
+        let mut state = SearchState::new();
+        state.open();
+        state.set_query("needle");
+        state.refresh_preview(&terminal, 0, "one", policy.revision(), Some(&viewport));
+        assert_eq!(state.matches.len(), 2);
+        let hidden = state.matches[0];
+        assert!(hidden.viewport_row(&terminal).is_some());
+        assert!(hidden.projected_span(&terminal, &viewport).is_none());
+        assert_eq!(state.match_count_label(), "0/2");
+        state.navigate_in_terminal(&terminal, 0, "one", policy.revision(), false);
+        assert_eq!(state.current_match(), Some(hidden));
+        state.refresh_preview(&terminal, 0, "one", policy.revision(), Some(&viewport));
+        assert_eq!(state.current_match(), Some(hidden));
+        state.navigate_in_terminal(&terminal, 0, "one", policy.revision(), false);
+        assert_eq!(state.current_match(), Some(state.matches[1]));
+    }
+
+    #[test]
+    fn missing_or_stale_frame_cannot_advance_past_the_first_hit() {
+        use crate::terminal::{HistoryProjection, TerminalState};
+        let mut terminal = TerminalState::new(40, 4);
+        terminal.process_batch(b"unrelated\r\nneedle");
+        let old = terminal.projected_viewport(HistoryProjection::identity(), false);
+        terminal.process_batch(b"\x1b[Hneedle   ");
+        for viewport in [None, Some(&old)] {
+            let mut state = SearchState::new();
+            state.open();
+            state.set_query("needle");
+            state.refresh_preview(&terminal, 0, "one", 0, viewport);
+            assert_eq!(state.match_count_label(), "0/2");
+            state.navigate_in_terminal(&terminal, 0, "one", 0, false);
+            assert_eq!(state.current_match(), Some(state.matches[0]));
+        }
+    }
+
+    #[test]
+    fn a_scroll_without_new_output_does_not_preview_against_the_previous_frame() {
+        use crate::terminal::{HistoryProjection, TerminalState};
+        let mut terminal = TerminalState::new(40, 4);
+        terminal.process_batch(b"needle A\r\nneedle B\r\n3\r\n4\r\n5\r\n6\r\n7\r\nneedle C");
+        let old = terminal.projected_viewport(HistoryProjection::identity(), false);
+        let top = terminal.absolute_to_buffer_anchor((0, 0)).unwrap();
+        assert!(terminal.scroll_to_buffer_anchor(top));
+        let current = terminal.projected_viewport(HistoryProjection::identity(), false);
+        assert!(terminal.search_projection_source_is_current(&old));
+        assert_ne!(old.scroll_offset(), current.scroll_offset());
+        for (frame, expected) in [(&old, 0), (&current, 1)] {
+            let mut state = SearchState::new();
+            state.set_query("needle");
+            state.refresh_preview(&terminal, 0, "one", 0, Some(frame));
+            state.navigate_in_terminal(&terminal, 0, "one", 0, false);
+            assert_eq!(state.current_match(), Some(state.matches[expected]));
+        }
     }
 
     #[test]

@@ -20,6 +20,8 @@ pub struct TranscriptCanvas {
     line_height: f64,
     follows_live: bool,
     expected_follow: bool,
+    /// Only a plain release of this press may give the viewport back to live.
+    live_history_press: bool,
     last_time: Option<f64>,
     wheel_started: bool,
 }
@@ -52,6 +54,7 @@ impl TranscriptCanvas {
     /// when their viewport becomes visible again.
     pub fn suspend(&mut self) {
         self.resume_pending = true;
+        self.live_history_press = false;
         // Inputs from a visible frame that never presented must not survive a
         // second hide and replay on a later activation.
         self.resume_input.clear();
@@ -81,12 +84,28 @@ impl TranscriptCanvas {
         self.expected_follow = false;
     }
 
+    /// Hold the selection anchor immediately, before the pointer has moved
+    /// far enough to distinguish a click from a drag. A reader stays a reader.
+    pub fn begin_history_press(&mut self, follows_bottom: bool) {
+        // A preceding click can restore the projection before its repaint.
+        // A still-unpresented wheel away from live takes precedence instead.
+        self.live_history_press = follows_bottom
+            && (!self.expected_follow || self.follows_live)
+            && self.keyboard_pages.is_empty();
+        self.pause_follow();
+    }
+
+    pub(crate) fn take_live_history_press(&mut self) -> bool {
+        std::mem::take(&mut self.live_history_press)
+    }
+
     /// Admit raw pixels without multiplying touchpad momentum. Discrete wheel
     /// deltas are expressed in pixels by the host and use the shared spring.
     pub fn scroll(&mut self, pixels: f64, precision: bool) {
         if !self.initialized || !pixels.is_finite() || pixels == 0.0 {
             return;
         }
+        self.live_history_press = false;
         if self.resume_pending {
             self.resume_input
                 .push(ResumeInput::Scroll(pixels, precision));
@@ -111,6 +130,7 @@ impl TranscriptCanvas {
         if !self.initialized || !pixels.is_finite() {
             return false;
         }
+        self.live_history_press = false;
         if self.resume_pending {
             self.resume_input.push(ResumeInput::Seek(pixels));
             return true;
@@ -133,6 +153,7 @@ impl TranscriptCanvas {
     /// last painted extent. In particular the first retained rows can arrive
     /// in the same UI frame as PageUp.
     pub fn page_on_present(&mut self, rows: isize) {
+        self.live_history_press = false;
         self.keyboard_pages.push(rows);
     }
 
@@ -222,6 +243,7 @@ impl TranscriptCanvas {
         } else if offset_rows != self.expected_offset {
             // Search, keyboard navigation, scrollbar dragging, and return to
             // live own explicit destinations and cancel old wheel motion.
+            self.live_history_press = false;
             self.motion.jump_to(offset_rows as f64 * height);
             self.follows_live = follows_live;
         }

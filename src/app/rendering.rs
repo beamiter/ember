@@ -154,12 +154,12 @@ fn find_query_edit(ui: &mut egui::Ui, query: &mut String, refocus: bool) -> egui
         // Tab activation and subsequent typing can reach the same UI frame.
         refocus_find_query(ui.ctx(), id);
     }
-    let output = egui::TextEdit::singleline(query)
+    let edit = egui::TextEdit::singleline(query)
         .id(id)
         .hint_text("Find in terminal")
         .desired_width(ui.available_width().min(220.0))
-        .return_key(None)
-        .show(ui);
+        .return_key(None);
+    let output = crate::search_replace_panel::show_find_editor(ui, edit);
     if output.response.has_focus() {
         // egui collapses a stored selection once the input loses IME ownership.
         // Keep its last focused range for explicit Find-control activation only.
@@ -1255,6 +1255,18 @@ fn block_workspace_selection<'a>(
     session_id: &str,
 ) -> Option<&'a crate::block_mode::BlockSelection> {
     selection.filter(|selection| selection.session_id == session_id)
+}
+
+fn block_workspace_in_history(
+    view: &crate::terminal::ProjectionViewState,
+    raw_offset: usize,
+) -> bool {
+    if view.is_transformed() {
+        // A live animation can paint older rows, and a selection can pause at zero.
+        !view.follows_bottom()
+    } else {
+        raw_offset > 0
+    }
 }
 
 pub(crate) fn block_workspace_status(
@@ -3167,11 +3179,8 @@ impl TerminalApp {
         if running.is_some() && active.is_none() && !terminal.is_alt_buffer_active() {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
-        let in_history = if !session.projection_view_state.is_transformed() {
-            terminal.scroll_offset > 0
-        } else {
-            session.projection_view_state.offset_from_bottom() > 0
-        };
+        let in_history =
+            block_workspace_in_history(&session.projection_view_state, terminal.scroll_offset);
         let unseen_completed = self.reading_history.update(
             session_id,
             records,
@@ -3703,7 +3712,7 @@ impl TerminalApp {
                         ui.set_clip_rect(original_clip.intersect(view.native_clip(content_rect)));
                     }
                     // 在指定矩形内渲染（多窗格模式专用方法）
-                    renderer.render_in_rect(
+                    let response = renderer.render_in_rect(
                         ui,
                         &mut terminal_guard,
                         terminal_interaction_enabled
@@ -3714,6 +3723,12 @@ impl TerminalApp {
                         &links,
                         pane_hovered_link,
                         content_rect,
+                    );
+                    renderer.finish_canvas_history_press(
+                        &response,
+                        &terminal_guard,
+                        projection_view_state,
+                        &mut session.transcript_canvas,
                     );
                     ui.set_clip_rect(original_clip);
                     if let Some(view) = codex {
@@ -4025,7 +4040,7 @@ impl TerminalApp {
                         .then_some(welcome_scale),
                     ..wallpaper
                 });
-                self.renderer.render_in_rect(
+                let response = self.renderer.render_in_rect(
                     ui,
                     &mut terminal_guard,
                     terminal_interaction_enabled
@@ -4036,6 +4051,12 @@ impl TerminalApp {
                     &self.cached_links,
                     &self.hovered_link,
                     single_presentation_rect,
+                );
+                self.renderer.finish_canvas_history_press(
+                    &response,
+                    &terminal_guard,
+                    projection_view_state,
+                    &mut session.transcript_canvas,
                 );
                 ui.set_clip_rect(original_clip);
                 if let Some(view) = codex {
@@ -4465,6 +4486,7 @@ impl TerminalApp {
         // 命令调色板 UI（中央弹窗）
         let mut clicked_palette_command = None;
         let mut quick_copy = None;
+        let mut quick_refresh = false;
         let mut hovered_palette_index = None;
         let mut accepted_ask_ai = None;
         let palette_pointer_moved = ctx.input(|input| input.pointer.delta() != egui::Vec2::ZERO);
@@ -4488,6 +4510,9 @@ impl TerminalApp {
                     ui.horizontal(|ui| {
                         if self.command_palette.quick_select.is_some() {
                             ui.strong("Quick Select");
+                            quick_refresh = ui.small_button("Refresh")
+                                .on_hover_text("Refresh terminal snapshot (F5)")
+                                .clicked();
                         } else {
                             ui.label(if ask_ai_mode { "✨" } else { "🔍" });
                         }
@@ -4503,7 +4528,7 @@ impl TerminalApp {
                     if self.command_palette.quick_select.is_some() {
                         let scroll = self.command_palette.take_scroll_to_selected();
                         let selected = self.command_palette.selected_index;
-                        let window = self.command_palette.window_id();
+                        let window = self.command_palette.quick_results_id();
                         let list_height = (list_height - 1.7 * font_size).max(1.0);
                         let scroll = scroll || ctx.data_mut(|data| {
                             let id = window.with("quick-select-size");
@@ -4514,6 +4539,7 @@ impl TerminalApp {
                         });
                         if let Some((_, picker)) = &self.command_palette.quick_select {
                             egui::ScrollArea::vertical()
+                                .id_salt(window)
                                 .max_height(list_height)
                                 .show(ui, |ui| {
                                     ui.spacing_mut().item_spacing.y = 3.0;
@@ -4546,23 +4572,25 @@ impl TerminalApp {
                                     }
                                 });
                             ui.separator();
-                            ui.horizontal_wrapped(|ui| {
-                                ui.weak(picker.status());
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true), |ui| {
-                                    if ui.add_enabled(picker.len() > 0, egui::Button::new("Copy matches"))
-                                        .on_hover_text("Copy all filtered results, one per line (Ctrl+Enter)")
-                                        .clicked() {
-                                        quick_copy = picker.copy_all();
-                                    }
-                                    if ui.add_enabled(picker.len() > 0, egui::Button::new("Copy JSON"))
-                                        .on_hover_text("Copy filtered values as a JSON array (Shift+Enter)")
-                                        .clicked() {
-                                        quick_copy = picker.copy_json();
-                                    }
+                            ui.push_id(window, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.weak(picker.status());
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true), |ui| {
+                                        if ui.add_enabled(picker.len() > 0, egui::Button::new("Copy matches"))
+                                            .on_hover_text("Copy all filtered results, one per line (Ctrl+Enter)")
+                                            .clicked() {
+                                            quick_copy = picker.copy_all();
+                                        }
+                                        if ui.add_enabled(picker.len() > 0, egui::Button::new("Copy JSON"))
+                                            .on_hover_text("Copy filtered values as a JSON array (Shift+Enter)")
+                                            .clicked() {
+                                            quick_copy = picker.copy_json();
+                                        }
+                                    });
                                 });
                             });
                             if !compact_palette {
-                                ui.small("↑↓ Navigate · Enter Copy · Ctrl+Enter Copy matches · Shift+Enter JSON · Esc Close");
+                                ui.small("F5 Refresh · ↑↓ Navigate · Enter Copy · Ctrl+Enter Copy matches · Shift+Enter JSON · Esc Close");
                             }
                         }
                         return;
@@ -4879,7 +4907,9 @@ impl TerminalApp {
         if let Some(index) = hovered_palette_index {
             self.command_palette.selected_index = index;
         }
-        if let Some(text) = quick_copy {
+        if quick_refresh {
+            self.refresh_quick_select(ctx);
+        } else if let Some(text) = quick_copy {
             self.finish_quick_select(ctx, text);
         }
         if let Some(request) = accepted_ask_ai {
@@ -6837,6 +6867,55 @@ mod tests {
     }
 
     #[test]
+    fn find_blur_ignores_late_edits_and_preserves_a_directed_selection() {
+        let ctx = egui::Context::default();
+        let mut query = "a界🙂z".to_owned();
+        let (id, _, _) = find_focus_frame(&ctx, &mut query, vec![]);
+        let range = seed_find_cursor(&ctx, id, 3, 1);
+        find_focus_frame(&ctx, &mut query, vec![]);
+        for events in [
+            vec![
+                egui::Event::WindowFocused(false),
+                egui::Event::Text("迟".into()),
+                find_focus_key(egui::Key::Backspace, false),
+            ],
+            vec![egui::Event::Ime(egui::ImeEvent::Commit("迟".into()))],
+        ] {
+            run_frame(
+                &ctx,
+                egui::RawInput {
+                    focused: false,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let before = ui.input(|input| input.events.clone());
+                    ui.horizontal(|ui| {
+                        find_query_edit(ui, &mut query, false);
+                    });
+                    assert_eq!(ui.input(|input| input.events.clone()), before);
+                },
+            );
+            assert_eq!(query, "a界🙂z");
+            let state = egui::TextEdit::load_state(&ctx, id).unwrap();
+            assert_eq!(state.cursor.char_range(), Some(range));
+        }
+        find_focus_frame(
+            &ctx,
+            &mut query,
+            vec![
+                egui::Event::WindowFocused(true),
+                egui::Event::Text("新".into()),
+                egui::Event::WindowFocused(false),
+                egui::Event::Paste("迟".into()),
+                egui::Event::WindowFocused(true),
+                egui::Event::Text("增".into()),
+            ],
+        );
+        assert_eq!(query, "a新增z");
+    }
+
+    #[test]
     fn find_refocus_accepts_text_in_the_same_frame() {
         let ctx = egui::Context::default();
         let mut query = "a界🙂z".to_owned();
@@ -8532,6 +8611,45 @@ mod tests {
         );
         assert!(block_workspace_selection(Some(&selection), "right").is_none());
         assert!(block_workspace_selection(None, "left").is_none());
+    }
+
+    #[test]
+    fn block_workspace_history_distinguishes_motion_from_a_paused_tail() {
+        use crate::terminal::{
+            HistoryProjection, ProjectionPolicy, ProjectionViewState, TerminalState,
+        };
+        let mut state = ProjectionViewState::default();
+        assert!(!block_workspace_in_history(&state, 0));
+        assert!(block_workspace_in_history(&state, 1));
+
+        let mut terminal = TerminalState::new(40, 8);
+        let mut policy = ProjectionPolicy::default();
+        policy.set_retain_identity_canvas(true);
+        let project = |terminal: &mut TerminalState, state: &mut ProjectionViewState| {
+            terminal.projected_viewport_with_state(
+                HistoryProjection::identity(),
+                true,
+                &policy,
+                state,
+            )
+        };
+        terminal.process_batch(&b"line\r\n".repeat(20));
+        assert!(project(&mut terminal, &mut state).is_transformed());
+
+        // A live spring still has a margin row when the last line appears.
+        state.set_canvas_offset(1, true, true);
+        assert!(!block_workspace_in_history(&state, 1));
+        terminal.process_batch(b"more\r\n");
+        assert_eq!(project(&mut terminal, &mut state).scroll_offset(), 0);
+
+        // A selection can hold the tail before another row arrives.
+        state.pause_canvas_follow();
+        assert!(block_workspace_in_history(&state, 0));
+        terminal.process_batch(b"later\r\n");
+        assert!(project(&mut terminal, &mut state).scroll_offset() > 0);
+        assert!(block_workspace_in_history(&state, 0));
+        state.scroll_to_bottom();
+        assert!(!block_workspace_in_history(&state, 0));
     }
 
     #[test]

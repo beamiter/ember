@@ -86,13 +86,7 @@ pub fn display_command(command: &str) -> String {
     if command.len() > MAX_SHARED_HISTORY_COMMAND_BYTES {
         return "(command omitted: exceeds review limit)".to_string();
     }
-    let visible = crate::review_text::visible_bounded(command, 4 * 1024);
-    if visible.chars().count() <= MAX_DISPLAY_CHARS {
-        return visible;
-    }
-    let mut shortened: String = visible.chars().take(MAX_DISPLAY_CHARS - 1).collect();
-    shortened.push('…');
-    shortened
+    crate::review_text::visible_bounded_chars(command, 4 * 1024, MAX_DISPLAY_CHARS)
 }
 
 /// Background result, including source identity so a changed configuration
@@ -732,6 +726,30 @@ mod tests {
         assert_eq!(shown.chars().count(), 120);
         assert!(shown.ends_with('…'));
         assert_eq!(display_command("safe\u{202e}hidden"), "safe\\u{202E}hidden");
+    }
+
+    #[test]
+    fn command_labels_truncate_at_complete_escape_boundaries() {
+        let prefix = "界".repeat(116);
+        assert_eq!(
+            display_command(&format!("{prefix}\u{202e}tail")),
+            format!("{prefix}…")
+        );
+        let exact = "界".repeat(112);
+        assert_eq!(
+            display_command(&format!("{exact}\u{202e}")),
+            format!("{exact}\\u{{202E}}")
+        );
+        assert_eq!(
+            display_command(&format!("{exact}\u{202e}x")),
+            format!("{exact}…")
+        );
+        let long = "🙂".repeat(120);
+        assert_eq!(display_command(&long), long);
+        assert_eq!(
+            display_command(&format!("{long}x")),
+            format!("{}…", "🙂".repeat(119))
+        );
     }
 
     #[test]

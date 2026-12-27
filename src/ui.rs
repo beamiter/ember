@@ -236,30 +236,6 @@ impl<'a> RowHighlights<'a> {
 
 const FIND_INK: Color32 = Color32::from_rgb(35, 23, 8);
 
-fn search_match_in_projection(
-    terminal: &TerminalState,
-    viewport: &ProjectedViewport,
-    search_match: crate::search::SearchMatch,
-) -> Option<(usize, usize, usize)> {
-    if terminal.projection_unavailable().is_some() || !viewport.is_available() {
-        return None;
-    }
-    if !viewport.is_transformed() {
-        let row = search_match.viewport_row(terminal)?;
-        return Some((row, search_match.col_start, search_match.col_end));
-    }
-    let start = terminal.buffer_anchor_to_projected(viewport, search_match.anchor())?;
-    let mut end_anchor = search_match.anchor();
-    let end_column = search_match.col_end.checked_sub(1)?;
-    end_anchor.column = end_column;
-    let end = terminal.buffer_anchor_to_projected(viewport, end_anchor)?;
-    (start.row == end.row && start.column <= end.column).then_some((
-        start.row,
-        start.column,
-        end.column + 1,
-    ))
-}
-
 fn viewport_search_candidates<'a>(
     terminal: &TerminalState,
     viewport: &ProjectedViewport,
@@ -314,9 +290,9 @@ fn viewport_search_map(
 ) -> Vec<Vec<ViewportSearchMatch>> {
     let mut map = vec![Vec::new(); rows];
     for &search_match in candidates.iter().flat_map(|range| range.iter()) {
-        if let Some((row, col_start, col_end)) =
-            search_match_in_projection(terminal, viewport, search_match)
-                .filter(|(row, _, _)| *row < rows)
+        if let Some((row, col_start, col_end)) = search_match
+            .projected_span(terminal, viewport)
+            .filter(|(row, _, _)| *row < rows)
         {
             map[row].push(ViewportSearchMatch {
                 source: search_match,
@@ -2578,6 +2554,36 @@ impl TerminalRenderer {
                     point.y < self.shared_composer_rect(content, start..start + 1).top()
                 })
         })
+    }
+
+    /// Resolve the press after hit testing and selection have used the held
+    /// viewport. A click on padding or text must not leave a live pane paused.
+    pub fn finish_canvas_history_press(
+        &self,
+        response: &egui::Response,
+        terminal: &TerminalState,
+        state: &mut crate::terminal::ProjectionViewState,
+        canvas: &mut crate::transcript_canvas::TranscriptCanvas,
+    ) {
+        if response.ctx.input(|input| input.pointer.primary_down())
+            || !canvas.take_live_history_press()
+        {
+            return;
+        }
+        if response.clicked_by(egui::PointerButton::Primary)
+            && !response.double_clicked()
+            && !response.triple_clicked()
+            && !self.dragging_scrollbar
+            && self.projected_scroll_request.is_none()
+            && matches!(
+                self.block_click,
+                None | Some(crate::block_mode::BlockClick::Clear)
+            )
+            && !terminal.has_text_selection()
+        {
+            state.scroll_to_bottom();
+            response.ctx.request_repaint();
+        }
     }
 
     pub fn canvas_mapping_rect(&self, content: egui::Rect) -> egui::Rect {
@@ -6930,7 +6936,17 @@ impl TerminalRenderer {
                 self.click_tracker_terminal = None;
             }
         } else if self.click_tracker_terminal != Some(rendered_terminal)
-            || self.click_tracker_projection != Some(viewport.key())
+            || (self.click_tracker_projection != Some(viewport.key())
+                // Output may arrive while holding a canvas cell. The tracker
+                // still distinguishes a stationary press from a selection drag,
+                // but stale geometry must never be used for caret movement.
+                && !self.click_tracker_projection.is_some_and(|press| {
+                    viewport.is_transformed()
+                        && press.grid_version != viewport.key().grid_version
+                        && press.alt_screen == viewport.key().alt_screen
+                        && press.columns == viewport.key().columns
+                        && press.rows == viewport.key().rows
+                }))
         {
             self.click_tracker.cancel();
             self.click_tracker_terminal = None;
@@ -6975,7 +6991,11 @@ impl TerminalRenderer {
             self.block_click = Some(crate::block_mode::BlockClick::Clear);
             terminal.clear_text_selection();
 
-            if let Some(cell) = tracker_click.filter(|cell| cell.row >= 0 && cell.col >= 0) {
+            if let Some(cell) = tracker_click.filter(|cell| {
+                self.click_tracker_projection == Some(viewport.key())
+                    && cell.row >= 0
+                    && cell.col >= 0
+            }) {
                 let click_row = cell.row as usize;
                 let click_col = cell.col as usize;
 
@@ -7094,7 +7114,11 @@ impl TerminalRenderer {
                 } else {
                     crate::terminal::SelectionMode::Normal
                 };
-                let snapshot = self.selection_drag_count == 1
+                // Press and release can share a frame. Count this click for
+                // double/triple-clicks without recreating the cleared anchor.
+                let interaction_enabled = interaction_enabled && !plain_content_click;
+                let snapshot = !plain_content_click
+                    && self.selection_drag_count == 1
                     && !modifiers.ctrl
                     && terminal.start_inline_text_selection(&viewport, point, mode);
                 if !snapshot && interaction_enabled {
@@ -16595,6 +16619,267 @@ mod transcript_canvas_tests {
                 terminal.copy_selection().as_deref(),
                 Some(selected.as_str())
             );
+        }
+    }
+
+    struct HistoryGesture {
+        ctx: egui::Context,
+        renderer: TerminalRenderer,
+        terminal: TerminalState,
+        policy: ProjectionPolicy,
+        state: ProjectionViewState,
+        canvas: TranscriptCanvas,
+    }
+
+    impl HistoryGesture {
+        fn new(mode: crate::config::TerminalMode, history: bool) -> Self {
+            let mut terminal = TerminalState::new(40, 8);
+            if history {
+                for row in 0..50 {
+                    terminal.process_batch(format!("before {row:03}\r\n").as_bytes());
+                }
+            }
+            terminal.process_batch(b"READY hello");
+            let (mut renderer, _, mut policy) = fixture(false);
+            renderer.select_presentation(mode);
+            renderer.configure_glass_presentation(
+                mode == crate::config::TerminalMode::Chat,
+                &terminal,
+                200.0,
+            );
+            policy.set_chat_mode(renderer.chat_mode);
+            policy.set_chat_command_bubbles(renderer.chat_command_bubbles);
+            policy.set_block_spacing(renderer.block_spacer_rows());
+            let ctx = egui::Context::default();
+            ctx.data_mut(|data| {
+                data.insert_temp(egui::Id::new("organism_system_reduced_motion"), true);
+            });
+            let mut scene = Self {
+                ctx,
+                renderer,
+                terminal,
+                policy,
+                state: ProjectionViewState::new(),
+                canvas: TranscriptCanvas::default(),
+            };
+            scene.frame(vec![]);
+            scene.frame(vec![]);
+            assert!(scene.state.follows_bottom());
+            scene
+        }
+
+        fn cell(&self, column: f32, row: f32) -> egui::Pos2 {
+            self.renderer.last_content_rect.unwrap().min
+                + egui::vec2(
+                    self.renderer.char_width * (column + 0.5),
+                    self.renderer.line_height * (row + 0.5),
+                )
+        }
+
+        fn primary(pos: egui::Pos2, pressed: bool) -> egui::Event {
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> ProjectedViewport {
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(440.0, 200.0));
+            let mut shown = None;
+            self.ctx
+                .run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(rect),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        if ui.input(|input| input.pointer.primary_pressed()) {
+                            let point = ui.input(|input| input.pointer.interact_pos().unwrap());
+                            assert!(self.renderer.canvas_history_contains(point));
+                            self.canvas.stop();
+                            self.canvas.begin_history_press(self.state.follows_bottom());
+                            self.state.pause_canvas_follow();
+                        }
+                        let viewport = self.renderer.canvas_viewport(
+                            &mut self.terminal,
+                            &self.policy,
+                            &mut self.state,
+                            &mut self.canvas,
+                            &self.ctx,
+                        );
+                        assert!(viewport.is_transformed());
+                        self.renderer.set_projection_frame(
+                            &self.terminal,
+                            viewport.clone(),
+                            &self.policy,
+                        );
+                        let response = self.renderer.render_in_rect(
+                            ui,
+                            &mut self.terminal,
+                            true,
+                            true,
+                            false,
+                            &Default::default(),
+                            &[],
+                            &None,
+                            rect,
+                        );
+                        self.renderer.finish_canvas_history_press(
+                            &response,
+                            &self.terminal,
+                            &mut self.state,
+                            &mut self.canvas,
+                        );
+                        shown = Some(viewport);
+                    },
+                )
+                .textures_delta
+                .clear();
+            shown.unwrap()
+        }
+
+        fn output(&mut self) -> ProjectedViewport {
+            self.terminal
+                .process_batch("\r\n行\r\n".repeat(32).as_bytes());
+            self.terminal.process_batch(b"DONE");
+            self.frame(vec![])
+        }
+    }
+
+    #[test]
+    fn transcript_canvas_plain_click_at_live_tail_releases_the_temporary_pause() {
+        use crate::config::TerminalMode;
+        use HistoryGesture as Gesture;
+        for mode in [TerminalMode::Block, TerminalMode::Chat] {
+            for (in_one_frame, streaming, on_text) in [
+                (false, false, false),
+                (true, false, false),
+                (false, true, false),
+                (false, true, true),
+            ] {
+                let mut scene = Gesture::new(mode, false);
+                let point = if on_text {
+                    scene.cell(0.0, 0.0)
+                } else {
+                    scene.cell(20.0, 3.0)
+                };
+                let mut events = vec![
+                    egui::Event::PointerMoved(point),
+                    Gesture::primary(point, true),
+                ];
+                if !in_one_frame {
+                    scene.frame(std::mem::take(&mut events));
+                    assert!(
+                        !scene.state.follows_bottom(),
+                        "hold the anchor while pressed"
+                    );
+                    if streaming {
+                        scene.output();
+                        assert!(!scene.state.follows_bottom());
+                    }
+                }
+                events.push(Gesture::primary(point, false));
+                scene.frame(events);
+                assert!(
+                    !scene.terminal.has_text_selection(),
+                    "{mode:?} single click"
+                );
+                assert!(
+                    scene.state.follows_bottom(),
+                    "{mode:?} must follow after click"
+                );
+                let view = scene.output();
+                assert_eq!(view.scroll_offset(), 0);
+                text_row(&view, "DONE");
+            }
+        }
+    }
+
+    #[test]
+    fn transcript_canvas_consecutive_clicks_do_not_require_an_idle_frame() {
+        for mode in [
+            crate::config::TerminalMode::Block,
+            crate::config::TerminalMode::Chat,
+        ] {
+            let mut scene = HistoryGesture::new(mode, false);
+            scene
+                .ctx
+                .options_mut(|options| options.input_options.max_double_click_delay = 0.0);
+            for point in [scene.cell(0.0, 0.0), scene.cell(20.0, 3.0)] {
+                scene.frame(vec![
+                    egui::Event::PointerMoved(point),
+                    HistoryGesture::primary(point, true),
+                ]);
+                scene.frame(vec![HistoryGesture::primary(point, false)]);
+                assert!(scene.state.follows_bottom(), "{mode:?} at {point:?}");
+            }
+            text_row(&scene.output(), "DONE");
+        }
+    }
+
+    #[test]
+    fn transcript_canvas_click_keeps_manual_reading_and_real_text_selection() {
+        use crate::config::TerminalMode;
+        use HistoryGesture as Gesture;
+        for mode in [TerminalMode::Block, TerminalMode::Chat] {
+            for scroll_while_pressed in [false, true] {
+                let mut reading = Gesture::new(mode, true);
+                let point = reading.cell(20.0, 3.0);
+                let press = vec![
+                    egui::Event::PointerMoved(point),
+                    Gesture::primary(point, true),
+                ];
+                if scroll_while_pressed {
+                    reading.frame(press.clone());
+                }
+                reading.canvas.scroll(68.5, true);
+                let before = reading.frame(vec![]);
+                if !scroll_while_pressed {
+                    reading.frame(press);
+                }
+                reading.frame(vec![Gesture::primary(point, false)]);
+                let after = reading.output();
+                assert!(!reading.state.follows_bottom());
+                let top = DisplayPoint::new(0, 0);
+                assert!(before.raw_anchor_at(top).is_some());
+                assert_eq!(after.raw_anchor_at(top), before.raw_anchor_at(top));
+            }
+
+            for (clicks, in_one_frame) in [(1, false), (2, false), (3, false), (2, true), (3, true)]
+            {
+                let mut scene = Gesture::new(mode, false);
+                let start = scene.cell(0.0, 0.0);
+                for _ in 0..clicks {
+                    let mut events = vec![
+                        egui::Event::PointerMoved(start),
+                        Gesture::primary(start, true),
+                    ];
+                    if !in_one_frame {
+                        scene.frame(std::mem::take(&mut events));
+                    }
+                    let end = if clicks == 1 {
+                        scene.cell(4.0, 0.0)
+                    } else {
+                        start
+                    };
+                    if clicks == 1 {
+                        scene.frame(vec![egui::Event::PointerMoved(end)]);
+                    }
+                    events.push(Gesture::primary(end, false));
+                    scene.frame(events);
+                }
+                let selected = scene.terminal.copy_selection().unwrap();
+                assert_eq!(
+                    selected.trim_end(),
+                    if clicks == 3 { "READY hello" } else { "READY" }
+                );
+                scene.output();
+                assert_eq!(scene.terminal.copy_selection(), Some(selected));
+                assert!(!scene.state.follows_bottom(), "{mode:?}, {clicks} clicks");
+            }
         }
     }
 

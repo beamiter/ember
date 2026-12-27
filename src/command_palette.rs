@@ -120,6 +120,7 @@ pub struct CommandPalette {
     awaiting_paste_edit: bool,
     /// Frozen results and the exact active-session generation that owns them.
     pub(crate) quick_select: Option<(u64, crate::quick_select::QuickSelect)>,
+    quick_generation: u64,
     query_preedit: bool,
 }
 
@@ -273,6 +274,7 @@ impl CommandPalette {
             confirm_requested: None,
             awaiting_paste_edit: false,
             quick_select: None,
+            quick_generation: 0,
             query_preedit: false,
         }
     }
@@ -1140,6 +1142,34 @@ impl CommandPalette {
         self.confirm_requested = self.is_open.then_some(Confirmation::Selected);
     }
 
+    /// Keep the query widget, cursor and focus history intact. Only the
+    /// result gestures and queued confirmations belong to the old frame.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "The native host supplies terminal frames")
+    )]
+    pub(crate) fn set_quick_select(
+        &mut self,
+        epoch: u64,
+        picker: crate::quick_select::QuickSelect,
+    ) {
+        self.quick_generation = self.quick_generation.wrapping_add(1);
+        self.quick_select = Some((epoch, picker));
+        self.confirm_requested = None;
+        self.scroll_to_selected = true;
+        self.needs_focus = true;
+        self.update_search_results();
+    }
+
+    pub fn quick_results_id(&self) -> egui::Id {
+        self.window_id()
+            .with(("quick-results", self.quick_generation))
+    }
+
+    pub fn can_refresh_quick_select(&self) -> bool {
+        self.is_open && self.quick_select.is_some() && !self.query_preedit
+    }
+
     pub fn request_quick_slot(&mut self, position: usize) {
         if self.quick_select.is_some() && position < 9 {
             self.confirm_requested = Some(Confirmation::Slot(position));
@@ -1396,7 +1426,7 @@ impl CommandPalette {
             egui::TextEdit::singleline(&mut self.search_query)
                 .id(id)
                 .hint_text(if self.quick_select.is_some() {
-                    "Filter, e.g. ext:rs -name:*test*…"
+                    "Filter, e.g. ext:rs line:7-20…"
                 } else {
                     "Search commands... (? asks AI)"
                 })
@@ -1641,6 +1671,42 @@ impl Default for CommandPalette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_select_refresh_retires_gestures_but_keeps_filter_and_editor() {
+        let mut palette = CommandPalette::new();
+        palette.open();
+        assert!(!palette.can_refresh_quick_select());
+        let mut old = crate::quick_select::QuickSelect::new();
+        old.scan("./old.rs:12 /tmp/old.txt");
+        palette.set_quick_select(11, old);
+        palette.set_query("line:12");
+        let window = palette.window_id();
+        let results = palette.quick_results_id();
+        palette.request_copy_matches();
+        let mut fresh = crate::quick_select::QuickSelect::new();
+        fresh.scan("./other.rs:4 ./new.rs:12");
+        palette.set_quick_select(11, fresh);
+        assert!(palette.can_refresh_quick_select());
+        assert_eq!(window, palette.window_id());
+        assert_ne!(results, palette.quick_results_id());
+        assert_eq!(palette.search_query, "line:12");
+        assert_eq!(palette.take_confirm_action(), None);
+        palette.request_copy_matches();
+        assert_eq!(
+            palette.take_confirm_action(),
+            Some(PaletteAction::QuickCopy("./new.rs:12".into()))
+        );
+        palette.query_preedit = true;
+        assert!(!palette.can_refresh_quick_select());
+        palette.query_preedit = false;
+        palette.set_quick_select(11, crate::quick_select::QuickSelect::unavailable());
+        palette.request_confirm();
+        assert_eq!(palette.take_confirm_action(), None);
+        assert!(palette.can_refresh_quick_select());
+        palette.close();
+        assert!(!palette.can_refresh_quick_select());
+    }
 
     #[test]
     fn quick_select_confirms_after_edits_without_ai_or_history() {

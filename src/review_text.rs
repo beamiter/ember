@@ -185,23 +185,40 @@ pub(crate) fn sanitize_history_replay(
 /// an ASCII `\\u{...}` spelling.
 #[allow(dead_code)] // consumed by binary-only UI modules
 pub(crate) fn visible_bounded(text: &str, max_bytes: usize) -> String {
-    visible_bounded_with_lines(text, max_bytes, false)
+    visible_bounded_chars(text, max_bytes, usize::MAX)
+}
+
+/// Bound the displayed line as it is escaped. Clipping the resulting string
+/// in a second pass could split a generated escape across the ellipsis.
+pub(crate) fn visible_bounded_chars(text: &str, max_bytes: usize, max_chars: usize) -> String {
+    visible_bounded_with_lines(text, max_bytes, max_chars, false)
 }
 
 /// Preserve paragraph breaks in a read-only document while retaining the
 /// same control-character escaping and output byte limit as metadata labels.
 #[allow(dead_code)] // consumed by binary-only workspace views
 pub(crate) fn visible_multiline_bounded(text: &str, max_bytes: usize) -> String {
-    visible_bounded_with_lines(text, max_bytes, true)
+    visible_bounded_with_lines(text, max_bytes, usize::MAX, true)
 }
 
-fn visible_bounded_with_lines(text: &str, max_bytes: usize, multiline: bool) -> String {
-    let mut visible = String::with_capacity(text.len().min(max_bytes));
+fn visible_bounded_with_lines(
+    text: &str,
+    max_bytes: usize,
+    max_chars: usize,
+    multiline: bool,
+) -> String {
+    let capacity = text.len().min(max_bytes).min(max_chars.saturating_mul(4));
+    let mut visible = String::with_capacity(capacity);
+    let mut remaining = max_chars;
     let mut truncated = false;
     // Roll back to a complete input character, including its whole escape.
     let prefix_limit = max_bytes.saturating_sub('…'.len_utf8());
     let mut ellipsis_at = 0;
     for character in text.chars() {
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
         if visible.len() <= prefix_limit {
             ellipsis_at = visible.len();
         }
@@ -213,6 +230,7 @@ fn visible_bounded_with_lines(text: &str, max_bytes: usize, multiline: bool) -> 
                 break;
             }
             visible.push(character);
+            remaining -= 1;
             continue;
         }
         let replacement = match character {
@@ -221,13 +239,15 @@ fn visible_bounded_with_lines(text: &str, max_bytes: usize, multiline: bool) -> 
             '\t' => "\\t",
             unsafe_character => &format!("\\u{{{:X}}}", unsafe_character as u32),
         };
-        if replacement.len() > max_bytes.saturating_sub(visible.len()) {
+        // Generated escapes are ASCII, so their byte and character counts agree.
+        if replacement.len() > remaining.min(max_bytes.saturating_sub(visible.len())) {
             truncated = true;
             break;
         }
         visible.push_str(replacement);
+        remaining -= replacement.len();
     }
-    if truncated && max_bytes >= '…'.len_utf8() {
+    if truncated && max_chars != 0 && max_bytes >= '…'.len_utf8() {
         visible.truncate(ellipsis_at);
         visible.push('…');
     }

@@ -8920,7 +8920,9 @@ impl eframe::App for TerminalApp {
                                     ))
                         });
                     if local_history_press {
-                        session.transcript_canvas.pause_follow();
+                        session
+                            .transcript_canvas
+                            .begin_history_press(session.projection_view_state.follows_bottom());
                         session.projection_view_state.pause_canvas_follow();
                     }
                 }

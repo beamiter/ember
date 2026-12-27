@@ -10,6 +10,59 @@ use crate::search_replace::{ReplaceOptions, SearchAndReplaceEngine, SearchConfig
 use crate::theme::Theme;
 use eframe::egui;
 
+/// The editor, IME tracker and shortcuts must agree on which events belong
+/// to Find. Keep focus transitions themselves so they can end composition.
+pub(crate) fn focused_find_events(
+    events: &[egui::Event],
+    focused: bool,
+) -> std::borrow::Cow<'_, [egui::Event]> {
+    use std::borrow::Cow;
+    let Some(first) = events.iter().find_map(|event| match event {
+        egui::Event::WindowFocused(next) => Some(*next),
+        _ => None,
+    }) else {
+        return Cow::Borrowed(if focused { events } else { &[] });
+    };
+    // The frame flag describes the end of the batch. Preserve edits before
+    // a blur and after a focus gain, even if both occur during one frame.
+    let mut active = !first;
+    let mut kept = None;
+    for (index, event) in events.iter().enumerate() {
+        if let egui::Event::WindowFocused(next) = event {
+            active = *next;
+        } else if !active {
+            // Avoid copying large valid pastes on ordinary focus changes.
+            kept.get_or_insert_with(|| events[..index].to_vec());
+            continue;
+        }
+        if let Some(kept) = &mut kept {
+            kept.push(event.clone());
+        }
+    }
+    kept.map_or(Cow::Borrowed(events), Cow::Owned)
+}
+
+/// egui retains a TextEdit's focus across window blur. Leave its caret and
+/// selection intact. Other widgets still see their original event stream.
+pub(crate) fn show_find_editor(
+    ui: &mut egui::Ui,
+    edit: egui::TextEdit<'_>,
+) -> egui::text_edit::TextEditOutput {
+    let saved = ui.input_mut(|input| {
+        let kept = focused_find_events(&input.events, input.focused);
+        if kept.len() == input.events.len() {
+            return None;
+        }
+        let kept = kept.into_owned();
+        Some(std::mem::replace(&mut input.events, kept))
+    });
+    let output = edit.show(ui);
+    if let Some(events) = saved {
+        ui.input_mut(|input| input.events = events);
+    }
+    output
+}
+
 fn replacement_output_is_unsafe(text: &str) -> bool {
     text.chars().any(|character| {
         if matches!(character, '\n' | '\t' | '\r') {
@@ -97,7 +150,9 @@ impl SearchReplacePanel {
         if modal.should_close() {
             self.is_open = false;
         }
-        modal.inner
+        // A button click and Escape can arrive in the same frame.
+        // Closing the modal must also cancel any pending copy or paste.
+        modal.inner.filter(|_| self.is_open)
     }
 
     fn show_form(&mut self, ui: &mut egui::Ui) -> Option<SearchReplaceAction> {
@@ -162,11 +217,11 @@ impl SearchReplacePanel {
 
             let response = if stack_fields {
                 ui.add(label);
-                ui.add(edit)
+                show_find_editor(ui, edit).response.response
             } else {
                 ui.horizontal(|ui| {
                     ui.add_sized([4.8 * font_size, ui.spacing().interact_size.y], label);
-                    ui.add(edit)
+                    show_find_editor(ui, edit).response.response
                 })
                 .inner
             };
@@ -182,6 +237,8 @@ impl SearchReplacePanel {
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.config.use_regex, "Regex");
             ui.checkbox(&mut self.config.case_sensitive, "Case");
+            ui.checkbox(&mut self.config.whole_word, "Word")
+                .on_hover_text("Match whole words (Unicode)");
             ui.checkbox(&mut self.options.replace_all, "All");
         });
         ui.separator();
@@ -283,6 +340,169 @@ impl SearchReplacePanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_replacement_removes_literal_spaces_and_regex_tabs() {
+        let mut panel = SearchReplacePanel::new();
+        panel.search_input = "  ".into();
+        assert_eq!(panel.apply("甲  乙 丙").as_deref(), Some("甲乙 丙"));
+        panel.config.use_regex = true;
+        panel.search_input = r"\t".into();
+        assert_eq!(panel.apply("甲\t乙").as_deref(), Some("甲乙"));
+    }
+
+    fn click_label(
+        panel: &mut SearchReplacePanel,
+        size: egui::Vec2,
+        label: &str,
+        escape: bool,
+    ) -> Option<SearchReplaceAction> {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        panel.toggle();
+        let mut frame = |events| {
+            let mut action = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    events,
+                    ..Default::default()
+                },
+                |root| action = panel.show(root.ctx(), &theme),
+            );
+            output.textures_delta.clear();
+            (output, action)
+        };
+        // Let the modal measure and center itself before clicking.
+        let _ = frame(vec![]);
+        let _ = frame(vec![]);
+        let (output, _) = frame(vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    Some(text.pos + egui::vec2(3.0, 3.0))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{label} should be visible"));
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut events = vec![egui::Event::PointerMoved(pos), button(true), button(false)];
+        if escape {
+            events.push(egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        frame(events).1
+    }
+
+    #[test]
+    fn both_fields_preserve_input_across_late_paste_and_focus_return() {
+        for field in ["find", "replace"] {
+            let ctx = egui::Context::default();
+            let mut panel = SearchReplacePanel::new();
+            let mut initial_focus = true;
+            let mut draw = |focused, events| {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        focused,
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let id = ui.make_persistent_id(field);
+                        if std::mem::take(&mut initial_focus) {
+                            ui.memory_mut(|m| m.request_focus(id));
+                        }
+                        panel.show_form(ui);
+                    },
+                );
+                output.textures_delta.clear();
+            };
+            draw(true, vec![]);
+            draw(true, vec![egui::Event::Text("甲".into())]);
+            draw(
+                false,
+                vec![
+                    egui::Event::WindowFocused(false),
+                    egui::Event::Paste("迟".into()),
+                ],
+            );
+            draw(false, vec![egui::Event::Paste("迟".into())]);
+            draw(
+                true,
+                vec![
+                    egui::Event::WindowFocused(true),
+                    egui::Event::Text("乙".into()),
+                ],
+            );
+            if field == "find" {
+                assert_eq!(panel.search_input, "甲乙");
+                assert!(panel.replace_input.is_empty());
+            } else {
+                assert_eq!(panel.replace_input, "甲乙");
+                assert!(panel.search_input.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn closing_the_modal_cancels_same_frame_copy_and_type_actions() {
+        for label in ["Replace → Clipboard", "Type into terminal"] {
+            for escape in [false, true] {
+                let mut panel = SearchReplacePanel::new();
+                panel.search_input = "needle".into();
+                let action = click_label(&mut panel, egui::vec2(460.0, 510.0), label, escape);
+                assert_eq!(panel.is_open, !escape);
+                assert_eq!(action.is_some(), !escape, "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn word_checkbox_excludes_longer_identifiers_and_combining_marks() {
+        let mut panel = SearchReplacePanel::new();
+        panel.options.replace_all = true;
+        panel.search_input = "测试".into();
+        panel.replace_input = "X".into();
+        let text = "测试 测试用 _测试 测试\u{301}";
+        assert_eq!(panel.apply(text).as_deref(), Some("X X用 _X X\u{301}"));
+        assert!(click_label(&mut panel, egui::vec2(260.0, 420.0), "Word", false).is_none());
+        assert!(panel.config.whole_word);
+        assert_eq!(
+            panel.apply(text).as_deref(),
+            Some("X 测试用 _测试 测试\u{301}")
+        );
+        assert_eq!(panel.status, "1 replacement(s)");
+    }
+
+    #[test]
+    fn oversized_results_preserve_both_fields_and_allow_a_smaller_retry() {
+        let mut panel = SearchReplacePanel::new();
+        panel.options.replace_all = true;
+        panel.search_input = "中".into();
+        panel.replace_input = "x".repeat(crate::review_text::MAX_PROMPT_INSERT_BYTES / 2 + 1);
+        for use_regex in [false, true] {
+            panel.config.use_regex = use_regex;
+            let before = panel.replace_input.clone();
+            assert!(panel.apply("中中").is_none());
+            assert!(panel.status.contains("limit"));
+            assert_eq!(panel.search_input, "中");
+            assert_eq!(panel.replace_input, before);
+            assert_eq!(panel.apply("中"), Some(before));
+            assert_eq!(panel.status, "1 replacement(s)");
+        }
+    }
 
     #[test]
     fn empty_regex_find_does_not_insert_at_every_boundary() {
