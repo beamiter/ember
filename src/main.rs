@@ -103,6 +103,9 @@ mod tab_manager;
 mod terminal;
 mod terminal_ime;
 mod terminal_launch;
+#[cfg(target_os = "linux")]
+#[path = "../vendor/terminal_remote/mod.rs"]
+mod terminal_remote;
 mod theme;
 mod transcript_canvas;
 mod ui;
@@ -3199,6 +3202,68 @@ fn focus_files_name_field(ui: &egui::Ui, id: egui::Id, pending: &mut bool, name:
 }
 
 impl TerminalApp {
+    #[cfg(target_os = "linux")]
+    fn service_phone(&mut self, ctx: &egui::Context) {
+        use terminal_remote::{App, Portal, Reply};
+        let mouse = self
+            .terminal_mouse_capture
+            .as_ref()
+            .filter(|capture| capture.reported_to_app && !capture.pending_controls.is_empty())
+            .map(|capture| capture.session_id.as_str());
+        for index in 0..self.session_manager.sessions().len() {
+            let session = &self.session_manager.sessions()[index];
+            let portal = session.phone.get_or_init(|| {
+                let ctx = ctx.clone();
+                Portal::new(App::Ember, move || {
+                    ctx.request_repaint_of(egui::ViewportId::ROOT)
+                })
+            });
+            let Some(job) = portal.take() else { continue };
+            let Some(responses) = self.session_manager.protocol_response_sender(index) else {
+                job.reject(Reply::Gone);
+                continue;
+            };
+            let session = &mut self.session_manager.sessions_mut()[index];
+            let writable = session.shell.view_attached()
+                && !session.shell.output_finished()
+                && session.purpose != session::SessionPurpose::RetainedCommand;
+            job.answer(session.shell.view_ticket().generation, writable, |input| {
+                let Some(terminal) = session.terminal.try_lock() else {
+                    return Reply::Busy;
+                };
+                if session
+                    .terminal_presentation
+                    .holding_frame(&terminal, std::time::Instant::now())
+                {
+                    return Reply::Busy;
+                }
+                let Some(input) = input else {
+                    return Reply::native(&terminal.vt, &terminal.scrollback);
+                };
+                if !session.pending_input.is_empty() || !terminal.preedit_text.is_empty() {
+                    return Reply::Busy;
+                }
+                let Some(bytes) = input.native_bytes(
+                    terminal.is_application_cursor_keys(),
+                    terminal.backarrow_mode(),
+                    terminal.keyboard_enhancement_flags(),
+                ) else {
+                    return Reply::Invalid;
+                };
+                drop(terminal);
+                // Preserve both asynchronous reply ordering and the pane's
+                // normal input FIFO, even when a different tab is focused.
+                let id = session.metadata.session_id.clone();
+                Reply::admitted(self.osc_paste_input_barriers.try_admit_control(
+                    &id,
+                    mouse,
+                    &responses,
+                    || session.queue_input(&bytes),
+                ))
+            });
+        }
+    }
+
     fn request_idle_repaint(&self, ctx: &egui::Context) {
         let next_publication = self
             .layout()
@@ -7262,6 +7327,10 @@ impl eframe::App for TerminalApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if ctx.viewport_id() != egui::ViewportId::ROOT {
             return;
+        }
+        #[cfg(target_os = "linux")]
+        if !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+            self.service_phone(ctx);
         }
         self.poll_shell_vim();
         self.guard_window_close(ctx);

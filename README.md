@@ -20,6 +20,16 @@ The project is under active development. It is useful as a daily terminal for
 testing, but compatibility with every TUI and escape sequence is not yet
 claimed.
 
+## 用手机操作终端
+
+Linux 下使用带有 `terminal` 子命令的 `jwm-remote`。在可信 Wi-Fi 内用同一用户启动共享，手机扫码并输入 8 位配对码，即可查看已打开的 Ember 标签。
+
+```bash
+jwm-remote terminal serve --apps ember --allow-lan
+```
+
+需要操作时加 `--allow-input`，再在手机上核对目标并启用输入。输入直接送到选中的终端，可能以当前用户身份执行命令。电脑按 Ctrl+C 停止共享。敏感会话可用 `JTERM_REMOTE=off ember` 单独启动。跨网络或跨机器使用请看[五终端公网中继与手机配对](https://github.com/beamiter/jwm/blob/HEAD/docs/terminal-remote.zh-CN.md)。
+
 ## 启动与输入
 
 运行 `ember --help`（或 `ember -h`）查看启动选项，运行 `ember --version`（或 `ember -V`）查看版本。单独使用这些选项时，Ember 输出信息后立即退出，无需图形会话，也不会加载用户配置或恢复终端。

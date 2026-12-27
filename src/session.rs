@@ -256,6 +256,9 @@ pub struct Session {
     pub metadata: SessionMetadata,
     pub terminal: Arc<ParkingMutex<TerminalState>>,
     pub shell: ShellSession,
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code, reason = "The desktop binary owns the phone event pump")]
+    pub(crate) phone: std::sync::OnceLock<crate::terminal_remote::Portal>,
     pub purpose: SessionPurpose,
     /// Pane-local empty state. Renderers can be reused by another session.
     pub(crate) entry: EntryPhase,
@@ -561,6 +564,8 @@ impl Session {
             terminal,
             shell,
             purpose: SessionPurpose::Interactive,
+            #[cfg(target_os = "linux")]
+            phone: Default::default(),
             entry: EntryPhase::Dismissed,
             tab_process_cwd: ParkingMutex::default(),
             block_foreground: ParkingMutex::default(),

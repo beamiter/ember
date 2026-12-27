@@ -62,6 +62,10 @@ pub mod shell;
 pub mod sidebar;
 pub mod tab_manager;
 pub mod terminal;
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[path = "../vendor/terminal_remote/mod.rs"]
+mod terminal_remote;
 pub mod theme;
 pub mod transcript_canvas;
 pub mod ui;
