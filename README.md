@@ -1356,6 +1356,11 @@ open. Enter on **Cancel** closes the dialog without filling the prompt.
 Validation feedback stays beside the actions, and a refused Enter keeps the
 current field ready for correction. Typing reveals an offscreen focused field.
 
+The live preview keeps missing parameters visible as placeholders. It shows
+up to 4 KiB of escaped text and marks a shortened preview with an ellipsis.
+Expansion is limited to 64 KiB, even while you are filling in the form.
+**Insert command** validates the full command using the original field values.
+
 Workflow files are TOML or YAML (`.toml`, `.yaml`, `.yml`) and are read, in
 precedence order, from:
 

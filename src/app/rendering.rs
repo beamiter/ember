@@ -1106,9 +1106,7 @@ fn draw_workflow_args(
                         );
                     }
                     ui.add_space(4.0);
-                    let live_preview = crate::workflow_picker::display_command_preview(
-                        &state.live_command_preview(),
-                    );
+                    let live_preview = state.preview_text();
                     egui::Frame::NONE
                         .fill(egui::Color32::from_rgb(10, 15, 26))
                         .stroke(egui::Stroke::new(1.0, border_color))
@@ -1126,11 +1124,7 @@ fn draw_workflow_args(
                                 .wrap(),
                             );
                         });
-                    let missing_names = state.missing_names();
-                    if !missing_names.is_empty() {
-                        let summary = crate::workflow_picker::display_label(
-                            &missing_names.join(", "),
-                        );
+                    if let Some(summary) = state.missing_summary() {
                         ui.add_space(2.0);
                         ui.add(
                             egui::Label::new(

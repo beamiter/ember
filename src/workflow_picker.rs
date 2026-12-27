@@ -22,7 +22,8 @@
 //! 个面上唯一没经过加载期校验的字符串，这一层保留。
 
 use crate::workflows::{ArgsForm, Workflow, WorkflowArg};
-use jterm_core::workflows::{PickerPolicy, WorkflowPicker};
+use jterm_core::workflows::{PickerPolicy, WorkflowPicker, MAX_WORKFLOW_COMMAND_BYTES};
+use std::cell::OnceCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 一次渲染/导航的最大结果数。与历史选择器一致：键盘选择与绘制共用
@@ -344,11 +345,15 @@ pub struct WorkflowArgsState {
     target_session_id: Option<String>,
     opening_id: u64,
     form: ArgsForm,
+    preview: OnceCell<WorkflowPreview>,
     /// 每行的编辑缓冲。egui 的 `TextEdit` 要 `&mut String`，而 [`ArgsForm`]
     /// 刻意不外借内部值——Unset 与 Supplied("") 一旦被同一个 `&mut String`
     /// 抹平，缺值守卫就又没了。缓冲只是显示侧，[`Self::sync`] 是唯一写回
     /// 模型的入口。
     buffers: Vec<String>,
+    // Oversized edits stay only in the widget. The form's previous value is
+    // never eligible for preview or submission while a row is blocked.
+    oversized: Vec<bool>,
     /// 提交失败的错误信息（anvil 在同一对话框内显示错误并保持打开）。
     pub error: Option<String>,
     /// 是否需要聚焦第一个参数输入框。
@@ -367,7 +372,9 @@ impl WorkflowArgsState {
         Self {
             target_session_id: None,
             opening_id: allocate_args_opening(&NEXT_ARGS_OPENING),
+            oversized: vec![false; form.len()],
             form,
+            preview: OnceCell::new(),
             buffers,
             error: None,
             needs_focus: true,
@@ -387,6 +394,7 @@ impl WorkflowArgsState {
     /// Return true only after whole-message queue admission. A refusal keeps
     /// this exact opening and its raw buffers available for explicit retry.
     pub fn submit_with(&mut self, admit: impl FnOnce(&str, &str) -> Result<(), String>) -> bool {
+        self.sync();
         let result = self
             .target_session_id
             .as_deref()
@@ -440,25 +448,53 @@ impl WorkflowArgsState {
     /// 缺值守卫才有东西可依据；一旦用户敲了字（哪怕后来又删空），这一行就
     /// 变成“用户提供的值”，空串能不能用由核心的 `render` 判定。
     pub fn sync(&mut self) {
+        let mut changed = false;
         for index in 0..self.buffers.len() {
-            if self.form.value(index) != self.buffers[index] {
-                self.form.set(index, self.buffers[index].clone());
-                self.error = None;
+            let oversized = self.buffers[index].len() > MAX_WORKFLOW_COMMAND_BYTES;
+            if oversized != self.oversized[index] {
+                self.oversized[index] = oversized;
+                changed = true;
             }
+            if !oversized && self.form.value(index) != self.buffers[index] {
+                self.form.set(index, self.buffers[index].clone());
+                changed = true;
+            }
+        }
+        if changed {
+            self.invalidate_preview();
         }
     }
 
-    /// 这一行是否仍然缺值。规则本身在核心（没有声明默认值且当前为空），
-    /// 这里只做下标转名字的查表，避免在 UI 侧复述一份判据。
-    pub fn is_missing(&self, index: usize) -> bool {
-        self.form
-            .args()
-            .get(index)
-            .is_some_and(|arg| self.form.missing().contains(&arg.name.as_str()))
+    fn size_error(&self) -> Option<String> {
+        let index = self.oversized.iter().position(|&blocked| blocked)?;
+        let name = &self.form.args()[index].name;
+        let kib = MAX_WORKFLOW_COMMAND_BYTES / 1024;
+        Some(format!(
+            "Workflow argument exceeds {kib} KiB ({MAX_WORKFLOW_COMMAND_BYTES} bytes): {name}"
+        ))
     }
 
-    pub fn missing_names(&self) -> Vec<&str> {
-        self.form.missing()
+    fn invalidate_preview(&mut self) {
+        self.preview.take();
+        self.error = self.size_error();
+    }
+
+    // The preview and every required-field marker describe the same form
+    // revision. A batch of edits or resets only needs one rebuild.
+    fn preview(&self) -> &WorkflowPreview {
+        self.preview.get_or_init(|| WorkflowPreview::new(self))
+    }
+
+    pub fn preview_text(&self) -> &str {
+        &self.preview().text
+    }
+
+    pub fn is_missing(&self, index: usize) -> bool {
+        self.preview().missing.get(index).copied().unwrap_or(false)
+    }
+
+    pub fn missing_summary(&self) -> Option<&str> {
+        self.preview().summary.as_deref()
     }
 
     /// 恢复单个参数到默认状态（有默认值回填默认值，否则清空并回到未填写状态）。
@@ -466,72 +502,79 @@ impl WorkflowArgsState {
         if index < self.buffers.len() {
             self.form.clear(index);
             self.buffers[index] = self.form.value(index).to_string();
-            self.error = None;
+            self.oversized[index] = false;
+            self.invalidate_preview();
         }
     }
 
-    /// 实时命令预览：所有参数合法时展示最终渲染命令，否则把已填参数代入模板占位符
-    ///（兼容 `{name}`、`{ name }`、`{{name}}`、`{{ name }}` 及显式空默认值），
-    /// 让用户在填写参数时即时看到最终要插入提示符的命令形态。
-    pub fn live_command_preview(&self) -> String {
-        if let Ok(rendered) = self.form.render() {
-            return rendered;
-        }
-        let bindings: Vec<(&str, &str)> = self
-            .form
-            .args()
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| self.form.is_set(*index))
-            .map(|(index, arg)| (arg.name.as_str(), self.form.value(index)))
-            .collect();
-        substitute_preview_placeholders(&self.form.workflow().command, &bindings)
-    }
-
-    /// 用当前输入渲染命令模板。所有校验（值里的控制/隐形字符、缺失占位符、
-    /// 渲染结果的 review-input 边界）都在核心的 `render` 里。
+    /// 用已同步的输入渲染命令模板。先拒绝只留在编辑缓冲区的超长值，
+    /// 其余校验（控制/隐形字符、缺失占位符、review-input 边界）交给核心。
     pub fn render(&self) -> Result<String, String> {
+        if let Some(error) = self.size_error() {
+            return Err(error);
+        }
         self.form.render()
     }
 }
 
-fn substitute_preview_placeholders(template: &str, bindings: &[(&str, &str)]) -> String {
-    let bytes = template.as_bytes();
-    let mut out = String::with_capacity(template.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'{' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                if let Some(rel_end) = template[i + 2..].find("}}") {
-                    let end = i + 2 + rel_end;
-                    let name = template[i + 2..end].trim();
-                    if let Some((_, value)) = bindings.iter().find(|(key, _)| *key == name) {
-                        out.push_str(value);
-                        i = end + 2;
-                        continue;
-                    }
-                    out.push_str(&template[i..end + 2]);
-                    i = end + 2;
-                    continue;
-                }
-            } else if let Some(rel_end) = template[i + 1..].find('}') {
-                let end = i + 1 + rel_end;
-                let name = template[i + 1..end].trim();
-                if let Some((_, value)) = bindings.iter().find(|(key, _)| *key == name) {
-                    out.push_str(value);
-                    i = end + 1;
-                    continue;
-                }
-                out.push_str(&template[i..=end]);
-                i = end + 1;
+/// UI-only state. The submission path always validates and renders the full
+/// form independently, even after a successful preview.
+struct WorkflowPreview {
+    text: String,
+    missing: Vec<bool>,
+    summary: Option<String>,
+}
+
+impl WorkflowPreview {
+    fn new(state: &WorkflowArgsState) -> Self {
+        let form = &state.form;
+        let missing_names: std::collections::HashSet<_> = form.missing().into_iter().collect();
+        let mut names = Vec::new();
+        let mut missing = Vec::with_capacity(form.len());
+        for (index, arg) in form.args().iter().enumerate() {
+            let required = !state.oversized[index] && missing_names.contains(arg.name.as_str());
+            if required {
+                names.push(arg.name.as_str());
+            }
+            missing.push(required);
+        }
+        let summary = (!names.is_empty()).then(|| display_label(&names.join(", ")));
+        let text = Self::expand(state, &missing)
+            .map(|command| display_command_preview(&command))
+            .unwrap_or_else(|error| display_label(&format!("Preview unavailable: {error}")));
+        Self {
+            text,
+            missing,
+            summary,
+        }
+    }
+
+    fn expand(state: &WorkflowArgsState, missing: &[bool]) -> Result<String, String> {
+        use jterm_core::workflows::substitute;
+
+        if let Some(error) = state.size_error() {
+            return Err(error);
+        }
+        let form = &state.form;
+        let mut bindings = Vec::with_capacity(form.len());
+        for (index, arg) in form.args().iter().enumerate() {
+            // Leave required placeholders visible even after clearing a field.
+            // Explicitly empty defaults are valid bindings.
+            if missing[index] {
                 continue;
             }
+            let value = form.value(index);
+            if value.len() > MAX_WORKFLOW_COMMAND_BYTES {
+                return Err(format!(
+                    "argument exceeds {MAX_WORKFLOW_COMMAND_BYTES} bytes"
+                ));
+            }
+            bindings.push((arg.name.clone(), value.to_owned()));
         }
-        let ch = template[i..].chars().next().expect("UTF-8 boundary");
-        out.push(ch);
-        i += ch.len_utf8();
+        // Core matches nested and unterminated braces in linear time, checking
+        // the byte budget before each expansion, including incomplete forms.
+        substitute(&form.workflow().command, &bindings)
     }
-    out
 }
 
 #[cfg(test)]
@@ -1210,6 +1253,155 @@ mod tests {
     }
 
     #[test]
+    fn preview_and_missing_flags_share_one_cache_until_an_edit_or_reset() {
+        let mut wf = workflow("copy", "", &[]);
+        wf.command = "cp {src} {dst}".into();
+        wf.args = vec![arg("src", None), arg("dst", None)];
+        let mut state = WorkflowArgsState::new(wf);
+        assert!(state.preview.get().is_none());
+        assert_eq!(state.missing_summary(), Some("src, dst"));
+        assert!(state.is_missing(0) && state.is_missing(1));
+        assert!(!state.is_missing(2));
+        state.sync();
+        assert!(state.preview.get().is_some());
+
+        *state.row_mut(0).unwrap().1 = "a".into();
+        *state.row_mut(1).unwrap().1 = "  ".into();
+        state.sync();
+        assert!(state.preview.get().is_none());
+        assert_eq!(state.preview_text(), "cp a {dst}");
+        assert_eq!(state.missing_summary(), Some("dst"));
+        assert!(!state.is_missing(0) && state.is_missing(1));
+        assert!(state.render().is_err());
+
+        *state.row_mut(1).unwrap().1 = "b".into();
+        state.sync();
+        assert_eq!(state.preview_text(), "cp a b");
+        assert_eq!(state.missing_summary(), None);
+        state.reset_arg(0);
+        assert!(state.preview.get().is_none());
+        assert_eq!(state.preview_text(), "cp {src} b");
+        assert_eq!(state.missing_summary(), Some("src"));
+    }
+
+    #[test]
+    fn partial_previews_follow_core_braces_and_never_admit_unsafe_input() {
+        let mut wf = workflow("logs", "", &[]);
+        wf.command = "awk '{{print $1}' {{file}} {target}".into();
+        wf.args = vec![arg("file", Some("access.log")), arg("target", None)];
+        let mut state = WorkflowArgsState::new(wf).with_target("pane".into());
+        assert_eq!(
+            state.preview_text(),
+            "awk '{{print $1}' access.log {target}"
+        );
+        *state.row_mut(1).unwrap().1 = "x\n\u{202e}y".into();
+        state.sync();
+        assert!(state.preview_text().ends_with("x\\n\\u{202E}y"));
+        assert!(!state.submit_with(|_, _| panic!("unsafe preview reached the terminal")));
+    }
+
+    #[test]
+    fn incomplete_templates_bound_repeated_values_and_unmatched_braces() {
+        use jterm_core::workflows::MAX_WORKFLOW_COMMAND_BYTES;
+        let mut wf = workflow("expanded", "", &[]);
+        wf.command = format!("{{missing}} {}", "{x}".repeat(1024));
+        wf.args = vec![arg("x", None), arg("missing", None)];
+        let mut state = WorkflowArgsState::new(wf);
+        *state.row_mut(0).unwrap().1 = "a".repeat(MAX_WORKFLOW_COMMAND_BYTES);
+        state.sync();
+        assert!(state.preview_text().starts_with("Preview unavailable"));
+        assert!(state.preview_text().len() <= MAX_PREVIEW_BYTES);
+        state.row_mut(0).unwrap().1.push('x');
+        state.sync();
+        assert!(state.preview_text().contains("argument exceeds"));
+        state.reset_arg(0);
+        assert!(state.preview_text().starts_with("{missing} {x}"));
+
+        let mut wf = workflow("braces", "", &[]);
+        wf.command = "{".repeat(MAX_WORKFLOW_COMMAND_BYTES);
+        wf.args = vec![arg("missing", None)];
+        let state = WorkflowArgsState::new(wf);
+        assert_eq!(
+            state.preview_text(),
+            display_command_preview(&state.workflow().command)
+        );
+    }
+
+    #[test]
+    fn oversized_paste_keeps_only_the_edit_buffer_and_blocks_stale_submission() {
+        let mut wf = workflow("print", "", &[]);
+        wf.command = "echo {value}".into();
+        wf.args = vec![arg("value", Some("old"))];
+        let mut state = WorkflowArgsState::new(wf).with_target("pane".into());
+        assert_eq!(state.preview_text(), "echo old");
+        let text = "界".repeat(MAX_WORKFLOW_COMMAND_BYTES / 3 + 1);
+        *state.row_mut(0).unwrap().1 = text.clone();
+        // Submission itself must synchronize a last-moment paste.
+        assert!(!state.submit_with(|_, _| panic!("previous command admitted")));
+        assert_eq!(state.form.value(0), "old");
+        assert_eq!(state.buffers[0], text);
+        assert!(state.error.as_deref().unwrap().contains("64 KiB"));
+        assert!(state.preview_text().starts_with("Preview unavailable"));
+        state.sync();
+        assert!(state.preview.get().is_some());
+        assert!(state.render().is_err());
+
+        // Even restoring exactly the previous value must invalidate the error.
+        *state.row_mut(0).unwrap().1 = "old".into();
+        state.sync();
+        assert!(state.error.is_none());
+        assert_eq!(state.preview_text(), "echo old");
+        *state.row_mut(0).unwrap().1 = "new".into();
+        assert!(state.submit_with(|_, command| {
+            assert_eq!(command, "echo new");
+            Ok(())
+        }));
+    }
+
+    #[test]
+    fn resetting_one_oversized_argument_keeps_the_others_blocked() {
+        let mut wf = workflow("print", "", &[]);
+        wf.command = "echo {a} {b}".into();
+        wf.args = vec![arg("a", Some("default")), arg("b", None)];
+        let mut state = WorkflowArgsState::new(wf).with_target("pane".into());
+        for index in 0..2 {
+            *state.row_mut(index).unwrap().1 = " ".repeat(MAX_WORKFLOW_COMMAND_BYTES + 1);
+        }
+        state.sync();
+        assert_eq!(state.missing_summary(), None);
+        state.reset_arg(0);
+        assert_eq!(state.buffers[0], "default");
+        assert!(state.error.as_deref().unwrap().ends_with(": b"));
+        assert!(!state.submit_with(|_, _| panic!("oversized whitespace admitted")));
+        state.reset_arg(1);
+        assert!(state.error.is_none());
+        assert_eq!(state.missing_summary(), Some("b"));
+        assert_eq!(state.preview_text(), "echo default {b}");
+        assert!(state.render().unwrap_err().contains("missing values"));
+        *state.row_mut(1).unwrap().1 = "valid".into();
+        state.sync();
+        assert_eq!(state.render().unwrap(), "echo default valid");
+    }
+
+    #[test]
+    fn clipped_unicode_preview_never_truncates_the_submitted_command() {
+        let mut wf = workflow("print", "", &[]);
+        wf.command = "echo {value}".into();
+        wf.args = vec![arg("value", None)];
+        let mut state = WorkflowArgsState::new(wf).with_target("pane".into());
+        let text = "界".repeat(MAX_PREVIEW_BYTES);
+        *state.row_mut(0).unwrap().1 = text.clone();
+        state.sync();
+        assert!(state.preview_text().ends_with('…'));
+        assert!(state.preview_text().len() <= MAX_PREVIEW_BYTES);
+        assert!(state.submit_with(|target, command| {
+            assert_eq!(target, "pane");
+            assert_eq!(command, format!("echo {text}"));
+            Ok(())
+        }));
+    }
+
+    #[test]
     fn live_command_preview_handles_trimmed_double_braces_and_explicit_empty_defaults() {
         let mut wf = workflow("deploy", "", &[]);
         wf.command = "deploy {{ service }} --env {env} --tag {tag}".to_string();
@@ -1219,12 +1411,9 @@ mod tests {
             arg("tag", Some("")),
         ];
         let mut state = WorkflowArgsState::new(wf);
-        assert_eq!(
-            state.live_command_preview(),
-            "deploy api --env {env} --tag "
-        );
+        assert_eq!(state.preview_text(), "deploy api --env {env} --tag ");
         *state.row_mut(1).unwrap().1 = "prod".to_string();
         state.sync();
-        assert_eq!(state.live_command_preview(), "deploy api --env prod --tag ");
+        assert_eq!(state.preview_text(), "deploy api --env prod --tag ");
     }
 }
