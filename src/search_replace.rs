@@ -157,6 +157,27 @@ impl SearchAndReplaceEngine {
             replacement,
             config,
             options,
+            true,
+            MAX_REPLACEMENT_RESULT_BYTES,
+        )
+    }
+
+    /// Keep the pattern's regex semantics while treating every replacement
+    /// byte literally. This avoids creating a second, dollar-escaped input.
+    pub(crate) fn replace_with_literal(
+        text: &str,
+        search_pattern: &str,
+        replacement: &str,
+        config: &SearchConfig,
+        options: &ReplaceOptions,
+    ) -> Result<(String, usize), String> {
+        Self::search_and_replace_with_limit(
+            text,
+            search_pattern,
+            replacement,
+            config,
+            options,
+            false,
             MAX_REPLACEMENT_RESULT_BYTES,
         )
     }
@@ -167,6 +188,7 @@ impl SearchAndReplaceEngine {
         replacement: &str,
         config: &SearchConfig,
         options: &ReplaceOptions,
+        expand_captures: bool,
         limit: usize,
     ) -> Result<(String, usize), String> {
         // No-match/empty-pattern outputs must obey the same envelope too.
@@ -175,7 +197,15 @@ impl SearchAndReplaceEngine {
             return Ok((text.to_string(), 0));
         }
         if config.use_regex {
-            Self::regex_replace(text, search_pattern, replacement, config, options, limit)
+            Self::regex_replace(
+                text,
+                search_pattern,
+                replacement,
+                config,
+                options,
+                expand_captures,
+                limit,
+            )
         } else {
             Self::literal_replace(text, search_pattern, replacement, config, options, limit)
         }
@@ -237,6 +267,7 @@ impl SearchAndReplaceEngine {
         replacement: &str,
         config: &SearchConfig,
         options: &ReplaceOptions,
+        expand_captures: bool,
         limit: usize,
     ) -> Result<(String, usize), String> {
         let regex = compile_regex(
@@ -249,7 +280,7 @@ impl SearchAndReplaceEngine {
         let mut result = String::with_capacity(text.len().min(limit));
         let mut count = 0;
         let mut consumed = 0;
-        if replacement.contains('$') {
+        if expand_captures && replacement.contains('$') {
             // Defer parsing until the first hit. A missed query needs no template.
             let mut template = None;
             for captures in regex.captures_iter(text) {
@@ -412,7 +443,7 @@ mod tests {
             SCANNED_LITERAL_SCALARS.set(0);
             let text = unit.repeat(10_000);
             assert!(SearchAndReplaceEngine::search_and_replace_with_limit(
-                &text, pattern, "X", &config, &all, 8
+                &text, pattern, "X", &config, &all, true, 8
             )
             .is_err());
             assert_eq!(SCANNED_LITERAL_SCALARS.get(), expected);
@@ -433,7 +464,7 @@ mod tests {
             };
             let replace = |limit| {
                 SearchAndReplaceEngine::search_and_replace_with_limit(
-                    text, key, "X", &config, &all, limit,
+                    text, key, "X", &config, &all, true, limit,
                 )
             };
             assert_eq!(replace(expected.len()).unwrap().0, expected);
@@ -534,6 +565,7 @@ mod tests {
                         "界",
                         &config,
                         &ReplaceOptions { replace_all: all },
+                        true,
                         limit,
                     )
                 };

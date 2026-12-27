@@ -1553,6 +1553,12 @@ matches. Choose **Preview** to see the replacement count and compare
 to 256 Unicode characters. Ellipses outside the quotes mark omitted text.
 Tabs and line endings appear as escapes. An unchanged result appears once.
 
+With **Regex** on, enable **Line anchors** to match `^` and `$` on each
+line. For example, use `^INFO ` to replace a prefix on multiple lines.
+This leaves the meaning of `.` unchanged. By default `$1` inserts the first
+capture group. Enable **Literal $** to keep text such as `$HOME`, `$1`
+or `$$` exactly as typed in the replacement.
+
 Preview leaves the clipboard and terminal untouched. If the selected text
 changes, preview it again before copying or typing, including after a failed
 copy or canceled paste. Copy and Type accept a result of up to 256 KiB. If

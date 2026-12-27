@@ -141,6 +141,10 @@ enum Preview {
         before: Option<String>,
         sample: String,
     },
+    // Editing the operation clears its sample, not its selection guard.
+    Edited {
+        source: [u8; 32],
+    },
     // A repeated click must not bypass a changed-selection warning.
     Stale,
 }
@@ -153,6 +157,7 @@ pub struct SearchReplacePanel {
     pub options: ReplaceOptions,
     pub status: String,
     pub needs_focus: bool,
+    literal_replacement: bool,
     preview: Preview,
 }
 
@@ -172,6 +177,7 @@ impl SearchReplacePanel {
             options: ReplaceOptions::default(),
             status: String::new(),
             needs_focus: false,
+            literal_replacement: false,
             preview: Preview::Idle,
         }
     }
@@ -280,7 +286,11 @@ impl SearchReplacePanel {
         ] {
             let id = ui.make_persistent_id(name);
             let label = egui::Label::new(egui::RichText::new(label).color(dim_color)).wrap();
-            *value = bound_input_line(value, max_bytes);
+            let bounded = bound_input_line(value, max_bytes);
+            if *value != bounded {
+                changed = true;
+                *value = bounded;
+            }
             let edit = egui::TextEdit::singleline(value)
                 .id(id)
                 .hint_text(hint)
@@ -317,12 +327,30 @@ impl SearchReplacePanel {
                 .changed();
             changed |= ui.checkbox(&mut self.options.replace_all, "All").changed();
         });
+        if self.config.use_regex {
+            ui.horizontal_wrapped(|ui| {
+                changed |= ui
+                    .checkbox(&mut self.config.multi_line, "Line anchors")
+                    .on_hover_text("Match ^ and $ at the start and end of each line")
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut self.literal_replacement, "Literal $")
+                    .on_hover_text("Keep $1, $name and $$ as typed in the replacement")
+                    .changed();
+            });
+        }
         if changed {
-            self.clear_preview();
+            if let Preview::Ready { source, .. } = self.preview {
+                self.preview = Preview::Edited { source };
+            }
+            self.status.clear();
         }
         ui.separator();
 
         let can_apply = !self.search_input.is_empty();
+        // Edits and a focused button's activation can share an input batch.
+        // Show the new settings before accepting a copy or terminal write.
+        let can_write = can_apply && !changed;
         let mut action = None;
         let mut show_actions = |ui: &mut egui::Ui| {
             if ui
@@ -334,7 +362,7 @@ impl SearchReplacePanel {
             }
             // A click on Preview must also win over keyboard activation of
             // a focused write action delivered in the same frame.
-            let copy = if can_apply {
+            let copy = if can_write {
                 egui::Button::new(
                     egui::RichText::new("Replace → Clipboard")
                         .strong()
@@ -346,7 +374,7 @@ impl SearchReplacePanel {
                 egui::Button::new("Replace → Clipboard")
             };
             if ui
-                .add_enabled(can_apply, copy.wrap())
+                .add_enabled(can_write, copy.wrap())
                 .on_hover_text(
                     "Replace within the current selection and copy the result to clipboard",
                 )
@@ -356,7 +384,7 @@ impl SearchReplacePanel {
                 action = Some(SearchReplaceAction::ReplaceToClipboard);
             }
             if ui
-                .add_enabled(can_apply, egui::Button::new("Type into terminal").wrap())
+                .add_enabled(can_write, egui::Button::new("Type into terminal").wrap())
                 .on_hover_text("Insert replaced text at the prompt for review (no newline)")
                 .clicked()
                 && action.is_none()
@@ -473,7 +501,9 @@ impl SearchReplacePanel {
     pub fn apply(&mut self, text: &str) -> Option<String> {
         let stale = match &self.preview {
             Preview::Idle => false,
-            Preview::Ready { source, .. } => Sha256::digest(text).as_slice() != source,
+            Preview::Ready { source, .. } | Preview::Edited { source } => {
+                Sha256::digest(text).as_slice() != source
+            }
             Preview::Stale => true,
         };
         if stale {
@@ -491,7 +521,12 @@ impl SearchReplacePanel {
                 "find or replace contains control or visual-spoofing characters".to_string();
             return None;
         }
-        match SearchAndReplaceEngine::search_and_replace(
+        let replace = if self.config.use_regex && self.literal_replacement {
+            SearchAndReplaceEngine::replace_with_literal
+        } else {
+            SearchAndReplaceEngine::search_and_replace
+        };
+        match replace(
             text,
             &self.search_input,
             &self.replace_input,
@@ -535,6 +570,25 @@ mod tests {
         label: &str,
         escape: bool,
     ) -> Option<SearchReplaceAction> {
+        let mut events = Vec::new();
+        if escape {
+            events.push(egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        click_with_events(panel, size, label, events)
+    }
+
+    fn click_with_events(
+        panel: &mut SearchReplacePanel,
+        size: egui::Vec2,
+        label: &str,
+        mut events: Vec<egui::Event>,
+    ) -> Option<SearchReplaceAction> {
         let ctx = egui::Context::default();
         let theme = Theme::default();
         if !panel.is_open {
@@ -573,16 +627,7 @@ mod tests {
             pressed,
             modifiers: egui::Modifiers::NONE,
         };
-        let mut events = vec![egui::Event::PointerMoved(pos), button(true), button(false)];
-        if escape {
-            events.push(egui::Event::Key {
-                key: egui::Key::Escape,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            });
-        }
+        events.extend([egui::Event::PointerMoved(pos), button(true), button(false)]);
         frame(events).1
     }
 
@@ -652,6 +697,26 @@ mod tests {
     }
 
     #[test]
+    fn a_field_edit_cancels_copy_and_type_in_the_same_frame() {
+        for label in ["Replace → Clipboard", "Type into terminal"] {
+            let mut panel = SearchReplacePanel::new();
+            panel.toggle();
+            panel.search_input = "cat".into();
+            panel.config.use_regex = true;
+            panel.preview("cat");
+            assert!(click_with_events(
+                &mut panel,
+                egui::vec2(220.0, 360.0),
+                label,
+                vec![egui::Event::Paste("s".into())],
+            )
+            .is_none());
+            assert_eq!(panel.search_input, "cats");
+            assert!(matches!(panel.preview, Preview::Edited { .. }));
+        }
+    }
+
+    #[test]
     fn preview_is_read_only_bounded_and_invalidated_by_mode_changes() {
         let mut panel = SearchReplacePanel::new();
         panel.search_input = "a".into();
@@ -679,7 +744,88 @@ mod tests {
             matches!(&panel.preview, Preview::Ready { sample, .. } if sample == r#""界\r\n\t\\n""#)
         );
         assert!(click_label(&mut panel, size, "Word", false).is_none());
-        assert!(panel.status.is_empty() && matches!(panel.preview, Preview::Idle));
+        assert!(panel.status.is_empty() && matches!(panel.preview, Preview::Edited { .. }));
+        assert!(panel.apply("different selection").is_none());
+    }
+
+    #[test]
+    fn regex_options_only_appear_in_regex_mode() {
+        let mut panel = SearchReplacePanel::new();
+        let ctx = egui::Context::default();
+        for regex in [false, true, false] {
+            panel.config.use_regex = regex;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert!(panel.show_form(ui).is_none());
+            });
+            output.textures_delta.clear();
+            for label in ["Line anchors", "Literal $"] {
+                let visible = output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == label)
+                });
+                assert_eq!(visible, regex, "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn regex_options_change_the_preview_and_guard_its_selection_on_narrow_screens() {
+        let mut panel = SearchReplacePanel::new();
+        panel.toggle();
+        panel.search_input = "^(猫)$".into();
+        panel.replace_input = "$HOME/$1/$$".into();
+        panel.options.replace_all = true;
+        let selection = "猫\n犬\n猫";
+        let size = egui::vec2(220.0, 360.0);
+        assert!(click_label(&mut panel, size, "Regex", false).is_none());
+        assert_eq!(panel.apply(selection).as_deref(), Some(selection));
+        panel.preview(selection);
+        assert!(click_label(&mut panel, size, "Line anchors", false).is_none());
+        assert!(panel.status.is_empty() && matches!(panel.preview, Preview::Edited { .. }));
+        assert_eq!(panel.apply(selection).as_deref(), Some("/猫/$\n犬\n/猫/$"));
+        panel.preview(selection);
+        assert!(click_label(&mut panel, size, "Literal $", false).is_none());
+        assert!(panel.status.is_empty() && matches!(panel.preview, Preview::Edited { .. }));
+        assert!(panel.apply("犬").is_none());
+        // Even a second mode change must not clear the warning's guard.
+        assert!(click_label(&mut panel, size, "Case", false).is_none());
+        assert!(panel.apply(selection).is_none());
+        panel.preview(selection);
+        assert_eq!(panel.status, "Preview · 2 replacement(s)");
+        assert!(matches!(&panel.preview, Preview::Ready { sample, .. }
+            if sample == r#""$HOME/$1/$$\n犬\n$HOME/$1/$$""#));
+        for label in ["Replace → Clipboard", "Type into terminal"] {
+            assert!(click_label(&mut panel, size, label, false).is_some());
+            assert_eq!(
+                panel.apply(selection).as_deref(),
+                Some("$HOME/$1/$$\n犬\n$HOME/$1/$$")
+            );
+        }
+        assert!(click_label(&mut panel, size, "Regex", false).is_none());
+        assert_eq!(panel.apply(selection).as_deref(), Some(selection));
+        assert_eq!(panel.replace_input, "$HOME/$1/$$");
+    }
+
+    #[test]
+    fn literal_regex_replacements_obey_byte_limits_and_safety_checks() {
+        let mut panel = SearchReplacePanel::new();
+        panel.config.use_regex = true;
+        panel.literal_replacement = true;
+        panel.search_input = "(猫)".into();
+        let limit = crate::review_text::MAX_PROMPT_INSERT_BYTES;
+        panel.replace_input = "$猫".repeat(limit / 4);
+        assert!(panel.apply("猫猫").is_none());
+        assert!(panel.status.contains("limit"));
+        assert_eq!(panel.replace_input.len(), limit);
+        assert_eq!(
+            panel.apply("猫").as_deref(),
+            Some(panel.replace_input.as_str())
+        );
+        panel.replace_input = "$1".into();
+        assert_eq!(panel.apply("猫猫").as_deref(), Some("$1猫"));
+        assert!(panel.apply("猫\u{202e}").is_none());
+        assert!(panel.status.contains("visual-spoofing"));
+        panel.replace_input = "$1\u{202e}".into();
+        assert!(panel.apply("猫").is_none());
     }
 
     #[test]
@@ -821,6 +967,7 @@ mod tests {
                 assert_eq!(visible, !edited);
                 assert_eq!(panel.status.is_empty(), edited);
             }
+            assert!(panel.apply("changed selection").is_none());
         }
     }
 
