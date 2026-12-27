@@ -144,15 +144,6 @@ struct ExitFilter {
 }
 
 impl ExitFilter {
-    fn prefix(text: &str) -> Option<(bool, &str)> {
-        let exclude = text.starts_with('-');
-        let (key, values) = text
-            .strip_prefix('-')
-            .unwrap_or(text)
-            .split_once([':', '：'])?;
-        (key.eq_ignore_ascii_case("exit") || key == "退出码").then_some((exclude, values))
-    }
-
     // The shared JSONL format stores signed i32 statuses. Skip a leading
     // minus when looking for the separator, so -3--1 is a valid interval.
     fn range(value: &str) -> Option<std::ops::RangeInclusive<i32>> {
@@ -171,25 +162,114 @@ impl ExitFilter {
         }
     }
 
-    // Only consecutive leading filters are special. The remaining text,
-    // including spaces and literal exit: strings, uses the existing scorer.
-    fn parse(query: &str) -> Option<(Vec<Self>, &str)> {
-        let mut filters = Vec::new();
-        let mut rest = query;
-        while let Some((exclude, values)) = Self::prefix(rest.trim_start()) {
-            let end = values.find(char::is_whitespace).unwrap_or(values.len());
-            let codes = values[..end]
-                .split([',', '，', '、'])
-                .map(Self::range)
-                .collect::<Option<Vec<_>>>()?;
-            filters.push(Self { exclude, codes });
-            rest = values[end..].trim_start();
-        }
-        Some((filters, rest))
-    }
-
     fn matches(&self, code: i32) -> bool {
         self.exclude != self.codes.iter().any(|range| range.contains(&code))
+    }
+}
+
+const MINUTE_MS: u64 = 60_000;
+const HOUR_MS: u64 = 60 * MINUTE_MS;
+const DAY_MS: u64 = 24 * HOUR_MS;
+
+fn age_ms(opened_at_ms: Option<u64>, record: &CommandHistoryRecord) -> Option<u64> {
+    opened_at_ms?.checked_sub(record.end_time_ms?)
+}
+
+fn duration_ms(value: &str) -> Option<u64> {
+    let (number, unit) = value.split_at(value.find(|c: char| !c.is_ascii_digit())?);
+    let scale = match unit {
+        "m" | "M" | "分钟" => MINUTE_MS,
+        "h" | "H" | "小时" => HOUR_MS,
+        "d" | "D" | "天" => DAY_MS,
+        _ => return None,
+    };
+    number
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(scale)
+        .filter(|&ms| ms > 0)
+}
+
+enum FilterKey {
+    Exit { exclude: bool },
+    Within,
+    Older,
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct HistoryFilters {
+    exits: Vec<ExitFilter>,
+    within_ms: Option<u64>,
+    older_ms: Option<u64>,
+}
+
+impl HistoryFilters {
+    fn prefix(text: &str) -> Option<(FilterKey, &str)> {
+        let (key, value) = text.split_once([':', '：'])?;
+        let kind = if key.eq_ignore_ascii_case("within") || key == "近" {
+            FilterKey::Within
+        } else if key.eq_ignore_ascii_case("older") || key == "早于" {
+            FilterKey::Older
+        } else {
+            let name = key.strip_prefix('-').unwrap_or(key);
+            if !name.eq_ignore_ascii_case("exit") && name != "退出码" {
+                return None;
+            }
+            FilterKey::Exit {
+                exclude: key.starts_with('-'),
+            }
+        };
+        Some((kind, value))
+    }
+
+    // Only consecutive leading filters are special. The remaining text,
+    // including spaces and literal filter strings, uses the existing scorer.
+    fn parse(query: &str) -> Result<(Self, &str), &'static str> {
+        const BAD_EXIT: &str = "Invalid exit filter. Try exit:0 or exit:1,126-130";
+        const BAD_AGE: &str = "Invalid age filter. Try within:30m, within:24h or older:7d";
+        let mut filters = Self::default();
+        let mut rest = query;
+        while let Some((key, values)) = Self::prefix(rest.trim_start()) {
+            let end = values.find(char::is_whitespace).unwrap_or(values.len());
+            let value = &values[..end];
+            match key {
+                FilterKey::Exit { exclude } => {
+                    let codes = value
+                        .split([',', '，', '、'])
+                        .map(ExitFilter::range)
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or(BAD_EXIT)?;
+                    filters.exits.push(ExitFilter { exclude, codes });
+                }
+                FilterKey::Within => {
+                    let ms = duration_ms(value).ok_or(BAD_AGE)?;
+                    filters.within_ms = Some(filters.within_ms.unwrap_or(ms).min(ms));
+                }
+                FilterKey::Older => {
+                    let ms = duration_ms(value).ok_or(BAD_AGE)?;
+                    filters.older_ms = Some(filters.older_ms.unwrap_or(ms).max(ms));
+                }
+            }
+            rest = values[end..].trim_start();
+        }
+        Ok((filters, rest))
+    }
+
+    fn matches(&self, record: &CommandHistoryRecord, opened_at_ms: Option<u64>) -> bool {
+        if self.within_ms.is_some() || self.older_ms.is_some() {
+            let Some(age) = age_ms(opened_at_ms, record) else {
+                return false;
+            };
+            // The exact cutoff belongs to within, never to older.
+            if self.within_ms.is_some_and(|limit| age > limit)
+                || self.older_ms.is_some_and(|limit| age <= limit)
+            {
+                return false;
+            }
+        }
+        self.exits
+            .iter()
+            .all(|filter| filter.matches(record.exit_code))
     }
 }
 
@@ -203,6 +283,8 @@ enum HistoryIntent {
 /// 时加载一次；期间新完成的命令会在下一次打开时出现。
 pub struct HistoryPickerState {
     opening_id: u64,
+    // One clock reading per opening keeps pagination and refreshes stable.
+    opened_at_ms: Option<u64>,
     target_session_id: Option<String>,
     source_path: Option<PathBuf>,
     library_revision: u64,
@@ -215,7 +297,7 @@ pub struct HistoryPickerState {
     // Scores belong to the fuzzy suffix alone. A malformed filter hides
     // all rows without discarding the last valid candidate set.
     fuzzy_query: String,
-    exit_filters: Option<Vec<ExitFilter>>,
+    filters: Result<HistoryFilters, &'static str>,
     /// 当前过滤结果中的高亮位置。
     pub selected: usize,
     /// 是否需要聚焦搜索框（egui 文本框在浮层打开后的第一帧取焦）。
@@ -249,9 +331,14 @@ fn rank((score, index): (i64, usize)) -> (std::cmp::Reverse<i64>, usize) {
 
 impl HistoryPickerState {
     pub fn new(mut entries: Vec<CommandHistoryRecord>) -> Self {
+        let opened_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok());
         sanitize_entries(&mut entries);
         let mut state = Self {
             opening_id: next_history_opening(),
+            opened_at_ms,
             target_session_id: None,
             source_path: None,
             library_revision: 0,
@@ -262,7 +349,7 @@ impl HistoryPickerState {
             query: String::new(),
             query_buffer: String::new(),
             fuzzy_query: String::new(),
-            exit_filters: Some(Vec::new()),
+            filters: Ok(HistoryFilters::default()),
             selected: 0,
             needs_focus: true,
             entries,
@@ -301,6 +388,19 @@ impl HistoryPickerState {
 
     pub fn target_session_id(&self) -> Option<&str> {
         self.target_session_id.as_deref()
+    }
+
+    pub fn age_label(&self, record: &CommandHistoryRecord) -> Option<String> {
+        let age = age_ms(self.opened_at_ms, record)?;
+        Some(if age >= DAY_MS {
+            format!("{}d ago", age / DAY_MS)
+        } else if age >= HOUR_MS {
+            format!("{}h ago", age / HOUR_MS)
+        } else if age >= MINUTE_MS {
+            format!("{}m ago", age / MINUTE_MS)
+        } else {
+            "just now".into()
+        })
     }
 
     /// Capture the opening pane's directory. Keep the original spelling,
@@ -457,9 +557,13 @@ impl HistoryPickerState {
         let raw = query.into();
         let mut query = bound_input_line(&raw, MAX_HISTORY_QUERY_BYTES);
         if raw != query {
-            if let Some((_, value)) = ExitFilter::prefix(query.trim_start()) {
-                // A removed control or a clipped exclusion can silently
-                // change the requested status. Keep the edit visibly invalid.
+            // Even a long run of leading spaces can clip the entire prefix.
+            if HistoryFilters::prefix(raw.trim_start()).is_some() {
+                query = bound_input_line(raw.trim_start(), MAX_HISTORY_QUERY_BYTES);
+            }
+            if let Some((_, value)) = HistoryFilters::prefix(query.trim_start()) {
+                // A clipped or rewritten filter can silently broaden the
+                // search. Keep the edit visibly invalid until corrected.
                 query.insert(query.len() - value.len(), '\u{fffd}');
                 query = bound_input_line(&query, MAX_HISTORY_QUERY_BYTES);
             }
@@ -470,14 +574,17 @@ impl HistoryPickerState {
         }
 
         self.query = query;
-        let Some((filters, fuzzy)) = ExitFilter::parse(&self.query) else {
-            self.exit_filters = None;
-            self.newest.clear();
-            self.apply_filter();
-            return;
+        let (filters, fuzzy) = match HistoryFilters::parse(&self.query) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                self.filters = Err(error);
+                self.newest.clear();
+                self.apply_filter();
+                return;
+            }
         };
-        if self.exit_filters.as_ref() != Some(&filters) {
-            self.exit_filters = Some(filters);
+        if self.filters.as_ref().ok() != Some(&filters) {
+            self.filters = Ok(filters);
             self.newest.clear();
         }
         if self.fuzzy_query == fuzzy {
@@ -493,9 +600,7 @@ impl HistoryPickerState {
     }
 
     pub fn filter_error(&self) -> Option<&'static str> {
-        self.exit_filters
-            .is_none()
-            .then_some("Invalid exit filter. Try exit:0 or exit:1,126-130")
+        self.filters.as_ref().err().copied()
     }
 
     fn rebuild_results(&mut self, extending: bool) {
@@ -547,14 +652,15 @@ impl HistoryPickerState {
         self.ranked.clear();
         // Equal (command, cwd) pairs always have the same fuzzy score.
         // Hash borrowed keys only when enabling Unique or changing the source
-        // or exit filter. A recent success must not hide an older failure.
-        let Some(filters) = &self.exit_filters else {
+        // or filters. Only eligible rows may hide an older duplicate.
+        let Ok(filters) = &self.filters else {
             self.show_page(0);
             return;
         };
         let eligible = |i: usize| {
-            let code = self.entries[i].exit_code;
-            (!self.failed_only || code != 0) && filters.iter().all(|filter| filter.matches(code))
+            let record = &self.entries[i];
+            (!self.failed_only || record.exit_code != 0)
+                && filters.matches(record, self.opened_at_ms)
         };
         if self.unique_only && self.newest.is_empty() {
             let mut seen = std::collections::HashSet::with_capacity(self.entries.len());
@@ -564,7 +670,7 @@ impl HistoryPickerState {
                 }));
         }
         // Unique already groups by directory. Compare potentially deep paths
-        // just once per source, regardless of query edits or the exit filter.
+        // just once per source, regardless of query edits or filters.
         if self.directory_only && self.in_directory.is_empty() {
             self.in_directory.extend(
                 self.entries
@@ -1343,8 +1449,125 @@ mod tests {
         assert_eq!(picker.match_count(), 10);
     }
 
+    const OPENED_MS: u64 = 10 * DAY_MS;
+
+    fn timed_record(age: u64, cwd: &str, code: i32) -> CommandHistoryRecord {
+        CommandHistoryRecord {
+            end_time_ms: Some(OPENED_MS - age),
+            ..record("make", Some(cwd), code)
+        }
+    }
+
     #[test]
-    fn invalid_exit_filters_never_reveal_or_confirm_rows() {
+    fn age_filters_partition_known_finish_times_at_the_exact_millisecond() {
+        let mut picker = HistoryPickerState::new(vec![
+            CommandHistoryRecord {
+                end_time_ms: Some(OPENED_MS + 1),
+                ..record("future", None, 0)
+            },
+            record("printf within:30m older:7d", None, 0),
+            timed_record(0, "/one", 0),
+            timed_record(MINUTE_MS - 1, "/one", 0),
+            timed_record(30 * MINUTE_MS, "/one", 0),
+            timed_record(30 * MINUTE_MS + 1, "/one", 0),
+            timed_record(HOUR_MS, "/one", 0),
+            timed_record(DAY_MS, "/one", 0),
+            timed_record(7 * DAY_MS + 1, "/one", 0),
+        ]);
+        picker.opened_at_ms = Some(OPENED_MS);
+        let labels: Vec<_> = picker
+            .entries
+            .iter()
+            .map(|row| picker.age_label(row))
+            .collect();
+        assert_eq!(
+            labels.iter().map(Option::as_deref).collect::<Vec<_>>(),
+            [
+                None,
+                None,
+                Some("just now"),
+                Some("just now"),
+                Some("30m ago"),
+                Some("30m ago"),
+                Some("1h ago"),
+                Some("1d ago"),
+                Some("7d ago"),
+            ]
+        );
+        for (query, indices) in [
+            ("exit:0", (0..9).collect::<Vec<_>>()),
+            ("printf within:30m older:7d", vec![1]),
+            ("within:30m", vec![2, 3, 4]),
+            ("早于：30分钟", vec![5, 6, 7, 8]),
+            ("  近：24小时 OLDER:30M", vec![5, 6, 7]),
+            ("within:24h within:7d older:1H older:30m", vec![7]),
+            ("older:7d", vec![8]),
+            ("早于:1天 WITHIN：7D", vec![]),
+            ("within:1d older:24h", vec![]),
+        ] {
+            picker.set_query(query);
+            assert_eq!(picker.filter_error(), None, "{query}");
+            assert_eq!(picker.results, indices, "{query}");
+        }
+        picker.opened_at_ms = None;
+        assert_eq!(picker.age_label(&picker.entries[2]), None);
+        picker.set_query("within:7d");
+        assert!(picker.results.is_empty());
+        picker.set_query("older:1m");
+        assert!(picker.results.is_empty());
+    }
+
+    #[test]
+    fn age_edits_reuse_scores_and_apply_before_unique_even_after_refresh() {
+        let mut picker = HistoryPickerState::new(vec![
+            timed_record(0, "/one", 0),
+            timed_record(HOUR_MS, "/one", 1),
+            timed_record(DAY_MS, "/one", 2),
+            timed_record(DAY_MS, "/two", 2),
+        ])
+        .with_current_directory(Some("/one".into()));
+        picker.opened_at_ms = Some(OPENED_MS);
+        picker.set_query("make");
+        picker.toggle_unique();
+        let scores = picker.rebuild_count;
+        assert_eq!(picker.results, [0, 3]);
+        picker.set_query("older:30m exit:1,2 make");
+        assert_eq!(picker.results, [1, 3]);
+        picker.set_query("exit:2 近：1天 make");
+        assert_eq!(picker.results, [2, 3]);
+        picker.toggle_directory();
+        picker.toggle_failed();
+        picker.set_query("within:1h make");
+        assert_eq!(picker.results, [1]);
+        picker.set_query("older: make");
+        assert!(picker.results.is_empty());
+        picker.set_query("older:1h make");
+        assert_eq!(picker.results, [2]);
+        assert_eq!(picker.rebuild_count, scores);
+
+        assert!(
+            picker.apply_library_snapshot(&jterm_core::workflows::RefreshSnapshot {
+                value: Arc::new(HistoryLibrary {
+                    records: vec![
+                        timed_record(HOUR_MS, "/one", 1),
+                        timed_record(HOUR_MS + 1, "/one", 2),
+                    ],
+                    ..Default::default()
+                }),
+                revision: 1,
+                loading: false,
+                error: None,
+            })
+        );
+        assert_eq!(picker.results, [1]);
+        assert_eq!(
+            picker.age_label(&picker.entries[1]).as_deref(),
+            Some("1h ago")
+        );
+    }
+
+    #[test]
+    fn invalid_history_filters_never_reveal_or_confirm_rows() {
         let mut picker = HistoryPickerState::new(vec![record("ok", None, 0)]);
         for query in [
             "exit:",
@@ -1365,6 +1588,27 @@ mod tests {
             "exit:0\u{202e}",
             "ex\tit:0",
             &format!("-exit:{}911", "1,".repeat(MAX_HISTORY_QUERY_BYTES / 2 - 4)),
+            "within:",
+            "older:0h",
+            "近：000天",
+            "早于：-1小时",
+            "within:+1d",
+            "within:1.5h",
+            "within:1",
+            "older:1w",
+            "older:h",
+            "within:1h30m",
+            "within:18446744073709551616m",
+            "older:18446744073709551615d",
+            "within:1\n0m",
+            "wit\thin:30m",
+            "exit:0 older:1\u{202e}d",
+            "within:1m exit:0 older:0d",
+            &format!(
+                "within:{}1m0",
+                "0".repeat(MAX_HISTORY_QUERY_BYTES - "within:1m".len())
+            ),
+            &format!("{}older:1d", " ".repeat(MAX_HISTORY_QUERY_BYTES)),
         ] {
             picker.set_query(query);
             assert!(picker.query().len() <= MAX_HISTORY_QUERY_BYTES);

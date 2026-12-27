@@ -274,6 +274,7 @@ fn history_picker_row(
     ui: &mut egui::Ui,
     id: egui::Id,
     record: &jterm_core::command_history::CommandHistoryRecord,
+    age: Option<String>,
     selected: bool,
     _current_theme: &theme::Theme,
 ) -> egui::Response {
@@ -323,6 +324,7 @@ fn history_picker_row(
     } else {
         format!("Exit {}", record.exit_code)
     };
+    let detail = age.as_deref().unwrap_or(&status);
     let inner = rect.shrink2(egui::vec2(10.0, 4.0));
     let badge_text = if record.exit_code == 0 {
         "OK".to_owned()
@@ -384,7 +386,7 @@ fn history_picker_row(
     ui.place(
         detail_rect,
         egui::Label::new(
-            egui::RichText::new(format!("{status} · {cwd}"))
+            egui::RichText::new(format!("{detail} · {cwd}"))
                 .size(crate::theme::workspace_font_size(ui))
                 .color(ui.visuals().weak_text_color()),
         )
@@ -397,7 +399,11 @@ fn history_picker_row(
             egui::WidgetType::Button,
             ui.is_enabled(),
             selected,
-            format!("Recall {command}; {status}; {cwd}; fills prompt only"),
+            if let Some(age) = &age {
+                format!("Recall {command}; {status}; {age}; {cwd}; fills prompt only")
+            } else {
+                format!("Recall {command}; {status}; {cwd}; fills prompt only")
+            },
         )
     });
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -449,33 +455,9 @@ fn draw_history_picker(
                         search_response
                     })
                     .inner
-                    .on_hover_text("Filter by exit code, e.g. exit:1,126-130 or -exit:0");
+                    .on_hover_text("Try exit:1,126-130 or -exit:0 with within:24h or older:7d");
 
-                // Preedit text may appear in the query while the IME still
-                // owns Return. Never copy a selection based on that draft.
-                let preedit = query.id.with("history-preedit");
-                if query.has_focus() {
-                    // Edits such as Backspace or undo can replace the IME
-                    // draft without a separate composition-end event.
-                    composing = !query.changed()
-                        && ctx.data(|d| d.get_temp::<bool>(preedit).unwrap_or_default());
-                    ctx.input(|input| {
-                        for event in &input.events {
-                            match event {
-                                egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
-                                    composing = !text.is_empty();
-                                }
-                                egui::Event::Paste(_) | egui::Event::Text(_) | egui::Event::Cut
-                                    if query.changed() => composing = false,
-                                #[allow(deprecated)]
-                                egui::Event::Ime(egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled)
-                                | egui::Event::WindowFocused(false) => composing = false,
-                                _ => {}
-                            }
-                        }
-                    });
-                }
-                ctx.data_mut(|d| d.insert_temp(preedit, composing));
+                composing = picker_composing(ctx, &query);
 
                 ui.horizontal_wrapped(|ui| {
                     let mut failed = state.failed_only();
@@ -541,6 +523,9 @@ fn draw_history_picker(
                             )
                             .on_hover_text("First or last match (Alt+Home / Alt+End)");
                         } else {
+                            if ui.available_size_before_wrap().x < 72.0 {
+                                ui.end_row();
+                            }
                             ui.label(if count == 1 {
                                 "1 match".to_owned()
                             } else {
@@ -611,6 +596,7 @@ fn draw_history_picker(
                                         state.visible_range().start + idx,
                                     )),
                                     record,
+                                    state.age_label(record),
                                     is_selected,
                                     current_theme,
                                 );
@@ -647,7 +633,7 @@ fn draw_history_picker(
                             } else {
                                 "No commands match"
                             };
-                            ui.add_space(20.0);
+                            ui.add_space((ui.clip_rect().height() - 42.0).clamp(0.0, 20.0));
                             ui.vertical_centered(|ui| {
                                 ui.label(
                                     egui::RichText::new(hint).color(ui.visuals().weak_text_color()),
@@ -658,7 +644,9 @@ fn draw_history_picker(
 
                 // 底部提示：Enter 只回填，不执行
                 ui.separator();
-                let hint = if state.filter_error().is_some() {
+                let hint = if composing {
+                    "Finish or edit the search"
+                } else if state.filter_error().is_some() {
                     "Edit the filter · Esc Cancel"
                 } else if ui.available_width() >= 600.0
                     && state.match_count() > crate::history_picker::MAX_RESULTS
@@ -682,6 +670,11 @@ fn draw_history_picker(
             });
     }
 
+    if !picker_window_focused(ctx) {
+        state.take_confirm_request();
+        state.take_copy_request();
+        return None;
+    }
     if retry_requested {
         return Some(HistoryPickerAction::Retry);
     }
@@ -705,6 +698,9 @@ fn draw_history_picker(
                 .map_or(HistoryPickerAction::Close, HistoryPickerAction::Fill),
         );
     }
+    if composing {
+        return None;
+    }
     if let Some(index) = hovered_history_index.filter(|_| focused_history_index.is_none()) {
         state.select_hovered(index);
     }
@@ -713,6 +709,45 @@ fn draw_history_picker(
 
 fn workflow_frame(_current_theme: &theme::Theme) -> egui::Frame {
     crate::theme::workspace_frame(8)
+}
+
+// egui writes preedit text into the buffer. Moving focus or disabling
+// the IME can leave that text in place. Keep the guard on the field until
+// a commit, cancellation or an explicit edit actually changes the buffer.
+fn picker_composing(ctx: &egui::Context, field: &egui::Response) -> bool {
+    let key = field.id.with("picker-preedit");
+    if !field.changed() {
+        return ctx.data(|data| data.get_temp::<bool>(key).unwrap_or_default());
+    }
+    let composing = ctx.input(|input| {
+        input
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => Some(!text.is_empty()),
+                egui::Event::Ime(egui::ImeEvent::Commit(_))
+                | egui::Event::Paste(_)
+                | egui::Event::Text(_)
+                | egui::Event::Cut => Some(false),
+                _ => None,
+            })
+            .unwrap_or_default()
+    });
+    ctx.data_mut(|data| data.insert_temp(key, composing));
+    composing
+}
+
+// Reject the entire batch on a focus transition, and any delayed input
+// arriving in a later unfocused frame. Consume these requests, never replay.
+fn picker_window_focused(ctx: &egui::Context) -> bool {
+    ctx.input(|input| {
+        input.focused
+            && !input
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::WindowFocused(false)))
+    })
 }
 
 #[derive(Debug)]
@@ -8461,6 +8496,7 @@ mod tests {
                         ui,
                         egui::Id::new("pointer-history-row"),
                         &record,
+                        None,
                         false,
                         &theme,
                     );
@@ -8509,7 +8545,7 @@ mod tests {
         let mut clicked = false;
         let render = |ui: &mut egui::Ui| {
             ui.set_width(240.0);
-            let response = history_picker_row(ui, row_id, &record, true, &theme);
+            let response = history_picker_row(ui, row_id, &record, None, true, &theme);
             assert!(response.rect.width() <= 240.0);
             response.clicked()
         };

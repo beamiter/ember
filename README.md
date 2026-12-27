@@ -1529,6 +1529,15 @@ before **Unique**, so a newer success cannot hide a matching failure.
 After the first ordinary search word, `exit:` is literal search text.
 An incomplete or reversed range blocks copying and filling the prompt.
 
+Use `within:30m` for commands that finished in the last 30 minutes, or
+`older:7d` for commands that finished more than seven days ago.
+For example, `within:7d older:24h exit:1 git` finds failed Git commands
+with status 1 between one and seven days old. The upper bound is inclusive.
+Use positive whole minutes, hours or days. Chinese filters such as
+`近：7天 早于：24小时` work too. Put time filters before search words.
+The picker measures age when it opens, so results stay stable as you
+browse. Time filters exclude entries with missing or future finish times.
+
 Toggle **Folder** with `F4` to show only commands recorded in the directory
 the shell reported when you opened the picker. Paths must match exactly,
 so commands from subdirectories stay hidden. Hover over **Folder** to see
