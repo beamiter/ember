@@ -194,6 +194,9 @@ pub struct CommandRecord {
     /// Bounded normalized output captured at D. This survives scrollback
     /// eviction; `truncated`/`total_bytes` describe the original range.
     pub captured_output: Option<ExtractedText>,
+    /// A resize split text before capture. This is independent of the byte
+    /// limit, which controls marker placement and offsets in ExtractedText.
+    pub(crate) capture_clipped_by_resize: bool,
     pub captured_annotations: Option<Arc<ArchiveAnnotations>>,
     pub output_source: Option<CapturedExecutionSource>,
     running_output_source: Option<RunningExecutionSource>,
@@ -216,6 +219,7 @@ impl CommandRecord {
     fn retire_capture(&mut self) -> usize {
         let bytes = self.captured_bytes();
         self.captured_output = None;
+        self.capture_clipped_by_resize = false;
         self.captured_annotations = None;
         self.output_preview.clear();
         bytes

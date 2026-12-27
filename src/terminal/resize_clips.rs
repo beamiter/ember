@@ -160,6 +160,18 @@ mod tests {
     }
 
     #[test]
+    fn inferred_completion_keeps_byte_limit_separate_from_physical_loss() {
+        let mut term = TerminalState::new(60, 4);
+        term.process_batch(b"\x1b]133;A\x07\x1b]133;C;id=first\x07tests/smoke.rs:58\r\n");
+        term.on_resize("tests/smoke.rs:5".len(), 4);
+        term.process_batch(b"\x1b]133;A\x07");
+        let record = term.command_record("first").unwrap();
+        assert!(record.complete && record.capture_clipped_by_resize);
+        assert!(!record.captured_output.as_ref().unwrap().truncated);
+        assert!(term.command_output_text("first", 512).unwrap().truncated);
+    }
+
+    #[test]
     fn clipped_capture_round_trips_without_relocating_styles_or_inventing_bytes() {
         let mut term = TerminalState::new(60, 4);
         term.process_batch(
@@ -171,6 +183,9 @@ mod tests {
         assert!(output.truncated);
         assert_eq!(output.output, "tests/smoke.rs:5\n");
         assert_eq!(output.total_bytes, output.output.len());
+        let live = term.command_record("cut").unwrap();
+        assert!(live.capture_clipped_by_resize);
+        assert!(!live.captured_output.as_ref().unwrap().truncated);
 
         let history = term.completed_history_checkpoint("pane").unwrap();
         let mut restored = TerminalState::new(60, 4);

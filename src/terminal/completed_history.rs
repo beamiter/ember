@@ -69,7 +69,7 @@ impl TerminalState {
             card.output = record.captured_output.as_ref().and_then(|output| {
                 Output::capture(
                     &output.text,
-                    output.truncated,
+                    output.truncated || record.capture_clipped_by_resize,
                     output.total_bytes as u64,
                     record.captured_annotations.as_deref(),
                     payload_budget,
@@ -148,6 +148,9 @@ impl TerminalState {
                 finished_at: epoch_time(card.finished_at_ms),
                 agent_generation: None,
                 captured_output,
+                // The checkpoint has one completeness flag. Restored
+                // records have no live row identity or resize metadata.
+                capture_clipped_by_resize: false,
                 captured_annotations,
                 output_source: Some(card.source),
                 running_output_source: None,

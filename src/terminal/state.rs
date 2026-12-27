@@ -2567,6 +2567,7 @@ impl super::TerminalState {
             finished_at: None,
             agent_generation: None,
             captured_output: None,
+            capture_clipped_by_resize: false,
             captured_annotations: None,
             output_source: None,
             running_output_source: None,
@@ -2905,14 +2906,14 @@ impl super::TerminalState {
         let Some(record_before_capture) = self.command_records.get(index).cloned() else {
             return;
         };
-        let (extracted, annotations) = record_before_capture
+        let (extracted, annotations, clipped) = record_before_capture
             .output_start
             .zip(record_before_capture.output_end)
             .and_then(|(start, end)| {
                 self.extract_finished_output(start, end, MAX_COMPLETED_COMMAND_OUTPUT_BYTES)
             })
-            .map_or((None, None), |(text, annotations)| {
-                (Some(text), annotations)
+            .map_or((None, None, false), |(text, annotations, clipped)| {
+                (Some(text), annotations, clipped)
             });
         let output_available = extracted.is_some();
         let head_dropped = record_before_capture.output_start.is_some_and(|start| {
@@ -2926,6 +2927,8 @@ impl super::TerminalState {
         }
         if let Some(output) = extracted.as_ref() {
             self.store_captured_command_output(index, output.clone(), annotations);
+            let stored = &mut self.command_records[index];
+            stored.capture_clipped_by_resize = clipped && stored.captured_output.is_some();
         }
         let Some(record) = self.command_records.get(index).cloned() else {
             return;
@@ -2949,7 +2952,7 @@ impl super::TerminalState {
                     duration_ms: record.duration_ms,
                     output: extracted.text,
                     output_available,
-                    truncated: extracted.truncated,
+                    truncated: extracted.truncated || clipped,
                     total_bytes: extracted.total_bytes,
                     agent_generation: record.agent_generation,
                 },
@@ -4211,7 +4214,7 @@ impl super::TerminalState {
         start: BufferAnchor,
         end: BufferAnchor,
         max_bytes: usize,
-    ) -> Option<(ExtractedText, Option<ArchiveAnnotations>)> {
+    ) -> Option<(ExtractedText, Option<ArchiveAnnotations>, bool)> {
         let mut extracted = BoundedTextBuilder::new(max_bytes, self.native_rich_enabled);
         let mut attributes = ArchiveAnnotationBuilder::default();
         let clipped = self.visit_text_range(start, end, |unit, cell| {
@@ -4239,14 +4242,10 @@ impl super::TerminalState {
                 extracted.head.len() + extracted.marker.len(),
             );
         }
-        // An output finalized after a physical cut is incomplete even if
-        // it fits the byte budget. Carry that fact through journal restore.
-        // Never insert a byte-limit marker or adjust annotation offsets here.
-        let mut output = extracted.finish();
-        output.truncated |= clipped;
+        let output = extracted.finish();
         let annotations =
             annotations.filter(|snapshot| !snapshot.is_empty() && snapshot.valid_for(&output.text));
-        Some((output, annotations))
+        Some((output, annotations, clipped))
     }
 
     fn visit_text_range(
@@ -4354,7 +4353,11 @@ impl super::TerminalState {
         let record = self.command_record(id)?;
         if let Some(captured) = record.captured_output.as_ref() {
             if captured.text.len() <= max_bytes {
-                return Some(captured.clone());
+                // Consumers of the portable text have no access to row
+                // provenance. Keep the internal byte-limit flag separate.
+                let mut output = captured.clone();
+                output.truncated |= record.capture_clipped_by_resize;
+                return Some(output);
             }
             let mut builder = BoundedTextBuilder::new(max_bytes, self.native_rich_enabled);
             visit_output_units(&captured.text, self.native_rich_enabled, |unit| {
@@ -8473,7 +8476,7 @@ fn rich_command_truncation_relocates_style_spans_at_whole_cluster_edges() {
     assert!(t.enable_native_grapheme_model());
     let content = format!("A👍🏽{}e\u{301}Z", "x".repeat(40));
     t.process_input(format!("\x1b[1m{content}\x1b[0m").as_bytes());
-    let (output, attrs) = t
+    let (output, attrs, clipped) = t
         .extract_finished_output(
             t.absolute_to_buffer_anchor((0, 0)).unwrap(),
             t.current_buffer_anchor(),
@@ -8481,6 +8484,7 @@ fn rich_command_truncation_relocates_style_spans_at_whole_cluster_edges() {
         )
         .unwrap();
     let expected = format!("A{OUTPUT_TRUNCATION_MARKER}xxxe\u{301}Z");
+    assert!(!clipped);
     assert_eq!(output.text, expected);
     assert_eq!(output.total_bytes, content.len());
     let attrs = attrs.unwrap();

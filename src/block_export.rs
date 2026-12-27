@@ -449,8 +449,11 @@ fn snapshot_selected_records<'a>(
             command: record.command.clone(),
             command_exact: record.command_exact,
             output: output.to_owned(),
-            output_truncated: captured
-                .is_some_and(|text| text.truncated || text.total_bytes > text.text.len()),
+            output_truncated: captured.is_some_and(|text| {
+                record.capture_clipped_by_resize
+                    || text.truncated
+                    || text.total_bytes > text.text.len()
+            }),
             output_unavailable: captured.is_none(),
             output_source: record.output_source.clone(),
             output_annotations,

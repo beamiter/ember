@@ -84,7 +84,7 @@ impl QuickSelect {
                     continue;
                 }
                 if let Some(output) = &record.captured_output {
-                    if output.truncated || !record.complete {
+                    if output.truncated || record.capture_clipped_by_resize || !record.complete {
                         picker.mark_limited();
                     } else {
                         let hidden = record
