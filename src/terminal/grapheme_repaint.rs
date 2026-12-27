@@ -1,12 +1,11 @@
-//! The native engine checkpoints a narrow head that may grow into its
-//! neighbour. When that head replaces a wide glyph, the old continuation
-//! belongs to the displaced glyph and will be blanked by the first write.
-//! Retire just that pair before the engine checks for a free neighbour.
+//! A glyph can grow or shrink as its following code points arrive.
+//! Let the engine checkpoint the actual destination: finish a deferred
+//! wrap first, then retire only the wide pair this write will displace.
 use super::{NativeRichState, TerminalState};
 use jterm_engine::{
     native_graphemes::{Admission, FeedReport},
-    native_terminal::NativeTerminal,
-    parser::PendingKind,
+    native_terminal::{NativeEffect, NativeTerminal, NativeTerminalHost},
+    parser::{PendingKind, StringKind},
 };
 use unicode_width::UnicodeWidthChar;
 
@@ -17,6 +16,30 @@ impl TerminalState {
         start: Option<u64>,
         rich: &mut NativeRichState,
     ) -> FeedReport {
+        // A one-byte read can only finish a scalar at the current cursor.
+        // Leave ASCII following interrupted UTF-8 to the normal path: its
+        // replacement glyph may move the cursor before a keycap base.
+        if let [byte] = bytes {
+            let screen = &self.vt.screen;
+            let candidate = matches!(byte, 0x80..=0xbf) || keycap_base(char::from(*byte));
+            if !candidate
+                || (!screen.pending_wrap
+                    && !screen
+                        .grid
+                        .get(screen.cursor_row, screen.cursor_col)
+                        .flags
+                        .wide()
+                    && (!byte.is_ascii() || self.vt.parser.retained_bytes() == 0))
+            {
+                return NativeTerminal::feed_ember_graphemes(
+                    self,
+                    bytes,
+                    start,
+                    &mut rich.input,
+                    &mut rich.scope,
+                );
+            }
+        }
         let mut total = FeedReport::default();
         let mut from = 0;
         let mut feed = |term: &mut Self, rich: &mut NativeRichState, end: usize| {
@@ -40,27 +63,32 @@ impl TerminalState {
         // Only the scanner can certify a printable head. Stop immediately
         // before its last byte so any preceding controls, invalid UTF-8 and
         // cursor motion have already taken effect. No input byte is replayed.
+        let mut skip = 0;
         if !bytes.is_ascii() {
-            if let Some((end, ch)) = self.pending_head(bytes) {
-                if may_grow(rich, ch) {
+            if self.vt.parser.pending_kind() == PendingKind::None
+                && self.vt.parser.retained_bytes() == 0
+            {
+                if bytes.starts_with(b"\x1b") {
+                    skip = control_string_prefix(bytes, None);
+                } else if self.forward_text_on_clear_cells(bytes) {
+                    feed(self, rich, bytes.len());
+                    return total;
+                }
+            } else if let Some((end, ch)) = self.pending_head(bytes) {
+                if may_change_width(rich, ch, &bytes[end + 1..]) {
                     if end > 0 && feed(self, rich, end) {
                         return total;
                     }
                     self.prepare_wide_repaint(rich, ch);
                 }
             }
-            let mut offset = 0;
-            let mut in_string = false;
-            for chunk in bytes.utf8_chunks() {
+            let mut offset = skip;
+            'scan: for chunk in bytes[skip..].utf8_chunks() {
                 for (i, ch) in chunk.valid().char_indices() {
-                    // Once the scanner has consumed a non-ASCII prefix as
-                    // string data, printable bytes cannot leave that string.
-                    // Resume checking at the first possible control boundary.
-                    if in_string {
-                        in_string = !ch.is_ascii_control();
+                    let at = offset + i;
+                    if at < skip {
                         continue;
                     }
-                    let at = offset + i;
                     if ch.is_ascii() {
                         // A keycap grows only with VS16 (EF B8 8F). Avoid
                         // splitting runs of ordinary numbers or CSI parameters.
@@ -72,15 +100,21 @@ impl TerminalState {
                         }
                         continue;
                     }
-                    if !may_grow(rich, ch) {
+                    if !may_change_width(rich, ch, &bytes[at + ch.len_utf8()..]) {
                         continue;
                     }
                     let end = at + ch.len_utf8() - 1;
                     if end > 0 && feed(self, rich, end) {
                         return total;
                     }
-                    in_string = matches!(self.vt.parser.pending_kind(), PendingKind::String(_));
-                    if !in_string {
+                    if let PendingKind::String(kind) = self.vt.parser.pending_kind() {
+                        // The prefix ends in a UTF-8 byte, so a preceding
+                        // split ESC can no longer affect this payload.
+                        skip = end + control_string_prefix(&bytes[end..], Some(kind));
+                        if skip == bytes.len() {
+                            break 'scan;
+                        }
+                    } else {
                         self.prepare_wide_repaint(rich, ch);
                     }
                 }
@@ -91,12 +125,60 @@ impl TerminalState {
         // byte needs consideration, even for a screen full of numbers.
         if let Some((&last, prefix)) = bytes.split_last() {
             let ch = char::from(last);
-            if keycap_base(ch) && self.prepare_keycap(rich, prefix, ch, &mut feed) {
+            if skip < bytes.len()
+                && keycap_base(ch)
+                && self.prepare_keycap(rich, prefix, ch, &mut feed)
+            {
                 return total;
             }
         }
         feed(self, rich, bytes.len());
         total
+    }
+
+    /// Straight-line output cannot revisit a cell it has just written.
+    /// Check the remaining grid only for large reads and cap that work
+    /// in proportion to the input, even on a very large terminal.
+    fn forward_text_on_clear_cells(&self, bytes: &[u8]) -> bool {
+        let screen = &self.vt.screen;
+        let grid = &screen.grid;
+        if bytes.len() < 128
+            || screen.insert_mode
+            || screen.pending_wrap
+            || screen.scroll_region_top != 0
+            || screen.scroll_region_bottom + 1 != grid.rows()
+            || !self.vt.protocol.modes().contains(&7)
+            || self.vt.protocol.modes().contains(&69)
+            || (grid.rows() - screen.cursor_row) * grid.cols() > bytes.len().saturating_mul(2)
+        {
+            return false;
+        }
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return false;
+        };
+        // A soft wrap would need a checkpoint on the next row. Byte
+        // length bounds display width even for a growing cluster.
+        let mut room = grid.cols() - screen.cursor_col;
+        for line in text.split("\r\n") {
+            if line.len() > room || line.contains(char::is_control) {
+                return false;
+            }
+            room = grid.cols();
+        }
+        let mut start = screen.cursor_col;
+        for row in screen.cursor_row..grid.rows() {
+            let Some(cells) = grid.row_slice(row) else {
+                return false;
+            };
+            if cells[start..]
+                .iter()
+                .any(|c| c.flags.wide() || c.flags.wide_continuation())
+            {
+                return false;
+            }
+            start = 0;
+        }
+        true
     }
 
     /// The engine observes Chat takeover once per printable ASCII run.
@@ -151,9 +233,11 @@ impl TerminalState {
                 if !screen.grid.get(row, col + count).flags.wide() {
                     return false;
                 }
-            } else if row == screen.scroll_region_bottom {
-                // The next glyph reaches a fresh row, or stays at the last
-                // column if autowrap is disabled. Neither can hold a pair.
+            } else if row == screen.scroll_region_bottom
+                && !(col + count).is_multiple_of(screen.grid.cols())
+            {
+                // A freshly scrolled row has no pair to displace. At an
+                // exact boundary the keycap itself will trigger the wrap.
                 return false;
             }
         }
@@ -183,15 +267,25 @@ impl TerminalState {
         Some((expected - len - 1, ch))
     }
 
-    fn prepare_wide_repaint(&mut self, rich: &mut NativeRichState, ch: char) {
-        let screen = &mut self.vt.screen;
+    fn wide_pair_at_cursor(&self) -> bool {
+        let screen = &self.vt.screen;
         let (row, col) = (screen.cursor_row, screen.cursor_col);
-        if screen.insert_mode || screen.pending_wrap || col + 1 >= screen.grid.cols() {
-            return;
+        if col + 1 >= screen.grid.cols() {
+            return false;
         }
         let left = screen.grid.get(row, col).flags;
         let right = screen.grid.get(row, col + 1).flags;
-        if !left.wide() || left.wide_continuation() || !right.wide_continuation() || right.wide() {
+        left.wide() && !left.wide_continuation() && right.wide_continuation() && !right.wide()
+    }
+
+    fn prepare_wide_repaint(&mut self, rich: &mut NativeRichState, ch: char) {
+        let screen = &self.vt.screen;
+        let wrap = screen.pending_wrap;
+        if screen.insert_mode
+            || screen.grid.cols() < 2
+            || (wrap && !self.vt.protocol.modes().contains(&7))
+            || (!wrap && !self.wide_pair_at_cursor())
+        {
             return;
         }
         let parser = &self.vt.parser;
@@ -208,10 +302,25 @@ impl TerminalState {
             || (n != 0 && usize::from(carry.utf8_expected) != bytes.len())
             || carry.utf8_buf[..n] != bytes[..n]
             || screen.translate_char(ch) != ch
+            || ch.width()
+                != Some(<Self as jterm_engine::ember_csi::EmberCsiHost>::graphic_width(ch))
             || !matches!(rich.input.admit(rich.scope, screen, ch), Admission::Scalar)
         {
             return;
         }
+        // A combining suffix belongs on the previous row. Only an admitted
+        // new scalar may consume this latch. Use the native wrap effect so
+        // scrollback, command anchors and dirty rows follow the usual path.
+        if wrap && self.vt.screen.take_pending_wrap(true) {
+            self.native_effect(NativeEffect::Graphic(
+                jterm_engine::graphic_write::GraphicStep::Wrap,
+            ));
+            if !self.wide_pair_at_cursor() {
+                return;
+            }
+        }
+        let screen = &mut self.vt.screen;
+        let (row, col) = (screen.cursor_row, screen.cursor_col);
         let id = screen.grid.row_id(row);
         let blank = screen.create_blank_cell();
         // erase_cells expands the head to its own continuation. The actual
@@ -221,8 +330,47 @@ impl TerminalState {
     }
 }
 
-fn may_grow(rich: &mut NativeRichState, ch: char) -> bool {
-    ch.width() == Some(1) && rich.input.presentation_can_change(ch, 1)
+/// Count only payloads that cannot print. Start at a known ground state
+/// or inside a string just confirmed by the parser. Any other control
+/// (including cancellation and ESC restart) ends this shortcut. The
+/// original bytes, terminators and all, still go to the native scanner.
+fn control_string_prefix(input: &[u8], carried: Option<StringKind>) -> usize {
+    let mut rest = input;
+    let mut active = carried;
+    loop {
+        let osc = match active.take() {
+            Some(kind) => kind == StringKind::Osc,
+            None => {
+                let [0x1b, kind @ (b']' | b'P' | b'X' | b'^' | b'_'), tail @ ..] = rest else {
+                    break;
+                };
+                rest = tail;
+                *kind == b']'
+            }
+        };
+        let Some(end) = rest.iter().position(|b| *b < 0x20) else {
+            return input.len();
+        };
+        rest = &rest[end..];
+        rest = match rest {
+            [7, tail @ ..] if osc => tail,
+            [0x1b, b'\\', tail @ ..] => tail,
+            _ => break,
+        };
+    }
+    input.len() - rest.len()
+}
+
+fn may_change_width(rich: &mut NativeRichState, ch: char, after: &[u8]) -> bool {
+    match ch.width() {
+        Some(1) => rich.input.presentation_can_change(ch, 1),
+        // Only VS15 can narrow an initially wide character. Its first
+        // byte may arrive in the following read.
+        Some(2) if matches!(after.first(), None | Some(0xef)) => {
+            rich.input.presentation_can_change(ch, 2)
+        }
+        _ => false,
+    }
 }
 
 fn keycap_base(ch: char) -> bool {
@@ -244,6 +392,147 @@ mod tests {
         term.extract_absolute_text_range((0, 0), (0, 31), 1024)
             .unwrap()
             .text
+    }
+
+    #[test]
+    fn control_strings_stop_at_the_first_possible_print_or_restart() {
+        let headers = concat!(
+            "\x1b]2;🇨🇳✈️\x07",
+            "\x1bP✈️\x1b\\",
+            "\x1bX✈️\x1b\\",
+            "\x1b^✈️\x1b\\",
+            "\x1b_✈️\x1b\\",
+            "\x1b]2;changed\x1b\\",
+        );
+        let batch = format!("{headers}*️⃣");
+        assert_eq!(control_string_prefix(batch.as_bytes(), None), headers.len());
+        for split in 0..=batch.len() {
+            let mut term = terminal("界!\r");
+            let (first, second) = batch.as_bytes().split_at(split);
+            term.process_input(first);
+            term.process_input(second);
+            assert_eq!(term.titles.window_title, "changed", "split {split}");
+            assert_eq!(line(&term), "*️⃣!", "split {split}");
+            assert_eq!(term.native_grapheme_report(), Some((0, 0)));
+        }
+        for end in ["\x18", "\x1a", "\x1b[1G"] {
+            let mut term = terminal("界!\r");
+            term.process_input(format!("\x1b]2;✈️{end}🇨🇳").as_bytes());
+            assert_eq!(line(&term), "🇨🇳!");
+            assert_eq!(term.native_grapheme_report(), Some((0, 0)));
+        }
+    }
+
+    #[test]
+    fn streaming_text_keeps_scrollback_and_a_following_redraw_exact() {
+        let input = "🇨🇳/✈️/1️⃣/中文\r\n".repeat(12);
+        let mut batch = terminal("");
+        let mut split = terminal("");
+        assert!(batch.forward_text_on_clear_cells(input.as_bytes()));
+        batch.process_input(input.as_bytes());
+        for byte in input.as_bytes() {
+            split.process_input(std::slice::from_ref(byte));
+        }
+        for term in [&mut batch, &mut split] {
+            term.process_input("界:47\r✈️:58".as_bytes());
+            assert_eq!(term.native_grapheme_report(), Some((0, 0)));
+        }
+        assert_eq!(batch.scrollback_len(), split.scrollback_len());
+        assert_eq!(batch.get_cursor_pos(), split.get_cursor_pos());
+        let last = batch.scrollback_len() + 3;
+        let extract = |term: &TerminalState| {
+            term.extract_absolute_text_range((0, 0), (last, 31), 4096)
+                .unwrap()
+                .text
+        };
+        assert_eq!(extract(&batch), extract(&split));
+        assert!(extract(&batch).ends_with("✈️:58"));
+    }
+
+    #[test]
+    fn streaming_shortcut_rejects_motion_and_preexisting_wide_cells() {
+        let filler = "✈️\r\n".repeat(16);
+        for prefix in ["\r", "\n", "\x08", "\x1b[H", "\u{9b}", "\x7f"] {
+            let input = format!("{prefix}{filler}");
+            assert!(!terminal("").forward_text_on_clear_cells(input.as_bytes()));
+        }
+        for setup in [
+            "界\r",
+            "\x1b[2;1H界\x1b[H",
+            "\x1b[4h",
+            "\x1b[2;4r",
+            "\x1b[?7l",
+        ] {
+            assert!(
+                !terminal(setup).forward_text_on_clear_cells(filler.as_bytes()),
+                "{setup:?}"
+            );
+        }
+        let mut term = terminal("\x1b[2;1H界:47\x1b[H");
+        let planes = "✈️".repeat(32);
+        term.process_input(format!("next\r\n🇨🇳:58\r\n{planes}").as_bytes());
+        assert_eq!(
+            term.extract_absolute_text_range((1, 0), (1, 31), 256)
+                .unwrap()
+                .text,
+            "🇨🇳:58"
+        );
+        assert_eq!(
+            term.extract_absolute_text_range((2, 0), (3, 31), 512)
+                .unwrap()
+                .text,
+            planes
+        );
+        assert_eq!(term.native_grapheme_report(), Some((0, 0)));
+    }
+
+    #[test]
+    fn first_cluster_after_a_deferred_wrap_can_grow_or_shrink() {
+        for (glyph, width) in [
+            ("✈️", 2),
+            ("🇨🇳", 2),
+            ("1️⃣", 2),
+            ("☝🏽", 2),
+            ("क्ष", 2),
+            ("☕\u{fe0e}", 1),
+        ] {
+            let text = format!("ABCD{glyph}!");
+            for split in 0..=text.len() {
+                let mut term = TerminalState::new_native_session(4, 2);
+                assert!(term.enable_native_grapheme_model());
+                let (a, b) = text.as_bytes().split_at(split);
+                term.process_input(a);
+                term.process_input(b);
+                assert_eq!(
+                    term.native_grapheme_report(),
+                    Some((0, 0)),
+                    "{glyph} at {split}"
+                );
+                assert_eq!(term.get_cursor_pos(), (1, width + 1));
+                assert_eq!(
+                    term.extract_absolute_text_range((0, 0), (1, 3), 128)
+                        .unwrap()
+                        .text,
+                    text
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wrap_at_the_bottom_scrolls_once_and_never_splits_a_suffix() {
+        let mut term = TerminalState::new_native_session(4, 2);
+        assert!(term.enable_native_grapheme_model());
+        term.process_input("top\r\nABCD\u{301}1️⃣!".as_bytes());
+        assert_eq!(term.scrollback_len(), 1);
+        assert_eq!(term.get_cursor_pos(), (1, 3));
+        assert_eq!(term.native_grapheme_report(), Some((0, 0)));
+        assert_eq!(
+            term.extract_absolute_text_range((1, 0), (2, 3), 128)
+                .unwrap()
+                .text,
+            "ABCD\u{301}1️⃣!"
+        );
     }
 
     #[test]

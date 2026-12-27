@@ -1171,3 +1171,22 @@ query answers, control handling and resize.
      filename. A separate `*` still works as a wildcard. The hash in `#️⃣`
      also stays part of the name when filtering by line or column. The
      result hint identifies the first keycap and counts any others.
+
+221. **Keycap input** — Quick Select keeps a partially entered keycap
+     across typing, paste and input method events. Completing the keycap
+     or deleting its selector resumes filtering without replaying a
+     shortcut pressed during the edit.
+
+222. **Quick Select feedback** — normal and compact windows explain how
+     to finish an incomplete keycap. The Refresh button and F5 follow the
+     same rule as copying and marking while the query is incomplete.
+
+223. **Terminal output** — Ember skips redundant width checks on batches
+     of terminal control strings and on text that can only advance over
+     cells without a wide glyph. The terminal parser still receives the
+     original bytes and handles cancellation, scrolling and split reads.
+
+224. **Soft wraps** — flags, keycaps and other characters that change
+     width can now grow or shrink at the start of a wrapped row. A
+     combining mark that belongs to the last cell stays on its original
+     row, even at the bottom of the screen.
