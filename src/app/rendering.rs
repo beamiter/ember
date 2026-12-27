@@ -180,7 +180,7 @@ fn find_query_edit(ui: &mut egui::Ui, query: &mut String, refocus: bool) -> egui
         .hint_text("Find in terminal")
         .desired_width(ui.available_width().min(220.0))
         .return_key(None);
-    let output = crate::search_replace_panel::show_find_editor(ui, edit);
+    let output = crate::edit_guard::with_focused_events(ui, |ui| edit.show(ui));
     if output.response.has_focus() {
         // egui collapses a stored selection once the input loses IME ownership.
         // Keep its last focused range for explicit Find-control activation only.
@@ -443,21 +443,22 @@ fn draw_history_picker(
                 let query = ui
                     .horizontal(|ui| {
                         ui.label("↺");
-                        let search_response = ui.add_sized(
+                        let (search_response, draft) = crate::edit_guard::field(ui, |ui| ui.add_sized(
                             [ui.available_width(), ui.spacing().interact_size.y],
                             egui::TextEdit::singleline(state.query_buffer_mut())
                                 .return_key(None)
                                 .hint_text("Search history or try exit:1 git"),
-                        );
+                        ));
+                        composing = draft;
                         if search_response.changed() {
                             state.sync_query();
                         }
                         search_response
                     })
                     .inner
-                    .on_hover_text("Try exit:1,126-130 or -exit:0 with within:24h or older:7d");
-
-                composing = picker_composing(ctx, &query);
+                    .on_hover_text(
+                        "Try cmd:git cwd:\"/work/My App\" -cmd:fetch\nCombine with exit:1,126-130, within:24h or older:7d",
+                    );
 
                 ui.horizontal_wrapped(|ui| {
                     let mut failed = state.failed_only();
@@ -670,7 +671,7 @@ fn draw_history_picker(
             });
     }
 
-    if !picker_window_focused(ctx) {
+    if !crate::edit_guard::window_focused(ctx) {
         state.take_confirm_request();
         state.take_copy_request();
         return None;
@@ -709,45 +710,6 @@ fn draw_history_picker(
 
 fn workflow_frame(_current_theme: &theme::Theme) -> egui::Frame {
     crate::theme::workspace_frame(8)
-}
-
-// egui writes preedit text into the buffer. Moving focus or disabling
-// the IME can leave that text in place. Keep the guard on the field until
-// a commit, cancellation or an explicit edit actually changes the buffer.
-fn picker_composing(ctx: &egui::Context, field: &egui::Response) -> bool {
-    let key = field.id.with("picker-preedit");
-    if !field.changed() {
-        return ctx.data(|data| data.get_temp::<bool>(key).unwrap_or_default());
-    }
-    let composing = ctx.input(|input| {
-        input
-            .events
-            .iter()
-            .rev()
-            .find_map(|event| match event {
-                egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => Some(!text.is_empty()),
-                egui::Event::Ime(egui::ImeEvent::Commit(_))
-                | egui::Event::Paste(_)
-                | egui::Event::Text(_)
-                | egui::Event::Cut => Some(false),
-                _ => None,
-            })
-            .unwrap_or_default()
-    });
-    ctx.data_mut(|data| data.insert_temp(key, composing));
-    composing
-}
-
-// Reject the entire batch on a focus transition, and any delayed input
-// arriving in a later unfocused frame. Consume these requests, never replay.
-fn picker_window_focused(ctx: &egui::Context) -> bool {
-    ctx.input(|input| {
-        input.focused
-            && !input
-                .events
-                .iter()
-                .any(|event| matches!(event, egui::Event::WindowFocused(false)))
-    })
 }
 
 #[derive(Debug)]
@@ -789,7 +751,7 @@ fn draw_workflow_picker(
         .fixed_rect(rect)
         .frame(workflow_frame(current_theme))
         .show(ctx, |ui| {
-            let response = ui
+            let (response, draft) = crate::edit_guard::field(ui, |ui| ui
                 .add_sized(
                     [ui.available_width(), ui.spacing().interact_size.y],
                     egui::TextEdit::singleline(state.query_buffer_mut())
@@ -797,9 +759,9 @@ fn draw_workflow_picker(
                         .hint_text("Search workflows or try tag:git"),
                 )
                 .on_hover_text(
-                    "Try tag:git args:yes or filter by a declared shell with shell:bash",
-                );
-            composing = picker_composing(ctx, &response);
+                    "Try tag:git arg:target -tag:demo or shell:bash\nUse args:required, args:optional or args:no",
+                ));
+            composing = draft;
             if response.changed() {
                 state.sync_query();
             }
@@ -984,7 +946,7 @@ fn draw_workflow_picker(
                 .truncate(),
             );
         });
-    if !picker_window_focused(ctx) {
+    if !crate::edit_guard::window_focused(ctx) {
         return None;
     }
     if refresh_requested {
@@ -1382,15 +1344,17 @@ fn draw_workflow_args(
                             }
                             let reset_w = 50.0;
                             let input_w = (ui.available_width() - reset_w - 6.0).max(80.0);
-                            let response = ui.add_sized(
-                                [input_w, ui.spacing().interact_size.y],
-                                egui::TextEdit::singleline(value)
-                                    // The app owns confirmation; a refused Enter must
-                                    // leave this field ready for keyboard correction.
-                                    .return_key(None)
-                                    .id_salt(("workflow-argument", index)),
-                            );
-                            composing |= picker_composing(ctx, &response);
+                            let (response, draft) = crate::edit_guard::field(ui, |ui| {
+                                ui.add_sized(
+                                    [input_w, ui.spacing().interact_size.y],
+                                    egui::TextEdit::singleline(value)
+                                        // The app owns confirmation; a refused Enter must
+                                        // leave this field ready for keyboard correction.
+                                        .return_key(None)
+                                        .id_salt(("workflow-argument", index)),
+                                )
+                            });
+                            composing |= draft;
                             if focus_first {
                                 response.request_focus();
                                 focus_first = false;
@@ -1482,12 +1446,12 @@ fn draw_workflow_args(
             }
         });
     // A deferred Shift+Tab confirmation can outlive the window focus.
-    if !picker_window_focused(ctx) {
+    if !crate::edit_guard::window_focused(ctx) {
         return None;
     }
     // Reset owns this activation. Never also submit the restored command.
     if let Some((index, field)) = reset_index {
-        ctx.data_mut(|data| data.remove::<bool>(field.with("picker-preedit")));
+        crate::edit_guard::clear(ctx, field);
         state.reset_arg(index);
         ctx.request_repaint();
         return None;
@@ -4964,6 +4928,13 @@ impl TerminalApp {
                     });
 
                     ui.separator();
+                    let ready = self.command_palette.query_ready(ctx);
+                    if !ready {
+                        // The query remains editable, but a result row or a
+                        // copy button must not activate an unfinished draft.
+                        quick_refresh = false;
+                        ui.disable();
+                    }
 
                     let font_size = crate::theme::workspace_font_size(ui);
                     let compact_palette = ui.available_width() < (26.0 * font_size).max(480.0)
@@ -5018,7 +4989,11 @@ impl TerminalApp {
                             ui.separator();
                             ui.push_id(window, |ui| {
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.weak(picker.status());
+                                    if ready {
+                                        ui.weak(picker.status());
+                                    } else {
+                                        ui.weak("Finish or edit the search");
+                                    }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true), |ui| {
                                         if ui.add_enabled(picker.len() > 0, egui::Button::new("Copy matches"))
                                             .on_hover_text("Copy all filtered results, one per line (Ctrl+Enter)")
@@ -5301,6 +5276,10 @@ impl TerminalApp {
 
                     ui.separator();
                     ui.horizontal(|ui| {
+                        if !ready {
+                            ui.weak("Finish or edit the search");
+                            return;
+                        }
                         let hints = if ask_ai_mode {
                             "Enter Draft command · Esc Cancel"
                         } else {

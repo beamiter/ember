@@ -655,7 +655,7 @@ fn find_ime_owns_navigation(ctx: &egui::Context, id: egui::Id) -> bool {
         && ctx.data(|data| data.get_temp::<bool>(preedit).unwrap_or_default());
     let mut busy = composing;
     ctx.input(|input| {
-        let events = crate::search_replace_panel::focused_find_events(&input.events, input.focused);
+        let events = crate::edit_guard::focused_events(&input.events, input.focused);
         for event in events.iter() {
             match event {
                 egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
@@ -3533,8 +3533,7 @@ impl TerminalApp {
         }
         let window_focused = ctx.input(|input| input.focused);
         let events =
-            crate::search_replace_panel::focused_find_events(&self.frame_events, window_focused)
-                .into_owned();
+            crate::edit_guard::focused_events(&self.frame_events, window_focused).into_owned();
         let escape_in_batch = events.iter().any(|event| {
             matches!(
                 event,
@@ -3612,6 +3611,11 @@ impl TerminalApp {
         ctx.input_mut(|input| take_palette_keys(&mut input.events, quick, |_| {}));
         if prepare_palette_batch(&mut palette_events) {
             self.claim_enter_for_prompt_recall();
+        }
+        // Consume owned keys, including Return, but never redirect a late
+        // navigation key, refresh or Escape to a background palette.
+        if !crate::edit_guard::window_focused(ctx) {
+            return (false, true);
         }
         for evt in &palette_events {
             let egui::Event::Key {
@@ -8307,10 +8311,8 @@ mod tests {
                     ui.memory_mut(|m| m.request_focus(id));
                     let busy = find_ime_owns_navigation(ui.ctx(), id);
                     ui.input(|input| {
-                        let events = crate::search_replace_panel::focused_find_events(
-                            &input.events,
-                            input.focused,
-                        );
+                        let events =
+                            crate::edit_guard::focused_events(&input.events, input.focused);
                         dispatch_search_panel_keys(
                             &events,
                             true,
@@ -8322,7 +8324,7 @@ mod tests {
                         );
                     });
                     let edit = egui::TextEdit::singleline(&mut query).id(id);
-                    crate::search_replace_panel::show_find_editor(ui, edit);
+                    crate::edit_guard::with_focused_events(ui, |ui| edit.show(ui));
                 },
             );
             output.textures_delta.clear();

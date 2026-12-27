@@ -1281,10 +1281,9 @@ impl CommandPalette {
                     self.query_preedit = false;
                     candidate_in_batch |= !text.is_empty();
                 }
-                #[allow(deprecated)]
-                egui::Event::Ime(egui::ImeEvent::Disabled) => self.query_preedit = false,
+                // Disabling the IME or blurring the window does not commit
+                // the draft in a TextEdit. The field owns that state.
                 egui::Event::WindowFocused(false) => {
-                    self.query_preedit = false;
                     candidate_in_batch = false;
                     candidate_held = false;
                 }
@@ -1461,7 +1460,7 @@ impl CommandPalette {
 
     pub fn take_confirm_action(&mut self) -> Option<PaletteAction> {
         let confirmation = self.confirm_requested.take()?;
-        if !self.is_open || self.awaiting_paste_edit {
+        if !self.is_open || self.awaiting_paste_edit || self.query_preedit {
             return None;
         }
         if let Some((_, picker)) = &self.quick_select {
@@ -1475,7 +1474,7 @@ impl CommandPalette {
             return text.map(PaletteAction::QuickCopy);
         }
         if let Confirmation::CtrlEnter { ask_ai, composing } = confirmation {
-            if composing || self.query_preedit || ask_ai != self.ask_ai_mode() {
+            if composing || ask_ai != self.ask_ai_mode() {
                 return None;
             }
             if ask_ai {
@@ -1505,21 +1504,33 @@ impl CommandPalette {
         }
     }
 
+    /// Pointer actions and keyboard confirmation share the same admission
+    /// check after this frame's TextEdit has resolved the query.
+    pub(crate) fn query_ready(&self, ctx: &egui::Context) -> bool {
+        !self.query_preedit && crate::edit_guard::window_focused(ctx)
+    }
+
     /// Keep keyboard confirmation and pointer rows on the same normalized query.
     pub fn query_edit(&mut self, ui: &mut egui::Ui) -> egui::Response {
         let id = self.window_id().with("query");
-        let response = ui.add(
-            egui::TextEdit::singleline(&mut self.search_query)
-                .id(id)
-                .hint_text(if self.quick_select.is_some() {
-                    "Filter, e.g. ext:rs line:7-20 col:3…"
-                } else {
-                    "Search commands, id:… or ? for AI"
-                })
-                .desired_width(ui.available_width())
-                .return_key(None),
-        );
+        let (response, composing) = crate::edit_guard::field(ui, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search_query)
+                    .id(id)
+                    .hint_text(if self.quick_select.is_some() {
+                        "Filter, e.g. ext:rs line:7-20 col:3…"
+                    } else {
+                        "Search commands, id:… or ? for AI"
+                    })
+                    .desired_width(ui.available_width())
+                    .return_key(None),
+            )
+        });
         self.query_widget_id = Some(response.id);
+        self.query_preedit = composing;
+        if !self.query_ready(ui.ctx()) {
+            self.confirm_requested = None;
+        }
         if response.changed() {
             let query = std::mem::take(&mut self.search_query);
             self.set_query(query);
@@ -1541,15 +1552,24 @@ impl CommandPalette {
             crate::review_text::bounded_picker_filter(&query)
         } else if let Some(request) = query.trim_start().strip_prefix('?') {
             let request = request.trim();
-            self.ask_ai_input_too_large = request.len() > MAX_AI_QUERY_BYTES;
+            // Keep the editor's cursor and IME range aligned. Inserting a space
+            // after '?' or trimming after each keystroke can reorder the text.
+            // Also bound whitespace outside the 64 KiB request itself.
+            const MAX_EDIT_BYTES: usize = MAX_AI_QUERY_BYTES * 3 + 2;
+            self.ask_ai_input_too_large =
+                request.len() > MAX_AI_QUERY_BYTES || query.len() > MAX_EDIT_BYTES;
             if self.ask_ai_input_too_large {
                 let preview: String = request.chars().take(MAX_PALETTE_QUERY_BYTES).collect();
                 bound_input_line(&format!("? {preview}"), MAX_PALETTE_QUERY_BYTES)
             } else {
-                // Sanitizing a rejected Unicode scalar may expand it to U+FFFD.
-                // Retain that marker, rather than truncating it off and accepting
-                // a rewritten prefix. The request validator still enforces 64 KiB.
-                bound_input_line(&format!("? {request}"), MAX_AI_QUERY_BYTES * 3 + 2)
+                let edited = bound_input_line(&query, MAX_EDIT_BYTES);
+                if edited.trim() == query.trim() {
+                    edited
+                } else {
+                    // Do not submit a joined or shortened request, or fall
+                    // through to a palette command after rewriting its prefix.
+                    bound_input_line(&format!("? \u{fffd}{request}"), MAX_EDIT_BYTES)
+                }
             }
         } else {
             terminal_query(&query)
@@ -2479,6 +2499,220 @@ mod tests {
             })
             .collect();
         assert_eq!(copied, ["a你好b"]);
+    }
+
+    #[test]
+    fn draft_queries_do_not_dispatch_copy_or_refresh_after_ime_disable() {
+        use egui::{Event, ImeEvent};
+        for (query, quick) in [("Close Tab", false), ("?ask", false), ("local", true)] {
+            let ctx = egui::Context::default();
+            let mut palette = CommandPalette::new();
+            palette.open();
+            if quick {
+                let mut picker = crate::quick_select::QuickSelect::new();
+                picker.scan("./local.txt");
+                palette.set_quick_select(1, picker);
+            }
+            query_frame(&ctx, &mut palette, vec![]);
+            let draft = Event::Ime(ImeEvent::Preedit {
+                text: query.into(),
+                active_range_chars: None,
+            });
+            palette.request_confirm();
+            assert_eq!(query_frame(&ctx, &mut palette, vec![draft]), None);
+            assert!(!palette.query_ready(&ctx));
+            #[allow(deprecated)]
+            let mut disabled = vec![Event::Ime(ImeEvent::Disabled), Event::WindowFocused(false)];
+            assert!(!palette.guard_ime_confirmation(&mut disabled));
+            assert_eq!(query_frame(&ctx, &mut palette, disabled), None);
+            assert!(!palette.query_ready(&ctx));
+            assert!(!palette.can_refresh_quick_select());
+            palette.request_confirm();
+            assert_eq!(
+                query_frame(&ctx, &mut palette, vec![Event::WindowFocused(true)]),
+                None
+            );
+            if quick {
+                palette.request_quick_slot(0);
+                assert_eq!(palette.take_confirm_action(), None);
+                palette.request_copy_json();
+                assert_eq!(palette.take_confirm_action(), None);
+                palette.request_copy_matches();
+            } else {
+                palette.request_ctrl_enter();
+            }
+            assert_eq!(query_frame(&ctx, &mut palette, vec![]), None);
+            assert_eq!(palette.take_confirm_action(), None);
+            let select_all = opening_key(
+                egui::Key::A,
+                egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+            );
+            query_frame(
+                &ctx,
+                &mut palette,
+                vec![select_all, Event::Paste(query.into())],
+            );
+            assert!(palette.query_ready(&ctx));
+            assert_eq!(palette.can_refresh_quick_select(), quick);
+            palette.request_confirm();
+            let action = palette.take_confirm_action();
+            if quick {
+                assert_eq!(action, Some(PaletteAction::QuickCopy("./local.txt".into())));
+            } else if query.starts_with('?') {
+                assert_eq!(action, Some(PaletteAction::AskAi("ask".into())));
+            } else {
+                assert_eq!(
+                    action,
+                    Some(PaletteAction::Command(
+                        crate::keybindings::Command::SessionClose
+                    ))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ai_preedit_retains_the_ime_range_until_commit() {
+        use egui::{Event, ImeEvent};
+        let ctx = egui::Context::default();
+        let mut palette = CommandPalette::new();
+        palette.open();
+        query_frame(&ctx, &mut palette, vec![]);
+        let draft = Event::Ime(ImeEvent::Preedit {
+            text: "?wen".into(),
+            active_range_chars: None,
+        });
+        query_frame(&ctx, &mut palette, vec![draft]);
+        assert_eq!(palette.search_query, "?wen");
+        query_frame(
+            &ctx,
+            &mut palette,
+            vec![Event::Ime(ImeEvent::Commit("?问".into()))],
+        );
+        assert!(palette.query_ready(&ctx));
+        palette.request_confirm();
+        assert_eq!(
+            palette.take_confirm_action(),
+            Some(PaletteAction::AskAi("问".into()))
+        );
+    }
+
+    #[test]
+    fn unfocused_query_retires_actions_instead_of_replaying_on_return() {
+        let ctx = egui::Context::default();
+        let mut palette = CommandPalette::new();
+        palette.open();
+        query_frame(&ctx, &mut palette, vec![]);
+        palette.set_query("Close Tab");
+        for focused in [true, false] {
+            palette.request_confirm();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    focused,
+                    events: if focused {
+                        vec![egui::Event::WindowFocused(false)]
+                    } else {
+                        vec![]
+                    },
+                    ..Default::default()
+                },
+                |ui| {
+                    palette.query_edit(ui);
+                    assert!(!palette.query_ready(ui.ctx()));
+                },
+            );
+            output.textures_delta.clear();
+            assert_eq!(palette.take_confirm_action(), None);
+        }
+        assert_eq!(query_frame(&ctx, &mut palette, vec![]), None);
+        assert!(palette.query_ready(&ctx));
+    }
+
+    #[test]
+    fn ai_typing_preserves_cursor_offsets_separators_and_committed_words() {
+        use egui::{Event, ImeEvent};
+        for raw in ["?cat x", "? cat x", "  ?  cat x  ", "?问候 你"] {
+            let ctx = egui::Context::default();
+            let mut palette = CommandPalette::new();
+            palette.open();
+            query_frame(&ctx, &mut palette, vec![]);
+            for ch in raw.chars() {
+                let event = if ch.is_ascii() {
+                    Event::Text(ch.to_string())
+                } else {
+                    query_frame(
+                        &ctx,
+                        &mut palette,
+                        vec![Event::Ime(ImeEvent::Preedit {
+                            text: "pin".into(),
+                            active_range_chars: None,
+                        })],
+                    );
+                    Event::Ime(ImeEvent::Commit(ch.to_string()))
+                };
+                query_frame(&ctx, &mut palette, vec![event]);
+            }
+            assert_eq!(palette.search_query, raw);
+            palette.request_confirm();
+            let expected = raw.trim().strip_prefix('?').unwrap().trim();
+            assert_eq!(
+                palette.take_confirm_action(),
+                Some(PaletteAction::AskAi(expected.into()))
+            );
+        }
+    }
+
+    #[test]
+    fn late_unfocused_paste_or_commit_cannot_change_the_selected_action() {
+        use egui::{Event, ImeEvent};
+        for late in [
+            Event::Paste(" Tab".into()),
+            Event::Ime(ImeEvent::Commit(" Tab".into())),
+        ] {
+            let ctx = egui::Context::default();
+            let mut palette = CommandPalette::new();
+            palette.open();
+            query_frame(&ctx, &mut palette, vec![]);
+            query_frame(&ctx, &mut palette, vec![Event::Text("Close".into())]);
+            let before = palette.get_selected_command();
+            palette.request_confirm();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    focused: false,
+                    events: vec![late],
+                    ..Default::default()
+                },
+                |ui| {
+                    palette.query_edit(ui);
+                },
+            );
+            output.textures_delta.clear();
+            assert_eq!(palette.take_confirm_action(), None);
+            assert_eq!(
+                query_frame(&ctx, &mut palette, vec![Event::WindowFocused(true)]),
+                None
+            );
+            assert_eq!(palette.search_query, "Close");
+            assert_eq!(palette.get_selected_command(), before);
+        }
+    }
+
+    #[test]
+    fn ai_hidden_prefix_and_joined_lines_cannot_dispatch() {
+        let mut palette = CommandPalette::new();
+        palette.open();
+        for input in [
+            format!("{}? Close Tab", " ".repeat(MAX_AI_QUERY_BYTES * 4)),
+            format!("?{}show files", " ".repeat(MAX_AI_QUERY_BYTES * 4)),
+            "? list\nfiles".to_owned(),
+            "? one\u{202e}two".to_owned(),
+        ] {
+            palette.set_query(input);
+            assert!(palette.ask_ai_mode());
+            assert!(palette.ask_ai_request().is_none());
+            palette.request_confirm();
+            assert_eq!(palette.take_confirm_action(), None);
+        }
     }
 
     #[test]

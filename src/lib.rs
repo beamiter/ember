@@ -22,6 +22,7 @@ pub mod command_palette;
 pub mod config;
 pub mod debug;
 mod delimited_reference;
+mod edit_guard;
 mod fold_preview;
 mod font_file;
 #[cfg(test)]

@@ -11,59 +11,6 @@ use crate::theme::Theme;
 use eframe::egui;
 use sha2::{Digest, Sha256};
 
-/// The editor, IME tracker and shortcuts must agree on which events belong
-/// to Find. Keep focus transitions themselves so they can end composition.
-pub(crate) fn focused_find_events(
-    events: &[egui::Event],
-    focused: bool,
-) -> std::borrow::Cow<'_, [egui::Event]> {
-    use std::borrow::Cow;
-    let Some(first) = events.iter().find_map(|event| match event {
-        egui::Event::WindowFocused(next) => Some(*next),
-        _ => None,
-    }) else {
-        return Cow::Borrowed(if focused { events } else { &[] });
-    };
-    // The frame flag describes the end of the batch. Preserve edits before
-    // a blur and after a focus gain, even if both occur during one frame.
-    let mut active = !first;
-    let mut kept = None;
-    for (index, event) in events.iter().enumerate() {
-        if let egui::Event::WindowFocused(next) = event {
-            active = *next;
-        } else if !active {
-            // Avoid copying large valid pastes on ordinary focus changes.
-            kept.get_or_insert_with(|| events[..index].to_vec());
-            continue;
-        }
-        if let Some(kept) = &mut kept {
-            kept.push(event.clone());
-        }
-    }
-    kept.map_or(Cow::Borrowed(events), Cow::Owned)
-}
-
-/// egui retains a TextEdit's focus across window blur. Leave its caret and
-/// selection intact. Other widgets still see their original event stream.
-pub(crate) fn show_find_editor(
-    ui: &mut egui::Ui,
-    edit: egui::TextEdit<'_>,
-) -> egui::text_edit::TextEditOutput {
-    let saved = ui.input_mut(|input| {
-        let kept = focused_find_events(&input.events, input.focused);
-        if kept.len() == input.events.len() {
-            return None;
-        }
-        let kept = kept.into_owned();
-        Some(std::mem::replace(&mut input.events, kept))
-    });
-    let output = edit.show(ui);
-    if let Some(events) = saved {
-        ui.input_mut(|input| input.events = events);
-    }
-    output
-}
-
 fn replacement_output_is_unsafe(text: &str) -> bool {
     text.chars().any(|character| {
         if matches!(character, '\n' | '\t' | '\r') {
@@ -291,6 +238,7 @@ impl SearchReplacePanel {
 
         let focus_find = std::mem::take(&mut self.needs_focus);
         let mut changed = false;
+        let mut draft = None;
         for (name, label, hint, value, max_bytes, focus) in [
             (
                 "find",
@@ -321,13 +269,23 @@ impl SearchReplacePanel {
                 .hint_text(hint)
                 .desired_width(f32::INFINITY);
 
+            // Check each field even after Tab moves focus. The IME guard
+            // must see exactly the editor's events, excluding late pastes.
+            let draw = |ui: &mut egui::Ui| {
+                let (response, composing) =
+                    crate::edit_guard::field(ui, |ui| edit.show(ui).response.response);
+                if composing {
+                    draft = Some(name);
+                }
+                response
+            };
             let response = if stack_fields {
                 ui.add(label);
-                show_find_editor(ui, edit).response.response
+                draw(ui)
             } else {
                 ui.horizontal(|ui| {
                     ui.add_sized([4.8 * font_size, ui.spacing().interact_size.y], label);
-                    show_find_editor(ui, edit).response.response
+                    draw(ui)
                 })
                 .inner
             };
@@ -372,7 +330,9 @@ impl SearchReplacePanel {
         }
         ui.separator();
 
-        let can_apply = !self.search_input.is_empty();
+        let can_apply = !self.search_input.is_empty()
+            && draft.is_none()
+            && crate::edit_guard::window_focused(ui.ctx());
         // Edits and a focused button's activation can share an input batch.
         // Show the new settings before accepting a copy or terminal write.
         let can_write = can_apply && !changed;
@@ -423,7 +383,14 @@ impl SearchReplacePanel {
             ui.horizontal_wrapped(show_actions);
         }
 
-        if !self.status.is_empty() {
+        if let Some(name) = draft {
+            let message = if name == "find" {
+                "Finish or edit the draft in Find"
+            } else {
+                "Finish or edit the draft in Replace"
+            };
+            ui.add(egui::Label::new(egui::RichText::new(message).color(dim_color)).wrap());
+        } else if !self.status.is_empty() {
             ui.add_space(2.0);
             let status_color = match self.status.as_str() {
                 "Typed into terminal" => egui::Color32::from_rgb(132, 232, 168),
@@ -656,6 +623,11 @@ mod tests {
         let _ = frame(vec![]);
         let _ = frame(vec![]);
         let (output, _) = frame(vec![]);
+        events.extend(click_events(&output, label));
+        frame(events).1
+    }
+
+    fn click_events(output: &egui::FullOutput, label: &str) -> [egui::Event; 3] {
         let pos = output
             .shapes
             .iter()
@@ -672,8 +644,7 @@ mod tests {
             pressed,
             modifiers: egui::Modifiers::NONE,
         };
-        events.extend([egui::Event::PointerMoved(pos), button(true), button(false)]);
-        frame(events).1
+        [egui::Event::PointerMoved(pos), button(true), button(false)]
     }
 
     #[test]
@@ -723,6 +694,83 @@ mod tests {
                 assert_eq!(panel.replace_input, "甲乙");
                 assert!(panel.search_input.is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn preedit_blocks_actions_after_blur_or_focus_change_until_edited() {
+        use egui::{Event, ImeEvent};
+        for field in ["find", "replace"] {
+            let ctx = egui::Context::default();
+            let mut panel = SearchReplacePanel::new();
+            panel.search_input = "cat".into();
+            panel.replace_input = "dog".into();
+            panel.preview("cat");
+            let mut frame = |focus, events| {
+                let mut action = None;
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        if focus {
+                            let id = ui.make_persistent_id(field);
+                            ui.memory_mut(|m| m.request_focus(id));
+                        }
+                        action = panel.show_form(ui);
+                    },
+                );
+                output.textures_delta.clear();
+                (output, action)
+            };
+            frame(true, vec![]);
+            let preedit = Event::Ime(ImeEvent::Preedit {
+                text: "draft".into(),
+                active_range_chars: None,
+            });
+            // A late paste cannot clear an earlier uncommitted draft.
+            frame(
+                true,
+                vec![
+                    preedit,
+                    Event::WindowFocused(false),
+                    Event::Paste("late".into()),
+                    Event::WindowFocused(true),
+                ],
+            );
+            #[allow(deprecated)]
+            let disabled = Event::Ime(ImeEvent::Disabled);
+            let tab = Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let (output, _) = frame(false, vec![disabled, tab]);
+            let buttons = ["Preview", "Replace → Clipboard", "Type into terminal"];
+            for label in buttons {
+                assert!(
+                    frame(false, click_events(&output, label).into())
+                        .1
+                        .is_none(),
+                    "{field} · {label}"
+                );
+            }
+            frame(true, vec![]);
+            let (output, _) = frame(true, vec![Event::Paste("edited".into())]);
+            for label in buttons {
+                assert!(
+                    frame(false, click_events(&output, label).into())
+                        .1
+                        .is_some(),
+                    "{field} · {label}"
+                );
+            }
+            assert!(matches!(panel.preview, Preview::Edited { .. }));
+            assert!(!panel.search_input.contains("late") && !panel.replace_input.contains("late"));
+            assert!(panel.apply("another selection").is_none());
         }
     }
 

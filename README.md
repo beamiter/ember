@@ -1631,6 +1631,11 @@ Press `Ctrl+Enter` to copy the highlighted ID for use in `keybindings.toml`.
 This leaves the command unexecuted and the recent commands list unchanged.
 If copying fails, the palette stays open so you can retry.
 
+In the command palette, Quick Select and Find & Replace, finish or edit
+any active input method composition before using a result. Changing
+focus alone can leave draft text in the field. The controls stay
+unavailable until the draft is committed, canceled or edited.
+
 Press `Ctrl+Shift+Space` to open **Quick Select**. You can also press
 `Ctrl+Shift+P`, search for `Quick Select` and press `Enter`. The picker freezes
 matches from this pane when it opens. Filter by text or type, e.g. `path`,

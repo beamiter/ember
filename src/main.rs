@@ -28,6 +28,7 @@ mod config_panel;
 mod debug;
 mod debug_panel;
 mod delimited_reference;
+mod edit_guard;
 mod eva_companion;
 mod eva_glyphs;
 mod eva_native_trace;
