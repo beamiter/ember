@@ -1,11 +1,11 @@
 //! Quick Select works on a frozen, local snapshot. No query or candidate is
 //! a command, an OSC 8 target, a path to resolve, or a request to a provider.
-use jterm_core::quick_select::WildcardPattern;
+use jterm_core::quick_select::{copy_path, path_components, unique_lines, WildcardPattern};
 #[cfg(test)]
 use jterm_core::quick_select::{grep_location, MAX_BYTES, MAX_VALUE};
 use jterm_core::quick_select::{
-    matches_location, unsafe_path_text, windows_path, Candidate, FileReference, GridLine,
-    PositionGroup, Scanner, SourceSpan, MAX_ITEMS, URL_SCHEMES,
+    matches_location, path_text, unsafe_path_text, windows_path, Candidate, FileReference,
+    GridLine, PathText, PositionGroup, Scanner, SourceSpan, MAX_ITEMS, URL_SCHEMES,
 };
 use std::{net::IpAddr, sync::Arc};
 
@@ -833,6 +833,33 @@ impl QuickSelect {
             .filter(|&id| self.is_marked(id))
     }
 
+    // Path projections use the same visible rows as Copy All. Marked
+    // values have their own explicit commands and never widen this batch.
+    fn paths(&self) -> impl Iterator<Item = &str> {
+        self.results()
+            .filter_map(|(_, item)| copy_path(item.kind, &item.value))
+    }
+
+    fn file_names(&self) -> impl Iterator<Item = &str> {
+        self.paths().filter_map(path_components).map(|p| p.name)
+    }
+
+    pub fn has_paths(&self) -> bool {
+        self.results().any(|(_, item)| item.kind == "Path")
+    }
+
+    pub fn has_file_names(&self) -> bool {
+        self.file_names().next().is_some()
+    }
+
+    pub fn copy_paths(&self) -> Option<String> {
+        unique_lines(self.paths())
+    }
+
+    pub fn copy_file_names(&self) -> Option<String> {
+        unique_lines(self.file_names())
+    }
+
     pub fn copy_marked(&self) -> Option<String> {
         self.copy_lines(self.marked_ids())
     }
@@ -925,41 +952,6 @@ pub(crate) fn bounded_query(query: String) -> String {
         query
     } else {
         crate::review_text::bounded_picker_filter(&query)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PathText {
-    Valid,
-    IncompleteKeycap,
-    Unsafe,
-}
-
-fn path_text(text: &str) -> PathText {
-    // All complete clusters use the shared scanner's validation. For a
-    // pending keycap, validate the rest too, even after the insertion point.
-    let mut pending = text.match_indices('\u{fe0f}').filter_map(|(i, selector)| {
-        let after = i + selector.len();
-        (matches!(text.as_bytes()[..i].last(), Some(b'#' | b'*' | b'0'..=b'9'))
-            && !text[after..].starts_with('\u{20e3}'))
-        .then_some(after)
-    });
-    if let Some(after) = pending.next() {
-        if pending.next().is_some() {
-            return PathText::Unsafe;
-        }
-        let mut complete = text.to_owned();
-        complete.insert(after, '\u{20e3}');
-        return if unsafe_path_text(&complete) {
-            PathText::Unsafe
-        } else {
-            PathText::IncompleteKeycap
-        };
-    }
-    if unsafe_path_text(text) {
-        PathText::Unsafe
-    } else {
-        PathText::Valid
     }
 }
 
@@ -2985,5 +2977,53 @@ mod tests {
         assert_eq!(picker.results().next().unwrap().1.hint(0), "Alt+1  ·  Path");
         picker.mark_limited();
         assert_eq!(picker.status(), "10 of 128 · Limited snapshot");
+    }
+
+    #[test]
+    fn file_names_are_distinct_after_stripping_only_valid_positions() {
+        let mut picker = QuickSelect::new();
+        assert!(!picker.has_file_names());
+        assert_eq!(picker.copy_file_names(), None);
+        picker.scan("src/İtem.RS:7:4 other/İtem.RS#L9 src/İtem.rs:2 README.md#L7");
+        picker.scan(r#"Program.cs(8,3): error "D:\My Files\主 程序.cs(21)" C:/src/Program.cs:8"#);
+        picker.scan(r#"\\host\share\sub\one.rs:2 //host/share/one.rs:9 C:\src/mixed.rs:3"#);
+        picker
+            .scan("https://site/name.rs#L4 file:///src/skip.rs ./file.rs:0 ./notes:todo ./folder/");
+        let original = picker.copy_all();
+        assert!(picker.has_file_names());
+        assert_eq!(
+            picker.copy_file_names().as_deref(),
+            Some("İtem.RS\nİtem.rs\nREADME.md\nProgram.cs\n主 程序.cs\none.rs\nmixed.rs\nfile.rs:0\nnotes:todo")
+        );
+        assert_eq!(picker.copy_all(), original);
+        for query in ["type:url", "line:7-", "no-such-directory", "-type:typo"] {
+            picker.filter(query);
+            assert!(!picker.has_file_names(), "{query}");
+            assert_eq!(picker.copy_file_names(), None, "{query}");
+        }
+        picker.filter("line:9");
+        assert_eq!(picker.copy_file_names().as_deref(), Some("İtem.RS\none.rs"));
+    }
+
+    #[test]
+    fn copy_paths_keeps_original_spelling_even_when_filters_use_a_folded_key() {
+        let mut picker = QuickSelect::new();
+        picker.scan("src/İ.rs:7 ./x.rs:0 src/İ.rs#L9 sandbox:/mnt/data/My%20Guide.md#L10");
+        picker.scan("https://example.test/lib.rs#L10 file:///other.rs 127.0.0.1:123");
+        assert!(picker.has_paths());
+        assert_eq!(
+            picker.copy_paths().as_deref(),
+            Some("src/İ.rs\n./x.rs:0\nsandbox:/mnt/data/My%20Guide.md")
+        );
+        assert_eq!(
+            picker.copy_file_names().as_deref(),
+            Some("İ.rs\nx.rs:0\nMy%20Guide.md")
+        );
+        picker.filter("line:9");
+        assert_eq!(picker.copy_paths().as_deref(), Some("src/İ.rs"));
+        assert_eq!(picker.copy_all().as_deref(), Some("src/İ.rs#L9"));
+        picker.filter("type:url");
+        assert!(!picker.has_paths());
+        assert_eq!(picker.copy_paths(), None);
     }
 }
