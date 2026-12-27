@@ -1363,7 +1363,7 @@ mod tests {
     #[test]
     fn search_worker_time_limited_uncaptured_resume_is_source_bound() {
         let (terminal, seq, id) = fixture(1, "needle");
-        let worker = worker(
+        let limited = worker(
             &terminal,
             SearchWorkerLimits {
                 max_duration: Duration::from_millis(5),
@@ -1371,15 +1371,32 @@ mod tests {
             },
         );
         let guard = terminal.lock();
-        worker.submit(seq, &id, "needle", options()).unwrap();
-        let first = finish(&worker);
-        assert_eq!(first.status, SearchFinishStatus::TimeLimit);
-        assert!(first.seal.is_none());
+        let uncaptured = || {
+            limited.submit(seq, &id, "needle", options()).unwrap();
+            let timed_out = finish(&limited);
+            assert_eq!(timed_out.status, SearchFinishStatus::TimeLimit);
+            assert!(timed_out.seal.is_none());
+            timed_out.continuation.unwrap()
+        };
+        // Even before the first capture, matching record IDs and contents
+        // must not let another terminal adopt the continuation.
+        let (other, _, _) = fixture(1, "needle");
+        let other_worker = worker(&other, SearchWorkerLimits::default());
+        assert_eq!(
+            other_worker.resume(uncaptured()),
+            Err(SearchSubmitError::DifferentSource)
+        );
+        let continuation = uncaptured();
         drop(guard);
-        worker.resume(first.continuation.unwrap()).unwrap();
-        let second = finish(&worker);
-        assert_eq!(second.status, SearchFinishStatus::Complete);
-        assert_eq!(second.hits.len(), 1);
+
+        // Only the forced timeout needs a 5 ms window. Resume against the
+        // same source with the normal budget, including thread scheduling.
+        let resumed = worker(&terminal, SearchWorkerLimits::default());
+        resumed.resume(continuation).unwrap();
+        let result = finish(&resumed);
+        assert_eq!(result.status, SearchFinishStatus::Complete);
+        assert!(result.seal.is_some());
+        assert_eq!(result.hits.len(), 1);
     }
 
     #[test]
