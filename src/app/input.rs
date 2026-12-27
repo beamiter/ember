@@ -5514,7 +5514,7 @@ mod tests {
         assert!(keys.copy_paths && keys.copy_file_names);
         let mut enter = vec![paths.clone()];
         let (actions, owned) = take_palette_batch(&mut enter, &mut keys);
-        assert_eq!(actions, [paths.clone()]);
+        assert_eq!(actions, std::slice::from_ref(&paths));
         assert!(owned && enter.is_empty());
         let ime = Event::Ime(egui::ImeEvent::Commit("字".into()));
         let mut events = vec![names.clone(), Event::Text("n".into()), ime.clone()];
@@ -5522,7 +5522,7 @@ mod tests {
         let mut keys = PaletteKeys::quick(&bindings, false);
         assert_eq!(
             take_palette_batch(&mut events, &mut keys).0,
-            [names.clone()]
+            std::slice::from_ref(&names)
         );
         assert_eq!(events, [ime]);
         let mut repeated = vec![key(Key::N, Modifiers::ALT, true), Event::Text("n".into())];
