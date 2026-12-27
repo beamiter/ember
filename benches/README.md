@@ -116,3 +116,23 @@ case-sensitive searches for an absent literal with native graphemes enabled.
 32-row grid with plain ASCII or with combining marks and wide characters.
 Each iteration reuses the same Find state after one warm-up scan. The cost of
 constructing the terminal and the first scan are excluded.
+
+## Standalone block search probes
+
+Build the test libraries once, then run these from the repository root.
+
+```bash
+cargo test --locked -p ember --lib --no-run
+python3 -B scripts/test-raw-search-chunks.py --deps target/debug
+python3 -B scripts/test-block-history-window.py --deps target/debug
+```
+
+For a custom Cargo target directory, pass the matching profile directory.
+The scripts also accept a flat directory of compiled dependencies. With
+per-unit Cargo outputs, the harness reads the latest Ember library test
+fingerprint to select compatible dependencies.
+
+The controller harness compiles the probe at Rust optimization level 1 with
+debug assertions and overflow checks enabled. It uses the production time
+limits. Run it on an idle machine to reduce scheduling noise. Add
+`--allocation-probe` to either script to check bounded memory use.
