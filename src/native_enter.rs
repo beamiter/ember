@@ -1,6 +1,6 @@
-//! Physical Enter ownership at the native window boundary. No timing or repeat
-//! metadata is used: physical identity and conservative native focus snapshots
-//! control ownership; only real releases can clear it.
+//! Physical key ownership at the native window boundary. Enter uses physical
+//! identity and conservative focus snapshots. Quick Select also tracks held
+//! text keys so closing a picker does not redirect their repeats to the PTY.
 use std::collections::HashSet;
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 
@@ -8,6 +8,7 @@ use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 pub(crate) struct NativeEnterOwnership {
     pressed: HashSet<PhysicalKey>,
     owned: HashSet<PhysicalKey>,
+    quick_text: HashSet<PhysicalKey>,
 }
 
 impl NativeEnterOwnership {
@@ -17,7 +18,23 @@ impl NativeEnterOwnership {
 
     /// True consumes only a press. Every release still reaches egui so its
     /// logical key state cannot remain down after the original press it saw.
-    pub fn observe(&mut self, event: &winit::event::KeyEvent, synthetic: bool) -> bool {
+    pub fn observe(
+        &mut self,
+        event: &winit::event::KeyEvent,
+        synthetic: bool,
+        quick: bool,
+    ) -> bool {
+        if !synthetic
+            && self.quick_repeat(
+                event.physical_key,
+                event.state.is_pressed(),
+                event.repeat,
+                quick,
+                matches!(event.logical_key, Key::Character(_)),
+            )
+        {
+            return true;
+        }
         let is_enter = matches!(event.logical_key, Key::Named(NamedKey::Enter))
             || matches!(
                 event.physical_key,
@@ -29,6 +46,28 @@ impl NativeEnterOwnership {
             synthetic,
             is_enter,
         )
+    }
+
+    // The logical key and modifiers may change after the shortcut. Allow
+    // normal filter typing while the picker is open. An actual release or a
+    // fresh press after a lost release returns this key to its usual owner.
+    fn quick_repeat(
+        &mut self,
+        key: PhysicalKey,
+        pressed: bool,
+        repeat: bool,
+        quick: bool,
+        character: bool,
+    ) -> bool {
+        if !pressed || !repeat {
+            if pressed && quick && character {
+                self.quick_text.insert(key);
+            } else {
+                self.quick_text.remove(&key);
+            }
+            return false;
+        }
+        !quick && self.quick_text.contains(&key)
     }
 
     fn transition(
@@ -78,6 +117,24 @@ mod tests {
     use super::*;
     const MAIN: PhysicalKey = PhysicalKey::Code(KeyCode::Enter);
     const PAD: PhysicalKey = PhysicalKey::Code(KeyCode::NumpadEnter);
+
+    #[test]
+    fn quick_select_claims_repeats_until_release_without_swallowing_fresh_text() {
+        let mut state = NativeEnterOwnership::default();
+        for code in [KeyCode::Digit1, KeyCode::Numpad2, KeyCode::KeyN] {
+            let key = PhysicalKey::Code(code);
+            assert!(!state.quick_repeat(key, true, false, true, true));
+            assert!(!state.quick_repeat(key, true, true, true, true));
+            assert!(state.quick_repeat(key, true, true, false, false));
+            assert!(!state.quick_repeat(MAIN, true, true, false, false));
+            assert!(!state.quick_repeat(key, false, false, false, false));
+            assert!(!state.quick_repeat(key, true, true, false, true));
+            // Focus loss can hide the actual release.
+            assert!(!state.quick_repeat(key, true, false, true, true));
+            assert!(!state.quick_repeat(key, true, false, false, true));
+            assert!(!state.quick_repeat(key, true, true, false, true));
+        }
+    }
 
     #[test]
     fn overlapping_enters_stay_owned_in_both_release_orders() {

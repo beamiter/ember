@@ -236,6 +236,8 @@ enum Confirmation {
     Slot(usize),
     AllMatches,
     JsonMatches,
+    Paths,
+    FileNames,
     Mark { range: bool },
     MarkedMatches,
 }
@@ -1462,6 +1464,18 @@ impl CommandPalette {
         }
     }
 
+    pub fn request_copy_paths(&mut self) {
+        if self.can_refresh_quick_select() {
+            self.confirm_requested = Some(Confirmation::Paths);
+        }
+    }
+
+    pub fn request_copy_file_names(&mut self) {
+        if self.can_refresh_quick_select() {
+            self.confirm_requested = Some(Confirmation::FileNames);
+        }
+    }
+
     pub fn request_toggle_mark(&mut self) {
         if self.can_refresh_quick_select() {
             self.confirm_requested = Some(Confirmation::Mark { range: false });
@@ -1719,6 +1733,8 @@ impl CommandPalette {
                 Confirmation::Slot(position) => picker.copy_at(position),
                 Confirmation::AllMatches => picker.copy_all(),
                 Confirmation::JsonMatches => picker.copy_json(),
+                Confirmation::Paths => picker.copy_paths(),
+                Confirmation::FileNames => picker.copy_file_names(),
                 Confirmation::MarkedMatches => picker.copy_marked(),
                 Confirmation::Mark { range } => {
                     let (id, _) = picker.results().nth(self.selected_index)?;
@@ -1787,11 +1803,16 @@ impl CommandPalette {
         });
         self.query_widget_id = Some(response.id);
         self.query_preedit = composing;
-        // Pointer activation owns the frame. A mark shortcut also needs the
-        // filter's own focus and a settled IME, including the commit frame.
-        let marking = matches!(
+        // Mark and file shortcuts need the filter's own focus and a settled
+        // IME, including the commit frame. Pointer activation owns the frame.
+        let needs_query = matches!(
             self.confirm_requested,
-            Some(Confirmation::Mark { .. } | Confirmation::MarkedMatches)
+            Some(
+                Confirmation::Mark { .. }
+                    | Confirmation::MarkedMatches
+                    | Confirmation::Paths
+                    | Confirmation::FileNames
+            )
         );
         if !self.query_ready(ui.ctx())
             || (self.quick_select.is_some()
@@ -1801,12 +1822,12 @@ impl CommandPalette {
                         matches!(event, egui::Event::PointerButton { .. })
                             || matches!(event, egui::Event::AccessKitActionRequest(request)
                                 if request.action == egui::accesskit::Action::Click)
-                            || (marking
+                            || (needs_query
                                 && matches!(event, egui::Event::Ime(_))
                                 && !ime_lifecycle(event))
                     })
                 }))
-            || (marking && !response.has_focus())
+            || (needs_query && !response.has_focus())
         {
             self.confirm_requested = None;
         } else if matches!(self.confirm_requested, Some(Confirmation::Selected))

@@ -204,6 +204,37 @@ fn quick_copy_buttons(
     }
 }
 
+fn quick_file_buttons(
+    ui: &mut egui::Ui,
+    picker: &crate::quick_select::QuickSelect,
+    shortcuts: super::input::PaletteKeys,
+) -> Option<String> {
+    let paths = ui
+        .add_enabled(picker.has_paths(), egui::Button::new("Copy paths"))
+        .on_hover_text(if shortcuts.copy_paths {
+            "Copy unique filtered paths without line or column numbers (Ctrl+Shift+Enter)"
+        } else {
+            "Copy unique filtered paths without line or column numbers"
+        })
+        .clicked();
+    let names = ui
+        .add_enabled(
+            picker.has_file_names(),
+            egui::Button::new("Copy file names"),
+        )
+        .on_hover_text(if shortcuts.copy_file_names {
+            "Copy unique file names from filtered paths (Alt+N)"
+        } else {
+            "Copy unique file names from filtered paths"
+        })
+        .clicked();
+    match (paths, names) {
+        (true, false) => picker.copy_paths(),
+        (false, true) => picker.copy_file_names(),
+        _ => None,
+    }
+}
+
 /// A popup has its own UI and does not inherit the editor's disabled state.
 /// Retire the whole popup on blur or preedit, including pending releases.
 fn quick_menu(
@@ -308,8 +339,10 @@ fn quick_select_results(
     let mark_key = shortcuts.toggle_mark;
     let copy_key = shortcuts.copy_marked;
     let font_size = crate::theme::workspace_font_size(ui);
+    // Keep Files alongside the other copy actions. If the footer wraps
+    // below its reserved line, the last menu drops out of short windows.
     let collapsed =
-        ui.available_width() < 29.0 * font_size || ui.available_height() < 12.0 * font_size;
+        ui.available_width() < 33.0 * font_size || ui.available_height() < 12.0 * font_size;
     let wide = ui.available_width() >= 41.0 * font_size;
     let short = ui.available_height() < 10.0 * font_size;
     let anchor = picker.mark_anchor();
@@ -356,7 +389,10 @@ fn quick_select_results(
                 quick_menu(ui, "Copy", window.with("copy-menu"), gesture, |ui| {
                     let subset = quick_copy_buttons(ui, picker, true, copy_key);
                     ui.separator();
-                    copy = subset.or(quick_copy_buttons(ui, picker, false, copy_key));
+                    let matches = quick_copy_buttons(ui, picker, false, copy_key);
+                    copy = subset
+                        .or(matches)
+                        .or(quick_file_buttons(ui, picker, shortcuts));
                     if copy.is_some() {
                         ui.close();
                     }
@@ -583,9 +619,19 @@ fn quick_select_results(
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
                         |ui| {
+                            if !wide {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.spacing_mut().button_padding.x = 3.0;
+                            }
                             if let Some(value) = quick_copy_buttons(ui, picker, false, copy_key) {
                                 copy = Some(value);
                             }
+                            quick_menu(ui, "Files", window.with("files-menu"), filter, |ui| {
+                                if let Some(value) = quick_file_buttons(ui, picker, shortcuts) {
+                                    copy = Some(value);
+                                    ui.close();
+                                }
+                            });
                         },
                     );
                 }
@@ -598,13 +644,9 @@ fn quick_select_results(
             } else {
                 ""
             };
-            let marked_copy = if copy_key {
-                "Alt+Enter Copy marked · "
-            } else {
-                ""
-            };
+            let marked_copy = if copy_key { "Alt+Enter Marked · " } else { "" };
             let hints = if ui.available_width() >= 44.0 * font_size {
-                format!("{mark}{range}{marked_copy}Enter Copy · F5 Refresh · Esc Close")
+                format!("{mark}{range}{marked_copy}Enter Copy · F5 Refresh · Esc")
             } else {
                 format!("{mark}{range}{marked_copy}Enter Copy")
             };
@@ -8325,6 +8367,8 @@ mod tests {
             ("Marks", "Mark all", None),
             ("Marks", "Clear visible", None),
             ("Copy", "Copy JSON", Some(r#"["./main.rs","./test.py"]"#)),
+            ("Copy", "Copy paths", Some("./main.rs\n./test.py")),
+            ("Copy", "Copy file names", Some("main.rs\ntest.py")),
         ] {
             let output = frame(vec![]).0;
             let row = quick_button(&output, "Mark ./main.rs");
@@ -8346,7 +8390,8 @@ mod tests {
         for (width, menu, label, popup) in [
             (300.0, "Marks", "Invert", "marks-menu"),
             (300.0, "Copy", "Copy matches", "copy-menu"),
-            (460.0, "More", "Invert", "more-marks"),
+            (520.0, "More", "Invert", "more-marks"),
+            (700.0, "Files", "Copy file names", "files-menu"),
         ] {
             let ctx = egui::Context::default();
             ctx.enable_accesskit();

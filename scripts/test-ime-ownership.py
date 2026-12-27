@@ -36,13 +36,13 @@ fixture=r'''
 use std::cell::{RefCell,RefMut};use std::sync::Arc;
 extern crate self as winit;
 pub mod keyboard {
-#[derive(Clone,Copy,PartialEq,Eq,Hash)]pub enum KeyCode{Enter,NumpadEnter,KeyA}
+#[derive(Clone,Copy,PartialEq,Eq,Hash)]pub enum KeyCode{Enter,NumpadEnter,KeyA,KeyN,Digit1,Numpad2}
 #[derive(Clone,Copy,PartialEq,Eq,Hash)]pub enum PhysicalKey{Code(KeyCode)}
-pub enum NamedKey{Enter}pub enum Key{Named(NamedKey)}
+pub enum NamedKey{Enter}pub enum Key{Named(NamedKey),Character(&'static str)}
 }
 pub mod event {
 pub struct State(pub bool);impl State{pub fn is_pressed(&self)->bool{self.0}}
-pub struct KeyEvent{pub logical_key:crate::keyboard::Key,pub physical_key:crate::keyboard::PhysicalKey,pub state:State}
+pub struct KeyEvent{pub logical_key:crate::keyboard::Key,pub physical_key:crate::keyboard::PhysicalKey,pub state:State,pub repeat:bool}
 }
 #[path="ROOT/src/native_enter.rs"]mod native_enter;
 
@@ -70,7 +70,22 @@ struct Manager{sessions:Vec<Session>,active_index:usize,previous_session_id:Opti
 impl Manager{fn sessions(&self)->&[Session]{&self.sessions}fn active_index(&self)->usize{self.active_index}fn get_active_session_mut(&mut self)->&mut Session{&mut self.sessions[self.active_index]} SWITCH}
 struct Organism;impl Organism{fn accepted_input(&mut self,_:&str){}}
 #[derive(Default)]struct Native{claims:usize,tracker:native_enter::NativeEnterOwnership}impl Native{fn claim_pressed(&mut self){self.claims+=1;self.tracker.claim_pressed();}
-fn observe(&mut self,pressed:bool)->bool{self.tracker.observe(&event::KeyEvent{logical_key:keyboard::Key::Named(keyboard::NamedKey::Enter),physical_key:keyboard::PhysicalKey::Code(keyboard::KeyCode::Enter),state:event::State(pressed)},false)}}
+fn observe(&mut self,pressed:bool)->bool{self.tracker.observe(&event::KeyEvent{logical_key:keyboard::Key::Named(keyboard::NamedKey::Enter),physical_key:keyboard::PhysicalKey::Code(keyboard::KeyCode::Enter),state:event::State(pressed),repeat:false},false,false)}}
+#[test]
+fn production_quick_select_synthetic_release_does_not_redirect_a_held_key() {
+    let mut native = Native::default();
+    let mut send = |pressed, repeat, synthetic, quick| native.tracker.observe(&event::KeyEvent {
+        logical_key: keyboard::Key::Character("n"),
+        physical_key: keyboard::PhysicalKey::Code(keyboard::KeyCode::KeyN),
+        state: event::State(pressed), repeat,
+    }, synthetic, quick);
+    assert!(!send(true, false, false, true));
+    assert!(!send(false, false, true, false));
+    assert!(send(true, true, false, false));
+    assert!(!send(false, false, false, false));
+    assert!(!send(true, false, false, false));
+    assert!(!send(true, true, false, false));
+}
 #[derive(Clone,Copy)]struct Pos(f32);#[derive(Clone,Copy)]struct Rect(f32,f32);impl Rect{fn contains(&self,p:Pos)->bool{p.0>=self.0&&p.0<self.1}}
 struct Pane{rect:Rect,session_idx:usize}struct Layout{panes:Vec<Pane>}impl Layout{fn panes(&self)->&[Pane]{&self.panes}fn divider_at(&self,_:Pos)->Option<()>{None}}
 struct Renderer { last_content_terminal: Option<usize>, last_content_rect: Option<Rect> }

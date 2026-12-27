@@ -7139,7 +7139,11 @@ impl eframe::App for TerminalApp {
         is_synthetic: bool,
     ) -> bool {
         viewport_id == egui::ViewportId::ROOT
-            && self.native_enter_ownership.observe(event, is_synthetic)
+            && self.native_enter_ownership.observe(
+                event,
+                is_synthetic,
+                self.command_palette.quick_select.is_some(),
+            )
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {

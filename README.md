@@ -1549,6 +1549,7 @@ Defaults include:
 | Find and replace selection | `Ctrl+Alt+R` |
 | Command palette | `Ctrl+Shift+P` |
 | Quick Select to copy a path, URL, address, hash or UUID | `Ctrl+Shift+Space` |
+| Copy filtered paths or file names in Quick Select | `Ctrl+Shift+Enter` or `Alt+N` |
 | Settings | `Ctrl+Shift+O` |
 | Toggle sidebar | `Ctrl+\` |
 | Left/right / top/bottom split | `Ctrl+Shift+E` / `Ctrl+Shift+D` |
@@ -1762,6 +1763,19 @@ matches from this pane when it opens. Filter by text or type, e.g. `path`,
 to copy. `Alt+1` through `Alt+9` copy the corresponding filtered item.
 `Ctrl+Enter` copies all matches once each, one per line. `Shift+Enter` copies
 all matches as a JSON array. `Esc` cancels.
+
+Choose **Files** or, in a small window, **Copy** to export paths from the
+filtered list. `Ctrl+Shift+Enter` copies paths without line or column numbers.
+`Alt+N` copies just the file names. Both skip other types, preserve spelling
+and keep the first occurrence of each value, one per line. For example,
+`src/main.rs:8:2` and `tests/main.rs#L9` yield two paths and one file name,
+`main.rs`. Marks do not change these exports. Hidden results stay excluded.
+
+These shortcuts work with the filter focused. The default `Ctrl+Shift+Enter`
+still zooms a pane outside Quick Select. If you have assigned another action
+to either shortcut, use the menu. After copying, release the main key before
+typing it again. Its repeats stay out of the terminal even if you lift the
+modifiers first.
 
 To copy a subset, tick the boxes beside the values or press `Alt+M` on each
 highlighted row. Clicking the value itself still copies that one item.
