@@ -2609,6 +2609,13 @@ impl TerminalRenderer {
         )
     }
 
+    /// Top of a displayed row in pane coordinates, including the same padding
+    /// and canvas translation as terminal text and selection.
+    pub fn projected_row_top(&self, area: egui::Rect, row: usize) -> f32 {
+        let (content, _) = self.layout_rects(area);
+        self.canvas_row_span(content, row, self.line_height).0
+    }
+
     fn canvas_row_content(&self, content: egui::Rect, row: usize) -> egui::Rect {
         content.translate(egui::vec2(
             0.0,

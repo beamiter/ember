@@ -11,7 +11,7 @@ pub struct TranscriptCanvas {
     initialized: bool,
     resume_pending: bool,
     resume_input: Vec<ResumeInput>,
-    keyboard_pages: Vec<isize>,
+    keyboard_pages: Vec<(isize, Option<usize>)>,
     expected_offset: usize,
     document_rows: usize,
     projection_revision: u64,
@@ -154,7 +154,14 @@ impl TranscriptCanvas {
     /// in the same UI frame as PageUp.
     pub fn page_on_present(&mut self, rows: isize) {
         self.live_history_press = false;
-        self.keyboard_pages.push(rows);
+        self.keyboard_pages.push((rows, None));
+    }
+
+    /// Only the page crossing a live Codex overlay needs a smaller stride.
+    /// Multiple keys in the same frame are resolved in order at presentation.
+    pub fn reader_page_on_present(&mut self, rows: isize, native_rows: usize) {
+        self.live_history_press = false;
+        self.keyboard_pages.push((rows, Some(native_rows)));
     }
 
     /// Rebase against the terminal's stable reading anchor before advancing.
@@ -271,7 +278,11 @@ impl TranscriptCanvas {
             } else {
                 offset_rows as f64 * height
             };
-            for rows in pages {
+            for (rows, reader_rows) in pages {
+                let rows = reader_rows.map_or(rows, |native| {
+                    let offset = (position / height).round() as usize;
+                    jterm_core::codex_conversation::reader_page_delta(offset, rows, native)
+                });
                 position = (position + rows as f64 * height).clamp(0.0, max);
             }
             self.motion.jump_to(position);
@@ -363,6 +374,25 @@ mod tests {
         t: f64,
     ) -> CanvasPresentation {
         canvas.present(offset, rows, rows as u64, 20, 80, follow, 20.0, t, false)
+    }
+
+    #[test]
+    fn reader_pages_apply_the_short_stride_only_at_the_live_boundary() {
+        let mut canvas = TranscriptCanvas::default();
+        present(&mut canvas, 0, 100, true, 0.0);
+        for _ in 0..3 {
+            canvas.reader_page_on_present(18, 8);
+        }
+        let older = present(&mut canvas, 0, 100, true, 0.016);
+        assert_eq!(older.offset_rows, 6 + 18 * 2);
+        assert!(!older.follows_live);
+        for _ in 0..2 {
+            canvas.reader_page_on_present(-18, 8);
+        }
+        let near = present(&mut canvas, older.offset_rows, 100, false, 0.032);
+        assert_eq!(near.offset_rows, 6);
+        canvas.reader_page_on_present(-18, 8);
+        assert!(present(&mut canvas, 6, 100, false, 0.048).follows_live);
     }
 
     #[test]

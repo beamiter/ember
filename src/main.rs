@@ -8883,12 +8883,12 @@ impl eframe::App for TerminalApp {
                     else {
                         continue;
                     };
-                    let (rows, alt_screen, inline_reading) = {
+                    let (rows, alt_screen, inline_scope) = {
                         let terminal = session.terminal.lock();
                         (
                             terminal.get_dimensions().1,
                             terminal.is_alt_buffer_active(),
-                            terminal.inline_cli_scope_floor().is_some(),
+                            terminal.inline_text_scope(),
                         )
                     };
                     if !crate::ui::viewport_owns_page_key(*key, *modifiers, alt_screen) {
@@ -8902,18 +8902,36 @@ impl eframe::App for TerminalApp {
                         .and_then(|index| self.pane_renderers.get(index))
                         .unwrap_or(&self.renderer);
                     let viewport = projected_viewport_for_session(session, renderer);
-                    if viewport.is_transformed() {
-                        if inline_reading
-                            && session
-                                .terminal
-                                .lock()
-                                .kitty_graphics
-                                .get_placements()
-                                .is_empty()
-                            && renderer.native_vim9_identity.is_none()
-                        {
+                    let reader_rows = codex_gui::native_page_rows(
+                        ctx,
+                        &session.metadata.session_id,
+                        inline_scope,
+                    );
+                    if viewport.is_transformed()
+                        && inline_scope.is_some()
+                        && session
+                            .terminal
+                            .lock()
+                            .kitty_graphics
+                            .get_placements()
+                            .is_empty()
+                        && renderer.native_vim9_identity.is_none()
+                    {
+                        if let Some(native_rows) = reader_rows {
+                            session
+                                .transcript_canvas
+                                .reader_page_on_present(amount, native_rows);
+                        } else {
                             session.transcript_canvas.page_on_present(amount);
-                        } else if !session.transcript_canvas.page(amount, renderer.line_height) {
+                        }
+                        ctx.request_repaint();
+                        continue;
+                    }
+                    let amount = reader_rows.map_or(amount, |n| {
+                        codex_conversation::reader_page_delta(viewport.scroll_offset(), amount, n)
+                    });
+                    if viewport.is_transformed() {
+                        if !session.transcript_canvas.page(amount, renderer.line_height) {
                             session.projection_view_state.scroll(amount, &viewport);
                         }
                     } else {

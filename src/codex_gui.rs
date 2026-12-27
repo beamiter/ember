@@ -4,6 +4,9 @@ use crate::immersive_command::{codex_argv, codex_command};
 use crate::terminal::TerminalState;
 use eframe::egui::{self, Rect};
 
+const NATIVE_ROWS: usize = 8;
+type Scope = (u64, Option<u64>);
+
 pub(crate) struct View {
     conversation: Conversation,
     rect: Rect,
@@ -16,6 +19,24 @@ fn rect_key(session: &str) -> egui::Id {
 }
 fn raw_key(session: &str) -> egui::Id {
     egui::Id::new(("codex-conversation-raw", session))
+}
+fn page_key(session: &str) -> egui::Id {
+    egui::Id::new(("codex-conversation-page", session))
+}
+
+/// Keep the last live presentation while reading history, so a PageDown
+/// from an arbitrary scrollbar position can approach the overlay in steps.
+pub(crate) fn native_page_rows(
+    ctx: &egui::Context,
+    session: &str,
+    scope: Option<Scope>,
+) -> Option<usize> {
+    let active = scope?;
+    ctx.data(|data| {
+        (data.get_temp::<Scope>(page_key(session)) == Some(active)
+            && !data.get_temp::<bool>(raw_key(session)).unwrap_or(false))
+        .then_some(NATIVE_ROWS)
+    })
 }
 pub(crate) fn owns_pointer(ctx: &egui::Context, session: &str) -> bool {
     ctx.input(|input| input.pointer.hover_pos())
@@ -61,16 +82,67 @@ fn native_control(row: &str) -> bool {
         })
 }
 
+pub(crate) struct Pane<'a> {
+    pub area: Rect,
+    pub renderer: &'a crate::ui::TerminalRenderer,
+    pub viewport: &'a crate::terminal::ProjectedViewport,
+    pub in_history: bool,
+}
+
 pub(crate) fn prepare(
     ctx: &egui::Context,
     terminal: &TerminalState,
     session: &str,
-    area: Rect,
-    line_height: f32,
     shell_pid: i32,
+    pane: Pane<'_>,
 ) -> Option<View> {
-    ctx.data_mut(|data| data.remove::<Rect>(rect_key(session)));
-    let floor = terminal.inline_cli_scope_floor()?;
+    prepare_at(
+        ctx,
+        terminal,
+        session,
+        shell_pid,
+        pane.in_history,
+        |row, keep| {
+            let height = pane.renderer.line_height;
+            // The extra canvas row, block chrome and padding can move the native
+            // grid relative to the pane. Split at the actual first uncovered row.
+            let id =
+                terminal.raw_row_id_at_absolute(terminal.scrollback.len().checked_add(row)?)?;
+            let (display, _) = pane.viewport.raw_row_view_bounds(id)?;
+            let top = pane.renderer.projected_row_top(pane.area, display);
+            if top < pane.area.top() + 4.0 * height
+                || top + keep as f32 * height > pane.area.bottom() + 0.5
+            {
+                return None;
+            }
+            Some(Rect::from_min_max(
+                pane.area.min,
+                egui::pos2(pane.area.right(), top),
+            ))
+        },
+    )
+}
+
+fn prepare_at(
+    ctx: &egui::Context,
+    terminal: &TerminalState,
+    session: &str,
+    shell_pid: i32,
+    in_history: bool,
+    bounds: impl FnOnce(usize, usize) -> Option<Rect>,
+) -> Option<View> {
+    let scope = terminal.inline_text_scope();
+    let in_history = in_history || terminal.scroll_offset > 0;
+    ctx.data_mut(|data| {
+        data.remove::<Rect>(rect_key(session));
+        if !in_history || scope.is_none() {
+            data.remove::<Scope>(page_key(session));
+        }
+    });
+    let (floor, epoch) = scope?;
+    if in_history {
+        return None;
+    }
     let detected = if let Some(command) = terminal.running_command() {
         codex_command(command)
     } else {
@@ -86,17 +158,17 @@ pub(crate) fn prepare(
                 found
             })
     };
-    if terminal.is_alt_buffer_active() || terminal.scroll_offset > 0 || !detected {
+    if terminal.is_alt_buffer_active() || !detected {
         return None;
     }
     let rows = terminal.vt.screen.grid.rows();
     // Leave input, status and permission prompts in the original terminal, and
     // never cover the active cursor row on short sessions.
-    let keep = 8usize.min(rows.saturating_sub(1));
+    let keep = NATIVE_ROWS.min(rows.saturating_sub(1));
     let cursor_row = terminal.vt.screen.cursor_row;
     let max_overlay_rows = rows.saturating_sub(keep);
     let overlay_rows = max_overlay_rows.min(cursor_row.saturating_sub(1));
-    if overlay_rows < 4 || area.height() + 0.5 < (overlay_rows + keep) as f32 * line_height {
+    if overlay_rows < 4 {
         return None;
     }
     let end = terminal.total_lines_scrolled + overlay_rows.saturating_sub(1) as u64;
@@ -109,13 +181,8 @@ pub(crate) fn prepare(
         return None;
     }
     let lines: Vec<String> = extracted.text.lines().map(str::to_owned).collect();
-    let conversation = crate::codex_conversation::project(&lines);
-    if conversation.blocked
-        || (conversation.groups == 0
-            && !lines
-                .iter()
-                .any(|line| !crate::codex_conversation::links(line).is_empty()))
-    {
+    let conversation = crate::codex_conversation::project_reader(&lines);
+    if conversation.blocked || conversation.items.is_empty() {
         return None;
     }
     // project() checks only its last 18 logical lines for modals. Check
@@ -166,10 +233,7 @@ pub(crate) fn prepare(
     {
         return None;
     }
-    let rect = Rect::from_min_max(
-        area.min,
-        egui::pos2(area.right(), area.top() + overlay_rows as f32 * line_height),
-    );
+    let rect = bounds(overlay_rows, keep)?;
     let raw = ctx
         .data(|data| data.get_temp::<bool>(raw_key(session)))
         .unwrap_or(false);
@@ -178,7 +242,12 @@ pub(crate) fn prepare(
     } else {
         rect
     };
-    ctx.data_mut(|data| data.insert_temp(rect_key(session), hit_rect));
+    ctx.data_mut(|data| {
+        data.insert_temp(rect_key(session), hit_rect);
+        if !raw {
+            data.insert_temp(page_key(session), (floor, epoch));
+        }
+    });
     Some(View {
         conversation,
         rect,
@@ -293,6 +362,29 @@ fn body(ui: &mut egui::Ui, text: &str, target: &mut Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prepare(
+        ctx: &egui::Context,
+        terminal: &TerminalState,
+        session: &str,
+        area: Rect,
+        line_height: f32,
+        shell_pid: i32,
+        in_history: bool,
+    ) -> Option<View> {
+        prepare_at(
+            ctx,
+            terminal,
+            session,
+            shell_pid,
+            in_history,
+            |row, keep| {
+                let top = area.top() + row as f32 * line_height;
+                (top + keep as f32 * line_height <= area.bottom() + 0.5)
+                    .then(|| Rect::from_min_max(area.min, egui::pos2(area.right(), top)))
+            },
+        )
+    }
     #[test]
     fn codex_command_scope_does_not_enable_for_unrelated_tools() {
         for command in [
@@ -351,16 +443,97 @@ mod tests {
     }
 
     #[test]
+    fn reader_clip_starts_the_footer_on_the_exact_projected_row() {
+        let ctx = egui::Context::default();
+        let mut terminal = fixture(false);
+        let viewport =
+            terminal.projected_viewport(crate::terminal::HistoryProjection::identity(), false);
+        let mut renderer = crate::ui::TerminalRenderer::new(
+            14.0,
+            8.0,
+            1.0,
+            crate::config::ScrollbarVisibility::Auto,
+            crate::theme::Theme::default(),
+        );
+        renderer.line_height = 20.0;
+        renderer.padding = 8.0;
+        let area = Rect::from_min_size(egui::pos2(40.0, 60.0), egui::vec2(800.0, 616.0));
+        for translation in [0.0, 3.5] {
+            renderer.canvas_geometry.translation = translation;
+            renderer.canvas_geometry.margin = translation > 0.0;
+            let pane = Pane {
+                area,
+                renderer: &renderer,
+                viewport: &viewport,
+                in_history: false,
+            };
+            let view = super::prepare(&ctx, &terminal, "owner", 0, pane).unwrap();
+            let expected = 60.0 + 8.0 + 22.0 * 20.0 - translation;
+            assert_eq!(view.rect.bottom(), expected);
+            assert_eq!(view.native_clip(area).top(), expected);
+        }
+    }
+
+    #[test]
+    fn cli_path_logs_keep_all_native_rows_and_real_replies_restore_the_reader() {
+        let ctx = egui::Context::default();
+        let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut terminal = start_cli(90, 30);
+        for i in 0..300 {
+            terminal.process_input(
+                format!("ROW {i} 编译 ./src/路径/测试.rs:42:11 👩🏽‍💻tail e\u{301}\r\n").as_bytes(),
+            );
+        }
+        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0, false).is_none());
+        assert!(native_page_rows(&ctx, "owner", terminal.inline_text_scope()).is_none());
+        terminal.process_input("• See src/main.rs\r\n".as_bytes());
+        terminal.process_input(b"\r\n".repeat(NATIVE_ROWS).as_slice());
+        let view = prepare(&ctx, &terminal, "owner", area, 20.0, 0, false).unwrap();
+        assert_eq!(view.conversation.groups, 0);
+        assert_eq!(view.native_clip(area).height(), 160.0);
+    }
+
+    #[test]
+    fn projected_history_releases_the_pointer_and_remembers_only_the_owning_reader() {
+        let ctx = egui::Context::default();
+        let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let terminal = fixture(false);
+        let scope = terminal.inline_text_scope();
+        let rows = || native_page_rows(&ctx, "owner", scope);
+        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0, false).is_some());
+        assert_eq!(rows(), Some(NATIVE_ROWS));
+        assert_eq!(terminal.scroll_offset, 0);
+        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0, true).is_none());
+        assert!(ctx
+            .data(|data| data.get_temp::<Rect>(rect_key("owner")))
+            .is_none());
+        assert_eq!(rows(), Some(NATIVE_ROWS));
+        assert_eq!(native_page_rows(&ctx, "other", scope), None);
+        assert_eq!(native_page_rows(&ctx, "owner", Some((0, Some(99)))), None);
+        assert_eq!(native_page_rows(&ctx, "owner", None), None);
+        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0, false).is_some());
+        ctx.data_mut(|data| data.insert_temp(raw_key("owner"), true));
+        assert_eq!(rows(), None);
+        assert!(
+            prepare(&ctx, &terminal, "owner", area, 20.0, 0, false)
+                .unwrap()
+                .raw
+        );
+        assert_eq!(rows(), None);
+    }
+
+    #[test]
     fn real_cli_projection_keeps_native_composer_and_exposes_raw_toggle() {
         let ctx = egui::Context::default();
         let terminal = fixture(false);
         let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
-        let view = prepare(&ctx, &terminal, "owner", area, 20.0, 0).expect("Codex tool group");
+        let view =
+            prepare(&ctx, &terminal, "owner", area, 20.0, 0, false).expect("Codex tool group");
         assert!(!view.raw);
         assert!(view.conversation.groups > 0);
         assert_eq!(view.native_clip(area).height(), 160.0);
         ctx.data_mut(|data| data.insert_temp(raw_key("owner"), true));
-        let raw = prepare(&ctx, &terminal, "owner", area, 20.0, 0).unwrap();
+        let raw = prepare(&ctx, &terminal, "owner", area, 20.0, 0, false).unwrap();
         assert!(raw.raw);
         assert_eq!(raw.native_clip(area), area);
         assert_eq!(
@@ -375,10 +548,10 @@ mod tests {
     fn approval_in_native_bottom_and_alternate_screen_restore_the_original_view() {
         let ctx = egui::Context::default();
         let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
-        assert!(prepare(&ctx, &fixture(true), "owner", area, 20.0, 0).is_none());
+        assert!(prepare(&ctx, &fixture(true), "owner", area, 20.0, 0, false).is_none());
         let mut terminal = fixture(false);
         terminal.process_input(b"\x1b[?1049h");
-        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0).is_none());
+        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0, false).is_none());
     }
 
     #[test]
@@ -390,10 +563,10 @@ mod tests {
         for _ in 0..32 {
             terminal.process_input("  命令详情\r\n".as_bytes());
         }
-        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0).is_some());
+        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0, false).is_some());
         // Replace a prose line with a live approval above both 18-line tails.
         terminal.process_input("\x1b7\x1b[6;1H\x1b[2K是否允许执行以下命令？\x1b8".as_bytes());
-        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0).is_none());
+        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0, false).is_none());
         assert!(ctx
             .data(|data| data.get_temp::<Rect>(rect_key("owner")))
             .is_none());
@@ -417,9 +590,9 @@ mod tests {
             terminal.process_input(format!("{line}\r\n").as_bytes());
         }
         terminal.process_input("› /".as_bytes());
-        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0).is_none());
+        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0, false).is_none());
         terminal.process_input("\x1b[8A\r\x1b[J› /".as_bytes());
-        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0).is_some());
+        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0, false).is_some());
     }
 
     #[test]
@@ -430,16 +603,16 @@ mod tests {
         terminal.process_input(
             "• 按键说明中有 reverse-i-search: 和 enter select · esc back。".as_bytes(),
         );
-        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0).is_some());
+        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0, false).is_some());
         for control in [
             "  Select Model and Effort\r\n› 1. Model\r\n  2. Other\r\n\r\n\r\n\r\n\r\n\r\n  enter select · esc back",
             "  reverse-i-search:",
             "  forward-i-search: 修复",
         ] {
             terminal.process_input(format!("\x1b[20;1H\x1b[J{control}").as_bytes());
-            assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0).is_none());
+            assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0, false).is_none());
             terminal.process_input("\x1b[20;1H\x1b[J› ".as_bytes());
-            assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0).is_some());
+            assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0, false).is_some());
         }
     }
 
@@ -461,9 +634,9 @@ mod tests {
             terminal.process_input(
                 format!("\x1b[14;1H› example.rs\x1b[27;1H  {hint}\r\n› {draft}").as_bytes(),
             );
-            assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0).is_none());
+            assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0, false).is_none());
             terminal.process_input(format!("\x1b[14;1H\x1b[J› {draft}").as_bytes());
-            assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0).is_some());
+            assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0, false).is_some());
         }
         assert!(native_control("  enter/tab in…› @exam  gpt-5.4 default"));
         assert!(native_control("  enter/tab inser…❯ @"));
@@ -480,7 +653,7 @@ mod tests {
         terminal.process_input("\x1b[24;1H12345678901234567  enter/tab in…\r\n› @exam".as_bytes());
         let rows = terminal.extract_text_by_line_ids(23, 25, 1024).unwrap();
         assert!(rows.text.contains("12345678901234567  enter/tab in…"));
-        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0).is_none());
+        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0, false).is_none());
     }
 
     #[test]
@@ -488,7 +661,7 @@ mod tests {
         let ctx = egui::Context::default();
         let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         let short = Rect::from_min_size(area.min, egui::vec2(800.0, 300.0));
-        assert!(prepare(&ctx, &fixture(false), "owner", short, 20.0, 0).is_none());
+        assert!(prepare(&ctx, &fixture(false), "owner", short, 20.0, 0, false).is_none());
         let mut terminal = start_cli(1024, 30);
         for _ in 0..23 {
             terminal.process_input(format!("{}\r\n", "界".repeat(500)).as_bytes());
@@ -499,6 +672,6 @@ mod tests {
                 .unwrap()
                 .truncated
         );
-        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0).is_none());
+        assert!(prepare(&ctx, &terminal, "owner", area, 20.0, 0, false).is_none());
     }
 }

@@ -4923,9 +4923,16 @@ impl TerminalApp {
                         ctx,
                         &terminal_guard,
                         &session.metadata.session_id,
-                        content_rect,
-                        renderer.line_height,
                         session.shell.get_child_pid(),
+                        crate::codex_gui::Pane {
+                            area: content_rect,
+                            renderer,
+                            viewport: &viewport,
+                            in_history: block_workspace_in_history(
+                                projection_view_state,
+                                terminal_guard.scroll_offset,
+                            ),
+                        },
                     );
                     let original_clip = ui.clip_rect();
                     if let Some(view) = &codex {
@@ -5242,9 +5249,16 @@ impl TerminalApp {
                     ctx,
                     &terminal_guard,
                     &session_id,
-                    single_presentation_rect,
-                    self.renderer.line_height,
                     session.shell.get_child_pid(),
+                    crate::codex_gui::Pane {
+                        area: single_presentation_rect,
+                        renderer: &self.renderer,
+                        viewport: &viewport,
+                        in_history: block_workspace_in_history(
+                            projection_view_state,
+                            terminal_guard.scroll_offset,
+                        ),
+                    },
                 );
                 let original_clip = ui.clip_rect();
                 if let Some(view) = &codex {

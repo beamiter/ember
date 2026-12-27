@@ -1,6 +1,16 @@
 # Codex conversation view
 
-When a live Codex command owns a native inline session, the pane presents recent user and assistant messages above the original terminal composer. Consecutive structured tool activity starts collapsed. Each group can be expanded. The visible “原始终端” control restores the original terminal history and “收起活动” returns to the conversation view.
+The inline Codex reader opens for tool activity or a local file reference in a
+recognized user or assistant message. A path in plain build output leaves
+the full terminal visible. Recent messages appear above the original
+composer. Consecutive tool actions start collapsed. Expand a group to
+inspect its details.
+
+Press **Page Up** to read the original scrollback. The first step keeps
+context from the rows below the reader. Further presses move by a regular
+page. **Page Down** returns to the live conversation, with a shorter step
+near the bottom if needed. Choose **原始终端** to stay in the original
+terminal at the live edge. Choose **收起活动** to restore the reader.
 
 The projection reads at most 256 recent rows and 96 KiB within the active CLI scope. It does not change terminal history or send input. Eight bottom rows remain the real terminal. Approval prompts and alternate screens restore the complete original view. The viewport must have room for both conversation and composer.
 
