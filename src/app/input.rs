@@ -164,6 +164,19 @@ pub(super) fn route_history_picker_events(
     events: &mut Vec<egui::Event>,
 ) -> bool {
     let owned_frame = picker.is_some();
+    // A Tab may move focus to a filter or page button during drawing. Never
+    // use Enter from that same batch to fill the previously highlighted row.
+    let changing_focus = owned_frame
+        && events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::Tab,
+                    pressed: true,
+                    ..
+                }
+            )
+        });
     // winit X11 emits synthetic releases before Focused(false), and egui
     // drops their synthetic flag. That whole frame is ambiguous: do not
     // release the confirming key into the PTY when the window regains focus.
@@ -173,7 +186,7 @@ pub(super) fn route_history_picker_events(
     events.retain(|event| {
         match route_prompt_fill_enter_event(enter_held, event, owned_frame, loses_focus) {
             PromptFillEnterKeyRoute::Confirm => {
-                if let Some(state) = picker.as_mut() {
+                if let Some(state) = picker.as_mut().filter(|_| !changing_focus) {
                     state.request_confirm();
                 }
                 return false;
@@ -216,10 +229,14 @@ pub(super) fn route_history_picker_events(
                     }
                     return false;
                 }
-                egui::Key::F2 if modifiers.is_none() => {
+                egui::Key::F2 | egui::Key::F3 if modifiers.is_none() => {
                     if !repeat {
                         if let Some(state) = picker.as_mut() {
-                            state.toggle_failed();
+                            if *key == egui::Key::F2 {
+                                state.toggle_failed();
+                            } else {
+                                state.toggle_unique();
+                            }
                         }
                     }
                     return false;
@@ -5420,7 +5437,7 @@ mod tests {
             physical_key: None,
             pressed: true,
             repeat,
-            modifiers: if key == egui::Key::F2 {
+            modifiers: if matches!(key, egui::Key::F2 | egui::Key::F3) {
                 egui::Modifiers::NONE
             } else {
                 egui::Modifiers::ALT
@@ -5434,10 +5451,12 @@ mod tests {
             (egui::Key::PageUp, "cmd-1"),
             (egui::Key::End, "cmd-45"),
             (egui::Key::Home, "cmd-1"),
+            (egui::Key::End, "cmd-45"),
+            (egui::Key::F3, "cmd-1"),
         ] {
             picker.as_mut().unwrap().request_confirm();
             let mut events = vec![press(key, false)];
-            if key == egui::Key::F2 {
+            if matches!(key, egui::Key::F2 | egui::Key::F3) {
                 events.push(press(key, true));
             }
             assert!(route_history_picker_events(
@@ -5448,6 +5467,7 @@ mod tests {
             assert!(events.is_empty());
             let state = picker.as_mut().unwrap();
             assert_eq!(state.selected_command().as_deref(), Some(command));
+            assert_eq!(state.unique_only(), key == egui::Key::F3);
             assert!(!state.take_confirm_request());
         }
     }
@@ -5477,6 +5497,8 @@ mod tests {
         for (before, after, expected, confirmed) in [
             (egui::Key::Enter, egui::Key::ArrowDown, "second", false),
             (egui::Key::ArrowUp, egui::Key::Enter, "first", true),
+            (egui::Key::Tab, egui::Key::Enter, "first", false),
+            (egui::Key::Enter, egui::Key::Tab, "first", false),
         ] {
             let mut events = vec![press(before), press(after)];
             let mut latch = PromptFillEnterLatch::Idle;
@@ -5486,7 +5508,11 @@ mod tests {
                 &mut events
             ));
             assert_eq!(latch, PromptFillEnterLatch::Held);
-            assert!(events.is_empty());
+            if [before, after].contains(&egui::Key::Tab) {
+                assert_eq!(events, [press(egui::Key::Tab)]);
+            } else {
+                assert!(events.is_empty());
+            }
             let state = picker.as_mut().unwrap();
             assert_eq!(state.selected_command().as_deref(), Some(expected));
             assert_eq!(state.take_confirm_request(), confirmed);
@@ -5504,6 +5530,7 @@ mod tests {
         };
         let navigation = vec![
             press(egui::Key::F2, egui::Modifiers::NONE),
+            press(egui::Key::F3, egui::Modifiers::NONE),
             press(egui::Key::PageUp, egui::Modifiers::ALT),
             press(egui::Key::PageDown, egui::Modifiers::ALT),
             press(egui::Key::Home, egui::Modifiers::ALT),

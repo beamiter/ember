@@ -162,6 +162,9 @@ pub struct HistoryPickerState {
     candidates: Vec<(i64, usize)>,
     // Filter/page changes reuse scores, even for very long commands.
     failed_only: bool,
+    unique_only: bool,
+    // Indexed in source order, independent of query, rank and page.
+    newest: Vec<bool>,
     ranked: Vec<(i64, usize)>,
     page_start: usize,
     results: Vec<usize>,
@@ -196,6 +199,8 @@ impl HistoryPickerState {
             linear_matcher: SkimMatcherV2::default().element_limit(1),
             candidates: Vec::new(),
             failed_only: false,
+            unique_only: false,
+            newest: Vec::new(),
             ranked: Vec::new(),
             page_start: 0,
             results: Vec::new(),
@@ -292,19 +297,24 @@ impl HistoryPickerState {
         let selected = self
             .results
             .get(self.selected)
-            .map(|&i| self.entries[i].clone());
+            .map(|&i| self.entries.swap_remove(i));
         // A refresh may remove the command an earlier Enter targeted.
         self.confirm_requested = false;
+        self.newest.clear();
         self.entries = snapshot.value.records.clone();
         sanitize_entries(&mut self.entries);
         self.rebuild_results(false);
         // A refresh can push the selected record across a page boundary.
         // Identical commands in different directories are distinct records.
         if let Some(hit) = selected.and_then(|record| {
-            self.ranked
-                .iter()
-                .copied()
-                .find(|&(_, i)| self.entries[i] == record)
+            self.ranked.iter().copied().find(|&(_, i)| {
+                let entry = &self.entries[i];
+                if self.unique_only {
+                    entry.command == record.command && entry.cwd == record.cwd
+                } else {
+                    entry == &record
+                }
+            })
         }) {
             let position = self
                 .ranked
@@ -409,7 +419,24 @@ impl HistoryPickerState {
 
     fn apply_filter(&mut self) {
         self.ranked.clear();
-        let include = |&(_, i): &(i64, usize)| !self.failed_only || self.entries[i].exit_code != 0;
+        // Equal (command, cwd) pairs always have the same fuzzy score.
+        // Hash borrowed keys only when enabling Unique or changing the source
+        // or exit filter. A recent success must not hide an older failure.
+        let eligible = |i: usize| !self.failed_only || self.entries[i].exit_code != 0;
+        if self.unique_only && self.newest.is_empty() {
+            let mut seen = std::collections::HashSet::with_capacity(self.entries.len());
+            self.newest
+                .extend(self.entries.iter().enumerate().map(|(i, entry)| {
+                    eligible(i) && seen.insert((entry.command.as_str(), entry.cwd.as_deref()))
+                }));
+        }
+        let include = |&(_, i): &(i64, usize)| {
+            if self.unique_only {
+                self.newest[i]
+            } else {
+                eligible(i)
+            }
+        };
         if self.query.is_empty() {
             self.ranked
                 .extend((0..self.entries.len()).map(|i| (0, i)).filter(include));
@@ -448,6 +475,20 @@ impl HistoryPickerState {
 
     pub fn toggle_failed(&mut self) {
         self.failed_only = !self.failed_only;
+        self.newest.clear();
+        self.filter_changed();
+    }
+
+    pub fn unique_only(&self) -> bool {
+        self.unique_only
+    }
+
+    pub fn toggle_unique(&mut self) {
+        self.unique_only = !self.unique_only;
+        self.filter_changed();
+    }
+
+    fn filter_changed(&mut self) {
         self.apply_filter();
         self.needs_focus = true;
         self.confirm_requested = false;
@@ -1169,6 +1210,82 @@ mod tests {
                 assert_eq!(picker.rebuild_count, rebuilds);
             }
         }
+    }
+
+    #[test]
+    fn unique_keeps_newest_matching_command_per_directory_without_rescoring() {
+        let long = "cargo test ".repeat(100);
+        let other = format!("{long}x");
+        let mut picker = HistoryPickerState::new(vec![
+            record("cargo test", Some("/a"), 0),
+            record("cargo test", Some("/b"), 1),
+            record("cargo test", Some("/a"), 2),
+            record("cargo test", Some("/a"), 3),
+            record("cargo test", None, 4),
+            record("cargo test", None, 5),
+            record(&long, None, 6),
+            record(&other, None, 7),
+        ]);
+        assert!(!picker.unique_only());
+        assert_eq!(picker.match_count(), 8);
+        picker.request_confirm();
+        picker.toggle_unique();
+        assert!(!picker.take_confirm_request());
+        assert_eq!(picker.results, [0, 1, 4, 6, 7]);
+        picker.select_last();
+        assert_eq!(picker.selected_command().as_deref(), Some(other.as_str()));
+        picker.set_query("cargo /");
+        let rebuilds = picker.rebuild_count;
+        assert_eq!(picker.results, [0, 1]);
+        picker.toggle_failed();
+        assert_eq!(picker.results, [1, 2]);
+        picker.toggle_unique();
+        assert_eq!(picker.results, [1, 2, 3]);
+        picker.toggle_unique();
+        picker.toggle_failed();
+        assert_eq!(picker.results, [0, 1]);
+        assert_eq!(picker.rebuild_count, rebuilds);
+        picker.set_query("cargo /a");
+        assert_eq!(picker.results, [0]);
+        picker.toggle_failed();
+        assert_eq!(picker.results, [2]);
+    }
+
+    #[test]
+    fn unique_refresh_preserves_the_group_but_requires_new_confirmation() {
+        let rows = (0..=MAX_RESULTS)
+            .map(|i| record("make", Some(&format!("/work/{i}")), 1))
+            .collect::<Vec<_>>();
+        let mut picker = HistoryPickerState::new(rows.clone());
+        picker.toggle_unique();
+        picker.jump_to_boundary(true);
+        assert_eq!(picker.visible_range().start, MAX_RESULTS);
+        let mut newer = rows.last().unwrap().clone();
+        newer.exit_code = 2;
+        let path = PathBuf::from("/history.jsonl");
+        picker.begin_loading(path.clone(), 0);
+        let snapshot = jterm_core::workflows::RefreshSnapshot {
+            value: Arc::new(HistoryLibrary {
+                path: Some(path),
+                records: [record("pwd", None, 0), newer.clone()]
+                    .into_iter()
+                    .chain(rows)
+                    .collect(),
+                ..Default::default()
+            }),
+            revision: 1,
+            loading: false,
+            error: None,
+        };
+        assert!(picker.apply_library_snapshot(&snapshot));
+        assert_eq!(picker.match_count(), MAX_RESULTS + 2);
+        assert_eq!(picker.filtered()[picker.selected], &newer);
+        assert_eq!(picker.visible_range().start, 0);
+        assert!(!picker.take_confirm_request());
+        picker.jump_to_boundary(true);
+        picker.toggle_unique();
+        assert_eq!(picker.visible_range().start, 0);
+        assert_eq!(picker.match_count(), MAX_RESULTS + 3);
     }
 
     #[test]

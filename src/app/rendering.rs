@@ -396,6 +396,7 @@ fn draw_history_picker(
 ) -> Option<HistoryPickerAction> {
     let mut accepted_history_command = None;
     let mut hovered_history_index = None;
+    let mut focused_history_index = None;
     let mut retry_requested = false;
     let pointer_moved = ctx.input(|input| input.pointer.delta() != egui::Vec2::ZERO);
     {
@@ -424,7 +425,7 @@ fn draw_history_picker(
                     })
                     .inner;
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let mut failed = state.failed_only();
                     if ui
                         .checkbox(&mut failed, "Failed")
@@ -433,9 +434,20 @@ fn draw_history_picker(
                     {
                         state.toggle_failed();
                     }
+                    let mut unique = state.unique_only();
+                    if ui
+                        .checkbox(&mut unique, "Unique")
+                        .on_hover_text("Newest matching run per command and working directory (F3)")
+                        .changed()
+                    {
+                        state.toggle_unique();
+                    }
                     if !state.is_loading() {
                         let count = state.match_count();
                         if count > crate::history_picker::MAX_RESULTS {
+                            if ui.available_size_before_wrap().x < 190.0 {
+                                ui.end_row();
+                            }
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let range = state.visible_range();
                             let prev = ui
@@ -525,6 +537,7 @@ fn draw_history_picker(
                                         state.library_revision(),
                                         state.query(),
                                         state.failed_only(),
+                                        state.unique_only(),
                                         state.visible_range().start + idx,
                                     )),
                                     record,
@@ -536,9 +549,10 @@ fn draw_history_picker(
                                 {
                                     click_response.scroll_to_me(Some(egui::Align::Center));
                                 }
-                                if (click_response.hovered() && pointer_moved)
-                                    || click_response.gained_focus()
-                                {
+                                if click_response.has_focus() {
+                                    focused_history_index = Some(idx);
+                                }
+                                if click_response.hovered() && pointer_moved {
                                     hovered_history_index = Some(idx);
                                 }
                                 if block_search_result_render_activation(&click_response) {
@@ -571,9 +585,9 @@ fn draw_history_picker(
                 let hint = if ui.available_width() >= 620.0
                     && state.match_count() > crate::history_picker::MAX_RESULTS
                 {
-                    "Enter Fill at Prompt · F2 Failed · Alt+PgUp/PgDn Page · Alt+Home/End First/Last · Esc Cancel"
+                    "Enter Fill · F2 Failed · F3 Unique · Alt+PgUp/PgDn Page · Alt+Home/End First/Last · Esc Cancel"
                 } else if ui.available_width() >= 500.0 {
-                    "Enter Fill at Prompt · F2 Failed · Alt+PgUp/PgDn Page · Esc Cancel"
+                    "Enter Fill · F2 Failed · F3 Unique · Alt+PgUp/PgDn Page · Esc Cancel"
                 } else {
                     "Enter Fill at Prompt · Esc Cancel"
                 };
@@ -591,6 +605,11 @@ fn draw_history_picker(
     if retry_requested {
         return Some(HistoryPickerAction::Retry);
     }
+    // The focused button owns keyboard activation across repaints, even if
+    // a pointer moves over a different row or focus arrives with Enter.
+    if let Some(index) = focused_history_index {
+        state.select_hovered(index);
+    }
     // Text edits above may change the matches. Hovering a different row in
     // this same frame must not retarget the keyboard's confirmation.
     if state.take_confirm_request() {
@@ -600,7 +619,7 @@ fn draw_history_picker(
                 .map_or(HistoryPickerAction::Close, HistoryPickerAction::Fill),
         );
     }
-    if let Some(index) = hovered_history_index {
+    if let Some(index) = hovered_history_index.filter(|_| focused_history_index.is_none()) {
         state.select_hovered(index);
     }
     accepted_history_command.map(HistoryPickerAction::Fill)
@@ -8398,29 +8417,39 @@ mod tests {
         for _ in 0..2 {
             output = frame(&mut state, vec![]).0;
         }
-        let old_node = output
+        let controls = &output
             .platform_output
             .accesskit_update
             .as_ref()
             .unwrap()
-            .nodes
-            .iter()
-            .find_map(|(id, node)| {
-                (node.role() == egui::accesskit::Role::Button
-                    && node
-                        .label()
-                        .is_some_and(|label| label.starts_with("Recall cargo test")))
-                .then_some(*id)
-            })
-            .unwrap();
-        let action = |kind| {
+            .nodes;
+        let find = |role, prefix: &str| {
+            controls
+                .iter()
+                .find_map(|(id, node)| {
+                    (node.role() == role
+                        && node.label().is_some_and(|label| label.starts_with(prefix)))
+                    .then_some(*id)
+                })
+                .unwrap()
+        };
+        let old_node = find(egui::accesskit::Role::Button, "Recall cargo test");
+        let second = find(egui::accesskit::Role::Button, "Recall git status");
+        let unique = find(egui::accesskit::Role::CheckBox, "Unique");
+        let activate = |target_node, kind| {
             egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
                 action: kind,
                 target_tree: egui::accesskit::TreeId::ROOT,
-                target_node: old_node,
+                target_node,
                 data: None,
             })
         };
+        state.request_confirm();
+        assert!(matches!(
+            frame(&mut state, vec![activate(second, egui::accesskit::Action::Focus)]).1,
+            Some(HistoryPickerAction::Fill(command)) if command == "git status"
+        ));
+        let action = |kind| activate(old_node, kind);
         assert!(
             frame(&mut state, vec![action(egui::accesskit::Action::Focus)])
                 .1
@@ -8448,6 +8477,23 @@ mod tests {
         );
         assert_eq!(state.selected_command().as_deref(), Some("build 3"));
         state.toggle_failed();
+        state.request_confirm();
+        assert!(
+            frame(
+                &mut state,
+                vec![activate(unique, egui::accesskit::Action::Click)]
+            )
+            .1
+            .is_none(),
+            "changing the filter must cancel the previously queued confirmation"
+        );
+        assert!(state.unique_only());
+        assert!(
+            frame(&mut state, vec![action(egui::accesskit::Action::Click)])
+                .1
+                .is_none(),
+            "an action from the unfiltered view cannot activate a Unique row"
+        );
         state.set_query("git");
         assert!(
             frame(&mut state, vec![action(egui::accesskit::Action::Click)])
@@ -8665,15 +8711,14 @@ mod tests {
                         .unwrap()
                         .nodes
                     {
-                        if node.role() == egui::accesskit::Role::Button
-                            && node
-                                .label()
-                                .is_some_and(|label| label.starts_with("Recall "))
-                        {
+                        if matches!(
+                            node.role(),
+                            egui::accesskit::Role::CheckBox | egui::accesskit::Role::Button
+                        ) {
                             let bounds = node.bounds().unwrap();
                             assert!(
                                 bounds.x0 >= 0.0 && bounds.x1 <= width as f64,
-                                "{name}: row exceeds viewport {bounds:?}"
+                                "{name}: control exceeds viewport {bounds:?}"
                             );
                         }
                     }

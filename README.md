@@ -1490,8 +1490,10 @@ Input checks for invisible formatting characters still apply.
 
 Press `Ctrl+Shift+H` to browse the most recent 2,000 available shell commands.
 Type part of a command or working directory to narrow the list. Toggle **Failed**
-with `F2` to see only commands with a nonzero exit status. The range shows your
-position among all matching records in the loaded history.
+with `F2` to see only commands with a nonzero exit status. Toggle **Unique**
+with `F3` to keep the latest matching run of each command per working
+directory. Turn on both to find the last failure even if a later run
+succeeded. These filters leave the saved history unchanged.
 
 - Use **Prev** and **Next** or `Alt+PageUp` and `Alt+PageDown` to move between
   pages of 15 results. Jump to the first or last match with `Alt+Home` or
