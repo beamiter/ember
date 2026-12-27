@@ -1343,8 +1343,9 @@ picker opens, so a file added on disk appears the next time you press
 
 The picker fits narrow windows and preserves your reading position when you
 scroll. Parameter forms keep their actions visible while long templates and
-up to 64 fields scroll. Tab and Shift+Tab stay within the workflow dialog;
-Enter on the focused Cancel action closes it without filling the prompt.
+up to 64 fields scroll. Tab and Shift+Tab stay within the workflow dialog.
+Pressing Enter on **Reset** restores that field's default and keeps the form
+open. Enter on **Cancel** closes the dialog without filling the prompt.
 Validation feedback stays beside the actions, and a refused Enter keeps the
 current field ready for correction. Typing reveals an offscreen focused field.
 

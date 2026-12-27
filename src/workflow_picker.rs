@@ -152,12 +152,15 @@ impl WorkflowPickerState {
         if unchanged {
             return true;
         }
+        // A workflow can be edited in place. Restoring its highlight by
+        // source path must not transfer a queued Enter to the new command.
+        self.confirm_requested = false;
         let query = self.picker.query().to_owned();
         let selected = self.picker.selected_workflow().cloned();
         self.picker = WorkflowPicker::new(snapshot.value.workflows.clone(), PICKER_POLICY);
         self.picker.set_query(query);
         if let Some(selected) = selected {
-            let index = self.picker.filtered().iter().position(|candidate| {
+            let index = self.filtered().iter().position(|candidate| {
                 selected.source_path.as_ref().map_or_else(
                     || *candidate == &selected,
                     |path| candidate.source_path.as_ref() == Some(path),
@@ -196,61 +199,50 @@ impl WorkflowPickerState {
     }
 
     pub fn select(&mut self, index: usize) -> bool {
-        self.picker.select(index)
+        !self.loading && self.picker.select(index)
     }
 
-    /// 当前过滤结果（最多 [`MAX_RESULTS`] 条），由共享状态机统一完成。
-    pub fn filtered(&self) -> Vec<&Workflow> {
-        self.picker.filtered()
+    /// Borrow the core's cached ranking without allocating a Vec per frame.
+    pub fn filtered(&self) -> smallvec::SmallVec<[&Workflow; MAX_RESULTS]> {
+        (0..MAX_RESULTS)
+            .map_while(|i| self.picker.workflow_at_filtered(i))
+            .collect()
     }
 
-    /// 高亮项下移（在过滤结果中循环）。
+    fn navigate(&mut self, select: impl FnOnce(&mut WorkflowPicker)) {
+        if self.loading {
+            return;
+        }
+        // Enter then Arrow in one batch cannot accept the replacement row.
+        self.confirm_requested = false;
+        self.needs_focus = true;
+        self.scroll_to_selected = true;
+        select(&mut self.picker);
+    }
+
     pub fn select_next(&mut self) {
-        self.needs_focus = true;
-        self.scroll_to_selected = true;
-        self.picker.select_next();
+        self.navigate(WorkflowPicker::select_next);
     }
 
-    /// 高亮项上移（在过滤结果中循环）。
     pub fn select_prev(&mut self) {
-        self.needs_focus = true;
-        self.scroll_to_selected = true;
-        self.picker.select_prev();
+        self.navigate(WorkflowPicker::select_prev);
     }
 
     pub fn select_page(&mut self, delta: isize) {
-        let len = self.picker.filtered().len();
-        if len == 0 {
-            return;
-        }
-        let target = if delta >= 0 {
-            self.picker
-                .selected()
-                .saturating_add(delta as usize)
-                .min(len - 1)
-        } else {
-            self.picker.selected().saturating_sub(delta.unsigned_abs())
-        };
-        self.picker.select(target);
-        self.needs_focus = true;
-        self.scroll_to_selected = true;
+        let last = self.filtered().len().saturating_sub(1);
+        self.navigate(|picker| {
+            picker.select(picker.selected().saturating_add_signed(delta).min(last));
+        });
     }
 
     pub fn select_first(&mut self) {
-        if !self.picker.filtered().is_empty() {
-            self.picker.select(0);
-            self.needs_focus = true;
-            self.scroll_to_selected = true;
-        }
+        self.navigate(|picker| {
+            picker.select(0);
+        });
     }
 
     pub fn select_last(&mut self) {
-        let len = self.picker.filtered().len();
-        if len > 0 {
-            self.picker.select(len - 1);
-            self.needs_focus = true;
-            self.scroll_to_selected = true;
-        }
+        self.select_page(MAX_RESULTS as isize);
     }
 
     /// Reveal only after query or keyboard navigation, not on idle repaint.
@@ -551,6 +543,24 @@ mod tests {
     }
 
     #[test]
+    fn loading_freezes_disabled_workflow_rows() {
+        let mut picker = WorkflowPickerState::new(vec![
+            workflow("one", "", &[]),
+            workflow("two", "", &[]),
+            workflow("three", "", &[]),
+        ]);
+        assert!(picker.select(1));
+        picker.begin_loading(1);
+        assert!(!picker.select(2));
+        picker.select_next();
+        assert_eq!(picker.selected(), 1);
+        picker.select_first();
+        assert_eq!(picker.selected(), 1);
+        picker.select_last();
+        assert_eq!(picker.selected(), 1);
+    }
+
+    #[test]
     fn failed_refresh_keeps_last_good_entries_and_retry_clears_its_error() {
         let mut picker = WorkflowPickerState::new(Vec::new()).with_target("A".into());
         picker.begin_loading(4);
@@ -609,6 +619,7 @@ mod tests {
         assert_eq!(picker.selected(), 1);
         assert_eq!(picker.picker.entries().as_ptr(), unchanged_entries);
 
+        picker.request_confirm();
         beta.command = "echo edited".into();
         snapshot.revision = 8;
         snapshot.value = std::sync::Arc::new(crate::workflows::LibraryScan {
@@ -618,6 +629,10 @@ mod tests {
         assert!(picker.apply_library_snapshot(&snapshot));
         assert_eq!(picker.selected(), 0);
         assert_eq!(picker.selected_workflow().unwrap().command, "echo edited");
+        assert!(
+            !picker.take_confirm_request(),
+            "the edited command needs a new Enter"
+        );
 
         snapshot.revision = 10;
         snapshot.value = std::sync::Arc::new(crate::workflows::LibraryScan {
@@ -758,6 +773,8 @@ mod tests {
             .collect();
         let mut state = WorkflowPickerState::new(entries);
         assert_eq!(state.filtered().len(), MAX_RESULTS);
+        assert!(!state.filtered().spilled());
+        assert_eq!(state.filtered().as_slice(), state.picker.filtered());
         assert_eq!(state.picker.policy(), PICKER_POLICY);
         assert!(!state.picker.policy().search_command());
 

@@ -7560,7 +7560,7 @@ impl eframe::App for TerminalApp {
                 && !palette_owned_input
                 && !block_search_owned_input
                 && !history_picker_owned_input
-                && self.handle_workflow_picker_input();
+                && self.handle_workflow_picker_input(ctx);
             let remote_picker_owned_input = !agent_sessions_owned_input
                 && !palette_owned_input
                 && !block_search_owned_input

@@ -623,8 +623,13 @@ fn draw_workflow_picker(
     current_theme: &theme::Theme,
 ) -> Option<WorkflowPickerAction> {
     let mut accepted = None;
-    let mut selected = None;
+    let mut hovered = None;
+    let mut focused = None;
     let mut refresh_requested = false;
+    let confirm = state.take_confirm_request();
+    // Tab can move focus during this pass. Shift+Tab can defer it to the
+    // next pass. Only confirm a Tab destination that actually gained focus.
+    let tab = confirm && ctx.input(|input| input.key_pressed(egui::Key::Tab));
     let pointer_moved = ctx.input(|input| input.pointer.delta() != egui::Vec2::ZERO);
     let rect = history_picker_rect(ctx.content_rect());
     let window_id = egui::Id::new(("Workflows", state.opening_id()));
@@ -642,16 +647,25 @@ fn draw_workflow_picker(
         .show(ctx, |ui| {
             let response = ui.add_sized(
                 [ui.available_width(), ui.spacing().interact_size.y],
-                egui::TextEdit::singleline(state.query_buffer_mut()).hint_text("Search workflows…"),
+                egui::TextEdit::singleline(state.query_buffer_mut())
+                    .return_key(None)
+                    .hint_text("Search workflows…"),
             );
             if response.changed() {
                 state.sync_query();
             }
             if state.needs_focus {
-                response.request_focus();
+                ctx.memory_mut(|memory| {
+                    memory.move_focus(egui::FocusDirection::None);
+                    if !memory.has_focus(response.id) {
+                        memory.request_focus(response.id);
+                    }
+                });
                 state.needs_focus = false;
             }
             ui.separator();
+            let reveal = state.take_scroll_to_selected();
+            let results = state.filtered();
             let loading = state.is_loading();
             if loading {
                 ui.horizontal(|ui| {
@@ -664,21 +678,22 @@ fn draw_workflow_picker(
                         ui.visuals().error_fg_color,
                         display_workflow_load_error(error),
                     );
-                    if ui.button("Retry").clicked() {
+                    let retry = ui.button("Retry");
+                    if block_search_result_render_activation(&retry)
+                        || (confirm && retry.has_focus() && (!tab || retry.gained_focus()))
+                    {
                         refresh_requested = true;
                     }
                 });
-                if !state.filtered().is_empty() {
+                if !results.is_empty() {
                     ui.label("Showing previously loaded workflows.");
                 }
             }
-            let reveal = state.take_scroll_to_selected();
-            let result_count = state.filtered().len();
+            let result_count = results.len();
             egui::ScrollArea::vertical()
                 .id_salt("workflow-results")
                 .max_height((rect.height() - 96.0).max(1.0))
                 .show(ui, |ui| {
-                    let results = state.filtered();
                     ui.add_enabled_ui(!loading, |ui| {
                         for (index, workflow) in results.iter().enumerate() {
                             let selected_row = state.selected() == index;
@@ -697,8 +712,11 @@ fn draw_workflow_picker(
                             if (selected_row && reveal) || response.gained_focus() {
                                 response.scroll_to_me(Some(egui::Align::Center));
                             }
-                            if response.gained_focus() || (response.hovered() && pointer_moved) {
-                                selected = Some(index);
+                            if response.has_focus() {
+                                focused = Some((index, response.gained_focus()));
+                            }
+                            if response.hovered() && pointer_moved {
+                                hovered = Some(index);
                             }
                             if block_search_result_render_activation(&response) {
                                 accepted = Some((*workflow).clone());
@@ -752,22 +770,24 @@ fn draw_workflow_picker(
                 });
             });
         });
-    if let Some(index) = selected {
-        state.select(index);
-    }
     if refresh_requested {
         return Some(WorkflowPickerAction::Refresh);
     }
-    if state.take_confirm_request() {
-        Some(
+    // A focused row owns Enter. Incidental pointer motion cannot retarget it.
+    if let Some((index, _)) = focused {
+        state.select(index);
+    } else if let Some(index) = hovered.filter(|_| !confirm) {
+        state.select(index);
+    }
+    if confirm && (!tab || matches!(focused, Some((_, true)))) {
+        return Some(
             state
                 .selected_workflow()
                 .cloned()
                 .map_or(WorkflowPickerAction::Close, WorkflowPickerAction::Accept),
-        )
-    } else {
-        accepted.map(WorkflowPickerAction::Accept)
+        );
     }
+    accepted.map(WorkflowPickerAction::Accept)
 }
 
 fn display_workflow_load_error(error: &str) -> String {
@@ -935,6 +955,7 @@ fn draw_workflow_args(
         });
     let confirm = confirm && !defer_focus;
     let mut action = None;
+    let mut reset_index = None;
     let available = history_picker_rect(ctx.content_rect());
     let rect = egui::Rect::from_center_size(
         available.center(),
@@ -956,7 +977,6 @@ fn draw_workflow_args(
         .fixed_rect(rect)
         .frame(workflow_frame(current_theme))
         .show(ctx, |ui| {
-            let mut reset_index = None;
             egui::ScrollArea::vertical()
                 .id_salt("workflow-arguments")
                 .min_scrolled_height(1.0)
@@ -1085,7 +1105,7 @@ fn draw_workflow_args(
                             } else if response.changed() {
                                 response.scroll_to_me(None);
                             }
-                            if ui
+                            let reset = ui
                                 .add_sized(
                                     [reset_w, ui.spacing().interact_size.y],
                                     egui::Button::new(
@@ -1093,8 +1113,9 @@ fn draw_workflow_args(
                                             .size((crate::theme::workspace_font_size(ui) - 0.5).max(9.0)),
                                     ),
                                 )
-                                .on_hover_text("Reset argument to default")
-                                .clicked()
+                                .on_hover_text("Reset argument to default");
+                            if block_search_result_render_activation(&reset)
+                                || (confirm && reset.has_focus())
                             {
                                 reset_index = Some(index);
                             }
@@ -1107,9 +1128,6 @@ fn draw_workflow_args(
                         ui.add_space(2.0);
                     }
                     state.sync();
-                    if let Some(index) = reset_index {
-                        state.reset_arg(index);
-                    }
                 });
             ui.separator();
             ui.horizontal(|ui| {
@@ -1155,6 +1173,12 @@ fn draw_workflow_args(
                 );
             }
         });
+    // Reset owns this activation. Never also submit the restored command.
+    if let Some(index) = reset_index {
+        state.reset_arg(index);
+        ctx.request_repaint();
+        return None;
+    }
     if defer_focus && action.is_none() {
         state.request_confirm();
         ctx.request_repaint();
@@ -7207,9 +7231,26 @@ mod tests {
             });
         }
         state.request_confirm();
-        run_frame(&ctx, input(vec![egui::Event::Text("run".into())]), |_ui| {
-            assert!(draw_workflow_picker(&ctx, &mut state, &theme::Theme::default()).is_none());
-        });
+        run_frame(
+            &ctx,
+            input(vec![
+                egui::Event::Paste("run".into()),
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]),
+            |_ui| {
+                assert!(draw_workflow_picker(&ctx, &mut state, &theme::Theme::default()).is_none());
+            },
+        );
+        assert!(
+            ctx.text_edit_focused(),
+            "a loading Enter must not blur the query"
+        );
         let mut workflow = workflow_ui_fixture(0);
         workflow.name = "run".into();
         state.apply_library_snapshot(&jterm_core::workflows::RefreshSnapshot {
@@ -7233,6 +7274,70 @@ mod tests {
                 Some(WorkflowPickerAction::Accept(_))
             ));
         });
+    }
+
+    #[test]
+    fn workflow_picker_tab_and_confirm_cannot_fill_the_old_highlight() {
+        for (error, reverse) in [(false, false), (true, false), (false, true)] {
+            let ctx = egui::Context::default();
+            let workflows = ["first", "second"].map(|name| {
+                let mut workflow = workflow_ui_fixture(0);
+                workflow.name = name.into();
+                workflow.command = format!("printf {name}");
+                workflow
+            });
+            let mut state = crate::workflow_picker::WorkflowPickerState::new(workflows.to_vec());
+            if error {
+                state.apply_library_snapshot(&jterm_core::workflows::RefreshSnapshot {
+                    value: std::sync::Arc::new(crate::workflows::LibraryScan {
+                        workflows: workflows.to_vec(),
+                        refused: Vec::new(),
+                    }),
+                    revision: 1,
+                    loading: false,
+                    error: Some("offline".into()),
+                });
+            }
+            assert!(state.select(1));
+            let mut frame = |events, confirm| {
+                if confirm {
+                    state.request_confirm();
+                }
+                let mut action = None;
+                run_frame(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(800.0, 640.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |_ui| {
+                        action = draw_workflow_picker(&ctx, &mut state, &theme::Theme::default());
+                    },
+                );
+                action
+            };
+            for _ in 0..3 {
+                assert!(frame(vec![], false).is_none());
+            }
+            assert!(ctx.text_edit_focused());
+            // The prepass consumes Enter, leaving Tab for egui.
+            let action = frame(vec![find_focus_key(egui::Key::Tab, reverse)], true);
+            if reverse {
+                assert!(action.is_none());
+                assert!(frame(vec![], false).is_none(), "no deferred confirmation");
+            } else if error {
+                assert!(matches!(action, Some(WorkflowPickerAction::Refresh)));
+            } else {
+                assert!(matches!(
+                    action,
+                    Some(WorkflowPickerAction::Accept(workflow)) if workflow.command == "printf first"
+                ));
+            }
+        }
     }
 
     #[test]
@@ -7451,7 +7556,7 @@ mod tests {
         frame(&mut state, vec![]);
         frame(&mut state, vec![]);
         let output = frame(&mut state, vec![]).0;
-        let node = output
+        let (node, row) = output
             .platform_output
             .accesskit_update
             .unwrap()
@@ -7463,8 +7568,8 @@ mod tests {
                         .label()
                         .is_some_and(|label| label.starts_with("Workflow First workflow;"))
             })
-            .unwrap()
-            .0;
+            .map(|(id, node)| (*id, node.bounds().unwrap()))
+            .unwrap();
         let click = || {
             egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
                 action: egui::accesskit::Action::Click,
@@ -7476,6 +7581,17 @@ mod tests {
         match frame(&mut state, vec![click()]).1 {
             Some(WorkflowPickerAction::Accept(workflow)) => assert_eq!(workflow.command, expected),
             action => panic!("unexpected {action:?}"),
+        }
+        let pointer = egui::pos2(row.x0 as f32 + 8.0, row.y0 as f32 + 8.0);
+        frame(&mut state, vec![egui::Event::PointerMoved(pointer)]);
+        state.select_next();
+        state.request_confirm();
+        let moved = egui::Event::PointerMoved(pointer + egui::vec2(1.0, 0.0));
+        match frame(&mut state, vec![moved]).1 {
+            Some(WorkflowPickerAction::Accept(workflow)) => {
+                assert_eq!(workflow.name, "Second workflow")
+            }
+            action => panic!("pointer motion retargeted Enter: {action:?}"),
         }
         *state.query_buffer_mut() = "Second".into();
         state.sync_query();
@@ -7681,10 +7797,12 @@ mod tests {
     }
 
     #[test]
-    fn workflow_arguments_focused_cancel_enter_returns_cancel() {
+    fn workflow_arguments_focused_reset_and_cancel_own_enter() {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let mut state = crate::workflow_picker::WorkflowArgsState::new(workflow_ui_fixture(1));
+        *state.row_mut(0).unwrap().1 = "edited".into();
+        state.sync();
         let mut frame = |events, confirm| {
             if confirm {
                 state.request_confirm();
@@ -7704,29 +7822,40 @@ mod tests {
                     action = draw_workflow_args(&ctx, &mut state, &theme::Theme::default());
                 },
             );
-            (output, action)
+            (output, action, state.render().unwrap())
         };
         frame(vec![], false);
         frame(vec![], false);
         let output = frame(vec![], false).0;
-        let cancel = output
-            .platform_output
-            .accesskit_update
-            .unwrap()
-            .nodes
-            .iter()
-            .find(|(_, node)| {
-                node.role() == egui::accesskit::Role::Button && node.label() == Some("Cancel")
+        let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+        let focus = |label| {
+            let target_node = nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.role() == egui::accesskit::Role::Button && node.label() == Some(label)
+                })
+                .unwrap()
+                .0;
+            egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Focus,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node,
+                data: None,
             })
-            .unwrap()
-            .0;
-        let focus = egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
-            action: egui::accesskit::Action::Focus,
-            target_tree: egui::accesskit::TreeId::ROOT,
-            target_node: cancel,
-            data: None,
-        });
-        assert_eq!(frame(vec![focus], false).1, None);
+        };
+        assert_eq!(frame(vec![focus("Reset")], false).2, "printf edited");
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (_, action, command) = frame(vec![enter], true);
+        assert_eq!(action, None, "reset cannot also submit");
+        assert_eq!(command, "printf A");
+        assert_eq!(frame(vec![], false).1, None);
+        assert_eq!(frame(vec![focus("Cancel")], false).1, None);
         assert_eq!(frame(vec![], true).1, Some(WorkflowArgsAction::Cancel));
     }
 
