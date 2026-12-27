@@ -114,8 +114,9 @@ Run `cargo bench --bench terminal_benchmark -- find_refresh` to measure repeated
 case-sensitive searches for an absent literal with native graphemes enabled.
 `live` fills a 128×512 grid. `history` and `combined` feed 4,000 lines into a
 32-row grid with plain ASCII or with combining marks and wide characters.
-Each iteration reuses the same Find state after one warm-up scan. The cost of
-constructing the terminal and the first scan are excluded.
+These three cases reuse the same Find state after one warm-up scan.
+`history_cold` and `combined_cold` instead measure the first scan with a fresh
+Find state on each iteration. All five cases exclude terminal and query setup.
 
 ## Standalone block search probes
 

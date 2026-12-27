@@ -2,6 +2,7 @@
 use crate::review_text::{bound_input_line, contains_spoofing_or_replacement};
 use crate::terminal::{ScrollbackLine, TerminalCell, TerminalState};
 use jterm_engine::native_rich_text::NativeRichRow;
+use jterm_engine::retained_history::RetainedRow;
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -758,6 +759,20 @@ impl HistoryClusters {
     }
 
     fn contains_clusters(line: &ScrollbackLine) -> bool {
+        // RetainedRow charges the row, backing storage and any annotation
+        // owner. An encoded payload larger than the whole row must live
+        // out of line. If it accounts for all backing bytes, there cannot
+        // be a separate annotation. Smaller payloads could be inline, so
+        // only skip those if the row has no backing storage at all.
+        let row = size_of::<ScrollbackLine>();
+        let charged = line.retained_bytes();
+        if charged == row {
+            return false;
+        }
+        let encoded = line.search_encoded_bytes();
+        if encoded > row && charged == row + encoded {
+            return false;
+        }
         (0..line.reflow_content_len())
             .any(|column| NativeRichRow::retained_cluster(line, column).is_some())
     }
@@ -2168,6 +2183,59 @@ mod tests {
                         .collect();
                     assert_eq!(hits, expected, "query={query:?} archived={archived}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn native_find_keeps_original_columns_when_clear_screen_archives_a_row() {
+        let mut terminal = TerminalState::new(32, 4);
+        assert!(terminal.enable_native_grapheme_model());
+        terminal.process_batch("e\u{301}👍🏽".as_bytes());
+        let mut find = SearchState::new();
+        find.set_query("🏽");
+        for input in ["", "\x1b[2J\rnew"] {
+            terminal.process_batch(input.as_bytes());
+            find.refresh_for_terminal(&terminal, 0, "same pane", 0);
+            assert_eq!(
+                find.matches,
+                [SearchMatch {
+                    line_id: 0,
+                    col_start: 1,
+                    col_end: 3
+                }]
+            );
+        }
+        assert_eq!(terminal.scrollback_len(), 1);
+    }
+
+    #[test]
+    fn native_find_archive_fast_path_agrees_with_a_full_annotation_scan() {
+        let mut terminal = TerminalState::new(128, 1);
+        assert!(terminal.enable_native_grapheme_model());
+        // Exercise inline, heap-backed and styled rows. Include spaces whose
+        // base scalar may disappear when the archive trims right padding.
+        for width in [0, 1, 24, 25, 72, 73, 119] {
+            let prefix = "x".repeat(width);
+            for (suffix, annotated) in [
+                ("", false),
+                ("界", false),
+                ("e\u{301}", true),
+                (" \u{301}", true),
+                ("👍🏽", true),
+                ("\x1b[31me\u{301}\x1b[0m", true),
+                ("👩\u{200d}💻", true),
+            ] {
+                terminal.process_batch(format!("{prefix}{suffix}\r\n").as_bytes());
+                let line = terminal.scrollback.back().unwrap();
+                let full = (0..line.columns())
+                    .any(|column| NativeRichRow::retained_cluster(line, column).is_some());
+                assert_eq!(full, annotated, "{width} {suffix:?}");
+                assert_eq!(
+                    HistoryClusters::contains_clusters(line),
+                    full,
+                    "{width} {suffix:?}"
+                );
             }
         }
     }

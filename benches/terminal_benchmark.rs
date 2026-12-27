@@ -217,6 +217,17 @@ fn bench_find_refresh(c: &mut Criterion) {
         let mut find = SearchState::new();
         find.case_sensitive = true;
         find.set_query("needle");
+        if name != "live" {
+            group.bench_function(format!("{name}_cold"), |b| {
+                b.iter_batched_ref(
+                    || find.clone(),
+                    |fresh| {
+                        black_box(fresh.refresh_for_terminal(black_box(&terminal), 0, "bench", 0))
+                    },
+                    BatchSize::SmallInput,
+                );
+            });
+        }
         find.refresh_for_terminal(&terminal, 0, "bench", 0);
         assert!(find.matches.is_empty() && find.error_message.is_none() && !find.results_truncated);
         group.bench_function(name, |b| {
