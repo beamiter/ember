@@ -77,6 +77,10 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 
 更改筛选或使用批量按钮会重置起点。没有起点时，范围操作只切换当前项并将它设为起点。`F5` 重新读取终端，保留筛选并清空勾选。勾选和复制勾选项的快捷键在筛选框聚焦时生效，已有的自定义绑定优先。
 
+缩窄窗口不会改变已经打开的列表。重新打开或按 `F5` 时，如果缩窗把 `tests/smoke.rs:58` 截成了 `tests/smoke.rs:5`，快速提取会跳过这一整行。刚好显示到右边界的完整路径和缩窗前已保存的完整命令输出仍可提取。滚动查看历史时，跨行显示的地址需完整出现在窗口里。
+
+看到 **Skipped clipped lines** 或 **Clipped** 时，拉宽窗口，让程序重新显示原文，再按 `F5`。仅拉宽窗口无法恢复丢失的字符。
+
 有多条查找结果时，在查找框按 `Alt+G` 或点击 **Go to…**，输入编号并按回车即可定位。编号从 1 开始，也支持全角数字。按 `Esc` 返回查找框。总数后有 **+** 时，编号仅涵盖已收集的结果。
 
 在命令历史里输入 `under:/work/ember -under:/work/ember/target cargo` 可查找项目及子目录中的 cargo 相关命令，同时排除构建目录。目录名含空格时可写成 `目录树：「/work/我的 项目」`。按 `Enter` 仅回填到提示符，按 `Ctrl+Enter` 复制。
@@ -1888,11 +1892,21 @@ The snapshot starts with the terminal grid and can include output from
 up to 32 recent completed commands. Alternate-screen programs only
 contribute their own grid. The picker scans up to 128 KiB and shows at most
 128 distinct values, skipping tokens over 2,048 bytes.
-The list stays fixed as new text arrives or the window shrinks. If the
-terminal already clipped a line before the picker opened, the grid can
-only supply the text still on screen. Press `F5` to refresh this pane,
-keep the filter and select the first match. Refresh clears old results and marks.
+The list stays fixed as new text arrives or the window shrinks. Press
+`F5` to refresh this pane, keep the filter and select the first match.
+Refresh clears old results and marks.
 If the pane is temporarily unavailable, press `F5` to retry.
+
+If narrowing the window cuts `tests/smoke.rs:58` down to
+`tests/smoke.rs:5`, the next snapshot skips that logical line. A value
+that already ended at the new edge stays available, as does complete
+command output saved before the resize. When scrolling through history,
+bring the whole wrapped line into view to extract its address.
+
+If you see **Skipped clipped lines** or **Clipped**, widen the window,
+have the program redraw the output and press `F5`. Widening alone cannot
+restore lost characters.
+
 A **Limited snapshot** can also mean a line was clipped or had hidden
 text. Links are matched by visible text. The picker never copies an
 invisible OSC 8 destination in place of its label.

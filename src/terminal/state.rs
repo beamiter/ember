@@ -516,6 +516,7 @@ impl super::TerminalState {
             consumed_command_ids: VecDeque::new(),
             finished_output_provenance: HashMap::new(),
             finished_output_owners: HashMap::new(),
+            resize_clips: Default::default(),
             finished_output_revision: 1,
             active_output_provenance: None,
             pending_completed_command_outputs: VecDeque::new(),
@@ -956,7 +957,11 @@ impl super::TerminalState {
                     self.vt.screen.grid.row_wrapped[row],
                 )
             };
-            self.push_scrollback_compressed_with_options(line, allow_alt_buffer);
+            self.push_scrollback_compressed_with_options(
+                line,
+                allow_alt_buffer,
+                Some(self.vt.screen.grid.row_id(row)),
+            );
         }
         self.selection = selection;
         let removed_prefix = old_grid_base
@@ -1023,7 +1028,7 @@ impl super::TerminalState {
 
     #[allow(dead_code)] // Test/internal copy entrypoint; production uses options explicitly.
     pub(super) fn push_scrollback_compressed(&mut self, line: ScrollbackLine) {
-        self.push_scrollback_compressed_with_options(line, false);
+        self.push_scrollback_compressed_with_options(line, false, None);
     }
 
     pub(super) fn fresh_raw_row_id(&mut self) -> RawRowId {
@@ -1072,6 +1077,7 @@ impl super::TerminalState {
         &mut self,
         mut line: ScrollbackLine,
         allow_alt_buffer: bool,
+        copied_from: Option<RawRowId>,
     ) {
         if self.vt.screen.use_alt_buffer && !allow_alt_buffer {
             return;
@@ -1080,6 +1086,9 @@ impl super::TerminalState {
         // allocate a distinct identity so the same origin cannot resolve at
         // both the snapshot and its still-live source.
         line.set_raw_row_id(self.fresh_raw_row_id());
+        if let Some(source) = copied_from {
+            self.resize_clips.copy_row(source, line.raw_row_id());
+        }
         self.push_scrollback_line(line, allow_alt_buffer);
     }
 
@@ -1104,6 +1113,7 @@ impl super::TerminalState {
             return;
         }
         let mut line = line;
+        let row_id = line.raw_row_id();
         let mut trimmed = 0;
         let retained = loop {
             if !self.scrollback.needs_room_for(&line, self.max_scrollback) {
@@ -1118,6 +1128,9 @@ impl super::TerminalState {
             self.forget_output_provenance_for_raw_row(evicted.raw_row_id());
             trimmed += 1;
         };
+        if !retained {
+            self.resize_clips.remove(row_id);
+        }
         self.rebase_raw_selection_after_prefix_trim(trimmed);
         self.total_lines_scrolled = self.total_lines_scrolled.saturating_add(1);
         // Pin the viewport while the user is reading history. `scroll_offset`
@@ -1335,6 +1348,7 @@ impl super::TerminalState {
     /// next OSC 133 boundary. Collateral erasure invalidates ownership but is
     /// never credited as printable output.
     pub(super) fn apply_screen_mutation(&mut self, effect: RowMutation) {
+        self.resize_clips.on_mutation(&self.vt.screen, &effect);
         #[cfg(test)]
         super::parser::display_erase_dispatch_oracles::observe(self, &effect);
         self.invalidate_finished_output_spans(&[(
@@ -1730,6 +1744,7 @@ impl super::TerminalState {
     }
 
     pub(super) fn invalidate_grid_mutation_spans(&mut self, spans: &[(usize, usize, usize)]) {
+        self.resize_clips.on_erase(&self.vt.screen.grid, spans);
         if self.vt.screen.use_alt_buffer {
             return;
         }
@@ -1747,6 +1762,7 @@ impl super::TerminalState {
     }
 
     fn forget_output_provenance_for_raw_row(&mut self, row_id: RawRowId) {
+        self.resize_clips.remove(row_id);
         if !row_id.is_tracked() {
             return;
         }
@@ -1780,6 +1796,7 @@ impl super::TerminalState {
             .map(ScrollbackLine::raw_row_id)
             .filter(|row| row.is_tracked())
             .collect();
+        self.resize_clips.forget_history(&evicted);
         let zones: HashSet<_> = evicted
             .iter()
             .filter_map(|row| self.finished_output_owners.get(row))
@@ -4197,7 +4214,7 @@ impl super::TerminalState {
     ) -> Option<(ExtractedText, Option<ArchiveAnnotations>)> {
         let mut extracted = BoundedTextBuilder::new(max_bytes, self.native_rich_enabled);
         let mut attributes = ArchiveAnnotationBuilder::default();
-        self.visit_text_range(start, end, |unit, cell| {
+        let clipped = self.visit_text_range(start, end, |unit, cell| {
             let offset = extracted.total_bytes;
             extracted.push(unit);
             if let Some(cell) = cell {
@@ -4222,7 +4239,11 @@ impl super::TerminalState {
                 extracted.head.len() + extracted.marker.len(),
             );
         }
-        let output = extracted.finish();
+        // An output finalized after a physical cut is incomplete even if
+        // it fits the byte budget. Carry that fact through journal restore.
+        // Never insert a byte-limit marker or adjust annotation offsets here.
+        let mut output = extracted.finish();
+        output.truncated |= clipped;
         let annotations =
             annotations.filter(|snapshot| !snapshot.is_empty() && snapshot.valid_for(&output.text));
         Some((output, annotations))
@@ -4233,7 +4254,7 @@ impl super::TerminalState {
         start: BufferAnchor,
         end: BufferAnchor,
         mut visit: impl FnMut(&str, Option<&TerminalCell>),
-    ) -> Option<()> {
+    ) -> Option<bool> {
         if end < start {
             return None;
         }
@@ -4243,6 +4264,7 @@ impl super::TerminalState {
             return None;
         }
 
+        let mut clipped = false;
         for absolute_row in start_row..=end_row {
             let cells = self.absolute_row_cells(absolute_row)?;
             let columns = self.output_row_columns(
@@ -4259,6 +4281,11 @@ impl super::TerminalState {
                     cells.len()
                 },
             );
+            if !clipped && !self.resize_clips.is_empty() && !columns.is_empty() {
+                clipped = self
+                    .resize_clips
+                    .contains(self.raw_row_id_at_absolute(absolute_row)?);
+            }
             for column in columns {
                 let cell = &cells[column];
                 if cell.flags.wide_continuation() {
@@ -4277,7 +4304,7 @@ impl super::TerminalState {
                 visit("\n", None);
             }
         }
-        Some(())
+        Some(clipped)
     }
 
     /// Same extraction API for callers that already hold raw absolute buffer
@@ -5933,7 +5960,7 @@ impl super::TerminalState {
                     .with_canvas_margin(margin);
                 let margins = self.projected_link_wrap_margins(&viewport, Some(&plan));
                 let boundaries = self.projected_reference_boundaries(&viewport, &plan);
-                viewport.with_link_provenance(margins, boundaries)
+                viewport.with_reference_provenance(margins, boundaries, &self.resize_clips)
             }
         };
         let viewport = viewport.with_validity(std::sync::Arc::clone(&self.projection_frame_valid));
@@ -6314,9 +6341,10 @@ impl super::TerminalState {
     /// ordinary soft-wrapped output.
     fn identity_projection_geometry(
         &self,
-        viewport_rows: usize,
+        row_wrapped: &mut [bool],
         cols: usize,
     ) -> IdentityProjectionGeometry {
+        let viewport_rows = row_wrapped.len();
         if viewport_rows == 0 || cols == 0 {
             return (Vec::new(), vec![None; viewport_rows], Vec::new());
         }
@@ -6383,6 +6411,10 @@ impl super::TerminalState {
                 for chunk_index in first_chunk..last_chunk {
                     let chunk_start = chunk_index.saturating_mul(cols);
                     let chunk_end = chunk_start.saturating_add(cols);
+                    // Match reflowed_viewport_rows, including a continuation
+                    // below the viewport. Never offer the first chunk of an
+                    // intact history row as a separate, shorter reference.
+                    row_wrapped[display_row] = chunk_index + 1 < visual_rows;
                     let mut logical_start = 0usize;
                     // The raw row that owns this display row. An entirely
                     // empty logical line produces no origin span at all
@@ -6424,6 +6456,11 @@ impl super::TerminalState {
                         }
                         logical_start = raw_end;
                     }
+                    if !row_wrapped[display_row] && self.scrollback[next - 1].is_wrapped {
+                        // History is materialized independently of the live
+                        // grid. Its trailing padding cannot join a live row.
+                        reference_boundaries.push((display_row, logical_start - chunk_start));
+                    }
                     if let Some(slot) = row_sources.get_mut(display_row) {
                         *slot = Some(super::projection::RawRowSource {
                             raw_row: self.scrollback[owner].raw_row_id(),
@@ -6444,6 +6481,7 @@ impl super::TerminalState {
             if display_row >= viewport_rows {
                 break;
             }
+            row_wrapped[display_row] = self.vt.screen.grid.row_wrapped[grid_row];
             Self::append_projected_origin_span(
                 &mut origins,
                 DisplayPoint::new(display_row, 0),
@@ -6710,9 +6748,9 @@ impl super::TerminalState {
         // Identity fast path: do not clone cells. `get_visible_cells` already
         // owns the legacy incremental/live and lazy historical caches.
         let cells = self.get_visible_cells();
-        let row_wrapped = self.get_visible_row_wrapped();
+        let mut row_wrapped = self.get_visible_row_wrapped();
         let (origins, row_sources, boundaries) =
-            self.identity_projection_geometry(cells.len(), columns);
+            self.identity_projection_geometry(&mut row_wrapped, columns);
         let viewport = ProjectedViewport::new(
             key,
             cells,
@@ -6723,7 +6761,7 @@ impl super::TerminalState {
         );
         let margins = self.projected_link_wrap_margins(&viewport, None);
         let viewport = viewport
-            .with_link_provenance(margins, boundaries)
+            .with_reference_provenance(margins, boundaries, &self.resize_clips)
             .with_validity(std::sync::Arc::clone(&self.projection_frame_valid));
         self.projected_viewport_cache = Some(viewport.clone());
         viewport
@@ -6944,9 +6982,8 @@ impl super::TerminalState {
             // Fast path: just get current grid wrapped flags
             self.vt.screen.grid.row_wrapped.clone()
         } else {
-            // Slow path: need to reconstruct from scrollback
-            // For simplicity, when scrolling we disable wrapped link detection
-            // by returning all false (can be improved later with full reflow)
+            // The legacy absolute-row API has no reflow coordinates.
+            // Projected frames fill these flags in identity_projection_geometry.
             vec![false; rows]
         }
     }
@@ -8284,6 +8321,10 @@ impl super::TerminalState {
         } else {
             0
         };
+        self.resize_clips
+            .before_resize(&self.vt.screen.grid, cols, rows, transfer_top);
+        self.resize_clips
+            .before_resize(&self.vt.screen.alt_grid, cols, rows, 0);
         let next = &mut self.next_raw_row_id;
         let effect = self
             .vt

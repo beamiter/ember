@@ -14,7 +14,12 @@ impl QuickSelect {
         let wraps = frame.row_wrapped();
         let margins = frame.link_wrap_margins();
         let wrapped = |row| wraps.get(row) == Some(&true);
+        let mut clipped = false;
         picker.scan_grid(rows.len(), wrapped, |row, line| {
+            if frame.row_clipped_by_resize(row) {
+                clipped = true;
+                return None;
+            }
             let margin = margins.get(row).copied().unwrap_or_default();
             if frame.row_kinds().get(row) != Some(&ProjectedRowKind::Raw)
                 || margin == WrapMargin::Resized
@@ -64,6 +69,9 @@ impl QuickSelect {
             }
             Some(())
         });
+        if clipped {
+            picker.note_clipped_row();
+        }
         // An inline CLI owns its own scoped transcript, like an alternate
         // screen. Never reintroduce an earlier command via the archive.
         if !terminal.is_alt_buffer_active() && terminal.inline_cli_scope_floor().is_none() {
@@ -102,6 +110,179 @@ mod tests {
         let frame =
             terminal.projected_viewport(crate::terminal::HistoryProjection::identity(), false);
         QuickSelect::from_frame(&frame, terminal)
+    }
+
+    const CUT_WIDTH: usize = "Check    tests/smoke.rs:5".len();
+
+    fn clipped_smoke_location() -> TerminalState {
+        let mut terminal = TerminalState::new(60, 4);
+        terminal.process_batch(b"Check    tests/smoke.rs:58\r\n");
+        terminal.on_resize(CUT_WIDTH, 4);
+        terminal
+    }
+
+    fn assert_only_clipped(picker: QuickSelect) {
+        assert!(picker.has_clipped_rows());
+        assert_eq!(picker.copy_all(), None);
+    }
+
+    #[test]
+    fn narrowing_keeps_complete_edge_values_but_never_copies_a_shortened_line_number() {
+        let mut terminal = TerminalState::new(60, 4);
+        terminal.process_batch(
+            b"Build    src/main.rs:12:4    src/app/input.rs:42:9\r\n\
+              Check    tests/smoke.rs:58   ./scripts/check.py\r\n\
+              Server   127.0.0.1:8080\r\n",
+        );
+        terminal.on_resize(CUT_WIDTH, 4);
+        let picker = capture(&mut terminal);
+        assert!(picker.has_clipped_rows());
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("127.0.0.1:8080\nsrc/main.rs:12:4")
+        );
+    }
+
+    #[test]
+    fn a_redraw_can_legitimately_print_the_same_prefix_as_a_complete_value() {
+        let mut terminal = clipped_smoke_location();
+        let before =
+            terminal.projected_viewport(crate::terminal::HistoryProjection::identity(), false);
+        terminal.process_batch(b"\x1b[HCheck    tests/smoke.rs:5\r\n");
+        let after = capture(&mut terminal);
+        assert!(!after.has_clipped_rows());
+        assert_eq!(after.copy_all().as_deref(), Some("tests/smoke.rs:5"));
+        // The old frame has identical cells but predates the real redraw.
+        assert_only_clipped(QuickSelect::from_frame(&before, &terminal));
+    }
+
+    #[test]
+    fn clipping_survives_an_unrelated_edit_growth_and_dch_until_the_line_is_erased() {
+        let mut terminal = clipped_smoke_location();
+        terminal.process_batch(b"\x1b[H!");
+        assert_only_clipped(capture(&mut terminal));
+        terminal.on_resize(60, 4);
+        assert_only_clipped(capture(&mut terminal));
+        // DCH shifts the damaged value left. It does not overwrite that value.
+        terminal.process_batch(b"\x1b[H\x1b[P");
+        assert_only_clipped(capture(&mut terminal));
+        terminal.process_batch(b"\x1b[H\x1b[2K./fresh.rs");
+        let fresh = capture(&mut terminal);
+        assert!(!fresh.has_clipped_rows());
+        assert_eq!(fresh.copy_all().as_deref(), Some("./fresh.rs"));
+    }
+
+    #[test]
+    fn moving_a_fragment_is_not_a_redraw_even_in_insert_mode() {
+        for shift in [b"\x1b[P".as_slice(), b"\x1b[@", b"\x1b[4h \x1b[4l"] {
+            let mut terminal = clipped_smoke_location();
+            terminal.on_resize(60, 4);
+            terminal.process_batch(b"\x1b[H");
+            terminal.process_batch(shift);
+            assert_only_clipped(capture(&mut terminal));
+            if shift != b"\x1b[P" {
+                // One damaged digit now survives past the original edge.
+                terminal.process_batch(b"\x1b[HCheck    tests/smoke.rs:5");
+                assert_only_clipped(capture(&mut terminal));
+            }
+            terminal.process_batch(b"\x1b[HCheck    tests/smoke.rs:58\r\n");
+            let picker = capture(&mut terminal);
+            assert!(!picker.has_clipped_rows());
+            assert_eq!(picker.copy_all().as_deref(), Some("tests/smoke.rs:58"));
+        }
+    }
+
+    #[test]
+    fn both_scroll_transfers_and_clear_screen_snapshots_preserve_clipping() {
+        // A physical scroll moves the original row. ED 2 instead archives a
+        // fresh copy and clears the live row while keeping its original ID.
+        for operation in [b"\r\n\r\n\r\n".as_slice(), b"\x1b[2J"] {
+            let mut terminal = clipped_smoke_location();
+            terminal.process_batch(operation);
+            terminal.scroll(1);
+            assert_only_clipped(capture(&mut terminal));
+            terminal.scroll_to_bottom();
+            terminal.process_batch(b"\x1b[H./fresh.rs");
+            assert_eq!(
+                capture(&mut terminal).copy_all().as_deref(),
+                Some("./fresh.rs")
+            );
+        }
+    }
+
+    #[test]
+    fn height_transfer_reflows_the_intact_line_number_at_the_new_width() {
+        let mut terminal = TerminalState::new(60, 6);
+        terminal.process_batch(b"\r\nCheck    tests/smoke.rs:58\r\n\r\n\r\n\r\n");
+        // Losing height moves the row into history at its original width.
+        // Both halves of the reflowed line are now visible together.
+        terminal.on_resize(CUT_WIDTH, 2);
+        terminal.scroll(4);
+        let picker = capture(&mut terminal);
+        assert!(!picker.has_clipped_rows());
+        assert_eq!(picker.copy_all().as_deref(), Some("tests/smoke.rs:58"));
+    }
+
+    #[test]
+    fn scrolling_over_a_reflowed_url_never_offers_its_prefix_or_path_suffix() {
+        let mut terminal = TerminalState::new(60, 2);
+        terminal.process_batch(b"\r\n\r\nhttps://example.test/aaa/src/lib.rs:58\r\n\r\n");
+        // Both halves would be valid candidates in isolation.
+        terminal.on_resize("https://example.test/aaa/".len(), 2);
+        terminal.scroll(3);
+        assert_eq!(capture(&mut terminal).copy_all(), None);
+        terminal.scroll(-1);
+        assert_eq!(
+            capture(&mut terminal).copy_all().as_deref(),
+            Some("https://example.test/aaa/src/lib.rs:58")
+        );
+        terminal.scroll(-1);
+        assert_eq!(capture(&mut terminal).copy_all(), None);
+    }
+
+    #[test]
+    fn shrinking_the_alternate_screen_also_clips_the_hidden_primary_grid() {
+        let mut terminal = TerminalState::new(60, 4);
+        terminal.process_batch(
+            b"Check    tests/smoke.rs:58\r\n\x1b[?1049h\x1b[HOther    tests/other.rs:58\r\n",
+        );
+        terminal.on_resize(CUT_WIDTH, 4);
+        assert_only_clipped(capture(&mut terminal));
+        terminal.process_batch(b"\x1b[?1049l");
+        assert_only_clipped(capture(&mut terminal));
+    }
+
+    #[test]
+    fn clipping_at_a_wide_glyph_handles_both_the_lead_and_continuation_cells() {
+        for width in ["./lib.rs".len() + 1, "./lib.rs".len() + 2] {
+            let mut terminal = TerminalState::new(40, 4);
+            terminal.process_batch("./lib.rs界.txt\r\n".as_bytes());
+            terminal.on_resize(width, 4);
+            assert_only_clipped(capture(&mut terminal));
+        }
+    }
+
+    #[test]
+    fn command_archive_only_restores_locations_captured_before_the_resize() {
+        for completed_first in [false, true] {
+            let mut terminal = TerminalState::new(60, 4);
+            terminal.process_batch(
+                b"\x1b]133;A\x07$ \x1b]133;B\x07echo\r\n\x1b]133;C\x07Check    tests/smoke.rs:58\r\n",
+            );
+            if !completed_first {
+                terminal.on_resize(CUT_WIDTH, 4);
+            }
+            terminal.process_batch(b"\x1b]133;D;0\x07");
+            if completed_first {
+                terminal.on_resize(CUT_WIDTH, 4);
+            }
+            let expected = completed_first.then_some("tests/smoke.rs:58");
+            let picker = capture(&mut terminal);
+            assert!(picker.has_clipped_rows());
+            assert_eq!(picker.copy_all().as_deref(), expected);
+            terminal.process_batch(b"\x1b[2J\x1b[H");
+            assert_eq!(capture(&mut terminal).copy_all().as_deref(), expected);
+        }
     }
 
     #[test]

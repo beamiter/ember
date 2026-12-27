@@ -1131,3 +1131,20 @@ query answers, control handling and resize.
      focus or the editor starts composing. An old pointer release cannot
      modify a different range after the filter or starting row changes.
      Enter on a menu item activates that item and returns to the filter.
+
+213. **Quick Select after a resize** — when narrowing the terminal splits
+     a word, Quick Select skips its logical line. Complete values ending at
+     the new edge stay available. Each frame remembers which source rows
+     were clipped, even after the application redraws those rows.
+
+214. **Output history** — clipping follows a row into scrollback and
+     through clear-screen snapshots. A command that finishes with clipped
+     output records it as truncated. Complete captures made before the
+     resize remain searchable in Quick Select. An intact history line can
+     span multiple display rows. Quick Select joins them when the full
+     line is visible and skips a partial line at either end of the view.
+
+215. **Clipping notices** — the results footer and compact toolbar report
+     skipped lines. Hover over the notice or use a screen reader for
+     instructions. After the program redraws its output, press F5 to
+     update the list.

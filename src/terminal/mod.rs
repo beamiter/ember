@@ -5,6 +5,7 @@ mod native_alternate;
 #[cfg(test)]
 mod native_grapheme_oracles;
 mod projection_budget;
+mod resize_clips;
 use completed_history::ARCHIVED_COMMAND_ID_PREFIX;
 pub use projection_budget::ProjectionUnavailable;
 pub mod search_chunk;
@@ -716,6 +717,7 @@ pub struct TerminalState {
     consumed_command_ids: VecDeque<String>,
     finished_output_provenance: HashMap<u64, FinishedOutputProvenance>,
     finished_output_owners: HashMap<RawRowId, Vec<FinishedOutputOwner>>,
+    resize_clips: resize_clips::ResizeClips,
     /// Monotonic structural revision for completed-range ownership. This is
     /// independent from ordinary cell paint changes.
     finished_output_revision: u64,

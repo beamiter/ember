@@ -272,6 +272,16 @@ fn quick_range_click(mark: &egui::Response) -> bool {
         })
 }
 
+fn quick_clipped_warning(ui: &mut egui::Ui, label: &str, status: &str) {
+    let text = egui::RichText::new(label).color(ui.visuals().warn_fg_color);
+    let response = ui.add(egui::Label::new(text).truncate());
+    let hint =
+        format!("{status}\nQuick Select skipped clipped lines. Redraw the output and press F5.");
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_description(hint.clone()));
+    response.on_hover_text(hint);
+}
+
 /// Keep row actions tied to an item in this snapshot. Range and bulk gestures
 /// also belong to the filter, marks and starting point seen on pointer-down.
 fn quick_select_results(
@@ -293,6 +303,7 @@ fn quick_select_results(
     let mut refocus = false;
     let total = picker.marked_count();
     let marked = picker.visible_marked_count();
+    let clipped = picker.has_clipped_rows() && picker.len() > 0;
     let shortcuts = super::input::PaletteKeys::quick(keys, false);
     let mark_key = shortcuts.toggle_mark;
     let copy_key = shortcuts.copy_marked;
@@ -380,6 +391,19 @@ fn quick_select_results(
                     .x
                     <= ui.available_width()
             };
+            // Without a footer, share the marks line instead of hiding a result.
+            if short && clipped {
+                let mut label = format!("{totals} · Skipped clipped lines");
+                if !fits(&label) {
+                    label = if marked < total {
+                        format!("{marked}/{total} · Clipped")
+                    } else {
+                        format!("{marked} · Clipped")
+                    };
+                }
+                quick_clipped_warning(ui, &label, &format!("{totals} · {}", picker.status()));
+                return;
+            }
             let summary = if fits(&totals) {
                 totals.clone()
             } else if marked < total {
@@ -547,6 +571,8 @@ fn quick_select_results(
                 } else if palette.quick_copy_failed && picker.filter_error().is_none() {
                     ui.colored_label(ui.visuals().error_fg_color, "Copy failed · Retry")
                         .on_hover_text("Marks kept. Check the clipboard and try copying again.");
+                } else if clipped {
+                    quick_clipped_warning(ui, "Skipped clipped lines", &picker.status());
                 } else {
                     ui.weak(picker.status());
                 }
@@ -8133,6 +8159,44 @@ mod tests {
             .nodes
             .iter()
             .any(|(_, node)| node.description() == Some("2 marked here · 1 hidden")));
+    }
+
+    #[test]
+    fn quick_select_clipping_keeps_marks_and_copy_failure_visible() {
+        for (size, warning) in [
+            (egui::vec2(540.0, 320.0), "Skipped clipped lines"),
+            (egui::vec2(240.0, 120.0), "2/3 · Clipped"),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut palette = command_palette::CommandPalette::new();
+            palette.open();
+            let mut picker = crate::quick_select::QuickSelect::new();
+            picker.scan("./one.rs ./two.md ./three.rs");
+            picker.note_clipped_row();
+            palette.set_quick_select(1, picker);
+            palette.quick_select.as_mut().unwrap().1.mark_visible();
+            palette.set_query("ext:rs");
+            let output = quick_select_frame_at(&ctx, &mut palette, vec![], size).0;
+            let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+            assert!(nodes.iter().any(|(_, node)| {
+                node.value() == Some(warning)
+                    && node.description().is_some_and(|hint| {
+                        hint.contains("2 of 3 · Limited snapshot")
+                            && hint.contains("Redraw the output and press F5")
+                    })
+            }));
+            assert!(nodes.iter().any(|(_, node)| node
+                .description()
+                .is_some_and(|s| s.contains("2 marked here · 1 hidden"))));
+
+            palette.quick_copy_failed = true;
+            let output = quick_select_frame_at(&ctx, &mut palette, vec![], size).0;
+            let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+            assert!(nodes
+                .iter()
+                .any(|(_, node)| node.value().is_some_and(|s| s.contains("Copy failed"))));
+        }
     }
 
     #[test]

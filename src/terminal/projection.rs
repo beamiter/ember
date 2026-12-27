@@ -1957,6 +1957,7 @@ pub struct ProjectedViewport {
     row_wrapped: Arc<Vec<bool>>,
     link_wrap_margins: Arc<Vec<jterm_engine::WrapMargin>>,
     reference_boundaries: Arc<Vec<(usize, usize)>>,
+    resize_clipped: Option<Arc<[bool]>>,
     origins_by_display: Arc<Vec<OriginSpan>>,
     origins_by_raw: Arc<Vec<OriginSpan>>,
     row_kinds: Arc<Vec<ProjectedRowKind>>,
@@ -2086,6 +2087,7 @@ impl ProjectedViewport {
             row_wrapped: Arc::new(row_wrapped),
             link_wrap_margins: Arc::default(),
             reference_boundaries: Arc::default(),
+            resize_clipped: None,
             origins_by_display: Arc::new(origins),
             origins_by_raw: Arc::new(origins_by_raw),
             row_kinds: Arc::new(vec![ProjectedRowKind::Raw; key.rows]),
@@ -2140,6 +2142,7 @@ impl ProjectedViewport {
             row_wrapped: Arc::new(row_wrapped),
             link_wrap_margins: Arc::default(),
             reference_boundaries: Arc::default(),
+            resize_clipped: None,
             origins_by_display: Arc::new(origins),
             origins_by_raw: Arc::new(origins_by_raw),
             row_kinds: Arc::new(row_kinds),
@@ -2197,14 +2200,33 @@ impl ProjectedViewport {
         self.row_wrapped.as_slice()
     }
 
-    pub(super) fn with_link_provenance(
+    pub(super) fn with_reference_provenance(
         mut self,
         margins: Vec<jterm_engine::WrapMargin>,
         boundaries: Vec<(usize, usize)>,
+        clips: &super::resize_clips::ResizeClips,
     ) -> Self {
         self.link_wrap_margins = Arc::new(margins);
         self.reference_boundaries = Arc::new(boundaries);
+        // Pin the same sources as the displayed cells. Reflow can bring
+        // several raw rows into one display row, and the PTY may redraw
+        // any of them before the user opens Quick Select on this frame.
+        if !clips.is_empty() {
+            let mut clipped = None;
+            for span in self.origins_by_display.iter() {
+                if clips.contains(span.raw_start.row_id) {
+                    let rows = clipped.get_or_insert_with(|| vec![false; self.rows()]);
+                    rows[span.display_start.row] = true;
+                }
+            }
+            self.resize_clipped = clipped.map(Arc::from);
+        }
         self
+    }
+
+    /// Did a width reduction split text on a source row of this frame?
+    pub fn row_clipped_by_resize(&self, row: usize) -> bool {
+        self.resize_clipped.as_ref().and_then(|rows| rows.get(row)) == Some(&true)
     }
 
     pub fn link_wrap_margins(&self) -> &[jterm_engine::WrapMargin] {

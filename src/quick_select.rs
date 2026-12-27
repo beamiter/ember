@@ -539,6 +539,7 @@ pub(crate) struct QuickSelect {
     filter_query: String,
     remaining: usize,
     limited: bool,
+    clipped_rows: bool,
     error: Option<FilterError>,
 }
 
@@ -553,6 +554,7 @@ impl QuickSelect {
             filter_query: String::new(),
             remaining: MAX_BYTES,
             limited: false,
+            clipped_rows: false,
             error: None,
         }
     }
@@ -569,6 +571,17 @@ impl QuickSelect {
 
     pub fn mark_limited(&mut self) {
         self.limited = true;
+    }
+
+    /// A resize cut off part of a row. Keep this reason distinct from
+    /// concealed text, incomplete output, and the scan budget.
+    pub(crate) fn note_clipped_row(&mut self) {
+        self.mark_limited();
+        self.clipped_rows = true;
+    }
+
+    pub(crate) fn has_clipped_rows(&self) -> bool {
+        self.clipped_rows
     }
 
     /// Visit complete logical lines, newest first. If part of a line is
@@ -1082,6 +1095,11 @@ impl QuickSelect {
     }
 
     pub fn filter_hint(&self) -> Option<&'static str> {
+        if self.error.is_none() && self.visible.is_empty() && self.has_clipped_rows() {
+            return Some(
+                "No matches. Quick Select skipped clipped lines. Redraw the output and press F5.",
+            );
+        }
         match self.error? {
             FilterError::Unavailable => {
                 Some("Cannot read the displayed terminal. Press F5 to retry.")
@@ -3389,6 +3407,57 @@ mod tests {
             picker.scan_archive(&text, [a..a + 3, b..b + 3].into_iter());
             assert_eq!(picker.copy_all().as_deref(), Some("./new\n./中文\n./old"));
         }
+    }
+
+    #[test]
+    fn clipped_rows_explain_empty_results_without_masking_filter_errors() {
+        let mut picker = QuickSelect::new();
+        picker.mark_limited();
+        assert!(!picker.has_clipped_rows());
+        assert_eq!(picker.filter_hint(), None);
+        picker.note_clipped_row();
+        assert!(picker.has_clipped_rows());
+        assert_eq!(picker.status(), "0 of 0 · Limited snapshot");
+        let hint = picker.filter_hint().unwrap();
+        assert!(hint.contains("clipped lines") && hint.contains("F5"));
+        assert_eq!(picker.copy_all(), None);
+        picker.filter("line:");
+        assert_eq!(picker.status(), "Invalid line · Limited snapshot");
+        assert!(picker.filter_hint().unwrap().contains("line:"));
+        picker.filter("");
+        assert_eq!(picker.filter_hint(), Some(hint));
+        assert!(!QuickSelect::unavailable().has_clipped_rows());
+    }
+
+    #[test]
+    fn clipped_row_notice_preserves_complete_results_and_marks_until_refresh() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./first.rs ./other.md");
+        picker.toggle_mark(1);
+        let remaining = picker.remaining;
+        picker.note_clipped_row();
+        picker.note_clipped_row();
+        assert_eq!(picker.remaining, remaining);
+        assert_eq!(picker.mark_anchor(), Some(1));
+        picker.scan_archive("./last.rs", std::iter::empty());
+        picker.filter("ext:rs");
+        assert!(picker.has_clipped_rows());
+        assert_eq!(picker.filter_hint(), None);
+        assert_eq!(picker.status(), "2 of 3 · Limited snapshot");
+        assert_eq!(picker.copy_all().as_deref(), Some("./first.rs\n./last.rs"));
+        picker.invert_visible();
+        assert_eq!(picker.copy_marked(), picker.copy_all());
+        picker.clear_visible_marks();
+        picker.filter("type:url");
+        assert!(picker.filter_hint().unwrap().contains("clipped lines"));
+        assert_eq!(picker.copy_marked(), None);
+        picker.filter("");
+        assert_eq!(picker.copy_marked().as_deref(), Some("./other.md"));
+
+        let mut fresh = QuickSelect::new();
+        fresh.scan("./first.rs");
+        assert!(!fresh.has_clipped_rows());
+        assert_eq!(fresh.status(), "1 of 1");
     }
 
     #[test]

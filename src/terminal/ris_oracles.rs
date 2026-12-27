@@ -145,6 +145,7 @@ impl TerminalState {
             consumed_command_ids: VecDeque::new(),
             finished_output_provenance: HashMap::new(),
             finished_output_owners: HashMap::new(),
+            resize_clips: Default::default(),
             finished_output_revision: 1,
             active_output_provenance: None,
             pending_completed_command_outputs: VecDeque::new(),
