@@ -1702,6 +1702,12 @@ help panel, and every unbound command there (and in the command palette) now
 shows the `block:*`-style id to write in `keybindings.toml` instead of the
 word “unbound”.
 
+In shortcut help (`Ctrl+Shift+/`), search by command name, ID or key chord.
+Combine terms to narrow the list. For example, `bound:no id:block:` lists
+block commands without a shortcut, and `bound:yes` shows commands with
+shortcuts. Chinese filters work too, as in `绑定：无 标识：block:`. The ID and
+binding filters exclude fixed gestures that you cannot remap.
+
 `Ctrl+Alt+P` (`session:recent`) alternates between the two most recently
 visited tabs in this window. It skips closed tabs and returns to the focused
 pane of each split, even after pinning or reordering. Switching panes within

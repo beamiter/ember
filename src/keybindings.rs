@@ -804,6 +804,24 @@ impl KeyBindings {
         out
     }
 
+    /// Build all shortcut labels in one pass over the binding table.
+    pub fn pretty_binding_labels(&self) -> HashMap<String, String> {
+        let mut groups = HashMap::<&str, Vec<String>>::new();
+        for (key, command) in &self.bindings {
+            groups
+                .entry(command)
+                .or_default()
+                .push(Self::prettify_binding(key));
+        }
+        groups
+            .into_iter()
+            .map(|(id, mut chords)| {
+                chords.sort_unstable();
+                (id.to_owned(), chords.join(" / "))
+            })
+            .collect()
+    }
+
     /// 将 "ctrl+shift+t" 美化为 "Ctrl+Shift+T"（共享的 display 形式：
     /// `return` 显示为 Enter、`backslash` 显示为 `\`）。无法解析的字符串
     /// 原样返回，保证帮助面板不因单个坏键位而崩。
@@ -875,13 +893,16 @@ impl KeyBindings {
                 self.bindings.remove(&key);
                 continue;
             }
-            if let Err(error) = command.parse::<Command>() {
-                warnings.push(format!(
+            match command.parse::<Command>() {
+                Ok(parsed) => {
+                    // The palette and shortcut help index canonical IDs. Keep
+                    // accepted spellings like session:jump:00 in the file only.
+                    self.bindings.insert(key, parsed.to_string());
+                }
+                Err(error) => warnings.push(format!(
                     "ignoring binding '{raw_key}' = '{raw_command}': {error}"
-                ));
-                continue;
+                )),
             }
-            self.bindings.insert(key, command);
         }
         warnings
     }
@@ -957,6 +978,22 @@ mod tests {
             .any(|value| value == "organism:hello"));
         fn require_send<T: Send>() {}
         require_send::<Command>();
+    }
+
+    #[test]
+    fn indexed_binding_labels_match_individual_lookups_after_edits() {
+        let mut bindings = KeyBindings::default_bindings();
+        bindings
+            .bindings
+            .insert("ctrl+f8".into(), "session:new".into());
+        bindings
+            .bindings
+            .insert("ctrl+shift+t".into(), "session:next".into());
+        let indexed = bindings.pretty_binding_labels();
+        for id in bindings.bindings.values() {
+            assert_eq!(indexed[id], bindings.pretty_bindings_for(id).join(" / "));
+        }
+        assert!(KeyBindings::new().pretty_binding_labels().is_empty());
     }
 
     #[test]
@@ -1074,6 +1111,25 @@ mod tests {
             Some(Command::SessionClose)
         );
         assert_eq!(loaded.get_command("ctrl+shift+y"), None);
+    }
+
+    #[test]
+    fn padded_session_jump_ids_share_the_canonical_label_without_rewriting_toml() {
+        let root = TestDir::new("padded-jump");
+        let path = root.join("keybindings.toml");
+        let source = concat!(
+            "\"ctrl+1\" = \"session:jump:00\"\n",
+            "\"ctrl+f8\" = \"session:jump:000\"\n",
+        );
+        write_private(&path, source);
+        let loaded = KeyBindings::load_path(&path).unwrap();
+        for key in ["ctrl+1", "ctrl+f8"] {
+            assert_eq!(loaded.get_command(key), Some(Command::SessionJump(0)));
+        }
+        let id = "session:jump:0";
+        assert_eq!(loaded.pretty_bindings_for(id), ["Ctrl+1", "Ctrl+F8"]);
+        assert_eq!(loaded.pretty_binding_labels()[id], "Ctrl+1 / Ctrl+F8");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), source);
     }
 
     #[test]
