@@ -233,6 +233,44 @@ fn find_mode_controls(
     })
 }
 
+fn find_jump_controls(
+    ui: &mut egui::Ui,
+    state: &crate::search::SearchState,
+    shortcuts: super::input::FindShortcuts,
+) -> Option<crate::search::FindStep> {
+    if state.matches.len() < 2 {
+        return None;
+    }
+    let mut action = None;
+    ui.horizontal_wrapped(|ui| {
+        let labels = [
+            ("First", "First collected match"),
+            ("Prev row", "Last match on the previous matching row"),
+            ("Next row", "First match on the next matching row"),
+            ("Last", "Last collected match"),
+        ];
+        for (((_, chord, step), enabled), (label, hint)) in super::input::FIND_JUMPS
+            .into_iter()
+            .zip(shortcuts.jumps)
+            .zip(labels)
+        {
+            let response = ui.button(label).on_hover_ui(|ui| {
+                ui.label(hint);
+                if enabled {
+                    ui.monospace(crate::keybindings::KeyBindings::prettify_binding(chord));
+                }
+            });
+            if response.clicked() {
+                action = Some(step);
+            }
+        }
+        if let Some((index, total)) = state.match_in_row().filter(|&(_, total)| total > 1) {
+            ui.weak(format!("{index}/{total} on this row"));
+        }
+    });
+    action
+}
+
 fn history_picker_rect(screen: egui::Rect) -> egui::Rect {
     let available = screen.shrink(16.0);
     let size = egui::vec2(
@@ -274,7 +312,7 @@ fn history_picker_row(
     ui: &mut egui::Ui,
     id: egui::Id,
     record: &jterm_core::command_history::CommandHistoryRecord,
-    age: Option<String>,
+    metadata: Option<String>,
     selected: bool,
     _current_theme: &theme::Theme,
 ) -> egui::Response {
@@ -324,7 +362,7 @@ fn history_picker_row(
     } else {
         format!("Exit {}", record.exit_code)
     };
-    let detail = age.as_deref().unwrap_or(&status);
+    let detail = metadata.as_deref().unwrap_or(&status);
     let inner = rect.shrink2(egui::vec2(10.0, 4.0));
     let badge_text = if record.exit_code == 0 {
         "OK".to_owned()
@@ -356,13 +394,17 @@ fn history_picker_row(
         inner.min + egui::vec2(0.0, line_height + 2.0),
         egui::vec2(inner.width(), line_height),
     );
-    ui.place(
-        command_rect,
-        egui::Label::new(egui::RichText::new(&command).monospace())
-            .selectable(false)
-            .truncate()
-            .halign(egui::Align::Min),
-    );
+    // Ui::place centers short labels even when the text itself is left
+    // aligned. Keep commands and their counts on the same left edge.
+    let line = |ui: &mut egui::Ui, rect, text: egui::RichText| {
+        ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        )
+        .add(egui::Label::new(text).selectable(false).truncate());
+    };
+    line(ui, command_rect, egui::RichText::new(&command).monospace());
     if badge_w >= 18.0 {
         let badge_rect = egui::Rect::from_min_size(
             egui::pos2(
@@ -383,24 +425,20 @@ fn history_picker_row(
                 badge_fg,
             );
     }
-    ui.place(
+    line(
+        ui,
         detail_rect,
-        egui::Label::new(
-            egui::RichText::new(format!("{detail} · {cwd}"))
-                .size(crate::theme::workspace_font_size(ui))
-                .color(ui.visuals().weak_text_color()),
-        )
-        .selectable(false)
-        .truncate()
-        .halign(egui::Align::Min),
+        egui::RichText::new(format!("{detail} · {cwd}"))
+            .size(crate::theme::workspace_font_size(ui))
+            .color(ui.visuals().weak_text_color()),
     );
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::Button,
             ui.is_enabled(),
             selected,
-            if let Some(age) = &age {
-                format!("Recall {command}; {status}; {age}; {cwd}; fills prompt only")
+            if let Some(metadata) = &metadata {
+                format!("Recall {command}; {status}; {metadata}; {cwd}; fills prompt only")
             } else {
                 format!("Recall {command}; {status}; {cwd}; fills prompt only")
             },
@@ -414,7 +452,7 @@ enum HistoryPickerAction {
     Close,
     Copy(String),
     Fill(String),
-    Retry,
+    Refresh,
 }
 
 fn draw_history_picker(
@@ -427,7 +465,7 @@ fn draw_history_picker(
     let mut accepted_history_command = None;
     let mut hovered_history_index = None;
     let mut focused_history_index = None;
-    let mut retry_requested = false;
+    let mut refresh_requested = state.take_refresh_request();
     let pointer_moved = ctx.input(|input| input.pointer.delta() != egui::Vec2::ZERO);
     {
         let picker_rect = history_picker_rect(ctx.content_rect());
@@ -439,10 +477,26 @@ fn draw_history_picker(
             .fixed_rect(picker_rect)
             .frame(crate::theme::workspace_frame(8))
             .show(ctx, |ui| {
+                // Leave space for a readable row when controls wrap onto
+                // two lines. Keep the user's font size and trim padding.
+                if ui.available_height() < 210.0 {
+                    let line = ui.text_style_height(&egui::TextStyle::Body);
+                    let spacing = ui.spacing_mut();
+                    spacing.interact_size.y = spacing.interact_size.y.min(line + 2.0);
+                    spacing.item_spacing.y = spacing.item_spacing.y.min(2.0);
+                }
                 // 搜索输入框：编辑即重置高亮（与 frost 的 on_input 一致）。
                 let query = ui
                     .horizontal(|ui| {
-                        ui.label("↺");
+                        let font = egui::TextStyle::Button.resolve(ui.style());
+                        let icon = ui.fonts_mut(|fonts| fonts.has_glyph(&font, '↻'));
+                        let refresh = ui.add_enabled(
+                            !state.is_loading() && state.source_path().is_some(),
+                            egui::Button::new(if icon { "↻ F5" } else { "Refresh F5" }),
+                        );
+                        const REFRESH: &str = "Refresh command history (F5)";
+                        ui.ctx().accesskit_node_builder(refresh.id, |node| node.set_label(REFRESH));
+                        refresh_requested |= refresh.on_hover_text(REFRESH).clicked();
                         let (search_response, draft) = crate::edit_guard::field(ui, |ui| ui.add_sized(
                             [ui.available_width(), ui.spacing().interact_size.y],
                             egui::TextEdit::singleline(state.query_buffer_mut())
@@ -457,7 +511,7 @@ fn draw_history_picker(
                     })
                     .inner
                     .on_hover_text(
-                        "Try cmd:git cwd:\"/work/My App\" -cmd:fetch\nCombine with exit:1,126-130, within:24h or older:7d",
+                        "Try cmd:git cwd:\"/work/My App\" -cmd:fetch\nInclude subfolders with under:/work -under:/work/tmp\nCombine with exit:1,126-130, within:24h or older:7d",
                     );
 
                 ui.horizontal_wrapped(|ui| {
@@ -472,7 +526,7 @@ fn draw_history_picker(
                     let mut unique = state.unique_only();
                     if ui
                         .checkbox(&mut unique, "Unique")
-                        .on_hover_text("Newest matching run per command and working directory (F3)")
+                        .on_hover_text("Show the latest matching run and count per command and directory (F3)")
                         .changed()
                     {
                         state.toggle_unique();
@@ -494,10 +548,21 @@ fn draw_history_picker(
                     {
                         state.toggle_directory();
                     }
+                    let mut frequent = state.frequent();
+                    if ui
+                        .checkbox(&mut frequent, "Frequent")
+                        .on_hover_text("Sort by matching runs per directory (F6). Enables Unique.")
+                        .changed()
+                    {
+                        state.toggle_frequent();
+                    }
                     if !state.is_loading() {
                         let count = state.match_count();
                         if count > crate::history_picker::MAX_RESULTS {
-                            if ui.available_size_before_wrap().x < 190.0 {
+                            // On small windows share the second line with
+                            // Frequent, leaving room for a complete result.
+                            let remaining = ui.available_size_before_wrap().x;
+                            if remaining < 130.0 {
                                 ui.end_row();
                             }
                             ui.spacing_mut().item_spacing.x = 4.0;
@@ -514,15 +579,15 @@ fn draw_history_picker(
                                 state.change_page(next);
                             }
                             let range = state.visible_range();
-                            ui.add(
-                                egui::Label::new(format!(
-                                    "{}–{} / {count}",
-                                    range.start + 1,
-                                    range.end
-                                ))
-                                .truncate(),
-                            )
-                            .on_hover_text("First or last match (Alt+Home / Alt+End)");
+                            let full = format!("{}–{} / {count}", range.start + 1, range.end);
+                            let label = if (130.0..190.0).contains(&remaining) {
+                                let page_size = crate::history_picker::MAX_RESULTS;
+                                format!("{}/{}", range.start / page_size + 1, count.div_ceil(page_size))
+                            } else {
+                                full.clone()
+                            };
+                            ui.add(egui::Label::new(label).truncate())
+                                .on_hover_text(format!("{full} matches\nFirst or last match (Alt+Home / Alt+End)"));
                         } else {
                             if ui.available_size_before_wrap().x < 72.0 {
                                 ui.end_row();
@@ -562,7 +627,7 @@ fn draw_history_picker(
                             ),
                         );
                         if ui.button("Retry").clicked() {
-                            retry_requested = true;
+                            refresh_requested = true;
                         }
                     });
                 }
@@ -594,10 +659,11 @@ fn draw_history_picker(
                                         state.failed_only(),
                                         state.unique_only(),
                                         state.directory_only(),
+                                        state.frequent(),
                                         state.visible_range().start + idx,
                                     )),
                                     record,
-                                    state.age_label(record),
+                                    state.row_detail(idx),
                                     is_selected,
                                     current_theme,
                                 );
@@ -645,20 +711,23 @@ fn draw_history_picker(
 
                 // 底部提示：Enter 只回填，不执行
                 ui.separator();
+                let width_em = ui.available_width() / crate::theme::workspace_font_size(ui);
                 let hint = if composing {
                     "Finish or edit the search"
                 } else if state.filter_error().is_some() {
                     "Edit the filter · Esc Cancel"
-                } else if ui.available_width() >= 600.0
+                } else if width_em >= 49.0
                     && state.match_count() > crate::history_picker::MAX_RESULTS
                 {
-                    "Enter Fill · Ctrl+Enter Copy · F2 Failed · F3 Unique · F4 Folder · Alt+PgUp/PgDn Page · Esc Cancel"
-                } else if ui.available_width() >= 480.0 {
-                    "Enter Fill · Ctrl+Enter Copy · F2 Failed · F3 Unique · F4 Folder · Esc Cancel"
-                } else if ui.available_width() >= 280.0 {
-                    "Enter Fill · Ctrl+Enter Copy · Esc Cancel"
+                    "Enter Fill · Ctrl+Enter Copy · F2 Failed · F3 Unique · F4 Folder · F6 Frequent · Alt+PgUp/PgDn Page · Esc Cancel"
+                } else if width_em >= 39.0 {
+                    "Enter Fill · Ctrl+Enter Copy · F2 Failed · F3 Unique · F4 Folder · F6 Frequent · Esc Cancel"
+                } else if width_em >= 22.0 {
+                    "Enter Fill · Ctrl+Enter Copy · F6 Frequent · Esc"
+                } else if width_em >= 16.0 {
+                    "Enter Fill · Ctrl+Enter Copy · F6 Sort"
                 } else {
-                    "Enter Fill · Ctrl+Enter Copy"
+                    "Enter Fill · F6 Sort"
                 };
                 ui.add(
                     egui::Label::new(
@@ -676,8 +745,8 @@ fn draw_history_picker(
         state.take_copy_request();
         return None;
     }
-    if retry_requested {
-        return Some(HistoryPickerAction::Retry);
+    if refresh_requested {
+        return Some(HistoryPickerAction::Refresh);
     }
     // The focused button owns keyboard activation across repaints, even if
     // a pointer moves over a different row or focus arrives with Enter.
@@ -4715,16 +4784,15 @@ impl TerminalApp {
         }
         let (search_needs_refresh, delayed_refresh) = if self.search_state.is_open {
             let session_idx = self.session_manager.active_index();
-            let (grid_version, session_id) = {
+            let (grid_changed, session_changed) = {
                 let session = self.session_manager.get_active_session_mut();
                 (
-                    session.terminal.lock().get_grid_version(),
-                    session.metadata.session_id.clone(),
+                    !self.search_state.content_current(&session.terminal.lock()),
+                    self.search_state.results_session_idx != Some(session_idx)
+                        || self.search_state.results_session_id.as_deref()
+                            != Some(session.metadata.session_id.as_str()),
                 )
             };
-            let session_changed = self.search_state.results_session_idx != Some(session_idx)
-                || self.search_state.results_session_id.as_deref() != Some(session_id.as_str());
-            let grid_changed = self.search_state.results_grid_version != Some(grid_version);
             let elapsed = self
                 .search_state
                 .results_refreshed_at
@@ -4752,6 +4820,7 @@ impl TerminalApp {
             let screen_rect = ctx.viewport_rect();
             let search_width = (screen_rect.width() - 24.0).clamp(1.0, 520.0);
             let mut reveal_hidden_match = false;
+            let shortcuts = super::input::FindShortcuts::unbound(&self.keybindings);
             egui::Window::new("Search")
                 .title_bar(false)
                 .resizable(false)
@@ -4777,11 +4846,14 @@ impl TerminalApp {
                             }
                             self.refresh_search_matches();
                         }
+                        for step in std::mem::take(&mut self.deferred_find_steps) {
+                            self.reveal_search_match(Some(step));
+                            ctx.request_repaint();
+                        }
 
-                        let f3 = super::input::FindF3::unbound(&self.keybindings);
                         if ui
                             .button("↑")
-                            .on_hover_text(if f3.previous {
+                            .on_hover_text(if shortcuts.previous {
                                 "Previous match (Shift+Enter or Shift+F3)"
                             } else {
                                 "Previous match (Shift+Enter)"
@@ -4793,7 +4865,7 @@ impl TerminalApp {
                         }
                         if ui
                             .button("↓")
-                            .on_hover_text(if f3.next {
+                            .on_hover_text(if shortcuts.next {
                                 "Next match (Enter or F3)"
                             } else {
                                 "Next match (Enter)"
@@ -4853,6 +4925,13 @@ impl TerminalApp {
                         }
                     });
 
+                    if self.search_state.is_open {
+                        if let Some(step) = find_jump_controls(ui, &self.search_state, shortcuts) {
+                            self.reveal_search_match(Some(step));
+                            self.search_state.search_focused = true;
+                            ctx.request_repaint();
+                        }
+                    }
                     // 显示错误信息（如正则表达式错误）
                     if let Some(error) = &self.search_state.error_message {
                         ui.label(
@@ -4939,6 +5018,14 @@ impl TerminalApp {
                     let font_size = crate::theme::workspace_font_size(ui);
                     let compact_palette = ui.available_width() < (26.0 * font_size).max(480.0)
                         || palette_height < 12.0 * font_size;
+                    if self.command_palette.quick_select.is_none()
+                        && !self.command_palette.ask_ai_mode()
+                        && palette_height >= 14.0 * font_size
+                        && ui.available_width() >= 16.0 * font_size
+                    {
+                        self.command_palette.category_bar(ui);
+                        ui.separator();
+                    }
                     let list_height = (ui.available_height() - 1.8 * font_size).max(1.0);
                     if self.command_palette.quick_select.is_some() {
                         let scroll = self.command_palette.take_scroll_to_selected();
@@ -5122,6 +5209,7 @@ impl TerminalApp {
                             changed
                         });
                         let results = self.command_palette.ranked_commands();
+                        let localized = !self.command_palette.search_query.is_ascii();
                         let shortcuts = self.palette_shortcuts.labels(&self.keybindings);
                         let selected_index = self.command_palette.selected_index;
 
@@ -5135,6 +5223,12 @@ impl TerminalApp {
                                         .expect("ranked command has a catalog ID");
                                     let row_id =
                                         self.command_palette.command_row_id(&cmd_info.command);
+                                    let name = match self.command_palette.ranked_chinese_name(idx) {
+                                        Some(title) if localized => {
+                                            egui::RichText::new(format!("{title} · {}", cmd_info.name))
+                                        }
+                                        _ => egui::RichText::new(&cmd_info.name),
+                                    }.strong();
 
                                     let item_response = egui::Frame::NONE
                                         .fill(if is_selected {
@@ -5153,9 +5247,7 @@ impl TerminalApp {
                                             ui.set_min_width(ui.available_width());
                                             if compact_palette {
                                                 ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(&cmd_info.name).strong(),
-                                                    )
+                                                    egui::Label::new(name)
                                                     .wrap()
                                                     .selectable(false),
                                                 );
@@ -5170,10 +5262,7 @@ impl TerminalApp {
                                                     |ui| {
                                                         ui.set_width(labels_width);
                                                         ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(&cmd_info.name)
-                                                                    .strong(),
-                                                            )
+                                                            egui::Label::new(name)
                                                             .wrap()
                                                             .selectable(false),
                                                         );
@@ -5194,7 +5283,7 @@ impl TerminalApp {
                                                 ui.vertical(|ui| {
                                                     ui.add(
                                                         egui::Label::new(
-                                                            egui::RichText::new(cmd_info.category.to_string())
+                                                            egui::RichText::new(cmd_info.category.name())
                                                                 .size((font_size - 1.0).max(9.0))
                                                                 .color(ui.visuals().weak_text_color()),
                                                         )
@@ -5269,6 +5358,7 @@ impl TerminalApp {
                                             egui::RichText::new("No commands found")
                                                 .color(ui.visuals().weak_text_color()),
                                         );
+                                        ui.label(self.command_palette.empty_result_hint());
                                     });
                                 }
                             });
@@ -5282,11 +5372,15 @@ impl TerminalApp {
                         }
                         let hints = if ask_ai_mode {
                             "Enter Draft command · Esc Cancel"
+                        } else if result_count == 0 {
+                            "Ctrl+A Edit search · Esc Cancel"
                         } else {
-                            "Enter Execute · Ctrl+Enter Copy ID · ↑↓ Navigate · Esc Cancel · ? Ask AI"
+                            "↑↓ Navigate · PgUp/PgDn Page · Enter Execute · Ctrl+Enter Copy ID · Esc Cancel"
                         };
                         let count_text = if ask_ai_mode {
                             "AI mode".to_owned()
+                        } else if result_count > 1 {
+                            format!("{} / {result_count}", self.command_palette.selected_index + 1)
                         } else if result_count == 1 {
                             "1 command".to_owned()
                         } else {
@@ -5362,7 +5456,7 @@ impl TerminalApp {
         if let Some(state) = self.history_picker.as_mut() {
             if let Some(action) = draw_history_picker(ctx, state, &self.current_theme) {
                 match action {
-                    HistoryPickerAction::Retry => {
+                    HistoryPickerAction::Refresh => {
                         if let Some(path) = state.source_path().map(std::path::Path::to_owned) {
                             self.refresh_history_library(path);
                         }
@@ -9060,6 +9154,14 @@ mod tests {
                         end_time_ms: None,
                     }),
                 )
+                .chain(std::iter::once(
+                    jterm_core::command_history::CommandHistoryRecord {
+                        command: "pwd".into(),
+                        cwd: None,
+                        exit_code: 0,
+                        end_time_ms: None,
+                    },
+                ))
                 .collect(),
         )
         .with_current_directory(Some("/work".into()));
@@ -9086,14 +9188,13 @@ mod tests {
         for _ in 0..2 {
             output = frame(&mut state, vec![]).0;
         }
-        let controls = &output
-            .platform_output
-            .accesskit_update
-            .as_ref()
-            .unwrap()
-            .nodes;
-        let find = |role, prefix: &str| {
-            controls
+        let find = |output: &egui::FullOutput, role, prefix: &str| {
+            output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
                 .iter()
                 .find_map(|(id, node)| {
                     (node.role() == role
@@ -9102,10 +9203,11 @@ mod tests {
                 })
                 .unwrap()
         };
-        let old_node = find(egui::accesskit::Role::Button, "Recall cargo test");
-        let second = find(egui::accesskit::Role::Button, "Recall git status");
-        let unique = find(egui::accesskit::Role::CheckBox, "Unique");
-        let folder = find(egui::accesskit::Role::CheckBox, "Folder");
+        let old_node = find(&output, egui::accesskit::Role::Button, "Recall cargo test");
+        let second = find(&output, egui::accesskit::Role::Button, "Recall git status");
+        let unique = find(&output, egui::accesskit::Role::CheckBox, "Unique");
+        let folder = find(&output, egui::accesskit::Role::CheckBox, "Folder");
+        let frequent = find(&output, egui::accesskit::Role::CheckBox, "Frequent");
         let activate = |target_node, kind| {
             egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
                 action: kind,
@@ -9158,11 +9260,36 @@ mod tests {
             "changing the filter must cancel the previously queued confirmation"
         );
         assert!(state.unique_only());
+        let (grouped, accepted) = frame(&mut state, vec![action(egui::accesskit::Action::Click)]);
         assert!(
-            frame(&mut state, vec![action(egui::accesskit::Action::Click)])
-                .1
-                .is_none(),
+            accepted.is_none(),
             "an action from the unfiltered view cannot activate a Unique row"
+        );
+        let old_first = find(&grouped, egui::accesskit::Role::Button, "Recall cargo test");
+        state.request_copy();
+        let (sorted, accepted) = frame(
+            &mut state,
+            vec![activate(frequent, egui::accesskit::Action::Click)],
+        );
+        assert!(accepted.is_none());
+        assert_eq!(state.selected_command().as_deref(), Some("pwd"));
+        assert!(sorted
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| node
+                .label()
+                .is_some_and(|label| label.starts_with("Recall pwd") && label.contains("2 runs"))));
+        assert!(
+            frame(
+                &mut state,
+                vec![activate(old_first, egui::accesskit::Action::Click)]
+            )
+            .1
+            .is_none(),
+            "an old Unique row must not recall a different command after sorting"
         );
         state.toggle_unique();
         state.request_confirm();
@@ -9434,6 +9561,7 @@ mod tests {
             ctx.enable_accesskit();
             let theme = theme::Theme::default();
             crate::apply_theme_visuals(&ctx, &theme);
+            ctx.all_styles_mut(|style| crate::theme::configure_workspace_text(style, 14.0));
             let mut state = crate::history_picker::HistoryPickerState::new(
                 (0..crate::history_picker::PICKER_MAX_ENTRIES)
                     .map(|index| jterm_core::command_history::CommandHistoryRecord {
@@ -9474,13 +9602,29 @@ mod tests {
                     output.textures_delta.clear();
                 }
                 if pass == 2 {
-                    for (_, node) in &output
+                    let nodes = &output
                         .platform_output
                         .accesskit_update
                         .as_ref()
                         .unwrap()
-                        .nodes
-                    {
+                        .nodes;
+                    let bounds = |prefix: &str| {
+                        nodes
+                            .iter()
+                            .filter_map(|(_, node)| {
+                                node.label()
+                                    .or_else(|| node.value())
+                                    .filter(|s| s.starts_with(prefix))
+                                    .and_then(|_| node.bounds())
+                            })
+                            .min_by(|a, b| a.y0.total_cmp(&b.y0))
+                            .unwrap_or_else(|| panic!("{name}: missing {prefix}"))
+                    };
+                    let first = bounds("Recall cargo test");
+                    assert!(bounds("Refresh command history (F5)").y1 <= first.y0);
+                    assert!(bounds("Next").y1 <= first.y0);
+                    assert!(first.y1 <= bounds("Enter Fill · Ctrl+Enter Copy · F").y0);
+                    for (_, node) in nodes {
                         if matches!(
                             node.role(),
                             egui::accesskit::Role::CheckBox | egui::accesskit::Role::Button

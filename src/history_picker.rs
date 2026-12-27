@@ -8,6 +8,8 @@ use crate::review_text::{bound_input_line, contains_spoofing_or_replacement};
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use jterm_core::command_history::{self, CommandHistoryRecord};
+use std::cmp::Reverse;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -20,9 +22,12 @@ fn next_history_opening() -> u64 {
         .expect("history picker opening identity exhausted")
 }
 
-/// 打开选择器时加载的最大条数。与 forge/frost 的历史面板一致：交互检索只
-/// 需要一个近期工作集，`read_recent` 本身也把读取限制在有界的文件尾部。
+/// 最近有效的执行记录数上限，包含在不同目录或时间重复运行的命令。
 pub const PICKER_MAX_ENTRIES: usize = 2_000;
+// Match the private framing limits in jterm_core::command_history. The
+// physical line length includes its terminating LF (and CR for CRLF).
+const HISTORY_TAIL_BYTES: u64 = 4 * 1024 * 1024;
+const HISTORY_LINE_BYTES: usize = 1024 * 1024;
 
 // Bound dynamic-programming work rather than only the source byte count.
 // Skim's linear fallback preserves full-input membership and smart case; only
@@ -66,16 +71,14 @@ pub fn sanitized_command(command: &str) -> Option<&str> {
     crate::review_text::validate_single_line(trimmed, MAX_SHARED_HISTORY_COMMAND_BYTES).ok()
 }
 
+fn valid_recorded_cwd(cwd: &str) -> bool {
+    cwd.len() <= MAX_HISTORY_CWD_BYTES
+        && !cwd.chars().any(char::is_control)
+        && !jterm_core::review_input::contains_visual_spoofing(cwd)
+}
+
 pub fn sanitized_cwd(cwd: &str) -> Option<&str> {
-    if cwd.len() > MAX_HISTORY_CWD_BYTES
-        || cwd.contains('\u{fffd}')
-        || cwd.chars().any(char::is_control)
-        || jterm_core::review_input::contains_visual_spoofing(cwd)
-    {
-        None
-    } else {
-        Some(cwd)
-    }
+    (valid_recorded_cwd(cwd) && !cwd.contains('\u{fffd}')).then_some(cwd)
 }
 
 /// 行展示的单行截断（按字符计，避免超长命令把浮层撑成多行）。只影响显示；
@@ -101,7 +104,11 @@ pub struct HistoryLibrary {
 impl HistoryLibrary {
     pub fn load(path: PathBuf) -> Self {
         let result = command_history::prepare_path(&path, false)
-            .and_then(|()| command_history::read_recent_with_status(&path, PICKER_MAX_ENTRIES));
+            .and_then(|()| crate::persistence_file::open_owned_regular(&path))
+            .and_then(|mut file| {
+                let len = file.metadata()?.len();
+                read_history_runs(&mut file, len)
+            });
         let mut loaded = Self {
             path: Some(path),
             ..Self::default()
@@ -116,6 +123,81 @@ impl HistoryLibrary {
         }
         loaded
     }
+}
+
+fn decode_history_run(line: &[u8]) -> Option<CommandHistoryRecord> {
+    if line.len() > HISTORY_LINE_BYTES || !line.ends_with(b"\n") {
+        return None;
+    }
+    let mut row: CommandHistoryRecord =
+        serde_json::from_str(std::str::from_utf8(line).ok()?).ok()?;
+    // Match the writer's checks on the original bytes before trimming.
+    crate::review_text::validate_single_line(&row.command, MAX_SHARED_HISTORY_COMMAND_BYTES)
+        .ok()?;
+    if let Some(cwd) = &row.cwd {
+        if !valid_recorded_cwd(cwd) {
+            return None;
+        }
+        // The shared format permits a lossy path. Keep the command but
+        // never show or filter by an ambiguous directory.
+        if cwd.contains('\u{fffd}') {
+            row.cwd = None;
+        }
+    }
+    Some(row)
+}
+
+// The shared read_recent_with_status API deduplicates by command text before
+// returning results. The picker needs each run's cwd, status and timestamp
+// until after filtering, so read the same bounded JSONL tail directly.
+fn read_history_runs(
+    file: &mut (impl Read + Seek),
+    len: u64,
+) -> io::Result<command_history::RecentHistory> {
+    let tail_truncated = len > HISTORY_TAIL_BYTES;
+    // One extra byte can prove the first in-window line starts after an LF.
+    let lower = len.saturating_sub(HISTORY_TAIL_BYTES + 1);
+    let mut offset = len;
+    let mut buffer = Vec::new();
+    let mut records = Vec::new();
+    while offset > lower && records.len() < PICKER_MAX_ENTRIES {
+        // Grow geometrically across long records. A short read after a
+        // concurrent truncation must fail the snapshot, never publish a mix.
+        let carry = buffer.len();
+        let count = (offset - lower).min(carry.max(64 * 1024) as u64) as usize;
+        offset -= count as u64;
+        file.seek(SeekFrom::Start(offset))?;
+        buffer.resize(count + carry, 0);
+        buffer.copy_within(..carry, count);
+        file.read_exact(&mut buffer[..count])?;
+
+        // Only the beginning of a full file needs no preceding separator.
+        // Defer the left fragment until a subsequent read proves its start.
+        let keep = if offset == 0 && !tail_truncated {
+            0
+        } else {
+            buffer[..count]
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(buffer.len(), |i| i + 1)
+        };
+        let remaining = PICKER_MAX_ENTRIES - records.len();
+        records.extend(
+            buffer[keep..]
+                .split_inclusive(|&byte| byte == b'\n')
+                .rev()
+                .filter_map(decode_history_run)
+                .take(remaining),
+        );
+        buffer.truncate(keep);
+        if keep > HISTORY_LINE_BYTES || !buffer.ends_with(b"\n") {
+            buffer.clear();
+        }
+    }
+    Ok(command_history::RecentHistory {
+        records,
+        tail_truncated,
+    })
 }
 
 fn sanitize_entries(entries: &mut Vec<CommandHistoryRecord>) {
@@ -194,6 +276,18 @@ fn duration_ms(value: &str) -> Option<u64> {
 enum HistoryField {
     Command,
     Directory,
+    DirectoryTree,
+}
+
+// Match recorded Linux paths lexically. Never resolve an old command's
+// directory on disk or infer where ".." would have led through a symlink.
+fn absolute_history_path(value: &str) -> Option<&Path> {
+    let path = Path::new(value);
+    (path.is_absolute()
+        && !path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir))
+    .then_some(path)
 }
 
 #[derive(PartialEq, Eq)]
@@ -234,11 +328,19 @@ impl FieldFilter {
     }
 
     fn matches(&self, record: &CommandHistoryRecord) -> bool {
-        let text = match self.field {
-            HistoryField::Command => Some(record.command.as_str()),
-            HistoryField::Directory => record.cwd.as_deref(),
+        let hit = match self.field {
+            HistoryField::Command => record.command.contains(&self.literal),
+            HistoryField::Directory => record
+                .cwd
+                .as_deref()
+                .is_some_and(|cwd| cwd.contains(&self.literal)),
+            HistoryField::DirectoryTree => record
+                .cwd
+                .as_deref()
+                .and_then(absolute_history_path)
+                .is_some_and(|cwd| cwd.starts_with(&self.literal)),
         };
-        self.exclude != text.is_some_and(|text| text.contains(&self.literal))
+        self.exclude != hit
     }
 }
 
@@ -279,6 +381,11 @@ impl HistoryFilters {
                     field: HistoryField::Directory,
                     exclude,
                 }
+            } else if name.eq_ignore_ascii_case("under") || name == "目录树" {
+                FilterKey::Field {
+                    field: HistoryField::DirectoryTree,
+                    exclude,
+                }
             } else {
                 return None;
             }
@@ -291,7 +398,8 @@ impl HistoryFilters {
     fn parse(query: &str) -> Result<(Self, &str), &'static str> {
         const BAD_EXIT: &str = "Invalid exit filter. Try exit:0 or exit:1,126-130";
         const BAD_AGE: &str = "Invalid age filter. Try within:30m, within:24h or older:7d";
-        const BAD_FIELD: &str = r#"Use cmd:git or cwd:"/work/My App" with paired quotes."#;
+        const BAD_FIELD: &str =
+            r#"Try cmd:git, cwd:app or under:"/work/My App" with paired quotes."#;
         let mut filters = Self::default();
         let mut seen_fields = std::collections::HashSet::new();
         let mut rest = query;
@@ -303,6 +411,11 @@ impl HistoryFilters {
             };
             match key {
                 FilterKey::Field { field, exclude } => {
+                    if field == HistoryField::DirectoryTree
+                        && absolute_history_path(value).is_none()
+                    {
+                        return Err("Use an absolute path without '..', e.g. under:/work");
+                    }
                     // Validate before deduplication. Repeated tokens, including
                     // aliases and quoted forms, must not repeatedly scan each
                     // full command in the history window.
@@ -363,8 +476,61 @@ impl HistoryFilters {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HistoryIntent {
+    Refresh,
     Fill,
     Copy,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Grouping {
+    All,
+    Unique,
+    Frequent,
+}
+
+// The same total order drives page partitioning and selection after refresh.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RankedHit {
+    frequency: Reverse<usize>,
+    score: Reverse<i64>,
+    index: usize,
+}
+
+#[derive(Default)]
+struct HistoryGroups {
+    // Stable across filter edits. Hash each (possibly long) command and
+    // directory at most once per snapshot, on the first fuzzy or grouped view.
+    ids: Vec<usize>,
+    // Only the newest eligible record of a group has a nonzero count.
+    counts: Vec<usize>,
+}
+
+impl HistoryGroups {
+    fn ensure_ids(&mut self, entries: &[CommandHistoryRecord]) {
+        if !self.ids.is_empty() {
+            return;
+        }
+        let mut groups = std::collections::HashMap::with_capacity(entries.len());
+        self.ids
+            .extend(entries.iter().enumerate().map(|(i, entry)| {
+                let key = (entry.command.as_str(), entry.cwd.as_deref());
+                *groups.entry(key).or_insert(i)
+            }));
+    }
+
+    fn count_matches(&mut self, mut eligible: impl FnMut(usize) -> bool) {
+        if !self.counts.is_empty() {
+            return;
+        }
+        let mut newest = vec![None; self.ids.len()];
+        self.counts.resize(self.ids.len(), 0);
+        for (i, &group) in self.ids.iter().enumerate() {
+            if eligible(i) {
+                let representative = *newest[group].get_or_insert(i);
+                self.counts[representative] += 1;
+            }
+        }
+    }
 }
 
 /// 历史选择器状态。`entries` 最新在前（`read_recent` 的顺序），在打开浮层
@@ -398,26 +564,24 @@ pub struct HistoryPickerState {
     candidates: Vec<(i64, usize)>,
     // Filter/page changes reuse scores, even for very long commands.
     failed_only: bool,
-    unique_only: bool,
+    grouping: Grouping,
     current_directory: Option<String>,
     directory_only: bool,
     // Indexed in source order, independent of query, rank and page.
-    newest: Vec<bool>,
+    groups: HistoryGroups,
     in_directory: Vec<bool>,
     // Literal scans over long commands are independent of rank, age and
     // status. Cache only candidates actually examined for these fields.
     field_hits: Vec<Option<bool>>,
-    ranked: Vec<(i64, usize)>,
+    ranked: Vec<RankedHit>,
     page_start: usize,
     results: Vec<usize>,
     scroll_to_selected: bool,
     intent: Option<HistoryIntent>,
     #[cfg(test)]
     rebuild_count: usize,
-}
-
-fn rank((score, index): (i64, usize)) -> (std::cmp::Reverse<i64>, usize) {
-    (std::cmp::Reverse(score), index)
+    #[cfg(test)]
+    scored_rows: usize,
 }
 
 impl HistoryPickerState {
@@ -448,10 +612,10 @@ impl HistoryPickerState {
             linear_matcher: SkimMatcherV2::default().element_limit(1),
             candidates: Vec::new(),
             failed_only: false,
-            unique_only: false,
+            grouping: Grouping::All,
             current_directory: None,
             directory_only: false,
-            newest: Vec::new(),
+            groups: HistoryGroups::default(),
             in_directory: Vec::new(),
             field_hits: Vec::new(),
             ranked: Vec::new(),
@@ -461,6 +625,8 @@ impl HistoryPickerState {
             intent: None,
             #[cfg(test)]
             rebuild_count: 0,
+            #[cfg(test)]
+            scored_rows: 0,
         };
         state.rebuild_results(false);
         state
@@ -482,7 +648,7 @@ impl HistoryPickerState {
         self.target_session_id.as_deref()
     }
 
-    pub fn age_label(&self, record: &CommandHistoryRecord) -> Option<String> {
+    fn age_label(&self, record: &CommandHistoryRecord) -> Option<String> {
         let age = age_ms(self.opened_at_ms, record)?;
         Some(if age >= DAY_MS {
             format!("{}d ago", age / DAY_MS)
@@ -493,6 +659,25 @@ impl HistoryPickerState {
         } else {
             "just now".into()
         })
+    }
+
+    pub fn row_detail(&self, position: usize) -> Option<String> {
+        let index = *self.results.get(position)?;
+        let age = self.age_label(&self.entries[index]);
+        if !self.unique_only() {
+            return age;
+        }
+        let count = self.groups.counts[index];
+        let mut detail = if count == 1 {
+            "1 run".to_owned()
+        } else {
+            format!("{count} runs")
+        };
+        if let Some(age) = age {
+            detail.push_str(" · ");
+            detail.push_str(&age);
+        }
+        Some(detail)
     }
 
     /// Capture the opening pane's directory. Keep the original spelling,
@@ -585,7 +770,7 @@ impl HistoryPickerState {
             .map(|&i| self.entries.swap_remove(i));
         // A refresh may remove the command an earlier Enter targeted.
         self.intent = None;
-        self.newest.clear();
+        self.groups = HistoryGroups::default();
         self.in_directory.clear();
         self.field_hits.clear();
         self.entries = snapshot.value.records.clone();
@@ -594,20 +779,16 @@ impl HistoryPickerState {
         // A refresh can push the selected record across a page boundary.
         // Identical commands in different directories are distinct records.
         if let Some(hit) = selected.and_then(|record| {
-            self.ranked.iter().copied().find(|&(_, i)| {
-                let entry = &self.entries[i];
-                if self.unique_only {
+            self.ranked.iter().copied().find(|hit| {
+                let entry = &self.entries[hit.index];
+                if self.unique_only() {
                     entry.command == record.command && entry.cwd == record.cwd
                 } else {
                     entry == &record
                 }
             })
         }) {
-            let position = self
-                .ranked
-                .iter()
-                .filter(|&&other| rank(other) < rank(hit))
-                .count();
+            let position = self.ranked.iter().filter(|&&other| other < hit).count();
             if position >= MAX_RESULTS {
                 self.show_page(position / MAX_RESULTS * MAX_RESULTS);
             }
@@ -616,9 +797,8 @@ impl HistoryPickerState {
         true
     }
 
-    /// 当前过滤结果（最多 [`MAX_RESULTS`] 条）。空查询保持最新在前；否则按
-    /// 模糊匹配分数降序，同分保持新旧顺序（稳定排序），命令与 cwd 一起参与
-    /// 匹配，便于按项目目录召回。
+    /// 当前过滤结果（最多 [`MAX_RESULTS`] 条）。默认按模糊匹配分数降序；
+    /// Frequent 模式优先比较符合条件的执行次数，同分时保留最新记录。
     pub fn filtered(&self) -> smallvec::SmallVec<[&CommandHistoryRecord; MAX_RESULTS]> {
         self.results
             .iter()
@@ -671,7 +851,7 @@ impl HistoryPickerState {
             Ok(parsed) => parsed,
             Err(error) => {
                 self.filters = Err(error);
-                self.newest.clear();
+                self.groups.counts.clear();
                 self.apply_filter();
                 return;
             }
@@ -681,7 +861,7 @@ impl HistoryPickerState {
                 self.field_hits.clear();
             }
             self.filters = Ok(filters);
-            self.newest.clear();
+            self.groups.counts.clear();
         }
         if self.fuzzy_query == fuzzy {
             self.apply_filter();
@@ -703,6 +883,7 @@ impl HistoryPickerState {
         #[cfg(test)]
         {
             self.rebuild_count += 1;
+            self.scored_rows = 0;
         }
         if self.fuzzy_query.is_empty() || contains_spoofing_or_replacement(&self.fuzzy_query) {
             self.candidates.clear();
@@ -715,11 +896,16 @@ impl HistoryPickerState {
                 .extend((0..self.entries.len()).map(|index| (0, index)));
         }
 
+        self.groups.ensure_ids(&self.entries);
         // Reuse one join buffer per edit. Preserve the literal space between
         // command and cwd so a query can still match across the boundary.
         let mut joined = String::new();
-        self.candidates.retain_mut(|(score, index)| {
-            let record = &self.entries[*index];
+        let mut score_row = |index: usize| {
+            #[cfg(test)]
+            {
+                self.scored_rows += 1;
+            }
+            let record = &self.entries[index];
             let haystack = if let Some(cwd) = &record.cwd {
                 joined.clear();
                 joined.reserve(record.command.len() + 1 + cwd.len());
@@ -735,7 +921,14 @@ impl HistoryPickerState {
             } else {
                 &self.matcher
             };
-            let Some(value) = matcher.fuzzy_match(haystack, &self.fuzzy_query) else {
+            matcher.fuzzy_match(haystack, &self.fuzzy_query)
+        };
+        // Once indexed, reuse hits and misses within this edit only. Retain
+        // every matching run so changing exit/age filters never needs a rescore.
+        let mut scores = vec![None; self.groups.ids.len()];
+        self.candidates.retain_mut(|(score, index)| {
+            let id = self.groups.ids[*index];
+            let Some(value) = *scores[id].get_or_insert_with(|| score_row(*index)) else {
                 return false;
             };
             *score = value;
@@ -746,9 +939,10 @@ impl HistoryPickerState {
 
     fn apply_filter(&mut self) {
         self.ranked.clear();
-        // Equal (command, cwd) pairs always have the same fuzzy score.
-        // Hash borrowed keys only when enabling Unique or changing the source
-        // or filters. Only eligible rows may hide an older duplicate.
+        // Equal (command, cwd) pairs have the same fuzzy score and Folder
+        // membership. Neither a fuzzy edit nor Folder changes group counts.
+        let grouped = self.unique_only();
+        let frequent = self.frequent();
         let Ok(filters) = &self.filters else {
             self.show_page(0);
             return;
@@ -765,12 +959,9 @@ impl HistoryPickerState {
                         filters.fields.iter().all(|field| field.matches(record))
                     }))
         };
-        if self.unique_only && self.newest.is_empty() {
-            let mut seen = std::collections::HashSet::with_capacity(self.entries.len());
-            self.newest
-                .extend(self.entries.iter().enumerate().map(|(i, entry)| {
-                    eligible(i) && seen.insert((entry.command.as_str(), entry.cwd.as_deref()))
-                }));
+        if grouped {
+            self.groups.ensure_ids(&self.entries);
+            self.groups.count_matches(&mut eligible);
         }
         // Unique already groups by directory. Compare potentially deep paths
         // just once per source, regardless of query edits or filters.
@@ -781,22 +972,29 @@ impl HistoryPickerState {
                     .map(|entry| entry.cwd == self.current_directory),
             );
         }
-        let include = |&(_, i): &(i64, usize)| {
+        let rank = |(score, i): (i64, usize)| {
             if self.directory_only && !self.in_directory[i] {
-                return false;
+                return None;
             }
-            if self.unique_only {
-                self.newest[i]
-            } else {
-                eligible(i)
+            if grouped {
+                if self.groups.counts[i] == 0 {
+                    return None;
+                }
+            } else if !eligible(i) {
+                return None;
             }
+            Some(RankedHit {
+                frequency: Reverse(if frequent { self.groups.counts[i] } else { 0 }),
+                score: Reverse(score),
+                index: i,
+            })
         };
         if self.fuzzy_query.is_empty() {
             self.ranked
-                .extend((0..self.entries.len()).map(|i| (0, i)).filter(include));
+                .extend((0..self.entries.len()).map(|i| (0, i)).filter_map(rank));
         } else {
             self.ranked
-                .extend(self.candidates.iter().copied().filter(include));
+                .extend(self.candidates.iter().copied().filter_map(rank));
         }
         self.show_page(0);
     }
@@ -806,19 +1004,18 @@ impl HistoryPickerState {
         let end = (start + MAX_RESULTS).min(self.ranked.len());
         // Only order the displayed slice. Explicit recency ties make its
         // contents independent of partitions made for previous pages.
-        if !self.fuzzy_query.is_empty() {
-            let by_rank = |&item: &(i64, usize)| rank(item);
+        if !self.fuzzy_query.is_empty() || self.frequent() {
             if end < self.ranked.len() {
-                self.ranked.select_nth_unstable_by_key(end, by_rank);
+                self.ranked.select_nth_unstable(end);
             }
             if start > 0 {
-                self.ranked[..end].select_nth_unstable_by_key(start, by_rank);
+                self.ranked[..end].select_nth_unstable(start);
             }
-            self.ranked[start..end].sort_unstable_by_key(by_rank);
+            self.ranked[start..end].sort_unstable();
         }
         self.results.clear();
         self.results
-            .extend(self.ranked[start..end].iter().map(|&(_, i)| i));
+            .extend(self.ranked[start..end].iter().map(|hit| hit.index));
         self.selected = 0;
         self.scroll_to_selected = true;
     }
@@ -829,16 +1026,33 @@ impl HistoryPickerState {
 
     pub fn toggle_failed(&mut self) {
         self.failed_only = !self.failed_only;
-        self.newest.clear();
+        self.groups.counts.clear();
         self.filter_changed();
     }
 
     pub fn unique_only(&self) -> bool {
-        self.unique_only
+        self.grouping != Grouping::All
     }
 
     pub fn toggle_unique(&mut self) {
-        self.unique_only = !self.unique_only;
+        self.grouping = if self.unique_only() {
+            Grouping::All
+        } else {
+            Grouping::Unique
+        };
+        self.filter_changed();
+    }
+
+    pub fn frequent(&self) -> bool {
+        self.grouping == Grouping::Frequent
+    }
+
+    pub fn toggle_frequent(&mut self) {
+        self.grouping = if self.frequent() {
+            Grouping::Unique
+        } else {
+            Grouping::Frequent
+        };
         self.filter_changed();
     }
 
@@ -905,6 +1119,20 @@ impl HistoryPickerState {
 
     pub fn take_confirm_request(&mut self) -> bool {
         self.take_intent(HistoryIntent::Fill)
+    }
+
+    pub fn request_refresh(&mut self) {
+        if !self.loading && self.source_path.is_some() {
+            self.intent = Some(HistoryIntent::Refresh);
+        }
+    }
+
+    pub fn take_refresh_request(&mut self) -> bool {
+        if self.intent != Some(HistoryIntent::Refresh) {
+            return false;
+        }
+        self.intent = None;
+        !self.loading
     }
 
     pub fn request_copy(&mut self) {
@@ -1701,6 +1929,36 @@ mod tests {
     }
 
     #[test]
+    fn history_tree_filters_match_directory_components_and_keep_exclusions_literal() {
+        let mut picker = HistoryPickerState::new(vec![
+            record("make", Some("/work/项目 A"), 0),
+            record("make", Some("/work//项目 A/./src"), 1),
+            record("make", Some("/work/项目 A/tests/集成"), 2),
+            record("make", Some("/work/项目 AB"), 3),
+            record("make", Some("/work/项目 A/../sibling"), 4),
+            record("make", Some("work/项目 A"), 5),
+            record("make", None, 6),
+            record("printf under:/stuff", Some("/"), 7),
+        ]);
+        for (query, expected) in [
+            (r#"UNDER:"/work/项目 A/""#, vec![0, 1, 2]),
+            (
+                "目录树：「/work/项目 A」 -目录树：『/work/项目 A/tests』",
+                vec![0, 1],
+            ),
+            ("under:/work 目录树：“/work/项目 A” exit:1 make", vec![1]),
+            ("under:/work -under:「/work/项目 A」", vec![3]),
+            ("under:/", vec![0, 1, 2, 3, 7]),
+            ("-under:/", vec![4, 5, 6]),
+            ("printf under:/stuff", vec![7]),
+        ] {
+            picker.set_query(query);
+            assert_eq!(picker.filter_error(), None, "{query}");
+            assert_eq!(picker.results, expected, "{query}");
+        }
+    }
+
+    #[test]
     fn repeated_field_and_exit_tokens_collapse_after_validation() {
         let query = concat!(
             r#"cmd:git 命令：「git」 CMD:"git" cwd:git -cmd:git cmd:Git "#,
@@ -1838,6 +2096,12 @@ mod tests {
             "cm\td:ok",
             "cwd:dir\nname",
             "cmd:ok -cwd:x\ny",
+            "under:",
+            "under:../work",
+            "under:/work/../home",
+            "-under:~/work",
+            "目录树：「/work",
+            "命令：ok -目录树：/work/..",
             &format!("-cmd:{}", "x".repeat(MAX_HISTORY_QUERY_BYTES)),
             &format!("{}-cwd:abc", " ".repeat(MAX_HISTORY_QUERY_BYTES)),
             "exit:",
@@ -2237,6 +2501,112 @@ mod tests {
     }
 
     #[test]
+    fn frequent_counts_only_matching_runs_and_keeps_latest_status_per_directory() {
+        let mut picker = HistoryPickerState::new(vec![
+            timed_record(0, "/work", 0),
+            timed_record(MINUTE_MS, "/work/src", 1),
+            timed_record(HOUR_MS, "/work", 2),
+            timed_record(DAY_MS, "/work/src", 3),
+            timed_record(DAY_MS, "/work/src", 4),
+            record("make", None, 0),
+        ])
+        .with_current_directory(Some("/work".into()));
+        picker.opened_at_ms = Some(OPENED_MS);
+        picker.set_query("make");
+        let rebuilds = picker.rebuild_count;
+        picker.request_copy();
+        picker.toggle_frequent();
+        assert!(!picker.take_copy_request());
+        assert!(picker.unique_only() && picker.frequent());
+        assert_eq!(picker.results, [1, 0, 5]);
+        assert_eq!(picker.row_detail(0).as_deref(), Some("3 runs · 1m ago"));
+        assert_eq!(picker.row_detail(2).as_deref(), Some("1 run"));
+        picker.set_query("under:/work within:1h make");
+        assert_eq!(picker.results, [0, 1]);
+        assert_eq!(picker.row_detail(0).as_deref(), Some("2 runs · just now"));
+        picker.toggle_failed();
+        assert_eq!(picker.row_detail(0).as_deref(), Some("1 run · 1m ago"));
+        picker.toggle_directory();
+        assert_eq!(picker.results, [2]);
+        picker.toggle_directory();
+        picker.set_query("under:/work -exit:1 make");
+        assert_eq!(picker.results, [3, 2]);
+        assert_eq!(picker.row_detail(0).as_deref(), Some("2 runs · 1d ago"));
+        picker.request_confirm();
+        picker.toggle_frequent();
+        assert!(!picker.take_confirm_request());
+        assert!(picker.unique_only() && !picker.frequent());
+        picker.toggle_frequent();
+        picker.toggle_unique();
+        assert!(!picker.unique_only() && !picker.frequent());
+        assert_eq!(picker.results.len(), 3);
+        assert_eq!(picker.rebuild_count, rebuilds);
+    }
+
+    #[test]
+    fn frequent_order_uses_fuzzy_score_then_recency_and_tracks_groups_across_pages() {
+        let mut rows = vec![record("xxbuild", None, 0), record("build", None, 0)];
+        rows.extend((0..MAX_RESULTS * 2).flat_map(|i| {
+            let row = record(&format!("build {i:02}"), None, 2);
+            [row.clone(), row]
+        }));
+        let mut picker = HistoryPickerState::new(rows.clone());
+        picker.toggle_frequent();
+        assert_eq!(picker.selected_command().as_deref(), Some("build 00"));
+        picker.jump_to_boundary(true);
+        assert_eq!(picker.results, [0, 1]);
+        picker.set_query("build");
+        picker.jump_to_boundary(true);
+        assert_eq!(picker.results, [1, 0]);
+        picker.request_copy();
+        let newer = record("xxbuild", None, 1);
+        rows.splice(..0, [newer.clone(), newer.clone()]);
+        assert!(
+            picker.apply_library_snapshot(&jterm_core::workflows::RefreshSnapshot {
+                value: Arc::new(HistoryLibrary {
+                    records: rows,
+                    ..Default::default()
+                }),
+                revision: 1,
+                loading: false,
+                error: None,
+            })
+        );
+        assert!(!picker.take_copy_request());
+        assert_eq!(picker.visible_range(), 0..MAX_RESULTS);
+        assert_eq!(picker.filtered()[picker.selected], &newer);
+        assert_eq!(picker.row_detail(0).as_deref(), Some("3 runs"));
+        picker.change_page(true);
+        picker.change_page(false);
+        assert_eq!(picker.selected_command().as_deref(), Some("xxbuild"));
+    }
+
+    #[test]
+    fn history_scores_each_distinct_pair_once_including_misses() {
+        let mut picker = HistoryPickerState::new(
+            (0..PICKER_MAX_ENTRIES)
+                .map(|i| {
+                    let cwd = if i % 3 == 0 { "/src" } else { "/docs" };
+                    record("build", Some(cwd), (i % 2) as i32)
+                })
+                .collect(),
+        );
+        picker.set_query("build /r");
+        assert_eq!(picker.scored_rows, 2);
+        assert_eq!(picker.match_count(), PICKER_MAX_ENTRIES.div_ceil(3));
+        picker.toggle_unique();
+        assert_eq!(picker.results, [0]);
+        picker.set_query("exit:1 build /rc");
+        assert_eq!(picker.scored_rows, 1);
+        assert_eq!(picker.results, [3]);
+        picker.toggle_unique();
+        assert_eq!(picker.match_count(), PICKER_MAX_ENTRIES / 6);
+        picker.set_query("build");
+        assert_eq!(picker.scored_rows, 2);
+        assert_eq!(picker.match_count(), PICKER_MAX_ENTRIES);
+    }
+
+    #[test]
     fn unique_refresh_preserves_the_group_but_requires_new_confirmation() {
         let rows = (0..=MAX_RESULTS)
             .map(|i| record("make", Some(&format!("/work/{i}")), 1))
@@ -2329,6 +2699,129 @@ mod tests {
         state.select_next();
         assert_eq!(state.selected, 0);
         assert_eq!(state.selected_command().as_deref(), Some("command-0"));
+    }
+
+    #[test]
+    fn history_file_keeps_repeated_runs_until_after_status_and_directory_filtering() {
+        let root = TestDir::new("runs");
+        let path = root.join("history.jsonl");
+        for (command, cwd, status, time) in [
+            ("make", "/work", 1, 100),
+            ("make", "/work/src", 2, 110),
+            ("make", "/work", 0, 120),
+            ("pwd", "/work", 0, 130),
+        ] {
+            command_history::append(
+                &path,
+                PICKER_MAX_ENTRIES,
+                command,
+                Some(cwd),
+                status,
+                Some(time),
+            )
+            .unwrap();
+        }
+        let mut picker = HistoryPickerState::load(&path);
+        assert_eq!(picker.match_count(), 4);
+        assert_eq!(picker.selected_command().as_deref(), Some("pwd"));
+        picker.toggle_frequent();
+        assert_eq!(picker.match_count(), 3);
+        assert_eq!(picker.selected_command().as_deref(), Some("make"));
+        assert!(picker.row_detail(0).unwrap().starts_with("2 runs"));
+        assert_eq!(picker.filtered()[0].end_time_ms, Some(120));
+        picker.set_query("under:/work exit:1,2 make");
+        assert_eq!(picker.match_count(), 2);
+        assert_eq!(picker.filtered()[0].cwd.as_deref(), Some("/work/src"));
+        picker.set_query("-under:/work/src exit:1 make");
+        assert_eq!(picker.match_count(), 1);
+        assert_eq!(picker.filtered()[0].end_time_ms, Some(100));
+    }
+
+    #[test]
+    fn history_file_requires_complete_bounded_lines_and_valid_metadata() {
+        let root = TestDir::new("framing");
+        let path = root.join("history.jsonl");
+        let command = "界".repeat(MAX_SHARED_HISTORY_COMMAND_BYTES / 3) + "x";
+        let cwd = "/".repeat(MAX_HISTORY_CWD_BYTES);
+        let valid = record(&command, Some(&cwd), i32::MIN);
+        let mut bytes = serde_json::to_vec(&valid).unwrap();
+        bytes.resize(HISTORY_LINE_BYTES - 2, b' ');
+        bytes.extend_from_slice(b"\r\n");
+        // This otherwise-valid line exceeds the budget by its final LF.
+        bytes.extend_from_slice(br#"{"command":"too long","exit_code":0}"#);
+        bytes.resize(2 * HISTORY_LINE_BYTES, b' ');
+        bytes.push(b'\n');
+        for invalid in [
+            record(&(command + " "), None, 0),
+            record("oversize cwd", Some(&(cwd + "x")), 0),
+            record("echo\nrun", None, 0),
+            record("pwd", Some("/bad\u{202e}path"), 1),
+        ] {
+            serde_json::to_writer(&mut bytes, &invalid).unwrap();
+            bytes.push(b'\n');
+        }
+        bytes.extend_from_slice(b"\xff\n");
+        bytes.extend_from_slice(
+            br#"{"command":"bad status","exit_code":2147483648}
+{"command":"bad time","exit_code":0,"end_time_ms":-1}
+{"command":"bad cwd","cwd":false,"exit_code":0}
+{"command":"bad fields","exit_code":0,"exit_code":1}
+{"command":"pwd","cwd":"/work/\ufffd","exit_code":0}
+{"command":"echo \u754c","cwd":"\/work","exit_code":1}
+{"command":"incomplete","exit_code":0}"#,
+        );
+        write_private(&path, bytes);
+        let loaded = HistoryLibrary::load(path);
+        assert!(loaded.error.is_none());
+        assert!(!loaded.tail_truncated);
+        assert_eq!(
+            loaded.records,
+            [
+                record("echo 界", Some("/work"), 1),
+                record("pwd", None, 0),
+                valid
+            ]
+        );
+    }
+
+    #[test]
+    fn history_file_tail_boundary_requires_a_separator_and_rejects_short_reads() {
+        let root = TestDir::new("tail");
+        let path = root.join("history.jsonl");
+        let mut bytes = b"x{\"command\":\"first\",\"exit_code\":0}\n".to_vec();
+        let last = b"\n{\"command\":\"last\",\"exit_code\":0}\n";
+        bytes.resize(HISTORY_TAIL_BYTES as usize + 1 - last.len(), b'x');
+        bytes.extend_from_slice(last);
+        for (separator, count) in [(b'x', 1), (b'\n', 2)] {
+            bytes[0] = separator;
+            write_private(&path, &bytes);
+            let loaded = HistoryLibrary::load(path.clone());
+            assert!(loaded.tail_truncated);
+            assert_eq!(loaded.records.len(), count);
+            assert_eq!(loaded.records[0].command, "last");
+        }
+        write_private(&path, &bytes[1..]);
+        let loaded = HistoryLibrary::load(path);
+        assert!(!loaded.tail_truncated);
+        assert_eq!(loaded.records.len(), 2);
+        let mut short = io::Cursor::new(last);
+        assert!(matches!(
+            read_history_runs(&mut short, last.len() as u64 + 1),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_file_refuses_linked_history_and_lock_entries() {
+        let root = TestDir::new("links");
+        let path = root.join("history.jsonl");
+        write_private(&path, b"{\"command\":\"pwd\",\"exit_code\":0}\n");
+        let linked = root.join("linked.jsonl");
+        std::os::unix::fs::symlink(&path, &linked).unwrap();
+        assert!(HistoryLibrary::load(linked).error.is_some());
+        std::os::unix::fs::symlink(&path, root.join("history.jsonl.lock")).unwrap();
+        assert!(HistoryLibrary::load(path).error.is_some());
     }
 
     #[test]

@@ -298,6 +298,8 @@ pub struct TerminalApp {
     // Search state
     pub search_state: search::SearchState,
     pub(crate) find_query_focus_id: Option<eframe::egui::Id>,
+    /// Apply navigation following a same-frame edit once TextEdit has run.
+    pub(crate) deferred_find_steps: Vec<search::FindStep>,
 
     // File-tree sidebar
     pub sidebar: sidebar::Sidebar,

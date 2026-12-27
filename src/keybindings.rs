@@ -825,7 +825,7 @@ impl KeyBindings {
     /// 将 "ctrl+shift+t" 美化为 "Ctrl+Shift+T"（共享的 display 形式：
     /// `return` 显示为 Enter、`backslash` 显示为 `\`）。无法解析的字符串
     /// 原样返回，保证帮助面板不因单个坏键位而崩。
-    fn prettify_binding(key: &str) -> String {
+    pub(crate) fn prettify_binding(key: &str) -> String {
         match jterm_core::keybindings::parse(key) {
             Ok(chord) => chord.display(),
             Err(_) => key.to_string(),

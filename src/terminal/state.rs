@@ -433,7 +433,6 @@ impl super::TerminalState {
             inline_text_selection: None,
             selection_link_text: None,
             selection_revision: 1,
-            #[cfg(test)]
             search_source_epoch: search_chunk::next_source_epoch(),
             search_source_revision: 1,
             search_scrollback_epoch: search_chunk::next_source_epoch(),

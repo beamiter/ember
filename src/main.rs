@@ -3909,6 +3909,7 @@ impl TerminalApp {
             renaming_tab: None,
             search_state,
             find_query_focus_id: None,
+            deferred_find_steps: Vec::new(),
             sidebar: {
                 let mut sb = sidebar::Sidebar::new();
                 sb.visible = true; // The reference workspace navigation is visible by default.
@@ -7810,6 +7811,7 @@ impl eframe::App for TerminalApp {
             let mut shell_startup_failed = false;
 
             // Step 2.5: 搜索面板事件处理
+            self.deferred_find_steps.clear();
             if self.pending_paste_confirm.is_none() && !self.search_replace_panel.is_open {
                 self.handle_search_panel_input(ctx);
             }

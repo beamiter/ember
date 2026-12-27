@@ -541,7 +541,6 @@ pub struct TerminalState {
     pub vt: jterm_engine::native_terminal::NativeTerminal,
     pub(crate) pty_window_pixels: Option<PtyWindowPixels>,
     host_context: TerminalHostContext,
-    #[cfg(test)]
     search_source_epoch: u64,
     search_source_revision: u64,
     search_scrollback_epoch: u64,

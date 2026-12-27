@@ -43,17 +43,72 @@ pub enum CommandCategory {
     Config,
 }
 
-impl std::fmt::Display for CommandCategory {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl CommandCategory {
+    pub const ALL: [Self; 6] = [
+        Self::Session,
+        Self::Edit,
+        Self::Search,
+        Self::Terminal,
+        Self::Window,
+        Self::Config,
+    ];
+
+    pub fn name(self) -> &'static str {
         match self {
-            CommandCategory::Session => write!(f, "Session"),
-            CommandCategory::Edit => write!(f, "Edit"),
-            CommandCategory::Search => write!(f, "Search"),
-            CommandCategory::Terminal => write!(f, "Terminal"),
-            CommandCategory::Window => write!(f, "Window"),
-            CommandCategory::Config => write!(f, "Config"),
+            Self::Session => "Session",
+            Self::Edit => "Edit",
+            Self::Search => "Search",
+            Self::Terminal => "Terminal",
+            Self::Window => "Window",
+            Self::Config => "Config",
         }
     }
+
+    pub fn chinese_name(self) -> &'static str {
+        match self {
+            Self::Session => "会话",
+            Self::Edit => "编辑",
+            Self::Search => "搜索",
+            Self::Terminal => "终端",
+            Self::Window => "窗口",
+            Self::Config => "配置",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|category| {
+            value.eq_ignore_ascii_case(category.name()) || value == category.chinese_name()
+        })
+    }
+}
+
+impl std::fmt::Display for CommandCategory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CategoryFilter {
+    All,
+    Only(CommandCategory),
+    Invalid,
+}
+
+// Only the first field may narrow the catalog. Keep the remaining query intact
+// for the exact binding, agent and fuzzy matchers.
+fn split_category(query: &str) -> (CategoryFilter, &str) {
+    let Some((field, rest)) = query.trim_start_matches(' ').split_once([':', '：']) else {
+        return (CategoryFilter::All, query);
+    };
+    if !field.eq_ignore_ascii_case("cat") && field != "分类" {
+        return (CategoryFilter::All, query);
+    }
+    let (name, query) = rest.split_once(' ').unwrap_or((rest, ""));
+    let filter = CommandCategory::parse(name)
+        .map(CategoryFilter::Only)
+        .unwrap_or(CategoryFilter::Invalid);
+    (filter, query.trim_start_matches(' '))
 }
 
 /// 单个命令的信息
@@ -88,6 +143,7 @@ impl CommandInfo {
 struct SearchKey {
     text: String,
     id: String,
+    aliases: &'static [&'static str],
 }
 
 /// 命令调色板
@@ -144,6 +200,7 @@ pub enum PaletteAction {
 
 enum Confirmation {
     Selected,
+    Control(egui::Id),
     CtrlEnter { ask_ai: bool, composing: bool },
     OpeningAgent,
     Slot(usize),
@@ -151,46 +208,118 @@ enum Confirmation {
     JsonMatches,
 }
 
-// Only complete phrases promote an existing command. Name the visible
-// split layout, since toolkit axis names differ across the terminal family.
-fn chinese_terminal_action(query: &str) -> Option<crate::keybindings::Command> {
-    use crate::keybindings::Command;
-    if query.is_ascii() {
+// The first alias is the visible title. Keep the two split directions in terms
+// of their visible layout, as terminal toolkits name their axes differently.
+const CHINESE_COMMANDS: &[(crate::keybindings::Command, &[&str])] = {
+    use crate::keybindings::Command::*;
+    &[
+        (
+            QuickSelect,
+            &["快速选择", "快速提取", "提取路径", "复制路径"],
+        ),
+        (EditCopy, &["复制", "复制选区"]),
+        (
+            SearchOpen,
+            &["查找文本", "查找终端", "搜索终端", "终端查找", "终端搜索"],
+        ),
+        (
+            SearchReplaceToggle,
+            &["查找替换", "查找和替换", "查找与替换", "替换选区"],
+        ),
+        (SearchNext, &["下一个匹配", "查找下一个"]),
+        (SearchPrev, &["上一个匹配", "查找上一个"]),
+        (
+            WorkflowPickerToggle,
+            &["工作流", "打开工作流", "搜索工作流"],
+        ),
+        (
+            BlockSearchToggle,
+            &["跨块搜索", "跨块查找", "搜索命令块", "查找命令块"],
+        ),
+        (
+            HistoryPickerToggle,
+            &["命令历史", "历史命令", "搜索命令历史", "查找历史命令"],
+        ),
+        (UiHistoryReload, &["重载界面历史", "重新加载界面历史"]),
+        (SessionNew, &["新建标签页", "新建标签", "新标签页"]),
+        (SessionNewChat, &["新建聊天标签页"]),
+        (SessionNewBlock, &["新建命令块标签页"]),
+        (SessionPrev, &["上一个标签页", "上一个标签", "上一标签页"]),
+        (SessionNext, &["下一个标签页", "下一个标签", "下一标签页"]),
+        (SessionRecent, &["最近标签页", "最近标签", "切回标签页"]),
+        (SessionLast, &["最后一个标签页"]),
+        (TerminalSplitVertical, &["左右分屏", "左右拆分", "左右分栏"]),
+        (
+            TerminalSplitHorizontal,
+            &["上下分屏", "上下拆分", "上下分栏"],
+        ),
+        (PaneZoomToggle, &["缩放窗格", "缩放分屏", "最大化窗格"]),
+        (PaneFocusNext, &["下一个窗格"]),
+        (PaneFocusPrev, &["上一个窗格"]),
+        (PaneFocusLeft, &["聚焦左侧窗格", "向左切换窗格"]),
+        (PaneFocusRight, &["聚焦右侧窗格", "向右切换窗格"]),
+        (PaneFocusUp, &["聚焦上方窗格", "向上切换窗格"]),
+        (PaneFocusDown, &["聚焦下方窗格", "向下切换窗格"]),
+        (PaneEqualize, &["均分窗格", "平分窗格"]),
+        (PaneSwap, &["交换窗格"]),
+        (FontIncrease, &["放大字体", "增大字号", "字体放大"]),
+        (FontDecrease, &["缩小字体", "减小字号", "字体缩小"]),
+        (FontReset, &["重置字体", "重置字号", "恢复字号"]),
+        (ConfigOpen, &["打开设置", "设置", "终端设置"]),
+        (BlockJumpPrevBookmark, &["上一个书签"]),
+        (BlockJumpNextBookmark, &["下一个书签"]),
+        (BlockToggleBookmark, &["切换命令块书签", "切换书签"]),
+        (BlockJumpFirstFailed, &["首个失败命令块"]),
+        (BlockJumpPrevFailed, &["上一个失败命令块"]),
+        (BlockJumpNextFailed, &["下一个失败命令块"]),
+        (BlockCompareSelected, &["比较命令块输出", "对比命令块"]),
+        (BlockCopyCommand, &["复制命令块命令", "复制命令"]),
+        (BlockCopyOutput, &["复制命令块输出", "复制输出"]),
+        (BlockCollapseSelected, &["折叠选中命令块", "折叠输出"]),
+        (BlockExpandSelected, &["展开选中命令块", "展开输出"]),
+        (AgentSessions, &["智能体会话", "代理会话"]),
+        (
+            AgentWorkspaceToggle,
+            &["切换智能体工作区", "切换代理工作区"],
+        ),
+        (TaskToggle, &["切换任务面板", "智能体任务"]),
+        (SidebarToggle, &["切换侧栏", "切换侧边栏"]),
+        (HelpToggle, &["键盘快捷键", "快捷键帮助"]),
+        (RemotePicker, &["连接远程主机", "远程连接"]),
+        (RemoteDesktop, &["远程桌面"]),
+        (Vim9QuickOpen, &["快速打开文件"]),
+        (Vim9Goto, &["跳转到行"]),
+        (Vim9Search, &["项目搜索", "搜索项目"]),
+    ]
+};
+
+pub fn chinese_aliases(command: &crate::keybindings::Command) -> &'static [&'static str] {
+    CHINESE_COMMANDS
+        .iter()
+        .find(|(candidate, _)| candidate == command)
+        .map_or(&[], |(_, aliases)| *aliases)
+}
+
+fn chinese_term(query: &str) -> Option<String> {
+    let text = query.trim_start_matches([' ', '　']);
+    let text = text.strip_prefix('>').unwrap_or(text);
+    if text.is_ascii()
+        || !text
+            .chars()
+            .all(|c| matches!(c, ' ' | '　' | '\u{4e00}'..='\u{9fff}'))
+    {
         return None;
     }
-    let text = query.replace([' ', '　'], "");
-    let text = text.strip_prefix('>').unwrap_or(&text);
-    match text {
-        "快速选择" | "快速提取" | "提取路径" | "复制路径" => {
-            Some(Command::QuickSelect)
-        }
-        "查找文本" | "查找终端" | "搜索终端" | "终端查找" | "终端搜索" => {
-            Some(Command::SearchOpen)
-        }
-        "查找替换" | "查找和替换" | "查找与替换" | "替换选区" => {
-            Some(Command::SearchReplaceToggle)
-        }
-        "工作流" | "打开工作流" | "搜索工作流" => Some(Command::WorkflowPickerToggle),
-        "跨块搜索" | "跨块查找" | "搜索命令块" | "查找命令块" => {
-            Some(Command::BlockSearchToggle)
-        }
-        "命令历史" | "历史命令" | "搜索命令历史" | "查找历史命令" => {
-            Some(Command::HistoryPickerToggle)
-        }
-        "重载界面历史" | "重新加载界面历史" => Some(Command::UiHistoryReload),
-        "新建标签" | "新建标签页" | "新标签页" => Some(Command::SessionNew),
-        "上一个标签" | "上一个标签页" | "上一标签页" => Some(Command::SessionPrev),
-        "下一个标签" | "下一个标签页" | "下一标签页" => Some(Command::SessionNext),
-        "最近标签" | "最近标签页" | "切回标签页" => Some(Command::SessionRecent),
-        "左右分屏" | "左右拆分" | "左右分栏" => Some(Command::TerminalSplitVertical),
-        "上下分屏" | "上下拆分" | "上下分栏" => Some(Command::TerminalSplitHorizontal),
-        "缩放窗格" | "缩放分屏" | "最大化窗格" => Some(Command::PaneZoomToggle),
-        "放大字体" | "增大字号" | "字体放大" => Some(Command::FontIncrease),
-        "缩小字体" | "减小字号" | "字体缩小" => Some(Command::FontDecrease),
-        "重置字体" | "重置字号" | "恢复字号" => Some(Command::FontReset),
-        "设置" | "打开设置" | "终端设置" => Some(Command::ConfigOpen),
-        _ => None,
-    }
+    let text = text.replace([' ', '　'], "");
+    (text.chars().count() >= 2).then_some(text)
+}
+
+fn chinese_terminal_action(query: &str) -> Option<crate::keybindings::Command> {
+    let text = chinese_term(query)?;
+    CHINESE_COMMANDS
+        .iter()
+        .find(|(_, aliases)| aliases.contains(&text.as_str()))
+        .map(|(command, _)| command.clone())
 }
 
 // A complete binding ID is an exact lookup. An explicit field also accepts
@@ -222,15 +351,21 @@ fn id_query(query: &str) -> Option<IdQuery<'_>> {
 // only recognized local commands, before the general review-text filter.
 // Keep prompt text, Quick Select values and other Unicode controls untouched.
 fn terminal_query(query: &str) -> String {
-    if query.len() <= MAX_PALETTE_QUERY_BYTES
-        && query.contains('　')
-        && chinese_terminal_action(query).is_some()
-    {
-        return query.replace('　', " ");
+    if query.len() <= MAX_PALETTE_QUERY_BYTES && query.contains('　') {
+        let normalized = query.replace('　', " ");
+        let (category, term) = split_category(&normalized);
+        if matches!(category, CategoryFilter::Only(_)) || chinese_terminal_action(term).is_some() {
+            return crate::review_text::bounded_picker_filter(&normalized);
+        }
     }
     let mut bounded = bound_input_line(query, MAX_PALETTE_QUERY_BYTES);
-    // Never turn a truncated or joined paste into a different binding ID.
-    if query.trim_ascii() != bounded.trim_ascii() && id_query(&bounded).is_some() {
+    // Never turn a truncated or joined paste into a different ID, category
+    // or localized action.
+    if query != bounded
+        && ((query.trim_ascii() != bounded.trim_ascii() && id_query(&bounded).is_some())
+            || split_category(&bounded).0 != CategoryFilter::All
+            || chinese_term(&bounded).is_some())
+    {
         bounded = bound_input_line(&format!("\u{fffd}{bounded}"), MAX_PALETTE_QUERY_BYTES);
     }
     bounded
@@ -302,6 +437,7 @@ impl CommandPalette {
             .map(|cmd| SearchKey {
                 text: format!("{} {}", cmd.name, cmd.description),
                 id: cmd.command.to_string(),
+                aliases: chinese_aliases(&cmd.command),
             })
             .collect();
 
@@ -1466,7 +1602,9 @@ impl CommandPalette {
         if let Some((_, picker)) = &self.quick_select {
             let text = match confirmation {
                 Confirmation::Selected => picker.copy_at(self.selected_index),
-                Confirmation::OpeningAgent | Confirmation::CtrlEnter { .. } => None,
+                Confirmation::OpeningAgent
+                | Confirmation::CtrlEnter { .. }
+                | Confirmation::Control(_) => None,
                 Confirmation::Slot(position) => picker.copy_at(position),
                 Confirmation::AllMatches => picker.copy_all(),
                 Confirmation::JsonMatches => picker.copy_json(),
@@ -1520,7 +1658,7 @@ impl CommandPalette {
                     .hint_text(if self.quick_select.is_some() {
                         "Filter, e.g. ext:rs line:7-20 col:3…"
                     } else {
-                        "Search commands, id:… or ? for AI"
+                        "Search commands, cat:terminal, id:… or ? for AI"
                     })
                     .desired_width(ui.available_width())
                     .return_key(None),
@@ -1530,6 +1668,19 @@ impl CommandPalette {
         self.query_preedit = composing;
         if !self.query_ready(ui.ctx()) {
             self.confirm_requested = None;
+        } else if matches!(self.confirm_requested, Some(Confirmation::Selected))
+            && !self.needs_focus
+            && self.quick_select.is_none()
+        {
+            // The input prepass claims Return even when a category has focus.
+            // Only that exact control may accept it, never the highlighted
+            // command underneath it. A pointer can also leave focus empty.
+            if let Some(focused) = ui
+                .memory(|memory| memory.focused())
+                .filter(|&id| id != response.id)
+            {
+                self.confirm_requested = Some(Confirmation::Control(focused));
+            }
         }
         if response.changed() {
             let query = std::mem::take(&mut self.search_query);
@@ -1540,6 +1691,97 @@ impl CommandPalette {
             self.needs_focus = false;
         }
         response
+    }
+
+    /// The text field is the single source of truth for both pointer and typed
+    /// filtering. A category change cancels pending confirmation of the old row.
+    fn switch_category(&mut self, ctx: &egui::Context, category: Option<CommandCategory>) {
+        self.confirm_requested = None;
+        if self.quick_select.is_some()
+            || self.ask_ai_mode()
+            || !self.query_ready(ctx)
+            || contains_spoofing_or_replacement(&self.search_query)
+        {
+            return;
+        }
+        let (_, query) = split_category(&self.search_query);
+        let updated = match category {
+            Some(category) => format!("cat:{} {query}", category.name().to_ascii_lowercase()),
+            None => query.to_owned(),
+        };
+        // Don't silently drop a suffix or expose a prompt when removing a filter.
+        if updated.len() <= MAX_PALETTE_QUERY_BYTES && !updated.trim_start().starts_with('?') {
+            self.set_query(updated);
+        }
+        if let Some(id) = self.query_widget_id {
+            if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
+                let end = egui::text::CCursor::new(self.search_query.chars().count());
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                state.store(ctx, id);
+            }
+            ctx.memory_mut(|memory| memory.request_focus(id));
+        }
+    }
+
+    pub fn category_bar(&mut self, ui: &mut egui::Ui) {
+        let (filter, _) = split_category(&self.search_query);
+        let enter = match self.confirm_requested {
+            Some(Confirmation::Control(id)) => Some(id),
+            _ => None,
+        };
+        let activated = |response: egui::Response| {
+            response.clicked()
+                || (enter == Some(response.id) && response.has_focus() && response.enabled())
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if activated(
+                ui.selectable_label(filter == CategoryFilter::All, "All")
+                    .on_hover_text("Remove the category filter"),
+            ) {
+                self.switch_category(ui.ctx(), None);
+            }
+            for category in CommandCategory::ALL {
+                let selected = filter == CategoryFilter::Only(category);
+                if activated(
+                    ui.selectable_label(selected, category.name())
+                        .on_hover_ui(|ui| {
+                            ui.label(format!(
+                                "cat:{} · 分类：{}",
+                                category.name(),
+                                category.chinese_name()
+                            ));
+                        }),
+                ) {
+                    self.switch_category(ui.ctx(), (!selected).then_some(category));
+                }
+            }
+        });
+    }
+
+    pub fn empty_result_hint(&self) -> &'static str {
+        let (filter, term) = split_category(&self.search_query);
+        if contains_spoofing_or_replacement(&self.search_query) {
+            "Edit the search to remove hidden characters or shortened input."
+        } else if filter == CategoryFilter::Invalid || split_category(term).0 != CategoryFilter::All
+        {
+            "Choose one category, e.g. cat:terminal or 分类：终端."
+        } else if term.starts_with('?') {
+            "Start the search with ? to ask AI."
+        } else if filter != CategoryFilter::All {
+            "Choose All or remove the category prefix to search every command."
+        } else if id_query(term).is_some() {
+            "Try a binding ID, e.g. session:new, or browse with id:block:."
+        } else {
+            "Try a shorter name, e.g. split, 分屏 or 书签."
+        }
+    }
+
+    pub fn ranked_chinese_name(&self, index: usize) -> Option<&'static str> {
+        let &(catalog, _) = self.search_results.get(index)?;
+        self.search_keys[catalog].aliases.first().copied()
     }
 
     /// Ordinary searches use the picker budget. Ask-AI validates the original
@@ -1618,9 +1860,25 @@ impl CommandPalette {
             if contains_spoofing_or_replacement(&self.search_query) {
                 return;
             }
+            let (category, query) = split_category(&self.search_query);
+            if category == CategoryFilter::Invalid
+                || query.starts_with('?')
+                || split_category(query).0 != CategoryFilter::All
+            {
+                return;
+            }
+            let candidates = self.search_keys.iter().enumerate().filter(|&(index, _)| {
+                category == CategoryFilter::All
+                    || category == CategoryFilter::Only(self.all_commands[index].category)
+            });
+            if query.is_empty() {
+                self.search_results
+                    .extend(candidates.map(|(index, _)| (index, 50)));
+                return;
+            }
             // A description can contain tokens such as "line:column". Only
             // reserve bare prefixes that belong to a real binding namespace.
-            let lookup = id_query(&self.search_query).filter(|lookup| match lookup {
+            let lookup = id_query(query).filter(|lookup| match lookup {
                 IdQuery::Fragment(_) => true,
                 IdQuery::Exact { namespace, .. } => self.search_keys.iter().any(|key| {
                     key.id
@@ -1637,7 +1895,7 @@ impl CommandPalette {
                     return;
                 }
                 let term = term.to_ascii_lowercase();
-                for (index, key) in self.search_keys.iter().enumerate() {
+                for (index, key) in candidates {
                     let score = if key.id == term {
                         i64::MAX
                     } else if partial && key.id.contains(&term) {
@@ -1647,15 +1905,28 @@ impl CommandPalette {
                     };
                     self.search_results.push((index, score));
                 }
+            } else if let Some(term) = chinese_term(query) {
+                // Keep localized discovery separate from fuzzy scores. A
+                // destructive history reload still needs its complete phrase.
+                for (index, key) in candidates {
+                    let score = if key.aliases.contains(&term.as_str()) {
+                        i64::MAX
+                    } else if self.all_commands[index].command
+                        != crate::keybindings::Command::UiHistoryReload
+                        && key.aliases.iter().any(|alias| alias.contains(&term))
+                    {
+                        i64::from(key.aliases.iter().any(|alias| alias.starts_with(&term)))
+                    } else {
+                        continue;
+                    };
+                    self.search_results.push((index, score));
+                }
             } else {
-                let preferred = chinese_terminal_action(&self.search_query)
-                    .or_else(|| preferred_agent_action(&self.search_query));
-                for (index, key) in self.search_keys.iter().enumerate() {
+                let preferred = preferred_agent_action(query);
+                for (index, key) in candidates {
                     if preferred.as_ref() == Some(&self.all_commands[index].command) {
                         self.search_results.push((index, i64::MAX));
-                    } else if let Some(score) =
-                        self.matcher.fuzzy_match(&key.text, &self.search_query)
-                    {
+                    } else if let Some(score) = self.matcher.fuzzy_match(&key.text, query) {
                         self.search_results.push((index, score));
                     }
                 }
@@ -3065,6 +3336,258 @@ mod tests {
         assert!(!palette.is_open);
         palette.open();
         assert!(palette.is_open);
+    }
+
+    #[test]
+    fn category_search_borrows_the_matching_catalog_slice_in_both_languages() {
+        let mut palette = CommandPalette::new();
+        palette.open();
+        let buffer = palette.search_results.as_ptr();
+        for category in CommandCategory::ALL {
+            for query in [
+                format!("CAT:{}", category.name()),
+                format!("分类：{} ", category.chinese_name()),
+            ] {
+                palette.set_query(&query);
+                let expected = palette
+                    .all_commands
+                    .iter()
+                    .filter(|command| command.category == category);
+                assert!(palette.ranked_commands().len() > 0, "{query}");
+                assert!(
+                    palette
+                        .ranked_commands()
+                        .map(|(entry, _)| &entry.command)
+                        .eq(expected.map(|entry| &entry.command)),
+                    "{query}"
+                );
+                assert_eq!(palette.search_results.as_ptr(), buffer);
+                assert!(palette.owned_results.get().is_none());
+            }
+        }
+        for query in ["cat:terminal id:block:", "分类：终端　标识：BLOCK:"] {
+            palette.set_query(query);
+            assert!(palette.ranked_commands().len() > 1);
+            assert!(palette
+                .ranked_commands()
+                .all(|(entry, _)| entry.category == CommandCategory::Terminal
+                    && entry.command.to_string().starts_with("block:")));
+            palette.select_last();
+            let selected = palette.get_selected_command().unwrap();
+            palette.request_ctrl_enter();
+            assert_eq!(
+                palette.take_confirm_action(),
+                Some(PaletteAction::QuickCopy(selected.to_string()))
+            );
+        }
+        palette.set_query("cat:session session:new");
+        assert_eq!(palette.ranked_commands().len(), 1);
+        palette.set_query("cat:terminal split");
+        assert!(palette.ranked_commands().len() >= 2);
+        assert!(palette
+            .ranked_commands()
+            .all(|(entry, _)| entry.category == CommandCategory::Terminal));
+    }
+
+    #[test]
+    fn invalid_or_empty_category_matches_cannot_fall_back_to_recent_or_ai() {
+        let mut palette = CommandPalette::new();
+        palette.execute_command(crate::keybindings::Command::EditCopy);
+        palette.open();
+        for query in [
+            "cat:",
+            "分类：未知",
+            "cat:terminal cat:terminal",
+            "cat:edit cat:session",
+            "cat:terminal session:new",
+            "cat:search id:block:",
+            "分类：编辑 分屏",
+            "cat:se\nssion new",
+            "cat:window ? question",
+            "cat:edit id:edit:\u{202e}copy",
+            "查找\n文本",
+            "重载界面",
+            "分",
+            "关闭标签页",
+        ] {
+            palette.request_confirm();
+            palette.set_query(query);
+            assert_eq!(palette.result_count(), 0, "{query}");
+            assert_eq!(palette.take_confirm_action(), None);
+            palette.request_ctrl_enter();
+            assert_eq!(palette.take_confirm_action(), None);
+            assert!(!palette.empty_result_hint().is_empty());
+        }
+        palette.set_query(format!(
+            "cat:session {}wrong",
+            " ".repeat(MAX_PALETTE_QUERY_BYTES)
+        ));
+        assert_eq!(palette.get_selected_command(), None);
+        palette.set_query("? cat:session");
+        assert_eq!(palette.ask_ai_request().as_deref(), Some("cat:session"));
+    }
+
+    #[test]
+    fn localized_fragments_have_visible_titles_and_rank_complete_phrases_first() {
+        use crate::keybindings::Command;
+        let mut palette = CommandPalette::new();
+        for (command, aliases) in CHINESE_COMMANDS {
+            for alias in *aliases {
+                palette.set_query(*alias);
+                assert_eq!(
+                    palette.get_selected_command().as_ref(),
+                    Some(command),
+                    "{alias}"
+                );
+                assert_eq!(palette.ranked_chinese_name(0), aliases.first().copied());
+            }
+        }
+        palette.set_query("分类：终端 分屏");
+        assert_eq!(palette.result_count(), 3);
+        assert_eq!(
+            palette.get_selected_command(),
+            Some(Command::TerminalSplitVertical)
+        );
+        palette.select_next();
+        assert_eq!(
+            palette.get_selected_command(),
+            Some(Command::TerminalSplitHorizontal)
+        );
+        palette.set_query("书签");
+        assert_eq!(palette.result_count(), 3);
+        assert_eq!(palette.selected_index, 0);
+        assert!(palette.take_scroll_to_selected());
+        assert!(!palette.take_scroll_to_selected());
+        palette.set_query("历史");
+        assert!(palette
+            .ranked_commands()
+            .all(|(entry, _)| entry.command != Command::UiHistoryReload));
+    }
+
+    #[test]
+    fn category_keyboard_focus_cannot_confirm_a_command_even_if_the_bar_disappears() {
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut palette = CommandPalette::new();
+        palette.open();
+        palette.set_query("cat:session Close Tab");
+        let frame = |palette: &mut CommandPalette, tab, show_bar| {
+            let events = if tab {
+                vec![
+                    opening_key(Key::Tab, Modifiers::NONE),
+                    Event::Key {
+                        key: Key::Tab,
+                        physical_key: None,
+                        pressed: false,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            } else {
+                vec![]
+            };
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    palette.query_edit(ui);
+                    if show_bar {
+                        palette.category_bar(ui);
+                    }
+                },
+            )
+            .drop_without_applying_deltas();
+            palette.take_confirm_action()
+        };
+        frame(&mut palette, false, true);
+        frame(&mut palette, true, true);
+        let query_id = palette.query_widget_id.unwrap();
+        assert!(ctx.memory(|memory| memory.focused().is_some_and(|id| id != query_id)));
+        palette.request_confirm();
+        assert_eq!(frame(&mut palette, false, true), None);
+        assert_eq!(palette.search_query, "Close Tab");
+        assert!(ctx.memory(|memory| memory.has_focus(query_id)));
+        palette.request_confirm();
+        assert_eq!(
+            frame(&mut palette, false, true),
+            Some(PaletteAction::Command(
+                crate::keybindings::Command::SessionClose
+            ))
+        );
+        frame(&mut palette, true, true);
+        palette.request_confirm();
+        assert_eq!(frame(&mut palette, false, false), None);
+    }
+
+    #[test]
+    fn clicking_a_category_keeps_the_query_caret_and_cancels_pending_dispatch() {
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        ctx.set_visuals(crate::theme::workspace_visuals());
+        ctx.all_styles_mut(|style| crate::theme::configure_workspace_text(style, 14.0));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(288.0, 240.0));
+        let mut palette = CommandPalette::new();
+        palette.open();
+        palette.set_query("上一个");
+        let frame = |palette: &mut CommandPalette, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    palette.query_edit(ui);
+                    palette.category_bar(ui);
+                    assert!(ui.min_rect().right() <= screen.right());
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+        for (label, expected) in [
+            ("Terminal", "cat:terminal 上一个"),
+            ("Search", "cat:search 上一个"),
+            ("All", "上一个"),
+        ] {
+            let output = frame(&mut palette, vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let click = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let _ = frame(&mut palette, vec![Event::PointerMoved(pos), click(true)]);
+            palette.request_confirm();
+            let _ = frame(&mut palette, vec![click(false)]);
+            assert_eq!(palette.take_confirm_action(), None);
+            assert_eq!(palette.search_query, expected);
+            let id = palette.query_widget_id.unwrap();
+            assert!(ctx.memory(|memory| memory.has_focus(id)));
+            let state = egui::TextEdit::load_state(&ctx, id).unwrap();
+            assert_eq!(
+                state.cursor.char_range().unwrap().primary.index,
+                egui::text::CharIndex(expected.chars().count())
+            );
+        }
+        let _ = frame(&mut palette, vec![Event::Text("书签".to_string())]);
+        assert_eq!(palette.search_query, "上一个书签");
+        assert_eq!(
+            palette.get_selected_command(),
+            Some(crate::keybindings::Command::BlockJumpPrevBookmark)
+        );
     }
 
     #[test]

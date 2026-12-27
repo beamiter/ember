@@ -59,6 +59,17 @@ Ember 会复核 JVide 自动标题。收到以点开头的文件名、`id_ed2551
 
 Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取路径和行号、网址、命令参数或中文词段。按住第二次点击向两侧拖动，可以整词扩展或缩回选区。
 
+## 快速查找与命令历史
+
+| 快捷键 | 用法 |
+| --- | --- |
+| `Ctrl+Shift+P` | 打开命令面板。点击分类，或输入 `分类：终端 分屏`、`cat:terminal id:block:`。点击 **All** 清除分类，保留搜索词。 |
+| `Ctrl+Shift+/` | 打开快捷键帮助。输入 `分类：搜索` 浏览查找操作，或用 `cat:terminal bound:no` 查看尚未绑定的终端命令。 |
+| `Ctrl+Shift+F` | 查找终端输出。在查询框里用 `Alt+Home` 和 `Alt+End` 跳到已收集的首末项，用 `Alt+PageUp` 和 `Alt+PageDown` 跳到上一个或下一个有匹配的行。同一行内用 `Shift+Enter` 和 `Enter` 逐项移动。 |
+| `Ctrl+Shift+H` | 搜索最近的命令记录。`F2` 筛选失败记录，`F3` 按命令和目录去重，`F4` 限定当前目录，`F5` 重新读取，`F6` 按符合筛选条件的运行次数排序。 |
+
+例如，输入 `under:/work/ember -under:/work/ember/target cargo` 可在项目及其子目录中查找 cargo 相关命令，同时排除构建目录。目录名含空格时可写成 `目录树：「/work/我的 项目」`。按 `F2` 再按 `F6`，即可找到失败次数最多的命令，并查看最近一次失败的记录。按 `Enter` 仅回填到提示符，按 `Ctrl+Enter` 复制。
+
 ## Codex IDE
 
 点击左侧搜索下方的 [Codex IDE 对话图标](docs/codex-conversation.md#native-codex-ide)，确认项目并启动会话。
@@ -1536,6 +1547,15 @@ punctuation in terms like `C++` and `--help`. Combine it with **Aa** for
 case sensitivity or `.*` for regular expressions. Use Up and Down in the
 query field to recall a query with its options or return to your draft.
 
+With the query field focused, press `Alt+Home` or `Alt+End` to jump to the
+first or last collected match. `Alt+PageDown` skips to the first match on
+the next matching row. `Alt+PageUp` goes to the last match on the previous
+matching row. Both wrap around. Use `Enter` and `Shift+Enter` for individual
+matches. When several hits share a row, the row counter shows your position
+among them. A **+** on the overall count means the scan hit a limit.
+Custom bindings take precedence over the Alt shortcuts. The corresponding
+buttons are still available.
+
 Find matches within a single terminal row. **Word** checks the neighboring
 characters across soft wraps, so wrapping `port_id` after `port` still
 excludes it. The selected result follows its row when nearby lines move.
@@ -1553,6 +1573,13 @@ with `F2` to see only commands with a nonzero exit status. Toggle **Unique**
 with `F3` to keep the latest matching run of each command per working
 directory. Turn on both to find the last failure even if a later run
 succeeded.
+
+Press `F5` to reload the history file while keeping the query and filters.
+`F6` turns on **Frequent** and **Unique** together. Each group shows the
+latest matching run and counts matching runs in the loaded history window.
+Groups with the most runs come first, with ties resolved by search score
+and then recency. Press `F6` again to keep grouping without ranking by
+frequency. Turning off **Unique** restores individual runs.
 
 Start a history search with `exit:0` for successes or `exit:1,126-130 git`
 to find Git commands with status 1 or 126 through 130. Use `-exit:0` to
@@ -1588,7 +1615,14 @@ Toggle **Folder** with `F4` to show only commands recorded in the directory
 the shell reported when you opened the picker. Paths must match exactly,
 so commands from subdirectories stay hidden. Hover over **Folder** to see
 the path. If the shell hasn't reported a usable directory, the control
-is disabled. All three filters work together and leave saved history unchanged.
+is disabled. Filters leave saved history unchanged.
+
+To include subdirectories, start the query with `under:/work/ember`.
+This includes `/work/ember/src` and skips `/work/ember-next`. Use
+`-under:/work/ember/target` to exclude a subtree. Quote paths containing
+spaces, as in `under:"/work/My App"`. Paths must be absolute and contain
+no `..` components. The filter compares recorded path components without
+accessing the filesystem or resolving symlinks.
 
 - Use **Prev** and **Next** or `Alt+PageUp` and `Alt+PageDown` to move between
   pages of 15 results. Jump to the first or last match with `Alt+Home` or
@@ -1631,6 +1665,12 @@ Open the command palette with `Ctrl+Shift+P` and type `查找文本` (Find),
 `Enter` to run the highlighted command. Use `左右分屏` for side-by-side
 panes and `上下分屏` for stacked panes. Complete phrases
 also match with spaces, including full-width spaces as in `左右　分屏`.
+
+Click a category or start with `cat:terminal split` to narrow the list.
+Use **All** to remove the category while keeping the search text. The six
+categories are `session`, `edit`, `search`, `terminal`, `window` and `config`.
+Combine one category with an ID filter such as `cat:terminal id:block:`.
+Chinese queries such as `分类：终端 分屏` also work.
 
 You can also find a command by its ID from `keybindings.toml`. Enter
 `block:toggle_collapse` for that exact palette action. Use `id:block:`
@@ -1819,6 +1859,8 @@ shows the `block:*`-style id to write in `keybindings.toml` instead of the
 word “unbound”.
 
 In shortcut help (`Ctrl+Shift+/`), search by command name, ID or key chord.
+Use the same category names as in the command palette. Try `cat:search alt+`
+to see navigation keys, including shortcuts local to the Find query field.
 Combine terms to narrow the list. For example, `bound:no id:block:` lists
 block commands without a shortcut, and `bound:yes` shows commands with
 shortcuts. Chinese filters work too, as in `绑定：无 标识：block:`. The ID and

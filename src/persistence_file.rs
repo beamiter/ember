@@ -56,7 +56,7 @@ fn invalid_path(message: &'static str) -> io::Error {
 
 /// Open a persistence file without following its final path component and
 /// validate the object through the resulting descriptor.
-fn open_owned_regular(path: &Path) -> io::Result<File> {
+pub(crate) fn open_owned_regular(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

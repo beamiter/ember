@@ -1,5 +1,6 @@
 /// 搜索功能模块
 use crate::review_text::{bound_input_line, contains_spoofing_or_replacement};
+use crate::terminal::search_chunk::SearchSourceVersion;
 use crate::terminal::{ScrollbackLine, TerminalCell, TerminalState};
 use jterm_engine::native_rich_text::NativeRichRow;
 use jterm_engine::retained_history::RetainedRow;
@@ -67,6 +68,18 @@ pub struct SearchMatch {
     pub col_start: usize,
     /// 列结束位置（不含）
     pub col_end: usize,
+}
+
+/// Relative actions use the hit that survived the most recent refresh.
+/// Explicit endpoints always refer to the collected (possibly partial) set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindStep {
+    Next,
+    Previous,
+    First,
+    Last,
+    NextRow,
+    PreviousRow,
 }
 
 impl SearchMatch {
@@ -166,6 +179,7 @@ pub struct SearchState {
     /// 当前结果所属的终端版本/会话。用于输出或 tab 变化后按需刷新，
     /// 避免搜索面板显示旧会话的匹配计数与高亮。
     pub results_grid_version: Option<u64>,
+    results_source: Option<SearchSourceVersion>,
     pub results_session_idx: Option<usize>,
     /// Stable owner for the result set. Session indices can be reused or
     /// reordered, while this id follows the terminal session itself.
@@ -173,7 +187,7 @@ pub struct SearchState {
     pub results_refreshed_at: Option<std::time::Instant>,
     /// 编译后的正则缓存;pattern 与大小写标志不变时跨刷新复用。
     pub regex_cache: Option<RegexCache>,
-    history_clusters: HistoryClusters,
+    history_cache: HistoryCache,
     results_criteria: Option<(String, SearchMode)>,
     navigation_pending: bool,
     // A line number can be reused in a scroll region or on the other screen.
@@ -249,13 +263,22 @@ impl SearchState {
             .is_some_and(|(query, mode)| query == &self.query && *mode == self.mode())
     }
 
+    pub(crate) fn content_current(&self, terminal: &TerminalState) -> bool {
+        self.results_grid_version == Some(terminal.get_grid_version())
+            && self.results_source.is_some_and(|source| {
+                source.epoch != 0
+                    && source.revision != 0
+                    && source == terminal.search_source_version()
+            })
+    }
+
     fn results_current(
         &self,
         terminal: &crate::terminal::TerminalState,
         session_idx: usize,
         session_id: &str,
     ) -> bool {
-        self.results_grid_version == Some(terminal.get_grid_version())
+        self.content_current(terminal)
             && self.results_session_idx == Some(session_idx)
             && self.results_session_id.as_deref() == Some(session_id)
             && self.criteria_current()
@@ -293,6 +316,14 @@ impl SearchState {
             self.matches.len(),
             if self.results_truncated { "+" } else { "" }
         )
+    }
+
+    /// Position within the selected physical row, independent of reflow.
+    pub fn match_in_row(&self) -> Option<(usize, usize)> {
+        let line = self.current_match()?.line_id;
+        let start = self.matches.partition_point(|hit| hit.line_id < line);
+        let end = self.matches.partition_point(|hit| hit.line_id <= line);
+        Some((self.current_match_index - start + 1, end - start))
     }
 
     /// Recheck an explicit action under the same terminal lock used to apply it.
@@ -352,12 +383,18 @@ impl SearchState {
         session_id: &str,
         policy_revision: u64,
     ) -> bool {
-        let same_session = self.results_session_id.as_deref() == Some(session_id);
+        let source = terminal.search_source_version();
+        let same_session = self.results_session_id.as_deref() == Some(session_id)
+            && source.epoch != 0
+            && self
+                .results_source
+                .is_some_and(|old| old.epoch == source.epoch);
         let criteria_changed = !self.criteria_current();
         if criteria_changed {
             self.results_criteria = Some((self.query.clone(), self.mode()));
         }
         if criteria_changed || !same_session {
+            self.history_cache.misses.clear();
             self.navigation_pending = false;
         }
         let selected_match = (same_session && !criteria_changed)
@@ -369,7 +406,7 @@ impl SearchState {
             self.mode(),
             &mut self.regex_cache,
             MAX_SEARCH_SCAN_BYTES,
-            Some(&mut self.history_clusters),
+            Some(&mut self.history_cache),
         );
         let grid_version = terminal.get_grid_version();
         self.matches = matches;
@@ -405,6 +442,7 @@ impl SearchState {
             self.clear_projection_diagnostic();
         }
         self.results_grid_version = Some(grid_version);
+        self.results_source = Some(source);
         self.results_session_idx = Some(session_idx);
         if !same_session {
             self.results_session_id = Some(session_id.to_owned());
@@ -414,6 +452,7 @@ impl SearchState {
     }
 
     /// Refresh before moving the cursor, independently of the render debounce.
+    #[allow(dead_code)] // Retain the library's directional navigation API.
     pub fn navigate_in_terminal(
         &mut self,
         terminal: &crate::terminal::TerminalState,
@@ -422,23 +461,52 @@ impl SearchState {
         policy_revision: u64,
         previous: bool,
     ) {
-        if self
-            .validated_match(terminal, session_idx, session_id, policy_revision)
-            .is_none()
-        {
-            self.navigation_pending = true;
-        }
-        if self.matches.is_empty() {
-            return;
-        }
-        if std::mem::take(&mut self.navigation_pending) {
-            self.current_match_index = if previous { self.matches.len() - 1 } else { 0 };
-        } else if previous {
-            self.prev_match();
+        let step = if previous {
+            FindStep::Previous
         } else {
-            self.next_match();
+            FindStep::Next
+        };
+        self.navigate_to(terminal, session_idx, session_id, policy_revision, step);
+    }
+
+    pub fn navigate_to(
+        &mut self,
+        terminal: &TerminalState,
+        session_idx: usize,
+        session_id: &str,
+        policy_revision: u64,
+        step: FindStep,
+    ) -> Option<SearchMatch> {
+        let current = self.validated_match(terminal, session_idx, session_id, policy_revision);
+        if self.matches.is_empty() {
+            self.navigation_pending = true;
+            return None;
+        }
+        self.navigation_pending = false;
+        let last = self.matches.len() - 1;
+        match (step, current) {
+            (FindStep::Last, _) | (FindStep::Previous | FindStep::PreviousRow, None) => {
+                self.current_match_index = last;
+            }
+            (FindStep::First, _) | (_, None) => self.current_match_index = 0,
+            (FindStep::Next, _) => self.next_match(),
+            (FindStep::Previous, _) => self.prev_match(),
+            // Skip a dense row in logarithmic time. Enter the destination
+            // at its first hit moving forward and its last moving back.
+            (FindStep::NextRow, Some(hit)) => {
+                let next = self.matches.partition_point(|m| m.line_id <= hit.line_id);
+                self.current_match_index = if next > last { 0 } else { next };
+            }
+            (FindStep::PreviousRow, Some(hit)) => {
+                self.current_match_index = self
+                    .matches
+                    .partition_point(|m| m.line_id < hit.line_id)
+                    .checked_sub(1)
+                    .unwrap_or(last);
+            }
         }
         self.remember_current_match(terminal);
+        self.current_match()
     }
 
     fn remember_current_match(&mut self, terminal: &crate::terminal::TerminalState) {
@@ -469,11 +537,12 @@ impl SearchState {
             projection_policy_revision: None,
             results_truncated: false,
             results_grid_version: None,
+            results_source: None,
             results_session_idx: None,
             results_session_id: None,
             results_refreshed_at: None,
             regex_cache: None,
-            history_clusters: HistoryClusters::default(),
+            history_cache: HistoryCache::default(),
             results_criteria: None,
             navigation_pending: false,
             current_match_anchor: None,
@@ -521,7 +590,7 @@ impl SearchState {
         self.save_to_history();
         self.history_nav_index = None;
         self.history_draft = None;
-        self.history_clusters = HistoryClusters::default();
+        self.history_cache = HistoryCache::default();
     }
 
     /// Replace the find query. Control characters are dropped and the byte
@@ -555,11 +624,10 @@ impl SearchState {
     /// 移动到上一个匹配项
     pub fn prev_match(&mut self) {
         if !self.matches.is_empty() {
-            self.current_match_index = if self.current_match_index == 0 {
-                self.matches.len() - 1
-            } else {
-                self.current_match_index - 1
-            };
+            self.current_match_index = self
+                .current_match_index
+                .checked_sub(1)
+                .unwrap_or(self.matches.len() - 1);
         }
     }
 
@@ -752,27 +820,37 @@ impl<'a> Literal<'a> {
     }
 }
 
-/// One flag per scanned history row, newest first. An ordinary scalar row
-/// only needs to be checked for annotations once while Find stays open.
-/// Never keep text, matches or live grid rows here.
+/// Align to stable line IDs so appending or evicting one row does not
+/// invalidate the rest of history. Never cache text, matches or live rows.
+const HISTORY_GROUP: usize = 64;
+
 #[derive(Clone, Debug, Default)]
-struct HistoryClusters {
+struct HistoryCache {
     epoch: u64,
     end: u64,
+    rich: bool,
+    // Native annotation flags, newest first. Independent of the query.
     rows: VecDeque<Option<bool>>,
+    // First absolute line ID -> exact UTF-8 cost of a complete group
+    // without hits for the current query and mode.
+    misses: std::collections::HashMap<u64, usize>,
 }
 
-impl HistoryClusters {
+impl HistoryCache {
     fn prepare(&mut self, terminal: &TerminalState) -> bool {
         let Some(epoch) = terminal.find_scrollback_epoch() else {
-            self.rows.clear();
+            *self = Self::default();
             return false;
         };
         let end = terminal.total_lines_scrolled;
         let retained = terminal.scrollback.len();
-        if self.epoch != epoch || end < self.end {
+        let rich = terminal.native_grapheme_model_enabled();
+        if self.epoch != epoch || end < self.end || self.rich != rich {
             self.rows.clear();
+            self.misses.clear();
         } else {
+            let first = end.saturating_sub(retained as u64);
+            self.misses.retain(|&start, _| start >= first);
             let added = usize::try_from(end - self.end).unwrap_or(usize::MAX);
             self.rows.truncate(retained.saturating_sub(added));
             if !self.rows.is_empty() {
@@ -782,14 +860,14 @@ impl HistoryClusters {
             }
         }
         self.epoch = epoch;
+        self.rich = rich;
         self.end = end;
         true
     }
 
     fn row(&mut self, offset: usize, line: &ScrollbackLine) -> bool {
-        // Scans always start at the newest row and never skip a row.
-        if offset == self.rows.len() {
-            self.rows.push_back(None);
+        if offset >= self.rows.len() {
+            self.rows.resize(offset + 1, None);
         }
         *self.rows[offset].get_or_insert_with(|| Self::contains_clusters(line))
     }
@@ -1031,7 +1109,7 @@ impl SearchEngine {
         mode: SearchMode,
         regex_cache: &mut Option<RegexCache>,
         scan_budget: usize,
-        history: Option<&mut HistoryClusters>,
+        history: Option<&mut HistoryCache>,
     ) -> (Vec<SearchMatch>, Option<String>, bool) {
         if query.is_empty() {
             return (Vec::new(), None, false);
@@ -1123,9 +1201,17 @@ impl SearchEngine {
     fn for_each_line(
         terminal: &crate::terminal::TerminalState,
         scan_budget: usize,
-        history: Option<&mut HistoryClusters>,
+        history: Option<&mut HistoryCache>,
         whole_word: bool,
-        mut f: impl FnMut(u64, &str, Option<&[usize]>, usize, WordEdges<'_>) -> bool,
+        matches: &mut Vec<SearchMatch>,
+        mut f: impl FnMut(
+            &mut Vec<SearchMatch>,
+            u64,
+            &str,
+            Option<&[usize]>,
+            usize,
+            WordEdges<'_>,
+        ) -> bool,
     ) -> bool {
         let mut next = None;
         let mut edges = |row: usize, text: &str, width: usize| {
@@ -1153,6 +1239,7 @@ impl SearchEngine {
             let total_cols = scratch.load_live(terminal, line_idx, line);
             scanned = scanned.saturating_add(scratch.text.len());
             if f(
+                matches,
                 terminal
                     .total_lines_scrolled
                     .saturating_add(line_idx as u64),
@@ -1169,23 +1256,45 @@ impl SearchEngine {
             }
         }
 
-        if !terminal.is_alt_buffer() {
-            let rich = terminal.native_grapheme_model_enabled();
-            let mut history =
-                history.and_then(|cache| (rich && cache.prepare(terminal)).then_some(cache));
-            let first_line_id = terminal
-                .total_lines_scrolled
-                .saturating_sub(terminal.scrollback.len() as u64);
-            for (line_idx, compressed) in terminal.scrollback.iter().enumerate().rev() {
+        if terminal.is_alt_buffer() {
+            return false;
+        }
+        let rich = terminal.native_grapheme_model_enabled();
+        let mut history = history.and_then(|cache| cache.prepare(terminal).then_some(cache));
+        let mut end = terminal.scrollback.len();
+        let first_line_id = terminal.total_lines_scrolled.saturating_sub(end as u64);
+        while end > 0 {
+            let newest = first_line_id.saturating_add(end as u64 - 1);
+            let start = end.saturating_sub((newest % HISTORY_GROUP as u64) as usize + 1);
+            let group_id = first_line_id.saturating_add(start as u64);
+            // Word checks can depend on an evicted or still mutable neighbor.
+            // If the budget ends in this group, scan it normally to preserve
+            // the exact truncation boundary (including empty rows).
+            let cacheable = !whole_word && end - start == HISTORY_GROUP;
+            if cacheable {
+                if let Some(&bytes) = history
+                    .as_ref()
+                    .and_then(|cache| cache.misses.get(&group_id))
+                {
+                    if bytes < scan_budget.saturating_sub(scanned) {
+                        scanned += bytes;
+                        end = start;
+                        continue;
+                    }
+                }
+            }
+            let before = (matches.len(), scanned);
+            for line_idx in (start..end).rev() {
                 if scanned >= scan_budget {
                     return true;
                 }
+                let compressed = &terminal.scrollback[line_idx];
                 let has_clusters = rich
                     && match &mut history {
                         Some(cache) => {
                             cache.row(terminal.scrollback.len() - line_idx - 1, compressed)
                         }
-                        None => HistoryClusters::contains_clusters(compressed),
+                        None => HistoryCache::contains_clusters(compressed),
                     };
                 let plain;
                 let (line_str, col_map, total_cols) = match compressed.content() {
@@ -1205,6 +1314,7 @@ impl SearchEngine {
                 };
                 scanned = scanned.saturating_add(line_str.len());
                 if f(
+                    matches,
                     first_line_id.saturating_add(line_idx as u64),
                     line_str,
                     col_map,
@@ -1214,6 +1324,12 @@ impl SearchEngine {
                     return true;
                 }
             }
+            if cacheable && before.0 == matches.len() {
+                if let Some(cache) = &mut history {
+                    cache.misses.insert(group_id, scanned - before.1);
+                }
+            }
+            end = start;
         }
 
         false
@@ -1268,7 +1384,7 @@ impl SearchEngine {
         mode: SearchMode,
         regex_cache: &mut Option<RegexCache>,
         scan_budget: usize,
-        history: Option<&mut HistoryClusters>,
+        history: Option<&mut HistoryCache>,
     ) -> (Vec<SearchMatch>, Option<String>, bool) {
         let mut matches = Vec::new();
 
@@ -1286,15 +1402,10 @@ impl SearchEngine {
             scan_budget,
             history,
             mode.whole_word,
-            |line_id, line_str, col_map, total_cols, edges| {
+            &mut matches,
+            |matches, line_id, line_str, col_map, total_cols, edges| {
                 Self::append_literal_matches(
-                    &mut matches,
-                    line_id,
-                    line_str,
-                    col_map,
-                    total_cols,
-                    &literal,
-                    edges,
+                    matches, line_id, line_str, col_map, total_cols, &literal, edges,
                 )
             },
         );
@@ -1344,7 +1455,7 @@ impl SearchEngine {
         mode: SearchMode,
         regex_cache: &mut Option<RegexCache>,
         scan_budget: usize,
-        history: Option<&mut HistoryClusters>,
+        history: Option<&mut HistoryCache>,
     ) -> (Vec<SearchMatch>, Option<String>, bool) {
         let mut matches = Vec::new();
 
@@ -1357,15 +1468,10 @@ impl SearchEngine {
             scan_budget,
             history,
             mode.whole_word,
-            |line_id, line_str, col_map, total_cols, edges| {
+            &mut matches,
+            |matches, line_id, line_str, col_map, total_cols, edges| {
                 Self::append_regex_matches(
-                    &mut matches,
-                    line_id,
-                    line_str,
-                    col_map,
-                    total_cols,
-                    regex,
-                    edges,
+                    matches, line_id, line_str, col_map, total_cols, regex, edges,
                 )
             },
         );
@@ -1943,6 +2049,223 @@ mod tests {
     }
 
     #[test]
+    fn find_row_jumps_skip_overlapping_hits_wrap_and_follow_live_replacements() {
+        use FindStep::*;
+        let mut terminal = TerminalState::new(32, 4);
+        terminal.process_batch("界界界界\r\ngap\r\n界界\r\n界界界".as_bytes());
+        let mut state = SearchState::new();
+        state.set_query("界界");
+        state.refresh_preview(&terminal, 0, "pane", 0, None);
+        assert_eq!(state.matches.len(), 6);
+        assert_eq!(state.match_in_row(), None);
+        let refreshed = state.results_refreshed_at;
+        for (step, index, row) in [
+            (PreviousRow, 5, (2, 2)),
+            (First, 0, (1, 3)),
+            (Next, 1, (2, 3)),
+            (NextRow, 3, (1, 1)),
+            (NextRow, 4, (1, 2)),
+            (NextRow, 0, (1, 3)),
+            (PreviousRow, 5, (2, 2)),
+            (PreviousRow, 3, (1, 1)),
+            (PreviousRow, 2, (3, 3)),
+            (Last, 5, (2, 2)),
+        ] {
+            let selected = state.navigate_to(&terminal, 0, "pane", 0, step);
+            assert_eq!(selected, Some(state.matches[index]));
+            assert_eq!(state.match_in_row(), Some(row));
+            assert_eq!(state.results_refreshed_at, refreshed);
+        }
+
+        terminal.process_batch(b"\r\x1b[2Kgone");
+        state.navigate_to(&terminal, 0, "pane", 0, PreviousRow);
+        assert_eq!(state.match_count_label(), "4/4");
+        // Erasing the screen archives the visible grid. Erasing saved lines
+        // as well is what actually removes the remaining hits.
+        terminal.process_batch(b"\x1b[2J");
+        state.navigate_to(&terminal, 0, "pane", 0, First);
+        assert_eq!(state.match_count_label(), "1/4");
+        terminal.process_batch(b"\x1b[3J");
+        assert_eq!(state.navigate_to(&terminal, 0, "pane", 0, Last), None);
+        assert_eq!(state.match_in_row(), None);
+        terminal.process_batch("界界界".as_bytes());
+        state.navigate_to(&terminal, 0, "pane", 0, NextRow);
+        assert_eq!(state.match_count_label(), "1/2");
+        state.navigate_to(&terminal, 0, "pane", 0, PreviousRow);
+        assert_eq!(state.match_count_label(), "2/2");
+    }
+
+    #[test]
+    fn find_cached_history_agrees_with_fresh_search_across_output_and_query_changes() {
+        fn check(state: &mut SearchState, terminal: &TerminalState) {
+            state.refresh_for_terminal(terminal, 0, "pane", 0);
+            let (hits, error, truncated) = SearchEngine::search_with_scan_budget(
+                terminal,
+                &state.query,
+                state.mode(),
+                &mut None,
+                MAX_SEARCH_SCAN_BYTES,
+                None,
+            );
+            assert_eq!(state.matches, hits);
+            assert_eq!(state.error_message, error);
+            assert_eq!(state.results_truncated, truncated);
+        }
+        for rich in [false, true] {
+            let mut terminal = TerminalState::new(30, 3);
+            if rich {
+                assert!(terminal.enable_native_grapheme_model());
+            }
+            terminal.set_max_scrollback(HISTORY_GROUP * 4);
+            let mut state = SearchState::new();
+            state.set_query("NEEDLE");
+            let filler = "e\u{301}界\r\n".repeat(HISTORY_GROUP);
+            terminal
+                .process_batch(format!("{filler}needle\r\n{filler}{filler}{filler}").as_bytes());
+            check(&mut state, &terminal);
+            assert_eq!(state.matches.len(), 1);
+            assert!(state.history_cache.misses.contains_key(&0));
+            assert!(!state
+                .history_cache
+                .misses
+                .contains_key(&(HISTORY_GROUP as u64)));
+            check(&mut state, &terminal);
+            for output in ["needle", "\r\nneedle\r\nneedle\r\n", &filler, &filler] {
+                terminal.process_batch(output.as_bytes());
+                check(&mut state, &terminal);
+            }
+            assert!(!state.history_cache.misses.contains_key(&0));
+            state.set_query("界");
+            check(&mut state, &terminal);
+            assert!(state.matches.len() >= HISTORY_GROUP * 2);
+            state.set_query("E");
+            state.case_sensitive = true;
+            check(&mut state, &terminal);
+            assert!(state.matches.is_empty());
+            state.case_sensitive = false;
+            check(&mut state, &terminal);
+            assert!(!state.matches.is_empty());
+            state.set_query("E|界");
+            check(&mut state, &terminal);
+            assert!(state.matches.is_empty());
+            state.use_regex = true;
+            check(&mut state, &terminal);
+            assert!(!state.matches.is_empty());
+            state.whole_word = true;
+            check(&mut state, &terminal);
+            assert!(state.history_cache.misses.is_empty());
+            state.whole_word = false;
+            state.set_query("new");
+            check(&mut state, &terminal);
+            assert!(!state.history_cache.misses.is_empty());
+            let mut replacement = TerminalState::new(30, 3);
+            replacement.process_batch("new\r\n".repeat(HISTORY_GROUP * 5).as_bytes());
+            check(&mut state, &replacement);
+            assert!(state.history_cache.misses.is_empty());
+            state.close();
+            assert!(state.history_cache.rows.is_empty());
+        }
+    }
+
+    #[test]
+    fn find_skips_only_complete_miss_groups_and_preserves_utf8_and_empty_row_budgets() {
+        let mut terminal = TerminalState::new(16, 1);
+        terminal.process_batch("界\r\n\r\n".repeat(HISTORY_GROUP).as_bytes());
+        assert_eq!(terminal.scrollback.len(), HISTORY_GROUP * 2);
+        let mut cache = HistoryCache::default();
+        for expected in [HISTORY_GROUP * 2 + 1, 1] {
+            let mut visits = 0;
+            let truncated = SearchEngine::for_each_line(
+                &terminal,
+                MAX_SEARCH_SCAN_BYTES,
+                Some(&mut cache),
+                false,
+                &mut Vec::new(),
+                |_, _, _, _, _, _| {
+                    visits += 1;
+                    false
+                },
+            );
+            assert!(!truncated);
+            assert_eq!(visits, expected);
+        }
+        assert_eq!(cache.misses.len(), 2);
+        for budget in [0, 1, 95, 96, 97, 191, 192, 193] {
+            let scan = |history| {
+                SearchEngine::search_with_scan_budget(
+                    &terminal,
+                    "missing",
+                    SearchMode::default(),
+                    &mut None,
+                    budget,
+                    history,
+                )
+            };
+            assert_eq!(scan(Some(&mut cache)), scan(None), "budget {budget}");
+        }
+    }
+
+    #[test]
+    fn trimming_history_invalidates_hits_and_word_boundaries_without_live_output() {
+        for regex in [false, true] {
+            let mut terminal = TerminalState::new(4, 1);
+            terminal.process_batch(b"airxport\r\nxxxx");
+            let mut state = SearchState::new();
+            state.open();
+            state.set_query("port");
+            state.whole_word = true;
+            state.use_regex = regex;
+            state.refresh_for_terminal(&terminal, 0, "pane", 0);
+            assert!(state.matches.is_empty());
+            let frame = terminal.get_grid_version();
+            assert!(state.can_present(&terminal, 0, "pane", frame));
+
+            // Removing "airx" makes "port" the first word in retained text.
+            terminal.set_max_scrollback(1);
+            assert!(!state.can_present(&terminal, 0, "pane", frame));
+            let hit = state.navigate_to(&terminal, 0, "pane", 0, FindStep::First);
+            assert_eq!(hit.map(|m| m.line_id), Some(1));
+            terminal.process_batch(b"\x1b[3J");
+            assert_eq!(state.validated_match(&terminal, 0, "pane", 0), None);
+            assert!(state.matches.is_empty());
+        }
+    }
+
+    #[test]
+    fn navigation_checks_direct_parser_writes_before_the_next_grid_publish() {
+        let mut terminal = TerminalState::new(12, 2);
+        terminal.process_batch(b"needle");
+        let mut state = SearchState::new();
+        state.set_query("needle");
+        state.refresh_for_terminal(&terminal, 0, "pane", 0);
+        assert!(state.current_match().is_some());
+        terminal.process_input(b"\rXXXXXX");
+        assert_eq!(
+            state.navigate_to(&terminal, 0, "pane", 0, FindStep::First),
+            None
+        );
+    }
+
+    #[test]
+    fn replacing_a_terminal_with_identical_text_cannot_reuse_a_selection() {
+        let make_terminal = || {
+            let mut terminal = TerminalState::new(12, 2);
+            terminal.process_batch(b"hit hit");
+            terminal
+        };
+        let mut state = SearchState::new();
+        state.set_query("hit");
+        let original = make_terminal();
+        state.navigate_to(&original, 0, "pane", 0, FindStep::Last);
+        assert_eq!(state.current_match_index, 1);
+        let replacement = make_terminal();
+        assert_eq!(original.get_grid_version(), replacement.get_grid_version());
+        assert!(!state.content_current(&replacement));
+        assert_eq!(state.validated_match(&replacement, 0, "pane", 0), None);
+        assert_eq!(state.current_match_index, 0);
+    }
+
+    #[test]
     fn live_navigation_without_grid_changes_keeps_the_existing_search_snapshot() {
         let mut terminal = crate::terminal::TerminalState::new(24, 4);
         terminal.process_batch(b"needle A\r\nneedle B");
@@ -2509,7 +2832,8 @@ mod tests {
             MAX_SEARCH_SCAN_BYTES,
             None,
             false,
-            |line, text, columns, width, _| {
+            &mut Vec::new(),
+            |_, line, text, columns, width, _| {
                 if let Some(row) = terminal.scrollback.get(line as usize) {
                     let expected = searchable_line_text(&row.decompress());
                     assert_eq!(text, expected.0);
@@ -2632,7 +2956,7 @@ mod tests {
                     .any(|column| NativeRichRow::retained_cluster(line, column).is_some());
                 assert_eq!(full, annotated, "{width} {suffix:?}");
                 assert_eq!(
-                    HistoryClusters::contains_clusters(line),
+                    HistoryCache::contains_clusters(line),
                     full,
                     "{width} {suffix:?}"
                 );
@@ -2651,15 +2975,15 @@ mod tests {
         state.set_query("\u{301}");
         state.refresh_for_terminal(&terminal, 0, "one", 0);
         assert_eq!(state.matches.len(), 1);
-        assert_eq!(state.history_clusters.rows, [Some(true), Some(false)]);
-        let epoch = state.history_clusters.epoch;
+        assert_eq!(state.history_cache.rows, [Some(true), Some(false)]);
+        let epoch = state.history_cache.epoch;
 
         terminal.process_batch(b"\r\n");
-        assert!(state.history_clusters.prepare(&terminal));
-        assert_eq!(state.history_clusters.epoch, epoch);
-        assert_eq!(state.history_clusters.rows, [None, Some(true)]);
+        assert!(state.history_cache.prepare(&terminal));
+        assert_eq!(state.history_cache.epoch, epoch);
+        assert_eq!(state.history_cache.rows, [None, Some(true)]);
         state.refresh_for_terminal(&terminal, 0, "one", 0);
-        assert_eq!(state.history_clusters.rows, [Some(false), Some(true)]);
+        assert_eq!(state.history_cache.rows, [Some(false), Some(true)]);
         assert_eq!(state.matches.len(), 1);
         assert_eq!(state.matches[0].line_id, 1);
 
@@ -2669,12 +2993,12 @@ mod tests {
         replacement.set_max_scrollback(2);
         replacement.process_batch("z\r\na\r\ne\u{301}\r\n".as_bytes());
         state.refresh_for_terminal(&replacement, 0, "one", 0);
-        assert_ne!(state.history_clusters.epoch, epoch);
-        assert_eq!(state.history_clusters.rows, [Some(true), Some(false)]);
+        assert_ne!(state.history_cache.epoch, epoch);
+        assert_eq!(state.history_cache.rows, [Some(true), Some(false)]);
         assert_eq!(state.matches.len(), 1);
         assert_eq!(state.matches[0].line_id, 2);
         state.close();
-        assert!(state.history_clusters.rows.is_empty());
+        assert!(state.history_cache.rows.is_empty());
     }
 
     #[test]

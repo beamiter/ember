@@ -4,19 +4,88 @@ use crate::theme::ThemeExt as _;
 
 use egui::{Color32, RichText, Window};
 
-use crate::command_palette::{CommandCategory, CommandPalette};
+use crate::command_palette::{chinese_aliases, CommandCategory, CommandPalette};
 use crate::keybindings::{Command, KeyBindings};
 use crate::theme::Theme;
 
 use crate::review_text::{bounded_picker_filter, contains_spoofing_or_replacement};
 
+const FIND_KEYS: &[(&str, &str)] = &[
+    ("F3", "Go to the next match"),
+    ("Shift+F3", "Go to the previous match"),
+    ("Alt+Home", "Go to the first match"),
+    ("Alt+End", "Go to the last match"),
+    (
+        "Alt+PageUp",
+        "Go to the last match on the previous matching row",
+    ),
+    (
+        "Alt+PageDown",
+        "Go to the first match on the next matching row",
+    ),
+];
+
+const HISTORY_KEYS: &[(&str, &str)] = &[
+    (
+        "F2",
+        "Toggle Failed to show commands with a nonzero exit status",
+    ),
+    (
+        "F3",
+        "Toggle Unique to see match counts per command and folder.",
+    ),
+    (
+        "F4",
+        "Toggle Folder for this exact directory. Use under:/path to include subdirectories.",
+    ),
+    ("F5", "Refresh history and keep the current filters"),
+    (
+        "F6",
+        "Toggle Frequent to rank commands by matching runs per folder",
+    ),
+    ("Alt+Home / Alt+End", "Jump to the first or last result"),
+    (
+        "Alt+PageUp / Alt+PageDown",
+        "Go to the previous or next page",
+    ),
+    (
+        "Enter",
+        "Fill the prompt for review without running the command",
+    ),
+    (
+        "Ctrl+Enter",
+        "Copy the full command and leave the prompt unchanged",
+    ),
+];
+
 #[derive(Debug, Clone)]
 struct Shortcut {
     category: CommandCategory,
+    context: Option<&'static str>,
     name: String,
+    localized_name: Option<String>,
     id: String,
     keys: String,
     search: String,
+}
+
+impl Shortcut {
+    fn context_rows(
+        category: CommandCategory,
+        title: &'static str,
+        aliases: &'static str,
+        hints: impl Iterator<Item = &'static (&'static str, &'static str)>,
+    ) -> impl Iterator<Item = Self> {
+        hints.map(move |&(keys, description)| Self {
+            category,
+            context: Some(title),
+            name: description.to_owned(),
+            localized_name: None,
+            id: String::new(),
+            keys: keys.to_owned(),
+            search: format!("{title}\n{aliases}\n{keys}\n{description}").to_ascii_lowercase(),
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -44,10 +113,19 @@ impl ShortcutIndex {
             .map(|command| {
                 let id = command.command.to_string();
                 let keys = labels.remove(&id).unwrap_or_default();
-                let search = format!("{}\n{id}\n{keys}", command.name).to_ascii_lowercase();
+                let aliases = chinese_aliases(&command.command);
+                let mut search = format!("{}\n{id}\n{keys}", command.name).to_ascii_lowercase();
+                for alias in aliases {
+                    search.push('\n');
+                    search.push_str(alias);
+                }
                 Shortcut {
                     category: command.category,
+                    context: None,
                     name: command.name.clone(),
+                    localized_name: aliases
+                        .first()
+                        .map(|title| format!("{title} · {}", command.name)),
                     id,
                     keys,
                     search,
@@ -63,6 +141,28 @@ impl ShortcutIndex {
                 &b.id,
             ))
         });
+        // Index fixed gestures once alongside the catalog. Only Find's
+        // fallback keys yield to a binding while its query has focus.
+        rows.extend(Shortcut::context_rows(
+            CommandCategory::Terminal,
+            "Command block selection (context keys)",
+            "命令块选择",
+            crate::block_mode::BLOCK_MODE_KEY_HINTS.iter(),
+        ));
+        rows.extend(Shortcut::context_rows(
+            CommandCategory::Search,
+            "Find query field (context keys)",
+            "查找 搜索",
+            FIND_KEYS
+                .iter()
+                .filter(|(keys, _)| !bindings.bindings.contains_key(&keys.to_ascii_lowercase())),
+        ));
+        rows.extend(Shortcut::context_rows(
+            CommandCategory::Search,
+            "Command history (context keys)",
+            "命令历史 历史命令",
+            HISTORY_KEYS.iter(),
+        ));
         Self {
             bindings: bindings.clone(),
             rows,
@@ -74,6 +174,7 @@ impl ShortcutIndex {
 
 #[derive(Default)]
 struct ShortcutFilter<'a> {
+    category: Option<CommandCategory>,
     bound: Option<bool>,
     ids: Vec<&'a str>,
     words: Vec<&'a str>,
@@ -87,6 +188,16 @@ impl<'a> ShortcutFilter<'a> {
         let mut filter = Self::default();
         for word in query.split_whitespace() {
             match word.split_once([':', '：']) {
+                Some(("cat" | "分类", value)) => {
+                    let category = CommandCategory::parse(value)?;
+                    if filter
+                        .category
+                        .replace(category)
+                        .is_some_and(|old| old != category)
+                    {
+                        return None;
+                    }
+                }
                 Some(("bound" | "绑定", value)) => {
                     let bound = match value {
                         "yes" | "有" => true,
@@ -116,18 +227,15 @@ impl<'a> ShortcutFilter<'a> {
     }
 
     fn matches(&self, row: &Shortcut) -> bool {
-        self.bound.is_none_or(|bound| bound != row.keys.is_empty())
-            && self.ids.iter().all(|id| row.id.contains(id))
-            && self.words.iter().all(|word| row.search.contains(word))
-    }
-
-    fn matches_context(&self, keys: &str, description: &str) -> bool {
         // Contextual gestures have no configurable command or binding state.
-        if self.bound.is_some() || !self.ids.is_empty() {
+        if row.context.is_some() && (self.bound.is_some() || !self.ids.is_empty()) {
             return false;
         }
-        let search = format!("{keys}\n{description}").to_ascii_lowercase();
-        self.words.iter().all(|word| search.contains(word))
+        self.category
+            .is_none_or(|category| row.category == category)
+            && self.bound.is_none_or(|bound| bound != row.keys.is_empty())
+            && self.ids.iter().all(|id| row.id.contains(id))
+            && self.words.iter().all(|word| row.search.contains(word))
     }
 }
 
@@ -312,7 +420,7 @@ impl HelpPanel {
                     );
                     ui.label(
                         RichText::new(
-                            "Try bound:no for unassigned commands or id:block: for block actions.",
+                            "Combine filters like cat:terminal bound:no id:block: or 分类：搜索 查找",
                         )
                         .size(11.5)
                         .color(dim_color),
@@ -350,6 +458,7 @@ impl HelpPanel {
 
                 let needle = self.query.trim().to_ascii_lowercase();
                 let filter = ShortcutFilter::parse(&needle);
+                let localized = !needle.is_ascii();
 
                 let mut total_shown = 0usize;
                 let scroll_height = (ui.available_height() - 22.0).max(1.0);
@@ -363,7 +472,7 @@ impl HelpPanel {
                 }
                 scroll.show(ui, |ui| {
                     let Some(filter) = filter else {
-                        ui.label("Invalid filter. Try bound:yes, bound:no or id:block:");
+                        ui.label("Invalid filter. Try cat:terminal, bound:yes, bound:no or id:block:");
                         return;
                     };
                     if needle.is_empty() {
@@ -390,12 +499,17 @@ impl HelpPanel {
                         ui.separator();
                     }
 
-                    for group in index.rows.chunk_by(|a, b| a.category == b.category) {
+                    for group in index.rows.chunk_by(|a, b| {
+                        a.category == b.category && a.context == b.context
+                    }) {
                         let mut rows = group.iter().filter(|row| filter.matches(row)).peekable();
                         let Some(first) = rows.peek() else {
                             continue;
                         };
                         let category = first.category;
+                        let title = first.context.unwrap_or_else(|| {
+                            if localized { category.chinese_name() } else { category.name() }
+                        });
                         let cat_color = Self::category_color(category, theme);
                         ui.add_space(6.0);
                         egui::Frame::NONE
@@ -405,7 +519,7 @@ impl HelpPanel {
                             .inner_margin(egui::Margin::symmetric(8, 2))
                             .show(ui, |ui| {
                                 ui.label(
-                                    RichText::new(category.to_string())
+                                    RichText::new(title)
                                         .size(11.5)
                                         .strong()
                                         .color(cat_color),
@@ -415,40 +529,16 @@ impl HelpPanel {
 
                         for row in rows {
                             total_shown += 1;
-                            if row.keys.is_empty() {
-                                shortcut_row(ui, &row.id, &row.name, dim_color, dim_color, false);
+                            let name = if localized {
+                                row.localized_name.as_deref().unwrap_or(&row.name)
                             } else {
-                                shortcut_row(ui, &row.keys, &row.name, cat_color, text_color, true);
+                                &row.name
+                            };
+                            if row.keys.is_empty() {
+                                shortcut_row(ui, &row.id, name, dim_color, dim_color, false);
+                            } else {
+                                shortcut_row(ui, &row.keys, name, cat_color, text_color, true);
                             }
-                        }
-                    }
-
-                    // 块选择的上下文键不是 `Command`,不会出现在上面的分类表里
-                    let block_hints: Vec<_> = crate::block_mode::BLOCK_MODE_KEY_HINTS
-                        .iter()
-                        .copied()
-                        .filter(|(keys, desc)| filter.matches_context(keys, desc))
-                        .collect();
-                    if !block_hints.is_empty() {
-                        total_shown += block_hints.len();
-                        let block_color = Self::category_color(CommandCategory::Terminal, theme);
-                        ui.add_space(8.0);
-                        egui::Frame::NONE
-                            .fill(block_color.gamma_multiply(0.14))
-                            .stroke(egui::Stroke::new(1.0, block_color.gamma_multiply(0.32)))
-                            .corner_radius(egui::CornerRadius::same(6))
-                            .inner_margin(egui::Margin::symmetric(8, 2))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("Command block selection (context keys)")
-                                        .size(11.5)
-                                        .strong()
-                                        .color(block_color),
-                                );
-                            });
-                        ui.add_space(4.0);
-                        for (keys, description) in block_hints {
-                            shortcut_row(ui, keys, description, block_color, text_color, true);
                         }
                     }
 
@@ -517,15 +607,53 @@ impl Default for HelpPanel {
 mod tests {
     use super::*;
 
-    fn matching_ids<'a>(index: &'a ShortcutIndex, query: &str) -> Vec<&'a str> {
+    fn matches<'a>(index: &'a ShortcutIndex, query: &str) -> Vec<&'a Shortcut> {
         let query = bounded_picker_filter(query).to_ascii_lowercase();
         let filter = ShortcutFilter::parse(&query).unwrap();
         index
             .rows
             .iter()
             .filter(|row| filter.matches(row))
+            .collect()
+    }
+
+    fn matching_ids<'a>(index: &'a ShortcutIndex, query: &str) -> Vec<&'a str> {
+        matches(index, query)
+            .into_iter()
+            .filter(|row| row.context.is_none())
             .map(|row| row.id.as_str())
             .collect()
+    }
+
+    #[test]
+    fn category_filters_share_palette_labels_and_combine_with_chords() {
+        let catalog = CommandPalette::new();
+        let index = ShortcutIndex::new(&catalog, &KeyBindings::default_bindings());
+        for category in CommandCategory::ALL {
+            let english = matching_ids(&index, &format!("CAT:{}", category.name()));
+            let chinese = matching_ids(&index, &format!("分类：{}", category.chinese_name()));
+            assert_eq!(english, chinese);
+            assert_eq!(
+                english.len(),
+                catalog
+                    .all_commands()
+                    .iter()
+                    .filter(|cmd| cmd.category == category)
+                    .count()
+            );
+        }
+        assert_eq!(
+            matching_ids(
+                &index,
+                "分类：终端 绑定：有 标识：block: 查找命令块 Ctrl+Shift+G"
+            ),
+            ["block:search"]
+        );
+        assert_eq!(
+            matching_ids(&index, "cat:edit 复制路径"),
+            ["edit:quick_select"]
+        );
+        assert!(matches(&index, "cat:search 复制路径").is_empty());
     }
 
     #[test]
@@ -558,14 +686,57 @@ mod tests {
 
     #[test]
     fn contextual_shortcuts_are_searchable_but_not_configurable() {
-        let (keys, description) = crate::block_mode::BLOCK_MODE_KEY_HINTS[0];
-        assert!(ShortcutFilter::parse("newest ctrl")
-            .unwrap()
-            .matches_context(keys, description));
+        let index = ShortcutIndex::new(&CommandPalette::new(), &KeyBindings::new());
+        for (query, keys) in [
+            ("cat:terminal newest ctrl", "Ctrl+↑"),
+            ("分类：搜索 查找 Alt+Home", "Alt+Home"),
+            ("cat:search Find previous row", "Alt+PageUp"),
+            ("命令历史 Frequent", "F6"),
+            ("history under:", "F4"),
+        ] {
+            let rows = matches(&index, query);
+            assert_eq!(rows.len(), 1, "{query}");
+            assert!(rows[0].context.is_some());
+            assert_eq!(rows[0].keys, keys);
+        }
+        assert!(matches(&index, "cat:terminal find alt+home").is_empty());
         for query in ["bound:yes", "bound:no", "id:block:"] {
-            assert!(!ShortcutFilter::parse(query)
-                .unwrap()
-                .matches_context(keys, description));
+            assert!(matches(&index, query)
+                .iter()
+                .all(|row| row.context.is_none()));
+        }
+    }
+
+    #[test]
+    fn custom_chords_hide_only_the_corresponding_find_fallbacks() {
+        let catalog = CommandPalette::new();
+        let mut bindings = KeyBindings::new();
+        let find_count = |index: &ShortcutIndex| matches(index, "find context").len();
+        assert_eq!(
+            find_count(&ShortcutIndex::new(&catalog, &bindings)),
+            FIND_KEYS.len()
+        );
+        for (i, key) in [
+            "f3",
+            "shift+f3",
+            "alt+home",
+            "alt+end",
+            "alt+pageup",
+            "alt+pagedown",
+        ]
+        .iter()
+        .enumerate()
+        {
+            bindings
+                .bindings
+                .insert((*key).into(), "block:clear".into());
+            let index = ShortcutIndex::new(&catalog, &bindings);
+            assert_eq!(find_count(&index), FIND_KEYS.len() - i - 1);
+            assert_eq!(matches(&index, "history context").len(), HISTORY_KEYS.len());
+            assert_eq!(
+                matching_ids(&index, "id:block:clear bound:yes"),
+                ["block:clear"]
+            );
         }
     }
 
@@ -576,6 +747,9 @@ mod tests {
             " ".repeat(jterm_core::workflows::MAX_PICKER_QUERY_BYTES)
         );
         for query in [
+            "cat:",
+            "分类：未知",
+            "cat:terminal 分类：搜索",
             "id:",
             "标识：",
             "id::",
@@ -611,6 +785,14 @@ mod tests {
             );
             output.textures_delta.clear();
             assert!(open);
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
         };
         let mut bindings = KeyBindings::new();
         bindings
@@ -635,5 +817,27 @@ mod tests {
             matching_ids(help.index.as_ref().unwrap(), &help.query),
             ["block:toggle_collapse"]
         );
+        let wide = egui::vec2(860.0, 600.0);
+        help.query = "分类：编辑 复制路径".into();
+        let labels = frame(&mut help, &bindings, wide);
+        for expected in [
+            "编辑",
+            "快速选择 · Quick Select",
+            "edit:quick_select",
+            "1 shortcut",
+        ] {
+            assert!(labels.iter().any(|label| label == expected), "{labels:?}");
+        }
+        help.query = "cat:search find alt+end".into();
+        let labels = frame(&mut help, &bindings, wide);
+        assert!(labels.iter().any(|label| label == "Alt+End"));
+        bindings
+            .bindings
+            .insert("alt+end".into(), "block:clear".into());
+        let labels = frame(&mut help, &bindings, wide);
+        assert!(labels
+            .iter()
+            .any(|label| label == "No shortcuts match your filter"));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(focus));
     }
 }

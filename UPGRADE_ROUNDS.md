@@ -1048,3 +1048,22 @@ query answers, control handling and resize.
      wrap pending. Six regression tests cover ASCII/wide characters, main/alt
      screens, clamped counts/margins, cursor reports, protected-only erases,
      saved cursor state and PTY fragmentation.
+
+198. **Command discovery** — the palette and shortcut help share six
+     categories and Chinese command names. Category buttons preserve the
+     search term, and a category prefix can narrow an ID search. Activating
+     a focused category with Enter cannot run the highlighted command.
+
+199. **History by run and directory** — the picker reads individual runs
+     from a bounded, validated JSONL tail so earlier failures and commands
+     from other directories remain searchable. Directory-tree filters compare
+     path components. Grouping shows the latest matching run and its count.
+     F5 refreshes the open view and F6 ranks groups by frequency. Repeated
+     command and directory pairs share a fuzzy score within each edit.
+
+200. **Find navigation and refresh** — jump to either end of the collected
+     results or step between matching rows. Selection checks include the
+     terminal identity and source revision. Repeated searches can skip
+     complete groups of 64 immutable history rows with no matches while
+     charging the original byte cost. Whole-word searches still inspect
+     adjacent rows to account for soft wraps.

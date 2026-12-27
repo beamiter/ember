@@ -2,6 +2,7 @@
 
 use super::events::build_keybinding_string;
 use super::state::TerminalApp;
+use crate::search::FindStep;
 use crate::{clipboard::TerminalPaste, config, keybindings, layout};
 use eframe::egui;
 
@@ -191,7 +192,11 @@ fn history_focus_changes(events: &[egui::Event]) -> bool {
                     pressed: true,
                     ..
                 } | egui::Event::Key {
-                    key: egui::Key::F2 | egui::Key::F3 | egui::Key::F4,
+                    key: egui::Key::F2
+                        | egui::Key::F3
+                        | egui::Key::F4
+                        | egui::Key::F5
+                        | egui::Key::F6,
                     modifiers: egui::Modifiers::NONE,
                     pressed: true,
                     ..
@@ -292,13 +297,15 @@ pub(super) fn route_history_picker_events(
                     }
                     return false;
                 }
-                egui::Key::F2 | egui::Key::F3 | egui::Key::F4 if modifiers.is_none() => {
-                    if !repeat {
+                egui::Key::F2 | egui::Key::F3 | egui::Key::F4 | egui::Key::F5 | egui::Key::F6 if modifiers.is_none() => {
+                    if !repeat && !loses_focus {
                         if let Some(state) = picker.as_mut() {
                             match key {
                                 egui::Key::F2 => state.toggle_failed(),
                                 egui::Key::F3 => state.toggle_unique(),
-                                _ => state.toggle_directory(),
+                                egui::Key::F4 => state.toggle_directory(),
+                                egui::Key::F5 => state.request_refresh(),
+                                _ => state.toggle_frequent(),
                             }
                         }
                     }
@@ -619,30 +626,49 @@ pub(crate) fn should_block_terminal_input(
         || text_edit_focused
 }
 
-enum FindStep {
-    Current,
-    Next,
-    Previous,
-}
-
 /// These are local fallbacks, never global bindings. Leave even a command
 /// that cannot run in a modal alone if the user claimed its chord.
 #[derive(Clone, Copy)]
-pub(super) struct FindF3 {
+pub(super) struct FindShortcuts {
     pub next: bool,
     pub previous: bool,
+    pub jumps: [bool; 4],
 }
 
-impl FindF3 {
+// Keep the shortcut prepass and the visible Find controls in sync.
+pub(super) const FIND_JUMPS: [(egui::Key, &str, FindStep); 4] = [
+    (egui::Key::Home, "alt+home", FindStep::First),
+    (egui::Key::PageUp, "alt+pageup", FindStep::PreviousRow),
+    (egui::Key::PageDown, "alt+pagedown", FindStep::NextRow),
+    (egui::Key::End, "alt+end", FindStep::Last),
+];
+
+impl FindShortcuts {
     pub(super) fn unbound(bindings: &keybindings::KeyBindings) -> Self {
         Self {
             next: !bindings.bindings.contains_key("f3"),
             previous: !bindings.bindings.contains_key("shift+f3"),
+            jumps: FIND_JUMPS.map(|(_, chord, _)| !bindings.bindings.contains_key(chord)),
         }
     }
 
-    fn accepts(self, modifiers: egui::Modifiers) -> bool {
-        (self.next && modifiers.is_none()) || (self.previous && modifiers == egui::Modifiers::SHIFT)
+    fn step(self, key: egui::Key, modifiers: egui::Modifiers) -> Option<FindStep> {
+        match key {
+            egui::Key::Enter => Some(if modifiers.shift {
+                FindStep::Previous
+            } else {
+                FindStep::Next
+            }),
+            egui::Key::F3 if self.next && modifiers.is_none() => Some(FindStep::Next),
+            egui::Key::F3 if self.previous && modifiers == egui::Modifiers::SHIFT => {
+                Some(FindStep::Previous)
+            }
+            _ if modifiers == egui::Modifiers::ALT => FIND_JUMPS
+                .iter()
+                .zip(self.jumps)
+                .find_map(|(&(k, _, step), enabled)| (enabled && k == key).then_some(step)),
+            _ => None,
+        }
     }
 }
 
@@ -686,13 +712,29 @@ fn dispatch_search_panel_keys(
     events: &[egui::Event],
     open: bool,
     mut query_owns_navigation: bool,
-    f3: FindF3,
-    mut dispatch: impl FnMut(egui::Key, egui::Modifiers),
+    shortcuts: FindShortcuts,
+    mut dispatch: impl FnMut(egui::Key, egui::Modifiers, bool),
 ) {
     if !open {
         return;
     }
+    let mut pending_edit = false;
     for event in events {
+        // TextEdit runs after this prepass. A pasted query followed by
+        // Alt+End must never reveal the previous query's last match.
+        pending_edit |= match event {
+            egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Cut => true,
+            egui::Event::Key {
+                key,
+                modifiers,
+                pressed: true,
+                ..
+            } => {
+                matches!(key, egui::Key::Backspace | egui::Key::Delete)
+                    || (modifiers.command && matches!(key, egui::Key::Z | egui::Key::Y))
+            }
+            _ => false,
+        };
         // A focus transfer earlier in this batch resolves when egui draws the
         // widgets. Leave its subsequent keys to the native controls.
         query_owns_navigation &= !overlay_event_may_change_focus(event)
@@ -714,16 +756,14 @@ fn dispatch_search_panel_keys(
         {
             match key {
                 egui::Key::Escape => {
-                    dispatch(*key, *modifiers);
+                    dispatch(*key, *modifiers, pending_edit);
                     break;
                 }
-                egui::Key::F3 if query_owns_navigation && f3.accepts(*modifiers) => {
-                    dispatch(*key, *modifiers);
-                }
-                egui::Key::Enter | egui::Key::ArrowUp | egui::Key::ArrowDown
-                    if query_owns_navigation =>
+                _ if query_owns_navigation
+                    && (matches!(key, egui::Key::ArrowUp | egui::Key::ArrowDown)
+                        || shortcuts.step(*key, *modifiers).is_some()) =>
                 {
-                    dispatch(*key, *modifiers);
+                    dispatch(*key, *modifiers, pending_edit);
                 }
                 _ => {}
             }
@@ -1674,6 +1714,22 @@ fn prepare_palette_batch(events: &mut [egui::Event]) -> bool {
         events.swap(0, index);
     }
     has_enter
+}
+
+fn take_palette_batch(events: &mut Vec<egui::Event>, quick: bool) -> (Vec<egui::Event>, bool) {
+    // Tab and accessibility traversal resolve as the controls are drawn.
+    // Claim Return through release, but don't confirm the old selection.
+    let changing_focus = events.iter().any(overlay_event_may_change_focus);
+    let mut actions = Vec::new();
+    take_palette_keys(events, quick, |event| actions.push(event.clone()));
+    let claim_enter = prepare_palette_batch(&mut actions);
+    if changing_focus {
+        actions.retain(|event| {
+            !matches!(event, egui::Event::Key { key: egui::Key::Enter, modifiers, .. }
+                if modifiers.is_none())
+        });
+    }
+    (actions, claim_enter)
 }
 
 /// Resolve only defined gestures. In particular, holding Shift after
@@ -3171,10 +3227,10 @@ impl TerminalApp {
     }
 
     pub(crate) fn reveal_current_search_match(&mut self) {
-        self.reveal_search_match(FindStep::Current);
+        self.reveal_search_match(None);
     }
 
-    fn reveal_search_match(&mut self, step: FindStep) {
+    pub(super) fn reveal_search_match(&mut self, step: Option<FindStep>) {
         let session_idx = self.session_manager.active_index();
         let panes = self.layout().panes();
         let renderer = if panes.len() > 1 {
@@ -3192,15 +3248,14 @@ impl TerminalApp {
             let policy = &session.projection_policy;
             let mut terminal = terminal_arc.lock();
             let session_id = &session.metadata.session_id;
-            let hit = if !matches!(step, FindStep::Current) {
-                self.search_state.navigate_in_terminal(
+            let hit = if let Some(step) = step {
+                self.search_state.navigate_to(
                     &terminal,
                     session_idx,
                     session_id,
                     policy.revision(),
-                    matches!(step, FindStep::Previous),
-                );
-                self.search_state.current_match()
+                    step,
+                )
             } else {
                 self.search_state.validated_match(
                     &terminal,
@@ -3387,11 +3442,11 @@ impl TerminalApp {
     }
 
     pub(super) fn select_next_search_match(&mut self) {
-        self.reveal_search_match(FindStep::Next);
+        self.reveal_search_match(Some(FindStep::Next));
     }
 
     pub(super) fn select_prev_search_match(&mut self) {
-        self.reveal_search_match(FindStep::Previous);
+        self.reveal_search_match(Some(FindStep::Previous));
     }
 
     /// Next/Prev 走 tab,不走底层会话向量:分屏产生的会话属于某个 tab 内部,
@@ -3561,23 +3616,20 @@ impl TerminalApp {
                 .is_some_and(|id| find_ime_owns_navigation(ctx, id))
             && window_focused
             && !egui::Popup::is_any_open(ctx);
-        let f3 = FindF3::unbound(&self.keybindings);
+        let shortcuts = FindShortcuts::unbound(&self.keybindings);
         dispatch_search_panel_keys(
             &events,
             true,
             query_owns_navigation,
-            f3,
-            |key, modifiers| {
+            shortcuts,
+            |key, modifiers, pending_edit| {
                 ctx.input_mut(|input| consume_bound_key_event(&mut input.events, key, modifiers));
                 match key {
                     egui::Key::Escape => {
+                        self.deferred_find_steps.clear();
                         self.search_state.close();
                         self.save_ui_history();
                     }
-                    egui::Key::Enter | egui::Key::F3 if modifiers.shift => {
-                        self.select_prev_search_match()
-                    }
-                    egui::Key::Enter | egui::Key::F3 => self.select_next_search_match(),
                     egui::Key::ArrowUp => {
                         self.search_state.history_prev();
                         self.refresh_search_matches();
@@ -3586,7 +3638,15 @@ impl TerminalApp {
                         self.search_state.history_next();
                         self.refresh_search_matches();
                     }
-                    _ => {}
+                    _ => {
+                        if let Some(step) = shortcuts.step(key, modifiers) {
+                            if pending_edit {
+                                self.deferred_find_steps.push(step);
+                            } else {
+                                self.reveal_search_match(Some(step));
+                            }
+                        }
+                    }
                 }
             },
         );
@@ -3604,12 +3664,9 @@ impl TerminalApp {
         // Once the palette owns these presses, neither the underlying skin
         // settings nor a focused work-card composer may act on the same keys.
         let quick = self.command_palette.quick_select.is_some();
-        let mut palette_events = Vec::new();
-        take_palette_keys(&mut self.frame_events, quick, |event| {
-            palette_events.push(event.clone());
-        });
+        let (palette_events, claim_enter) = take_palette_batch(&mut self.frame_events, quick);
         ctx.input_mut(|input| take_palette_keys(&mut input.events, quick, |_| {}));
-        if prepare_palette_batch(&mut palette_events) {
+        if claim_enter {
             self.claim_enter_for_prompt_recall();
         }
         // Consume owned keys, including Return, but never redirect a late
@@ -5158,6 +5215,22 @@ mod tests {
     }
 
     #[test]
+    fn palette_focus_transfer_claims_return_without_confirming_the_previous_row() {
+        use egui::{Key, Modifiers};
+        for modifiers in [Modifiers::NONE, Modifiers::SHIFT] {
+            let tab = key_press(Key::Tab, modifiers);
+            let mut events = vec![tab.clone(), key_press(Key::Enter, Modifiers::NONE)];
+            let (actions, claimed) = take_palette_batch(&mut events, false);
+            assert!(claimed && actions.is_empty());
+            assert_eq!(events, [tab]);
+        }
+        let enter = key_press(Key::Enter, Modifiers::NONE);
+        let mut events = vec![enter.clone()];
+        assert_eq!(take_palette_batch(&mut events, false), (vec![enter], true));
+        assert!(events.is_empty());
+    }
+
+    #[test]
     fn palette_enter_routes_copy_only_in_its_own_mode() {
         use crate::command_palette::{CommandPalette, PaletteAction};
         let mut palette = CommandPalette::new();
@@ -6036,6 +6109,94 @@ mod tests {
     }
 
     #[test]
+    fn history_f5_refreshes_once_only_after_loading_and_suppresses_same_batch_enter() {
+        use crate::history_picker::{HistoryLibrary, HistoryPickerState};
+        use egui::{Key, Modifiers};
+
+        let path = std::path::PathBuf::from("/history.jsonl");
+        let mut picker = Some(HistoryPickerState::new(Vec::new()));
+        let mut held = PromptFillEnterLatch::Idle;
+        let refresh = key_press(Key::F5, Modifiers::NONE);
+        let mut route = |picker: &mut Option<HistoryPickerState>, mut events| {
+            assert!(route_history_picker_events(picker, &mut held, &mut events));
+            assert!(events.is_empty());
+        };
+        route(&mut picker, vec![refresh.clone()]);
+        let state = picker.as_mut().unwrap();
+        assert!(!state.take_refresh_request());
+        state.begin_loading(path.clone(), 0);
+        state.set_query("git");
+        route(&mut picker, vec![refresh.clone()]);
+        let state = picker.as_mut().unwrap();
+        assert!(!state.take_refresh_request());
+        assert!(
+            state.apply_library_snapshot(&jterm_core::workflows::RefreshSnapshot {
+                value: std::sync::Arc::new(HistoryLibrary {
+                    path: Some(path),
+                    ..Default::default()
+                }),
+                revision: 1,
+                loading: false,
+                error: None,
+            })
+        );
+        route(
+            &mut picker,
+            vec![refresh, key_press(Key::Enter, Modifiers::NONE)],
+        );
+        let state = picker.as_mut().unwrap();
+        assert!(state.take_refresh_request());
+        assert!(!state.take_refresh_request());
+        assert!(!state.take_confirm_request());
+        assert_eq!(state.query(), "git");
+        route(&mut picker, vec![key_repeat(Key::F5, Modifiers::NONE)]);
+        assert!(!picker.unwrap().take_refresh_request());
+        assert_eq!(held, PromptFillEnterLatch::Held);
+    }
+
+    #[test]
+    fn history_f6_sorts_once_per_press_without_recalling_the_new_first_row() {
+        use egui::{Key, Modifiers};
+
+        let records = ["pwd", "git status", "git status"]
+            .map(
+                |command| jterm_core::command_history::CommandHistoryRecord {
+                    command: command.into(),
+                    cwd: None,
+                    exit_code: 0,
+                    end_time_ms: None,
+                },
+            )
+            .into();
+        let mut picker = Some(crate::history_picker::HistoryPickerState::new(records));
+        for (modifiers, frequent, first) in [
+            (Modifiers::NONE, true, "git status"),
+            (Modifiers::CTRL, false, "pwd"),
+        ] {
+            let mut events = vec![
+                key_press(Key::F6, Modifiers::NONE),
+                key_repeat(Key::F6, Modifiers::NONE),
+                key_press(Key::Enter, modifiers),
+            ];
+            let mut held = PromptFillEnterLatch::Idle;
+            assert!(route_history_picker_events(
+                &mut picker,
+                &mut held,
+                &mut events
+            ));
+            assert!(events.is_empty());
+            assert_eq!(held, PromptFillEnterLatch::Held);
+            let state = picker.as_mut().unwrap();
+            assert!(state.unique_only());
+            assert_eq!(state.frequent(), frequent);
+            assert_eq!(state.match_count(), 2);
+            assert_eq!(state.selected_command().as_deref(), Some(first));
+            assert!(!state.take_confirm_request());
+            assert!(!state.take_copy_request());
+        }
+    }
+
+    #[test]
     fn history_filter_batch_does_not_activate_a_focused_checkbox_twice() {
         let ctx = egui::Context::default();
         let mut picker = Some(
@@ -6139,6 +6300,8 @@ mod tests {
             press(egui::Key::F2, egui::Modifiers::NONE),
             press(egui::Key::F3, egui::Modifiers::NONE),
             press(egui::Key::F4, egui::Modifiers::NONE),
+            press(egui::Key::F5, egui::Modifiers::NONE),
+            press(egui::Key::F6, egui::Modifiers::NONE),
             press(egui::Key::PageUp, egui::Modifiers::ALT),
             press(egui::Key::PageDown, egui::Modifiers::ALT),
             press(egui::Key::Home, egui::Modifiers::ALT),
@@ -8114,29 +8277,32 @@ mod tests {
                 let open_at_start = state.is_open;
                 // The exact production dispatcher owns ordering. These adapters
                 // use the real search model without creating a window or shell.
-                let f3 = FindF3::unbound(&keybindings::KeyBindings::default());
-                dispatch_search_panel_keys(&events, open_at_start, true, f3, |key, modifiers| {
-                    actions.push(key);
-                    match key {
-                        egui::Key::Escape => state.close(),
-                        egui::Key::Enter | egui::Key::F3 => state.navigate_in_terminal(
-                            terminal,
-                            0,
-                            "search-event-test",
-                            0,
-                            modifiers.shift,
-                        ),
-                        egui::Key::ArrowUp => {
-                            state.history_prev();
-                            state.refresh_for_terminal(terminal, 0, "search-event-test", 0);
+                let shortcuts = FindShortcuts::unbound(&keybindings::KeyBindings::default());
+                dispatch_search_panel_keys(
+                    &events,
+                    open_at_start,
+                    true,
+                    shortcuts,
+                    |key, modifiers, _| {
+                        actions.push(key);
+                        match key {
+                            egui::Key::Escape => state.close(),
+                            egui::Key::ArrowUp => {
+                                state.history_prev();
+                                state.refresh_for_terminal(terminal, 0, "search-event-test", 0);
+                            }
+                            egui::Key::ArrowDown => {
+                                state.history_next();
+                                state.refresh_for_terminal(terminal, 0, "search-event-test", 0);
+                            }
+                            _ => {
+                                if let Some(step) = shortcuts.step(key, modifiers) {
+                                    state.navigate_to(terminal, 0, "search-event-test", 0, step);
+                                }
+                            }
                         }
-                        egui::Key::ArrowDown => {
-                            state.history_next();
-                            state.refresh_for_terminal(terminal, 0, "search-event-test", 0);
-                        }
-                        _ => {}
-                    }
-                });
+                    },
+                );
                 terminal_events = routed_terminal_events(
                     &events,
                     terminal_input_blocked_after_commands(open_at_start, false, state.is_open),
@@ -8191,6 +8357,94 @@ mod tests {
     }
 
     #[test]
+    fn find_jumps_after_an_edit_wait_for_the_query_field() {
+        use egui::{Event, Key, Modifiers};
+        let shortcuts = FindShortcuts::unbound(&keybindings::KeyBindings::default());
+        for edit in [
+            Event::Paste("port".into()),
+            Event::Text("口".into()),
+            Event::Cut,
+            key_press(Key::Backspace, Modifiers::NONE),
+            key_press(Key::Delete, Modifiers::NONE),
+            key_press(Key::Z, Modifiers::COMMAND),
+        ] {
+            let events = [
+                key_press(Key::Home, Modifiers::ALT),
+                edit,
+                key_press(Key::End, Modifiers::ALT),
+                key_press(Key::Enter, Modifiers::NONE),
+            ];
+            let mut actions = Vec::new();
+            dispatch_search_panel_keys(&events, true, true, shortcuts, |key, _, deferred| {
+                actions.push((key, deferred));
+            });
+            assert_eq!(
+                actions,
+                [(Key::Home, false), (Key::End, true), (Key::Enter, true)]
+            );
+        }
+    }
+
+    #[test]
+    fn find_jump_shortcuts_respect_focus_modifiers_and_each_custom_binding() {
+        use egui::{Key, Modifiers};
+        let ctx = egui::Context::default();
+        let (mut state, terminal) = search_event_model();
+        let mut bindings = keybindings::KeyBindings::default();
+        for (key, chord, expected) in [
+            (Key::End, "alt+end", 2),
+            (Key::PageUp, "alt+pageup", 1),
+            (Key::Home, "alt+home", 0),
+            (Key::PageDown, "alt+pagedown", 1),
+        ] {
+            let press = key_press(key, Modifiers::ALT);
+            let (actions, routed) =
+                search_event_frame(&ctx, vec![press.clone()], &mut state, &terminal);
+            assert_eq!(actions, [key]);
+            assert!(routed.is_empty());
+            assert_eq!(state.current_match_index, expected);
+            assert_eq!(
+                build_keybinding_string(key, Modifiers::ALT).as_deref(),
+                Some(chord)
+            );
+            let shortcuts = FindShortcuts::unbound(&bindings);
+            for modifiers in [
+                Modifiers::NONE,
+                Modifiers::SHIFT,
+                Modifiers::CTRL,
+                Modifiers::ALT | Modifiers::SHIFT,
+                Modifiers::ALT | Modifiers::CTRL,
+            ] {
+                assert_eq!(shortcuts.step(key, modifiers), None);
+            }
+            dispatch_search_panel_keys(
+                std::slice::from_ref(&press),
+                true,
+                false,
+                shortcuts,
+                |_, _, _| panic!("the query does not own focus"),
+            );
+            dispatch_search_panel_keys(
+                &[key_press(Key::Tab, Modifiers::NONE), press.clone()],
+                true,
+                true,
+                shortcuts,
+                |_, _, _| panic!("focus moved earlier in this batch"),
+            );
+            bindings
+                .bindings
+                .insert(chord.into(), "session:next".into());
+            dispatch_search_panel_keys(
+                &[press],
+                true,
+                true,
+                FindShortcuts::unbound(&bindings),
+                |_, _, _| panic!("configured shortcut must take priority"),
+            );
+        }
+    }
+
+    #[test]
     fn find_f3_defers_to_configured_chords_and_requires_exact_modifiers() {
         use egui::{Key, Modifiers};
         let mut bindings = keybindings::KeyBindings::default();
@@ -8213,8 +8467,8 @@ mod tests {
                 &events,
                 true,
                 true,
-                FindF3::unbound(bindings),
-                |_, mods| actions.push(mods),
+                FindShortcuts::unbound(bindings),
+                |_, mods, _| actions.push(mods),
             );
             actions
         };
@@ -8285,7 +8539,7 @@ mod tests {
                 active_range_chars: None,
             })
         };
-        let f3 = FindF3::unbound(&keybindings::KeyBindings::default());
+        let f3 = FindShortcuts::unbound(&keybindings::KeyBindings::default());
         let mut actions = Vec::new();
         for (focused, events) in [
             (true, vec![]),
@@ -8318,7 +8572,7 @@ mod tests {
                             true,
                             focused && !busy,
                             f3,
-                            |key, _| {
+                            |key, _, _| {
                                 actions.push(key);
                             },
                         );
@@ -8342,8 +8596,8 @@ mod tests {
             search_key(egui::Key::Escape, true),
         ];
         let mut dispatched = Vec::new();
-        let f3 = FindF3::unbound(&keybindings::KeyBindings::default());
-        dispatch_search_panel_keys(&events, true, false, f3, |key, _| dispatched.push(key));
+        let f3 = FindShortcuts::unbound(&keybindings::KeyBindings::default());
+        dispatch_search_panel_keys(&events, true, false, f3, |key, _, _| dispatched.push(key));
         assert_eq!(dispatched, [egui::Key::Escape]);
     }
 
@@ -8359,8 +8613,8 @@ mod tests {
         ];
         let mut widget_events = events.clone();
         let mut dispatched = Vec::new();
-        let f3 = FindF3::unbound(&keybindings::KeyBindings::default());
-        dispatch_search_panel_keys(&events, true, true, f3, |key, modifiers| {
+        let f3 = FindShortcuts::unbound(&keybindings::KeyBindings::default());
+        dispatch_search_panel_keys(&events, true, true, f3, |key, modifiers, _| {
             dispatched.push(key);
             consume_bound_key_event(&mut widget_events, key, modifiers);
         });

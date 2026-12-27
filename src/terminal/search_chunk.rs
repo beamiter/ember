@@ -278,7 +278,8 @@ impl TerminalState {
             self.search_source_revision = self.search_source_revision.checked_add(1).unwrap_or(0);
         }
     }
-    #[cfg(test)]
+    /// A prefix trim or a direct parser update can leave the grid version
+    /// unchanged. The epoch also distinguishes replacement terminals.
     pub fn search_source_version(&self) -> SearchSourceVersion {
         SearchSourceVersion {
             epoch: self.search_source_epoch,
