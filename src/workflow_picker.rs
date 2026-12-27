@@ -24,6 +24,7 @@
 use crate::review_text::{bounded_picker_filter, contains_spoofing_or_replacement};
 use crate::workflows::{ArgsForm, Workflow, WorkflowArg};
 use jterm_core::workflows::{PickerPolicy, WorkflowPicker, MAX_WORKFLOW_COMMAND_BYTES};
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -47,13 +48,91 @@ pub fn display_command_preview(command: &str) -> String {
     crate::review_text::visible_bounded(command, MAX_PREVIEW_BYTES)
 }
 
-// Each token must match. Values in one tag or shell token are alternatives.
-// Keep the original spelling of free text for the core's smart-case matcher.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ArgumentFilter {
+    #[default]
+    Unrestricted,
+    Without,
+    With,
+    Required,
+    Optional,
+}
+
+impl ArgumentFilter {
+    fn parse(value: &str) -> Result<Self, &'static str> {
+        if value.eq_ignore_ascii_case("yes") || value == "有" {
+            Ok(Self::With)
+        } else if value.eq_ignore_ascii_case("no") || value == "无" {
+            Ok(Self::Without)
+        } else if value.eq_ignore_ascii_case("required") || value == "必填" {
+            Ok(Self::Required)
+        } else if value.eq_ignore_ascii_case("optional") || value == "可选" {
+            Ok(Self::Optional)
+        } else {
+            Err("Use args:yes, args:no, args:required or args:optional.")
+        }
+    }
+
+    // A positive arg:name implies args:yes. Intersect restrictions in either
+    // order so a broad token cannot undo a narrower one.
+    fn restrict(&mut self, next: Self) -> Result<(), &'static str> {
+        *self = match (*self, next) {
+            (Self::Unrestricted, _) | (Self::With, Self::Optional | Self::Required) => next,
+            (Self::Optional | Self::Required, Self::With) => *self,
+            _ if *self == next => next,
+            _ => return Err("Choose compatible argument filters."),
+        };
+        Ok(())
+    }
+
+    fn matches(self, args: &[WorkflowArg]) -> bool {
+        match self {
+            Self::Unrestricted => true,
+            Self::Without => args.is_empty(),
+            Self::With => !args.is_empty(),
+            Self::Required => args.iter().any(|arg| arg.default.is_none()),
+            Self::Optional => !args.is_empty() && args.iter().all(|arg| arg.default.is_some()),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum WorkflowField {
+    Tag,
+    Shell,
+    Argument,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct FieldFilter<'a> {
+    field: WorkflowField,
+    exclude: bool,
+    values: Vec<Cow<'a, str>>,
+}
+
+impl FieldFilter<'_> {
+    fn matches(&self, workflow: &Workflow) -> bool {
+        let contains = |value: &str| self.values.iter().any(|v| value.eq_ignore_ascii_case(v));
+        let found = match self.field {
+            WorkflowField::Tag => workflow.tags.iter().any(|tag| contains(tag)),
+            WorkflowField::Shell => workflow.shell.as_deref().is_some_and(contains),
+            // Argument names are identifiers. Preserve the template's case.
+            WorkflowField::Argument => workflow.args.iter().any(|arg| {
+                self.values
+                    .binary_search_by(|name| name.as_ref().cmp(&arg.name))
+                    .is_ok()
+            }),
+        };
+        found != self.exclude
+    }
+}
+
+// Each token must match. A negative token excludes the entire set of
+// alternatives. The core's smart-case matcher gets the original free text.
 #[derive(Default)]
 struct WorkflowFilter<'a> {
-    tags: Vec<Vec<&'a str>>,
-    shells: Vec<Vec<&'a str>>,
-    args: Option<bool>,
+    fields: Vec<FieldFilter<'a>>,
+    args: ArgumentFilter,
 }
 
 impl<'a> WorkflowFilter<'a> {
@@ -69,34 +148,57 @@ impl<'a> WorkflowFilter<'a> {
         for word in query.split_whitespace() {
             let (key, value) = word.split_once([':', '：']).unwrap_or_default();
             if key.eq_ignore_ascii_case("args") || key == "参数" {
-                let expected = if value.eq_ignore_ascii_case("yes") || value == "有" {
-                    true
-                } else if value.eq_ignore_ascii_case("no") || value == "无" {
-                    false
-                } else {
-                    return Err("Use args:yes or args:no.");
-                };
-                if filter
-                    .args
-                    .replace(expected)
-                    .is_some_and(|old| old != expected)
-                {
-                    return Err("Choose either args:yes or args:no.");
-                }
-            } else if key.eq_ignore_ascii_case("tag") || key == "标签" {
-                filter
-                    .tags
-                    .push(Self::values(value).ok_or("Supply a tag, e.g. tag:git,net.")?);
+                filter.args.restrict(ArgumentFilter::parse(value)?)?;
+                continue;
+            }
+
+            let exclude = key.starts_with('-');
+            let key = key.strip_prefix('-').unwrap_or(key);
+            let (field, invalid) = if key.eq_ignore_ascii_case("tag") || key == "标签" {
+                (WorkflowField::Tag, "Supply a tag, e.g. tag:git,net.")
             } else if key.eq_ignore_ascii_case("shell") || key == "解释器" {
-                filter
-                    .shells
-                    .push(Self::values(value).ok_or("Supply a shell, e.g. shell:bash.")?);
+                (WorkflowField::Shell, "Supply a shell, e.g. shell:bash.")
+            } else if key.eq_ignore_ascii_case("arg") || key == "参数名" {
+                if !exclude {
+                    filter.args.restrict(ArgumentFilter::With)?;
+                }
+                (
+                    WorkflowField::Argument,
+                    "Supply an argument name, e.g. arg:target.",
+                )
             } else {
                 words.push(word);
+                continue;
+            };
+            // Normalize only metadata. The same alternative or clause may
+            // occur hundreds of times in a pasted query. Collapse it here
+            // before scanning every tag and parameter in the library.
+            let mut values = Vec::new();
+            for item in value.split([',', '，', '、']) {
+                if item.is_empty() {
+                    return Err(invalid);
+                }
+                let item = if field != WorkflowField::Argument
+                    && item.bytes().any(|b| b.is_ascii_uppercase())
+                {
+                    Cow::Owned(item.to_ascii_lowercase())
+                } else {
+                    Cow::Borrowed(item)
+                };
+                values.push(item);
             }
+            values.sort_unstable();
+            values.dedup();
+            filter.fields.push(FieldFilter {
+                field,
+                values,
+                exclude,
+            });
         }
+        filter.fields.sort_unstable();
+        filter.fields.dedup();
         // Plain fuzzy searches retain their original whitespace.
-        let fuzzy = if filter.tags.is_empty() && filter.shells.is_empty() && filter.args.is_none() {
+        let fuzzy = if filter.fields.is_empty() && filter.args == ArgumentFilter::Unrestricted {
             query.to_owned()
         } else {
             words.join(" ")
@@ -104,28 +206,8 @@ impl<'a> WorkflowFilter<'a> {
         Ok((filter, fuzzy))
     }
 
-    fn values(value: &'a str) -> Option<Vec<&'a str>> {
-        let values = value.split([',', '，', '、']).collect::<Vec<_>>();
-        values.iter().all(|v| !v.is_empty()).then_some(values)
-    }
-
     fn matches(&self, workflow: &Workflow) -> bool {
-        self.args
-            .is_none_or(|expected| expected != workflow.args.is_empty())
-            && self.shells.iter().all(|group| {
-                workflow.shell.as_deref().is_some_and(|shell| {
-                    group
-                        .iter()
-                        .any(|candidate| shell.eq_ignore_ascii_case(candidate))
-                })
-            })
-            && self.tags.iter().all(|group| {
-                workflow.tags.iter().any(|tag| {
-                    group
-                        .iter()
-                        .any(|candidate| tag.eq_ignore_ascii_case(candidate))
-                })
-            })
+        self.args.matches(&workflow.args) && self.fields.iter().all(|field| field.matches(workflow))
     }
 }
 
@@ -1079,6 +1161,128 @@ mod tests {
     }
 
     #[test]
+    fn workflow_repeated_filters_collapse_without_changing_names_or_fuzzy_words() {
+        let (filter, fuzzy) = WorkflowFilter::parse(
+            "ship -tag:Ops,git,OPS -标签：GIT、ops ship shell:BASH,bash 解释器：bash arg:Branch,branch,Branch 参数名：branch，Branch"
+        ).unwrap();
+        assert_eq!(fuzzy, "ship ship");
+        assert_eq!(filter.fields.len(), 3);
+        let mut wf = workflow("ship ship", "", &[]);
+        wf.shell = Some("Bash".into());
+        for name in ["Branch", "branch"] {
+            wf.args = vec![arg(name, None)];
+            assert!(filter.matches(&wf));
+        }
+        wf.args = vec![arg("BRANCH", None)];
+        assert!(!filter.matches(&wf));
+        wf.args = vec![arg("Branch", None)];
+        wf.tags = vec!["OPS".into()];
+        assert!(!filter.matches(&wf));
+        assert!(WorkflowFilter::parse("arg:x,x arg:x,x,").is_err());
+
+        let limit = jterm_core::workflows::MAX_PICKER_QUERY_BYTES;
+        let repeated = "-tag:zz ".repeat(limit / "-tag:zz ".len());
+        let list = format!(
+            "-arg:{}",
+            "xyz,".repeat((limit - 5) / 4).trim_end_matches(',')
+        );
+        for query in [&repeated, &list] {
+            let (filter, _) = WorkflowFilter::parse(query).unwrap();
+            assert_eq!(filter.fields.len(), 1);
+            assert_eq!(filter.fields[0].values.len(), 1);
+        }
+    }
+
+    #[test]
+    fn workflow_argument_filters_distinguish_required_optional_and_no_fields() {
+        let mut required = workflow("rebase", "", &[]);
+        required.args = vec![arg("base", None)];
+        let mut mixed = workflow("push", "", &[]);
+        mixed.args = vec![arg("remote", Some("origin")), arg("branch", None)];
+        let mut optional = workflow("pull", "", &[]);
+        optional.args = vec![arg("remote", Some("origin")), arg("branch", Some(""))];
+        let mut state =
+            WorkflowPickerState::new(vec![workflow("status", "", &[]), required, mixed, optional]);
+        assert_eq!(search(&mut state, "参数：无 -arg:branch"), ["status"]);
+        assert_eq!(search(&mut state, "args:yes"), ["rebase", "push", "pull"]);
+        assert_eq!(search(&mut state, "args:REQUIRED"), ["rebase", "push"]);
+        assert_eq!(
+            search(&mut state, "args:yes 参数：必填 args:yes"),
+            ["rebase", "push"]
+        );
+        assert_eq!(search(&mut state, "参数：可选 args:optional"), ["pull"]);
+        assert_eq!(search(&mut state, "args:optional arg:branch"), ["pull"]);
+        assert_eq!(search(&mut state, "arg:remote 参数：必填"), ["push"]);
+    }
+
+    #[test]
+    fn workflow_field_exclusions_reject_any_alternative_and_allow_absent_metadata() {
+        let mut publish = workflow("publish", "ship", &["Ops", "上线"]);
+        publish.shell = Some("Bash".into());
+        publish.args = vec![arg("branch", None), arg("远端", Some("origin"))];
+        let mut debug = workflow("inspect", "ship", &["ops"]);
+        debug.shell = Some("zsh".into());
+        debug.args = vec![arg("Branch", None)];
+        let mut state =
+            WorkflowPickerState::new(vec![publish, debug, workflow("cleanup", "branch", &[])]);
+
+        assert_eq!(search(&mut state, "arg:branch"), ["publish"]);
+        assert_eq!(search(&mut state, "ARG:Branch"), ["inspect"]);
+        assert!(search(&mut state, "arg:bran").is_empty());
+        assert_eq!(
+            search(&mut state, "参数名：branch、Branch arg:远端"),
+            ["publish"]
+        );
+        assert_eq!(search(&mut state, "-arg:远端,Branch"), ["cleanup"]);
+        assert_eq!(
+            search(&mut state, "-参数名：branch"),
+            ["inspect", "cleanup"]
+        );
+        assert_eq!(search(&mut state, "-标签：git，OPS"), ["cleanup"]);
+        assert_eq!(
+            search(&mut state, "-SHELL:BASH,fish"),
+            ["inspect", "cleanup"]
+        );
+        assert_eq!(
+            search(&mut state, "tag:ops ship -tag:上线 -解释器：BASH"),
+            ["inspect"]
+        );
+        assert_eq!(state.picker.query(), "ship");
+        assert!(search(&mut state, "arg:branch -arg:branch").is_empty());
+        assert!(state.selected_workflow().is_none());
+        assert!(state.filter_error().is_none());
+    }
+
+    #[test]
+    fn workflow_argument_filters_page_before_selection_and_expire_copy_on_refresh() {
+        let mut entries = (0..64)
+            .map(|i| {
+                let mut wf = workflow(&format!("wf-{i}"), "", &[]);
+                wf.source_path = Some(format!("{i}.toml").into());
+                wf.args = vec![arg("branch", (i % 2 == 1).then_some("main"))];
+                wf
+            })
+            .collect::<Vec<_>>();
+        let mut state = WorkflowPickerState::new(entries.clone());
+        search(&mut state, "arg:branch args:required wf");
+        assert_eq!(state.match_count(), 32);
+        state.change_page(true);
+        let selected = state.selected_workflow().unwrap().clone();
+        assert_eq!(state.visible_range(), 15..30);
+        assert!(selected.args[0].default.is_none());
+        state.request_copy();
+        entries.iter_mut().find(|wf| **wf == selected).unwrap().args[0].default = Some("".into());
+        let mut snapshot = library_snapshot("", 1, false, None);
+        std::sync::Arc::make_mut(&mut snapshot.value).workflows = entries;
+        assert!(state.apply_library_snapshot(&snapshot));
+        assert!(!state.take_copy_request());
+        assert_eq!(state.match_count(), 31);
+        assert_eq!(state.visible_range(), 0..15);
+        assert_ne!(state.selected_workflow().unwrap().name, selected.name);
+        assert_eq!(state.picker.query(), "wf");
+    }
+
+    #[test]
     fn invalid_workflow_filters_cannot_confirm_stale_or_truncated_matches() {
         let mut state = WorkflowPickerState::new(vec![workflow("push", "", &["git"])]);
         for query in [
@@ -1092,6 +1296,16 @@ mod tests {
             "args:",
             "args:1",
             "args:yes 参数：无",
+            "args:no arg:branch",
+            "参数名：branch 参数：无",
+            "args:optional args:required",
+            "参数：必填 args:no",
+            "arg:",
+            "参数名：远端、、分支",
+            "-arg:branch,",
+            "-参数名：",
+            "-tag:",
+            "-解释器：bash、",
             "参数：任意",
             "tag:gi\nt",
             "tag:g\u{202e}it",
@@ -1108,6 +1322,8 @@ mod tests {
             assert!(!state.take_confirm_request());
             state.request_confirm();
             assert!(!state.take_confirm_request());
+            state.request_copy();
+            assert!(!state.take_copy_request());
             state.jump_to_boundary(true);
             assert!(!state.select(0));
             assert_eq!(state.selected_workflow(), None);

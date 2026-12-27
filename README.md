@@ -1368,6 +1368,20 @@ doesn't change which shell receives the command. Tags and shells use
 whole values and ignore ASCII case. An invalid filter keeps the picker
 open so you can correct it.
 
+Use `args:required` to find a template with at least one parameter that
+has no default. Use `args:optional` to find templates with parameters that
+all have defaults. The picker shows how many parameters require input.
+Hover over a result to see the parameter names. An asterisk marks a
+required value.
+
+Search by exact, case-sensitive parameter name with `arg:target`. Try
+`arg:target args:optional` for the bundled interactive rebase template or
+`参数名：container 参数：必填` for the Docker log template. A comma list
+such as `arg:target,container` accepts either name. Repeat the filter to
+require both. Use `-arg:target`, `-tag:demo` or `-shell:zsh` to exclude
+matches. For example, `tag:git -arg:target` finds the bundled feature
+branch template.
+
 The picker fits narrow windows and preserves your reading position when you
 scroll. Parameter forms keep their actions visible while long templates and
 up to 64 fields scroll. Tab and Shift+Tab stay within the workflow dialog.

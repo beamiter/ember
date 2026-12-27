@@ -1082,12 +1082,17 @@ fn workflow_picker_row(
         crate::workflow_picker::display_label(&workflow.description)
     };
     let tags = crate::workflow_picker::display_label(&workflow.tags.join(", "));
+    let required = workflow
+        .args
+        .iter()
+        .filter(|arg| arg.default.is_none())
+        .count();
     let arg_badge = if workflow.args.is_empty() {
         None
-    } else if workflow.args.len() == 1 {
-        Some("1 arg".to_owned())
+    } else if required == 0 {
+        Some(format!("{} optional", workflow.args.len()))
     } else {
-        Some(format!("{} args", workflow.args.len()))
+        Some(format!("{required} required"))
     };
     let inner = rect.shrink2(egui::vec2(10.0, 4.0));
     let meta_text = match (arg_badge.as_deref(), tags.is_empty()) {
@@ -1157,8 +1162,69 @@ fn workflow_picker_row(
             egui::WidgetType::Button,
             ui.is_enabled(),
             selected,
-            format!("Workflow {name}; {detail}; {tags}; opens parameters or fills prompt only"),
+            format!(
+                "Workflow {name}; {detail}; {meta_text}; opens parameters or fills prompt only"
+            ),
         )
+    });
+    // Use the space above lower rows to keep the shortcut footer visible.
+    let above = rect.top() - ui.ctx().content_rect().top();
+    let below = ui.clip_rect().bottom() - rect.bottom();
+    let mut tip = egui::Tooltip::for_enabled(&response);
+    if above > below {
+        tip.popup = tip.popup.align(egui::RectAlign::TOP_START);
+    }
+    let compact = above.max(below) < line_height * 6.0 + 20.0;
+    tip.show(|ui| {
+        let shell = workflow
+            .shell
+            .as_deref()
+            .map(crate::workflow_picker::display_label);
+        if compact {
+            let fields = [
+                shell.as_deref(),
+                (!tags.is_empty()).then_some(tags.as_str()),
+            ];
+            let summary = fields.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+            if !summary.is_empty() {
+                ui.add(egui::Label::new(summary).truncate());
+            }
+        } else {
+            if let Some(shell) = shell {
+                ui.add(egui::Label::new(format!("Shell · {shell}")).truncate());
+            }
+            if !tags.is_empty() {
+                ui.add(egui::Label::new(format!("Tags · {tags}")).truncate());
+            }
+        }
+        if !workflow.args.is_empty() {
+            let args = workflow
+                .args
+                .iter()
+                .map(|arg| {
+                    let marker = if arg.default.is_none() { "*" } else { "" };
+                    format!("{}{marker}", arg.name)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            ui.add(
+                egui::Label::new(format!(
+                    "Parameters · {}",
+                    crate::workflow_picker::display_label(&args)
+                ))
+                .truncate(),
+            );
+            if required > 0 && !compact {
+                ui.weak("* required");
+            }
+        }
+        if !compact || workflow.args.is_empty() {
+            ui.weak(if workflow.args.is_empty() {
+                "Ctrl+Enter copies the command"
+            } else {
+                "Enter opens the parameter form"
+            });
+        }
     });
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
