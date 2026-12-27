@@ -4,6 +4,7 @@ use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 static NEXT_PALETTE_OPENING: AtomicU64 = AtomicU64::new(1);
 
@@ -99,8 +100,11 @@ pub struct CommandPalette {
     pub(crate) organism_target: Option<String>,
     pub(crate) query_widget_id: Option<egui::Id>,
     pub(crate) previous_focus: Option<egui::Id>,
-    /// 搜索结果（包含匹配分数）
-    search_results: Vec<(CommandInfo, i64)>,
+    // Rank immutable catalog indices. The native picker borrows its rows and
+    // only callers of the original slice API need owned copies.
+    category_order: Vec<usize>,
+    search_results: Vec<(usize, i64)>,
+    owned_results: OnceLock<Vec<(CommandInfo, i64)>>,
     /// 搜索输入
     pub search_query: String,
     /// An oversized Ask-AI edit remains invalid even though its display is bounded.
@@ -134,11 +138,13 @@ pub struct CommandPalette {
 pub enum PaletteAction {
     Command(crate::keybindings::Command),
     AskAi(String),
+    /// Copy a command ID or a Quick Select value without dispatching it.
     QuickCopy(String),
 }
 
 enum Confirmation {
     Selected,
+    CtrlEnter { ask_ai: bool, composing: bool },
     OpeningAgent,
     Slot(usize),
     AllMatches,
@@ -289,6 +295,8 @@ impl CommandPalette {
     pub fn new() -> Self {
         let matcher = SkimMatcherV2::default();
         let all_commands = Self::build_commands();
+        let mut category_order: Vec<_> = (0..all_commands.len()).collect();
+        category_order.sort_unstable_by_key(|&i| (all_commands[i].category, i));
         let search_keys = all_commands
             .iter()
             .map(|cmd| SearchKey {
@@ -299,12 +307,14 @@ impl CommandPalette {
 
         Self {
             opening: 0,
+            search_results: Vec::with_capacity(all_commands.len()),
+            owned_results: OnceLock::new(),
+            category_order,
             all_commands,
             search_keys,
             organism_target: None,
             query_widget_id: None,
             previous_focus: None,
-            search_results: Vec::new(),
             search_query: String::new(),
             ask_ai_input_too_large: false,
             selected_index: 0,
@@ -1188,7 +1198,24 @@ impl CommandPalette {
     }
 
     pub fn request_confirm(&mut self) {
-        self.confirm_requested = self.is_open.then_some(Confirmation::Selected);
+        // An extra Return in the same batch must not turn a copy into dispatch.
+        if !self.ctrl_enter_pending() {
+            self.confirm_requested = self.is_open.then_some(Confirmation::Selected);
+        }
+    }
+
+    pub fn ctrl_enter_pending(&self) -> bool {
+        matches!(self.confirm_requested, Some(Confirmation::CtrlEnter { .. }))
+    }
+
+    pub fn request_ctrl_enter(&mut self) {
+        // Pin the gesture to the mode visible on key press. A paste can
+        // switch modes before TextEdit resolves this batch.
+        self.confirm_requested =
+            (self.is_open && self.quick_select.is_none()).then_some(Confirmation::CtrlEnter {
+                ask_ai: self.ask_ai_mode(),
+                composing: self.query_preedit,
+            });
     }
 
     /// Keep the query widget, cursor and focus history intact. Only the
@@ -1440,12 +1467,22 @@ impl CommandPalette {
         if let Some((_, picker)) = &self.quick_select {
             let text = match confirmation {
                 Confirmation::Selected => picker.copy_at(self.selected_index),
-                Confirmation::OpeningAgent => None,
+                Confirmation::OpeningAgent | Confirmation::CtrlEnter { .. } => None,
                 Confirmation::Slot(position) => picker.copy_at(position),
                 Confirmation::AllMatches => picker.copy_all(),
                 Confirmation::JsonMatches => picker.copy_json(),
             };
             return text.map(PaletteAction::QuickCopy);
+        }
+        if let Confirmation::CtrlEnter { ask_ai, composing } = confirmation {
+            if composing || self.query_preedit || ask_ai != self.ask_ai_mode() {
+                return None;
+            }
+            if ask_ai {
+                return self.ask_ai_request().map(PaletteAction::AskAi);
+            }
+            let id = self.ranked_command_id(self.selected_index)?;
+            return Some(PaletteAction::QuickCopy(id.to_owned()));
         }
         if matches!(confirmation, Confirmation::OpeningAgent) {
             // Never run a recent command or fuzzy fallback on the opening
@@ -1527,6 +1564,7 @@ impl CommandPalette {
 
     /// 更新搜索结果
     pub fn update_search_results(&mut self) {
+        self.owned_results.take();
         self.search_results.clear();
         self.selected_index = 0;
         if let Some((_, picker)) = &mut self.quick_select {
@@ -1541,30 +1579,20 @@ impl CommandPalette {
         }
 
         if self.search_query.is_empty() {
-            // 如果没有搜索词，优先显示最近使用的命令
-            if !self.recent_commands.is_empty() {
-                // 最近使用的命令
-                for recent_cmd in self.recent_commands.iter().take(5) {
-                    if let Some(cmd_info) =
-                        self.all_commands.iter().find(|c| c.command == *recent_cmd)
-                    {
-                        self.search_results.push((cmd_info.clone(), 100));
-                    }
+            for recent in self.recent_commands.iter().take(5) {
+                if let Some(index) = self.all_commands.iter().position(|c| c.command == *recent) {
+                    self.search_results.push((index, 100));
                 }
             }
 
-            // 然后显示所有其他命令（按分类排序）
-            let mut other_commands = self.all_commands.clone();
-            other_commands.retain(|cmd| {
-                !self
-                    .recent_commands
+            let promoted = self.search_results.len();
+            for &index in &self.category_order {
+                if !self.search_results[..promoted]
                     .iter()
-                    .take(5)
-                    .any(|recent| recent == &cmd.command)
-            });
-            other_commands.sort_by_key(|cmd| cmd.category);
-            for cmd in other_commands {
-                self.search_results.push((cmd, 50));
+                    .any(|&(i, _)| i == index)
+                {
+                    self.search_results.push((index, 50));
+                }
             }
         } else {
             if contains_spoofing_or_replacement(&self.search_query) {
@@ -1589,7 +1617,7 @@ impl CommandPalette {
                     return;
                 }
                 let term = term.to_ascii_lowercase();
-                for (cmd, key) in self.all_commands.iter().zip(&self.search_keys) {
+                for (index, key) in self.search_keys.iter().enumerate() {
                     let score = if key.id == term {
                         i64::MAX
                     } else if partial && key.id.contains(&term) {
@@ -1597,25 +1625,24 @@ impl CommandPalette {
                     } else {
                         continue;
                     };
-                    self.search_results.push((cmd.clone(), score));
+                    self.search_results.push((index, score));
                 }
-                self.search_results
-                    .sort_by_key(|result| std::cmp::Reverse(result.1));
-                return;
-            }
-            let preferred = chinese_terminal_action(&self.search_query)
-                .or_else(|| preferred_agent_action(&self.search_query));
-            for (cmd, key) in self.all_commands.iter().zip(&self.search_keys) {
-                if preferred.as_ref() == Some(&cmd.command) {
-                    self.search_results.push((cmd.clone(), i64::MAX));
-                    continue;
-                }
-                if let Some(score) = self.matcher.fuzzy_match(&key.text, &self.search_query) {
-                    self.search_results.push((cmd.clone(), score));
+            } else {
+                let preferred = chinese_terminal_action(&self.search_query)
+                    .or_else(|| preferred_agent_action(&self.search_query));
+                for (index, key) in self.search_keys.iter().enumerate() {
+                    if preferred.as_ref() == Some(&self.all_commands[index].command) {
+                        self.search_results.push((index, i64::MAX));
+                    } else if let Some(score) =
+                        self.matcher.fuzzy_match(&key.text, &self.search_query)
+                    {
+                        self.search_results.push((index, score));
+                    }
                 }
             }
+            // Preserve catalog order on ties without allocating sort scratch.
             self.search_results
-                .sort_by_key(|result| std::cmp::Reverse(result.1));
+                .sort_unstable_by_key(|&(index, score)| (std::cmp::Reverse(score), index));
         }
     }
 
@@ -1688,7 +1715,7 @@ impl CommandPalette {
     pub fn get_selected_command(&self) -> Option<crate::keybindings::Command> {
         self.search_results
             .get(self.selected_index)
-            .map(|(cmd_info, _)| cmd_info.command.clone())
+            .map(|&(index, _)| self.all_commands[index].command.clone())
     }
 
     // Keep CLI launches and history replacement out of the default Enter
@@ -1720,9 +1747,31 @@ impl CommandPalette {
         }
     }
 
-    /// 获取所有搜索结果（用于 UI 显示）
+    /// Borrow the current ranking directly from the command catalog.
+    pub fn ranked_commands(&self) -> impl ExactSizeIterator<Item = (&CommandInfo, i64)> {
+        self.search_results
+            .iter()
+            .map(|&(index, score)| (&self.all_commands[index], score))
+    }
+
+    /// The canonical binding ID of a ranked row, shared by display and copy.
+    pub fn ranked_command_id(&self, index: usize) -> Option<&str> {
+        let &(catalog_index, _) = self.search_results.get(index)?;
+        Some(&self.search_keys[catalog_index].id)
+    }
+
+    /// Compatibility slice for library clients. Native rendering uses
+    /// [`Self::ranked_commands`] to avoid cloning every command on each edit.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "public library compatibility API")
+    )]
     pub fn get_results(&self) -> &[(CommandInfo, i64)] {
-        &self.search_results
+        self.owned_results.get_or_init(|| {
+            self.ranked_commands()
+                .map(|(cmd, score)| (cmd.clone(), score))
+                .collect()
+        })
     }
 
     /// 持久化用:取出最近命令快照(最近的在前)。
@@ -2468,6 +2517,78 @@ mod tests {
     }
 
     #[test]
+    fn copy_id_resolves_the_final_query_without_dispatch_or_history_changes() {
+        let ctx = egui::Context::default();
+        let mut palette = CommandPalette::new();
+        palette.open();
+        query_frame(&ctx, &mut palette, vec![]);
+        palette.request_ctrl_enter();
+        palette.request_confirm();
+        assert_eq!(
+            query_frame(
+                &ctx,
+                &mut palette,
+                vec![egui::Event::Paste("block:toggle_collapse".into())]
+            ),
+            Some(PaletteAction::QuickCopy("block:toggle_collapse".into()))
+        );
+        palette.set_query("id:session:");
+        palette.select_next();
+        let selected = palette.get_selected_command().unwrap().to_string();
+        assert_eq!(
+            palette.ranked_command_id(palette.selected_index),
+            Some(selected.as_str())
+        );
+        assert_eq!(
+            palette.ranked_command_id(palette.ranked_commands().len()),
+            None
+        );
+        palette.request_ctrl_enter();
+        assert!(palette.ctrl_enter_pending());
+        assert_eq!(
+            palette.take_confirm_action(),
+            Some(PaletteAction::QuickCopy(selected))
+        );
+        assert!(!palette.ctrl_enter_pending());
+        assert_eq!(palette.take_confirm_action(), None);
+        assert!(palette.is_open && palette.recent_commands.is_empty());
+        assert!(palette.owned_results.get().is_none());
+    }
+
+    #[test]
+    fn copy_id_rejects_non_command_modes_ime_and_cancellation() {
+        let mut palette = CommandPalette::new();
+        palette.open();
+        for query in ["? ask", "id:missing", "id:", "id:block:\u{202e}clear"] {
+            palette.set_query("session:new");
+            palette.request_ctrl_enter();
+            palette.set_query(query);
+            assert_eq!(palette.take_confirm_action(), None);
+        }
+        palette.set_query("? ask");
+        palette.request_ctrl_enter();
+        palette.set_query("session:new");
+        assert_eq!(palette.take_confirm_action(), None);
+        palette.request_ctrl_enter();
+        palette.query_preedit = true;
+        assert_eq!(palette.take_confirm_action(), None);
+        palette.request_ctrl_enter();
+        palette.query_preedit = false;
+        assert_eq!(palette.take_confirm_action(), None);
+        palette.request_ctrl_enter();
+        palette.close();
+        palette.open();
+        assert_eq!(palette.take_confirm_action(), None);
+        let mut picker = crate::quick_select::QuickSelect::new();
+        picker.scan("./local");
+        palette.request_ctrl_enter();
+        palette.set_quick_select(1, picker);
+        assert_eq!(palette.take_confirm_action(), None);
+        palette.request_ctrl_enter();
+        assert_eq!(palette.take_confirm_action(), None);
+    }
+
+    #[test]
     fn palette_close_and_reopen_retire_deferred_confirmation() {
         let mut palette = CommandPalette::new();
         palette.open();
@@ -2660,7 +2781,7 @@ mod tests {
         let mut palette = CommandPalette::new();
         palette.search_query = "collapse".to_owned();
         palette.update_search_results();
-        assert!(palette.search_results.iter().any(|(entry, _)| {
+        assert!(palette.ranked_commands().any(|(entry, _)| {
             entry.command == crate::keybindings::Command::BlockToggleCollapse
                 && entry.name == "Toggle Selected Block Collapse"
         }));
@@ -2814,8 +2935,7 @@ mod tests {
         assert!(!palette.search_results.is_empty());
         // 应该找到关于 session 的命令
         assert!(palette
-            .search_results
-            .iter()
+            .ranked_commands()
             .any(|(cmd, _)| { cmd.name.to_lowercase().contains("session") }));
     }
 
@@ -2935,6 +3055,67 @@ mod tests {
                 recent.into_iter().rev().take(5).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn ranked_rows_borrow_the_catalog_and_reuse_the_ranking_buffer() {
+        let mut palette = CommandPalette::new();
+        palette.open();
+        let storage = palette.search_results.as_ptr();
+        let mut category_order: Vec<_> = palette.all_commands().iter().collect();
+        category_order.sort_by_key(|cmd| cmd.category);
+        assert_eq!(palette.ranked_commands().len(), category_order.len());
+        for ((row, score), expected) in palette.ranked_commands().zip(category_order) {
+            assert!(std::ptr::eq(row, expected));
+            assert_eq!(score, 50);
+        }
+        for query in ["id:block:", "session", "命令历史", "id:missing", ""] {
+            palette.set_query(query);
+            assert_eq!(palette.search_results.as_ptr(), storage);
+            if !query.is_empty() {
+                // In both ID and fuzzy search, ties retain catalog order.
+                assert!(palette
+                    .search_results
+                    .iter()
+                    .is_sorted_by_key(|&(index, score)| { (std::cmp::Reverse(score), index) }));
+            }
+            palette.select_last();
+            let expected = palette
+                .ranked_commands()
+                .last()
+                .map(|(cmd, _)| cmd.command.clone());
+            assert_eq!(palette.get_selected_command(), expected);
+            assert!(palette.owned_results.get().is_none());
+        }
+    }
+
+    #[test]
+    fn compatibility_slice_is_lazy_and_tracks_mode_and_query_changes() {
+        let mut palette = CommandPalette::new();
+        palette.open();
+        for query in [
+            "",
+            "id:session:",
+            "line:column",
+            "? explain",
+            "id:",
+            "session:new",
+        ] {
+            palette.set_query(query);
+            assert!(palette.owned_results.get().is_none());
+            let owned = palette.get_results();
+            assert!(std::ptr::eq(owned, palette.get_results()));
+            assert_eq!(owned.len(), palette.ranked_commands().len());
+            for ((row, score), (copy, copied_score)) in palette.ranked_commands().zip(owned) {
+                assert_eq!(row.command, copy.command);
+                assert_eq!(score, *copied_score);
+            }
+        }
+        assert_eq!(palette.get_results().len(), 1);
+        palette.set_quick_select(1, crate::quick_select::QuickSelect::new());
+        assert!(palette.get_results().is_empty());
+        palette.open();
+        assert_eq!(palette.get_results().len(), palette.all_commands().len());
     }
 
     #[test]

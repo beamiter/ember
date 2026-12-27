@@ -1592,6 +1592,49 @@ fn quick_select_digit(event: &egui::Event) -> Option<usize> {
     .position(|k| k == key)
 }
 
+/// Escape cancels the whole batch. Return still belongs to the palette
+/// through release, even if cancellation or a quick slot wins the batch.
+fn prepare_palette_batch(events: &mut [egui::Event]) -> bool {
+    let mut has_enter = false;
+    let mut cancel = None;
+    for (i, event) in events.iter().enumerate() {
+        if let egui::Event::Key {
+            key, pressed: true, ..
+        } = event
+        {
+            match key {
+                egui::Key::Enter => has_enter = true,
+                egui::Key::Escape => cancel = Some(i),
+                _ => {}
+            }
+        }
+    }
+    if let Some(index) = cancel {
+        events.swap(0, index);
+    }
+    has_enter
+}
+
+/// Resolve only defined gestures. In particular, holding Shift after
+/// opening the palette must not turn Ctrl+Enter into command execution.
+fn request_palette_enter(
+    palette: &mut crate::command_palette::CommandPalette,
+    modifiers: egui::Modifiers,
+) {
+    let quick = palette.quick_select.is_some();
+    if modifiers.is_none() {
+        palette.request_confirm();
+    } else if quick && modifiers == egui::Modifiers::SHIFT {
+        palette.request_copy_json();
+    } else if modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.mac_cmd {
+        if quick {
+            palette.request_copy_matches();
+        } else {
+            palette.request_ctrl_enter();
+        }
+    }
+}
+
 // Some window systems deliver Alt+digit both as a key and as text. Strip
 // only its paired digit before TextEdit applies this batch to the filter.
 fn take_palette_keys(
@@ -2940,6 +2983,20 @@ impl TerminalApp {
         ctx.request_repaint();
     }
 
+    pub(crate) fn finish_palette_id_copy(&mut self, ctx: &egui::Context, id: &str) {
+        match self.clipboard.as_ref().map(|clipboard| clipboard.copy(id)) {
+            Some(Ok(())) => {
+                self.command_palette.close();
+                self.restore_palette_focus(ctx);
+                self.set_status(format!("Copied command ID {id}"));
+            }
+            Some(Err(_)) => {
+                self.set_status("Copy failed. Check the system clipboard and try again.")
+            }
+            None => self.set_status("Clipboard is unavailable"),
+        }
+    }
+
     pub(crate) fn finish_quick_select(&mut self, ctx: &egui::Context, text: String) {
         let current = self.quick_select_source_is_current();
         self.command_palette.close();
@@ -3492,6 +3549,9 @@ impl TerminalApp {
             palette_events.push(event.clone());
         });
         ctx.input_mut(|input| take_palette_keys(&mut input.events, quick, |_| {}));
+        if prepare_palette_batch(&mut palette_events) {
+            self.claim_enter_for_prompt_recall();
+        }
         for evt in &palette_events {
             let egui::Event::Key {
                 key,
@@ -3536,16 +3596,7 @@ impl TerminalApp {
                 egui::Key::Enter => {
                     // Text/paste/IME in this batch has not reached TextEdit yet.
                     // Resolve against its final normalized query during rendering.
-                    if quick {
-                        self.claim_enter_for_prompt_recall();
-                    }
-                    if quick && *modifiers == egui::Modifiers::SHIFT {
-                        self.command_palette.request_copy_json();
-                    } else if quick && ctrl_only {
-                        self.command_palette.request_copy_matches();
-                    } else if !quick || modifiers.is_none() {
-                        self.command_palette.request_confirm();
-                    }
+                    request_palette_enter(&mut self.command_palette, *modifiers);
                     break;
                 }
                 _ => {}
@@ -5014,6 +5065,75 @@ mod tests {
         let close = escape.find("self.command_palette.close();").expect("close");
         let claim = escape.find("return (false, true);").expect("claim batch");
         assert!(close < claim, "cancel before returning palette-owned input");
+    }
+
+    #[test]
+    fn palette_cancel_wins_and_retains_return_in_both_event_orders() {
+        use egui::{Event, Key, Modifiers};
+        let press = |key, modifiers| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let copy = press(Key::Enter, Modifiers::CTRL);
+        let cancel = press(Key::Escape, Modifiers::NONE);
+        for mut batch in [
+            vec![copy.clone(), cancel.clone()],
+            vec![cancel.clone(), copy],
+        ] {
+            assert!(prepare_palette_batch(&mut batch));
+            assert_eq!(batch[0], cancel);
+        }
+        assert!(!prepare_palette_batch(&mut [cancel]));
+    }
+
+    #[test]
+    fn palette_enter_routes_copy_only_in_its_own_mode() {
+        use crate::command_palette::{CommandPalette, PaletteAction};
+        let mut palette = CommandPalette::new();
+        palette.open();
+        palette.set_query("session:new");
+        request_palette_enter(&mut palette, egui::Modifiers::CTRL);
+        assert_eq!(
+            palette.take_confirm_action(),
+            Some(PaletteAction::QuickCopy("session:new".into()))
+        );
+        for modifier in [egui::Modifiers::SHIFT, egui::Modifiers::ALT] {
+            request_palette_enter(&mut palette, egui::Modifiers::CTRL | modifier);
+            assert_eq!(palette.take_confirm_action(), None);
+        }
+        request_palette_enter(&mut palette, egui::Modifiers::NONE);
+        assert!(matches!(
+            palette.take_confirm_action(),
+            Some(PaletteAction::Command(_))
+        ));
+        palette.set_query("? explain");
+        request_palette_enter(&mut palette, egui::Modifiers::CTRL);
+        palette.set_query("session:new");
+        assert_eq!(palette.take_confirm_action(), None);
+        request_palette_enter(&mut palette, egui::Modifiers::CTRL);
+        palette.set_query("? explain");
+        assert_eq!(palette.take_confirm_action(), None);
+        request_palette_enter(&mut palette, egui::Modifiers::CTRL);
+        assert_eq!(
+            palette.take_confirm_action(),
+            Some(PaletteAction::AskAi("explain".into()))
+        );
+        palette.set_query("");
+        let mut picker = crate::quick_select::QuickSelect::new();
+        picker.scan("./old.rs:12 ./new.rs:13");
+        palette.set_quick_select(1, picker);
+        request_palette_enter(&mut palette, egui::Modifiers::CTRL);
+        assert_eq!(
+            palette.take_confirm_action(),
+            Some(PaletteAction::QuickCopy("./old.rs:12\n./new.rs:13".into()))
+        );
+        request_palette_enter(&mut palette, egui::Modifiers::SHIFT);
+        assert!(
+            matches!(palette.take_confirm_action(), Some(PaletteAction::QuickCopy(text)) if text.starts_with('['))
+        );
     }
 
     fn confirm_test_workflow() -> crate::workflows::Workflow {

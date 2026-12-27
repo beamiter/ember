@@ -380,6 +380,7 @@ pub struct TerminalApp {
 
     // Command palette
     pub command_palette: command_palette::CommandPalette,
+    pub(crate) palette_shortcuts: super::rendering::PaletteShortcuts,
 
     /// 历史命令选择器（Ctrl+Shift+H）。后台加载家族共享 JSONL 索引的有界
     /// 尾部；Enter 只回填打开时的原始终端，绝不执行。

@@ -3890,6 +3890,7 @@ impl TerminalApp {
             keybindings,
             held_recent_tab_key: None,
             command_palette,
+            palette_shortcuts: Default::default(),
             history_picker: None,
             history_library: jterm_core::workflows::BackgroundRefresh::new(Default::default()),
             prompt_fill_enter_latch: Default::default(),

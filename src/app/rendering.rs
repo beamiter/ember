@@ -5,6 +5,27 @@ use crate::theme::ThemeExt as _;
 use crate::{command_palette, config, config_panel, layout, search_replace_panel, theme};
 use eframe::egui;
 
+/// Reuse formatted chords across frames and openings, including after a
+/// binding is removed or remapped without changing the size of the map.
+#[derive(Default)]
+pub(crate) struct PaletteShortcuts {
+    bindings: std::collections::HashMap<String, String>,
+    labels: std::collections::HashMap<String, String>,
+}
+
+impl PaletteShortcuts {
+    fn labels(
+        &mut self,
+        keys: &crate::keybindings::KeyBindings,
+    ) -> &std::collections::HashMap<String, String> {
+        if self.bindings != keys.bindings {
+            self.bindings.clone_from(&keys.bindings);
+            self.labels = keys.pretty_binding_labels();
+        }
+        &self.labels
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BlockSearchHistoryAction {
     Earlier,
@@ -4820,7 +4841,7 @@ impl TerminalApp {
                     let result_count = if ask_ai_mode {
                         usize::from(ask_ai_request.is_some())
                     } else {
-                        self.command_palette.get_results().len()
+                        self.command_palette.ranked_commands().len()
                     };
                     if ask_ai_mode {
                         // anvil/forge 的 Ask-AI 模式：固定命令列表被替换为一条
@@ -4919,15 +4940,18 @@ impl TerminalApp {
                             data.insert_temp(id, size);
                             changed
                         });
-                        let results = self.command_palette.get_results();
+                        let results = self.command_palette.ranked_commands();
+                        let shortcuts = self.palette_shortcuts.labels(&self.keybindings);
                         let selected_index = self.command_palette.selected_index;
 
                         egui::ScrollArea::vertical()
                             .max_height(list_height)
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 3.0;
-                                for (idx, (cmd_info, _score)) in results.iter().enumerate() {
+                                for (idx, (cmd_info, _score)) in results.enumerate() {
                                     let is_selected = idx == selected_index;
+                                    let command_id = self.command_palette.ranked_command_id(idx)
+                                        .expect("ranked command has a catalog ID");
                                     let row_id =
                                         self.command_palette.command_row_id(&cmd_info.command);
 
@@ -4984,13 +5008,8 @@ impl TerminalApp {
                                                     },
                                                 );
 
-                                                let command_id = cmd_info.command.to_string();
-                                                let pretty = self.keybindings.pretty_bindings_for(&command_id);
-                                                let binding = if pretty.is_empty() {
-                                                    command_id
-                                                } else {
-                                                    pretty.join(" / ")
-                                                };
+                                                let binding = shortcuts.get(command_id)
+                                                    .map_or(command_id, String::as_str);
                                                 ui.vertical(|ui| {
                                                     ui.add(
                                                         egui::Label::new(
@@ -5039,9 +5058,12 @@ impl TerminalApp {
                                     let click_response = ui
                                         .interact(row_rect, row_id, egui::Sense::click())
                                         .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                    if compact_palette {
-                                        click_response.clone().on_hover_text(&cmd_info.description);
-                                    }
+                                    let click_response = click_response.on_hover_ui(|ui| {
+                                        if compact_palette {
+                                            ui.label(&cmd_info.description);
+                                        }
+                                        ui.monospace(command_id);
+                                    });
                                     if !is_selected && click_response.hovered() {
                                         ui.painter().rect_stroke(
                                             row_rect,
@@ -5059,7 +5081,7 @@ impl TerminalApp {
                                 }
 
                                 // 如果没有结果
-                                if results.is_empty() {
+                                if result_count == 0 {
                                     ui.add_space(28.0);
                                     ui.vertical_centered(|ui| {
                                         ui.label(
@@ -5076,7 +5098,7 @@ impl TerminalApp {
                         let hints = if ask_ai_mode {
                             "Enter Draft command · Esc Cancel"
                         } else {
-                            "↑↓ Navigate · PgUp/PgDn Jump · Enter Execute · Esc Cancel · ? Ask AI"
+                            "Enter Execute · Ctrl+Enter Copy ID · ↑↓ Navigate · Esc Cancel · ? Ask AI"
                         };
                         let count_text = if ask_ai_mode {
                             "AI mode".to_owned()
@@ -5092,6 +5114,9 @@ impl TerminalApp {
                         );
                         if compact_palette {
                             count.on_hover_text(hints);
+                            if !ask_ai_mode && result_count > 0 {
+                                ui.add(egui::Label::new(egui::RichText::new("Ctrl+Enter Copy ID").weak().small()).truncate());
+                            }
                         } else {
                             ui.add(
                                 egui::Label::new(
@@ -5106,8 +5131,18 @@ impl TerminalApp {
                 });
         }
 
+        // A copy must never turn into a launch if a click or IME edit arrives
+        // with it, even when that edit leaves no valid command to copy.
+        let ctrl_enter = self.command_palette.ctrl_enter_pending();
+        if ctrl_enter {
+            clicked_palette_command = None;
+            accepted_ask_ai = None;
+        }
         if let Some(action) = self.command_palette.take_confirm_action() {
             match action {
+                command_palette::PaletteAction::QuickCopy(id) if ctrl_enter => {
+                    self.finish_palette_id_copy(ctx, &id);
+                }
                 command_palette::PaletteAction::Command(command) => {
                     clicked_palette_command = Some(command);
                     accepted_ask_ai = None;
@@ -6808,6 +6843,20 @@ impl TerminalApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn palette_shortcuts_follow_live_remaps_and_unbinding() {
+        let mut keys = crate::keybindings::KeyBindings::new();
+        keys.bindings.clear();
+        let mut shortcuts = PaletteShortcuts::default();
+        keys.bindings.insert("ctrl+k".into(), "edit:copy".into());
+        assert_eq!(shortcuts.labels(&keys)["edit:copy"], "Ctrl+K");
+        keys.bindings.insert("ctrl+k".into(), "edit:paste".into());
+        assert!(!shortcuts.labels(&keys).contains_key("edit:copy"));
+        assert_eq!(shortcuts.labels(&keys)["edit:paste"], "Ctrl+K");
+        keys.bindings.clear();
+        assert!(shortcuts.labels(&keys).is_empty());
+    }
 
     #[test]
     fn workspace_drag_captures_only_a_fresh_held_primary_press() {

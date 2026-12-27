@@ -1547,6 +1547,11 @@ to browse the block commands, or `标识：focus_` to find IDs containing
 `focus_`. The filter ignores case and ranks exact matches first. An empty
 or unmatched ID filter leaves the list empty.
 
+Hover over a command to see its ID, even when the row shows a shortcut.
+Press `Ctrl+Enter` to copy the highlighted ID for use in `keybindings.toml`.
+This leaves the command unexecuted and the recent commands list unchanged.
+If copying fails, the palette stays open so you can retry.
+
 Press `Ctrl+Shift+Space` to open **Quick Select**. You can also press
 `Ctrl+Shift+P`, search for `Quick Select` and press `Enter`. The picker freezes
 matches from this pane when it opens. Filter by text or type, e.g. `path`,
