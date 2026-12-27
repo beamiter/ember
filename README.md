@@ -1546,6 +1546,14 @@ and URL queries and fragments. Copying keeps the original text intact.
 You can also use `扩展名` for `ext`. Empty list entries and wildcards such
 as `*.rs` disable copying until corrected.
 
+Use `dir:src -dir:vendor ext:rs` to find Rust files under a directory named
+`src` and exclude those under `vendor`. Each `dir:` matches one complete
+directory name anywhere in the path. You can combine several filters in any
+order, use `*` within a name or quote spaces as in `目录：“My Project”`.
+Only directory names count. A filename, URL host or query containing `src`
+does not satisfy `dir:src`. Empty patterns, `?`, path separators and invisible
+formatting marks disable copying until corrected, even in exclusions.
+
 For compiler output such as `Program.cs(8,3): error`, filter by
 `name:program.cs` or `ext:cs` to copy `Program.cs(8,3)` with its coordinates.
 A bare filename needs a colon after the position to distinguish it from

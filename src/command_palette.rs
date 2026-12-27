@@ -1433,7 +1433,7 @@ impl CommandPalette {
             egui::TextEdit::singleline(&mut self.search_query)
                 .id(id)
                 .hint_text(if self.quick_select.is_some() {
-                    "Filter, e.g. ext:rs line:7-20…"
+                    "Filter, e.g. dir:src ext:rs line:7-20…"
                 } else {
                     "Search commands... (? asks AI)"
                 })
