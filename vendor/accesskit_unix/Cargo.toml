@@ -92,7 +92,7 @@ version = "0.1.14"
 optional = true
 
 [dependencies.zbus]
-version = "=6.2.1"
+version = "=6.9.0"
 features = ["proxy", "service"]
 default-features = false
 

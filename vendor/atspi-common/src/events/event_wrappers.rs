@@ -195,6 +195,7 @@ impl EventWrapperMessageConversion for KeyboardEvents {
 		let member = hdr
 			.member()
 			.ok_or(AtspiError::MemberMatch("Event without member".into()))?;
+		super::event_body::validate_event_signature(hdr.signature())?;
 		match member.as_str() {
 			ModifiersEvent::DBUS_MEMBER => {
 				Ok(KeyboardEvents::Modifiers(ModifiersEvent::from_message_unchecked(msg, hdr)?))
@@ -272,6 +273,7 @@ impl EventWrapperMessageConversion for MouseEvents {
 		hdr: &Header,
 	) -> Result<Self, AtspiError> {
 		let member = hdr.member().ok_or(AtspiError::MissingMember)?;
+		super::event_body::validate_event_signature(hdr.signature())?;
 		match member.as_str() {
 			AbsEvent::DBUS_MEMBER => {
 				Ok(MouseEvents::Abs(AbsEvent::from_message_unchecked(msg, hdr)?))
@@ -646,6 +648,7 @@ impl EventWrapperMessageConversion for DocumentEvents {
 		hdr: &Header,
 	) -> Result<Self, AtspiError> {
 		let member = hdr.member().ok_or(AtspiError::MissingMember)?;
+		super::event_body::validate_event_signature(hdr.signature())?;
 		match member.as_str() {
 			LoadCompleteEvent::DBUS_MEMBER => Ok(DocumentEvents::LoadComplete(
 				LoadCompleteEvent::from_message_unchecked(msg, hdr)?,
@@ -1154,6 +1157,7 @@ impl EventWrapperMessageConversion for ObjectEvents {
 		hdr: &Header,
 	) -> Result<Self, AtspiError> {
 		let member = hdr.member().ok_or(AtspiError::MissingMember)?;
+		super::event_body::validate_event_signature(hdr.signature())?;
 		match member.as_str() {
 			ObjectPropertyChangeEvent::DBUS_MEMBER => Ok(ObjectEvents::PropertyChange(
 				ObjectPropertyChangeEvent::from_message_unchecked(msg, hdr)?,
@@ -1454,6 +1458,7 @@ impl EventWrapperMessageConversion for FocusEvents {
 		hdr: &Header,
 	) -> Result<Self, AtspiError> {
 		let member = hdr.member().ok_or(AtspiError::MissingMember)?;
+		super::event_body::validate_event_signature(hdr.signature())?;
 		match member.as_str() {
 			FocusEvent::DBUS_MEMBER => {
 				Ok(FocusEvents::Focus(FocusEvent::from_message_unchecked(msg, hdr)?))
@@ -1588,6 +1593,7 @@ impl EventWrapperMessageConversion for TerminalEvents {
 		let member = hdr
 			.member()
 			.ok_or(AtspiError::MemberMatch("Event without member".into()))?;
+		super::event_body::validate_event_signature(hdr.signature())?;
 		match member.as_str() {
 			LineChangedEvent::DBUS_MEMBER => {
 				Ok(TerminalEvents::LineChanged(LineChangedEvent::from_message_unchecked(msg, hdr)?))
@@ -1901,6 +1907,7 @@ impl EventWrapperMessageConversion for WindowEvents {
 		hdr: &Header,
 	) -> Result<Self, AtspiError> {
 		let member = hdr.member().ok_or(AtspiError::MissingMember)?;
+		super::event_body::validate_event_signature(hdr.signature())?;
 		match member.as_str() {
 			WindowPropertyChangeEvent::DBUS_MEMBER => Ok(WindowEvents::PropertyChange(
 				WindowPropertyChangeEvent::from_message_unchecked(msg, hdr)?,

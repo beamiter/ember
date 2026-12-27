@@ -308,60 +308,27 @@ macro_rules! impl_to_dbus_message {
 /// expands to:
 ///
 /// ```ignore
-/// impl TryFrom<&zbus::Message> for StateChangedEvents {
+/// impl TryFrom<&zbus::Message> for StateChangedEvent {
 ///   type Error = AtspiError;
 ///   fn try_from(msg: &zbus::Message) -> Result<Self, Self::Error> {
-///    let hdr = msg.header();
-///     <$type as MessageConversion>::try_from_message(msg, hdr)
+///     let hdr = msg.header();
+///     <Self as MessageConversionExt<<Self as MessageConversion>::Body<'_>>>::try_from_message(msg, &hdr)
 ///   }
 /// }
 /// ```
 ///
-/// There is also a variant that can be used for events whose [`crate::events::MessageConversion::Body`] is not
-/// [`crate::events::event_body::EventBodyOwned`]. You can call this by setting the second parameter to `Explicit`.
+/// Both forms use the event's [`crate::events::MessageConversionExt`] implementation.
+/// The `Explicit` marker identifies events with their own exact body type.
+/// Only the shared event body implementation accepts Qt signatures.
 macro_rules! impl_from_dbus_message {
-	($type:ty) => {
-		impl_from_dbus_message!($type, Auto);
-	};
-
-	($type:ty, Auto) => {
-		#[cfg(feature = "zbus")]
-		impl<'msg> TryFrom<&'msg zbus::Message> for $type {
-			type Error = AtspiError;
-			fn try_from(msg: &'msg zbus::Message) -> Result<Self, Self::Error> {
-				use crate::events::{EventBody, EventBodyQtBorrowed};
-				use crate::events::traits::{MessageConversion, MessageConversionExt};
-				use zbus::Type;
-				use crate::ObjectRef;
-
-				let hdr = msg.header();
-				<Self as MessageConversionExt<<Self as MessageConversion>::Body<'_>>>::validate_interface(&hdr)?;
-				<Self as MessageConversionExt<<Self as MessageConversion>::Body<'_>>>::validate_member(&hdr)?;
-				let item = ObjectRef::try_from(&hdr)?;
-
-				let body = msg.body();
-				let signature = body.signature();
-
-				if signature == EventBody::SIGNATURE || signature == EventBodyQtBorrowed::SIGNATURE {
-					Ok(Self::from_message_unchecked_parts(item, body)?)
-				} else {
-					Err(AtspiError::SignatureMatch(format!(
-						"signature mismatch: expected: {}, signal body: {}",
-						msg.body().signature(),
-						<Self as MessageConversion>::Body::SIGNATURE,
-					)))
-				}
-			}
-		}
-	};
-
-	($type:ty, Explicit) => {
+	($type:ty $(, Explicit)?) => {
 		#[cfg(feature = "zbus")]
 		impl TryFrom<&zbus::Message> for $type {
 			type Error = crate::AtspiError;
 			fn try_from(msg: &zbus::Message) -> Result<Self, Self::Error> {
+				use crate::events::{MessageConversion, MessageConversionExt};
 				let hdr = msg.header();
-				<$type as crate::events::MessageConversionExt<<$type as MessageConversion>::Body<'_>>>::try_from_message(msg, &hdr)
+				<Self as MessageConversionExt<<Self as MessageConversion>::Body<'_>>>::try_from_message(msg, &hdr)
 			}
 		}
 	};
@@ -938,51 +905,32 @@ macro_rules! impl_msg_conversion_ext_for_target_type_with_specified_body_type {
 ///         Self::validate_interface(header)?;
 ///         Self::validate_member(header)?;
 ///
-///         let item = ObjectRefOwned::try_from(header)?;
-///         let msg_body = msg.body();
-///         let signature = msg_body.signature();
-///
-///         if signature == crate::events::EventBodyOwned::SIGNATURE
-///             || signature == crate::events::EventBodyQtOwned::SIGNATURE
-///         {
-///             Self::from_message_unchecked_parts(item, msg_body)
-///         } else {
-///             Err(AtspiError::SignatureMatch(format!(
-///                 "The message signature {} does not match a valid signal body signature: {} or {}",
-///                 msg.body().signature(),
-///                 crate::events::EventBodyOwned::SIGNATURE,
-///                 crate::events::EventBodyQtOwned::SIGNATURE,
-///             )))
-///         }
+///         let item = ObjectRef::try_from(header)?;
+///         Self::validate_body(msg)?;
+///         Self::from_message_unchecked_parts(item, msg.body())
 ///     }
 /// }
 /// ```
 macro_rules! impl_msg_conversion_ext_for_target_type {
 	($target_type:ty) => {
 		#[cfg(feature = "zbus")]
-		impl<'msg> crate::events::MessageConversionExt<'msg, crate::events::EventBody<'msg>> for $target_type {
-			fn try_from_message(msg: &'msg zbus::Message, header: &Header) -> Result<Self, AtspiError> {
-				use zbus::Type;
+		impl<'msg> crate::events::MessageConversionExt<'msg, crate::events::EventBody<'msg>>
+			for $target_type
+		{
+			fn validate_body(msg: &zbus::Message) -> Result<(), AtspiError> {
+				crate::events::event_body::validate_event_signature(msg.body().signature())
+			}
+
+			fn try_from_message(
+				msg: &'msg zbus::Message,
+				header: &Header,
+			) -> Result<Self, AtspiError> {
 				use crate::events::traits::MessageConversion;
 				Self::validate_interface(header)?;
 				Self::validate_member(header)?;
-
-				let item = ObjectRefOwned::try_from(header)?;
-				let msg_body = msg.body();
-				let signature = msg_body.signature();
-
-				if signature == crate::events::EventBodyOwned::SIGNATURE
-					|| signature == crate::events::EventBodyQtOwned::SIGNATURE
-				{
-					Self::from_message_unchecked_parts(item.into_inner(), msg_body)
-				} else {
-					Err(AtspiError::SignatureMatch(format!(
-						"The message signature {} does not match a valid signal body signature: {} or {}",
-						msg.body().signature(),
-						crate::events::EventBodyOwned::SIGNATURE,
-						crate::events::EventBodyQtOwned::SIGNATURE,
-					)))
-				}
+				let item = crate::ObjectRef::try_from(header)?;
+				Self::validate_body(msg)?;
+				Self::from_message_unchecked_parts(item, msg.body())
 			}
 		}
 	};

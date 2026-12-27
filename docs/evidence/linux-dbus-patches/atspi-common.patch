@@ -43,7 +43,7 @@
 -
 -[dependencies.zvariant]
 -version = "5.2"
-+version = "=6.2.1"
++version = "=6.9.0"
 +features = []
  default-features = false
  
@@ -54,7 +54,7 @@
  [dev-dependencies.zbus]
 -version = "5.5"
 -features = ["async-io"]
-+version = "=6.2.1"
++version = "=6.9.0"
 +features = ["comms"]
  default-features = false
  
@@ -216,7 +216,7 @@
  
 --- a/vendor/atspi-common/src/events/event_body.rs
 +++ b/vendor/atspi-common/src/events/event_body.rs
-@@ -1,10 +1,10 @@
+@@ -1,10 +1,27 @@
 +// Ember zbus 6 compatibility patch; see ../../docs/linux-dbus-zbus6.md.
  use crate::AtspiError;
  use serde::{
@@ -226,10 +226,27 @@
 -use zbus_lockstep_macros::validate;
 -use zvariant::{ObjectPath, OwnedValue, Type, Value};
 +use zbus::{ObjectPath, OwnedVariant, Type, Variant};
++
++// Qt sends the event fields either directly or as one structure argument.
++// zbus 6.9 preserves the latter's outer argument list in Body::signature().
++// Match the full types here before any reader skips the unused final field.
++#[cfg(feature = "zbus")]
++pub(crate) fn validate_event_signature(signature: &zbus::Signature) -> Result<(), AtspiError> {
++	const EXPECTED: [&zbus::Signature; 3] =
++		[EventBodyOwned::SIGNATURE, EventBodyQtOwned::SIGNATURE, <(EventBodyQtOwned,)>::SIGNATURE];
++	if EXPECTED.contains(&signature) {
++		Ok(())
++	} else {
++		Err(AtspiError::SignatureMatch(format!(
++			"Expected event signature {}, {} or {}, got {signature}",
++			EXPECTED[0], EXPECTED[1], EXPECTED[2]
++		)))
++	}
++}
  
  /// Event body as used exclusively by 'Qt' toolkit.
  ///
-@@ -24,7 +24,7 @@
+@@ -24,7 +41,7 @@
  
  	/// Generic `any_data` value described by AT-SPI.
  	/// This can be any type.
@@ -238,7 +255,7 @@
  
  	/// Not in use.
  	/// See: [`QtProperties`].
-@@ -45,7 +45,7 @@
+@@ -45,7 +62,7 @@
  	/// None of the types in [`crate::events`] use [`std::os::fd::OwnedFd`].
  	/// Events on the AT-SPI bus *could, theoretically* send a file descriptor, but nothing in the current
  	/// specification describes that.
@@ -247,7 +264,7 @@
  	fn clone(&self) -> Self {
  		let cloned_any_data = self.any_data.try_clone().unwrap_or_else(|err| {
  			panic!("Failure cloning 'any_data' field: {err:?}");
-@@ -67,7 +67,7 @@
+@@ -67,7 +84,7 @@
  /// `QtProperties` has the appropriate implementations for `Serialize` and `Deserialize`
  /// to make it serialize as an a valid tuple and valid bytes deserialize as placeholder.
  #[derive(Debug, Copy, Clone, Deserialize, Type, Default, PartialEq)]
@@ -256,7 +273,7 @@
  pub(crate) struct QtProperties;
  
  impl Serialize for QtProperties {
-@@ -100,7 +100,7 @@
+@@ -100,7 +117,7 @@
  /// `Properties` has the appropriate implementations for `Serialize` and `Deserialize`
  /// to make it serialize as an a valid dictionary and valid bytes deserialize as placeholder.
  #[derive(Debug, Copy, Clone, Type, Default, Deserialize, PartialEq)]
@@ -265,7 +282,7 @@
  pub(crate) struct Properties;
  
  impl Serialize for Properties {
-@@ -119,7 +119,6 @@
+@@ -119,7 +136,6 @@
  /// own type: [`EventBodyQtOwned`].
  ///
  /// Signature `(siiva{sv})`,
@@ -273,7 +290,7 @@
  #[derive(Debug, Serialize, Deserialize, PartialEq, Type)]
  pub struct EventBodyOwned {
  	/// kind variant, used for specifying an event triple "object:state-changed:focused",
-@@ -136,7 +135,7 @@
+@@ -136,7 +152,7 @@
  	/// Generic `any_data` value described by AT-SPI.
  	/// This can be any type.
  	///
@@ -282,7 +299,7 @@
  
  	/// Not in use.
  	/// See: [`Properties`].
-@@ -168,7 +167,7 @@
+@@ -168,7 +184,7 @@
  	/// None of the types in [`crate::events`] use [`std::os::fd::OwnedFd`].
  	/// Events on the AT-SPI bus *could, theoretically* send a file descriptor, but nothing in the current
  	/// specification describes that.
@@ -291,7 +308,7 @@
  	fn clone(&self) -> Self {
  		let cloned_any_data = self.any_data.try_clone().unwrap_or_else(|err| {
  			panic!("Failure cloning 'any_data' field: {err:?}");
-@@ -201,7 +200,7 @@
+@@ -201,7 +217,7 @@
  	/// Generic `any_data` value described by AT-SPI.
  	/// This can be any type.
  	#[serde(borrow)]
@@ -300,7 +317,7 @@
  
  	/// Not in use.
  	/// See: [`Properties`].
-@@ -215,7 +214,7 @@
+@@ -215,7 +231,7 @@
  			kind: "",
  			detail1: 0,
  			detail2: 0,
@@ -309,7 +326,7 @@
  			properties: Properties,
  		}
  	}
-@@ -231,7 +230,7 @@
+@@ -231,7 +247,7 @@
  	/// 2. the maximum number of open files for the process is exceeded.
  	///
  	/// Chances are slim because none of the types in [`crate::events`] use [`std::os::fd::OwnedFd`].
@@ -318,7 +335,7 @@
  	pub fn to_fully_owned(&self) -> Result<EventBodyOwned, AtspiError> {
  		let owned_any_data = self.any_data.try_to_owned()?;
  
-@@ -258,7 +257,7 @@
+@@ -258,7 +274,7 @@
  	/// None of the types in [`crate::events`] use [`std::os::fd::OwnedFd`].
  	/// Events on the AT-SPI bus *could, theoretically* send a file descriptor, but nothing in the current
  	/// specification describes that.
@@ -327,7 +344,7 @@
  	fn clone(&self) -> Self {
  		let cloned_any_data = self.any_data.try_clone().unwrap_or_else(|err| {
  			panic!("Failure cloning 'any_data' field: {err:?}");
-@@ -290,7 +289,7 @@
+@@ -290,7 +306,7 @@
  	/// Generic `any_data` value described by AT-SPI.
  	/// This can be any type.
  	#[serde(borrow)]
@@ -336,7 +353,7 @@
  
  	/// Not in use.
  	/// See: [`QtProperties`].
-@@ -304,7 +303,7 @@
+@@ -304,7 +320,7 @@
  			kind: "",
  			detail1: 0,
  			detail2: 0,
@@ -345,7 +362,7 @@
  			properties: QtProperties,
  		}
  	}
-@@ -323,7 +322,7 @@
+@@ -323,7 +339,7 @@
  	/// None of the types in [`crate::events`] use [`std::os::fd::OwnedFd`].
  	/// Events on the AT-SPI bus *could, theoretically* send a file descriptor, but nothing in the current
  	/// specification describes that.
@@ -354,7 +371,7 @@
  	fn clone(&self) -> Self {
  		let cloned_any_data = self.any_data.try_clone().unwrap_or_else(|err| {
  			panic!("Failure cloning 'any_data' field: {err:?}");
-@@ -467,19 +466,19 @@
+@@ -467,19 +483,19 @@
  		}
  	}
  
@@ -378,7 +395,7 @@
  	///
  	/// With the borrowed variant, this method clones and allocates the `any_data` field.
  	///
-@@ -490,7 +489,7 @@
+@@ -490,7 +506,7 @@
  	/// None of the types in [`crate::events`] use [`std::os::fd::OwnedFd`].
  	/// Events on the AT-SPI bus *could, theoretically* send a file descriptor, but nothing in the current
  	/// specification describes that.
@@ -387,7 +404,7 @@
  		match self {
  			Self::Owned(owned) => std::mem::replace(&mut owned.any_data, 0_u32.into()),
  			Self::Borrowed(borrowed) => borrowed.any_data.try_to_owned().expect("cloning 'any_data' field should not fail because we do not expect it to hold an fd"),
-@@ -499,7 +498,7 @@
+@@ -499,7 +515,7 @@
  }
  
  impl Type for EventBody<'_> {
@@ -396,7 +413,7 @@
  }
  
  impl<'de> Deserialize<'de> for EventBody<'de> {
-@@ -625,8 +624,8 @@
+@@ -625,8 +641,78 @@
  	use super::*;
  	use crate::ObjectRef;
  	use std::collections::HashMap;
@@ -404,10 +421,80 @@
 -	use zvariant::{Array, ObjectPath, Value};
 +	use zbus::wire::{serialized::Context, LE};
 +	use zbus::{Array, ObjectPath, Variant};
++
++	#[cfg(all(feature = "zbus", feature = "wrappers"))]
++	mod signals {
++		use super::{EventBodyOwned, EventBodyQtOwned, HashMap, Variant};
++		use crate::events::{
++			keyboard::ModifiersEvent, DBusInterface, DBusMember, Event, KeyboardEvents,
++			MessageConversionExt,
++		};
++		use crate::AtspiError;
++		use zbus::{Message, Type};
++
++		fn signal(body: &(impl Type + serde::Serialize)) -> Message {
++			Message::signal("/item", ModifiersEvent::DBUS_INTERFACE, ModifiersEvent::DBUS_MEMBER)
++				.sender(":0.0")
++				.build(body)
++				.unwrap()
++		}
++
++		#[test]
++		fn native_and_qt_signals_preserve_details() {
++			let native = EventBodyOwned { detail1: 7, detail2: 19, ..EventBodyOwned::default() };
++			let qt = EventBodyQtOwned::from(native.clone());
++			for msg in [signal(&native), signal(&qt), signal(&(qt,))] {
++				let event = ModifiersEvent::try_from(&msg).unwrap();
++				assert_eq!((event.previous_modifiers, event.current_modifiers), (7, 19));
++				assert_eq!(ModifiersEvent::try_from_message(&msg, &msg.header()).unwrap(), event);
++				assert_eq!(
++					KeyboardEvents::try_from(&msg).unwrap(),
++					KeyboardEvents::from(event.clone())
++				);
++				assert_eq!(Event::try_from(&msg).unwrap(), Event::from(event));
++			}
++		}
++
++		#[test]
++		fn registry_event_keeps_its_own_body_signature() {
++			use crate::events::registry::EventListenerRegisteredEvent as Registered;
++
++			let msg = Message::signal("/item", Registered::DBUS_INTERFACE, Registered::DBUS_MEMBER)
++				.sender(":0.0")
++				.build(&(EventBodyQtOwned::default(),))
++				.unwrap();
++			assert!(matches!(Registered::try_from(&msg), Err(AtspiError::SignatureMatch(_))));
++		}
++
++		#[test]
++		fn event_signatures_reject_wrong_properties_and_extra_arguments() {
++			let qt = EventBodyQtOwned::default();
++			for msg in [
++				signal(&("", 7, 19, Variant::U32(0), HashMap::<String, String>::new())),
++				signal(&("", 7, 19, Variant::U32(0), (":0.0", "/item"))),
++				signal(&(qt.clone(), 0_u32)),
++				signal(&((qt,),)),
++			] {
++				assert!(matches!(
++					ModifiersEvent::try_from(&msg),
++					Err(AtspiError::SignatureMatch(_))
++				));
++				assert!(matches!(
++					ModifiersEvent::try_from_message(&msg, &msg.header()),
++					Err(AtspiError::SignatureMatch(_))
++				));
++				assert!(matches!(
++					KeyboardEvents::try_from(&msg),
++					Err(AtspiError::SignatureMatch(_))
++				));
++				assert!(matches!(Event::try_from(&msg), Err(AtspiError::SignatureMatch(_))));
++			}
++		}
++	}
  
  	#[test]
  	fn owned_event_body_clone() {
-@@ -688,7 +687,7 @@
+@@ -688,7 +774,7 @@
  		assert_eq!(event.kind, "");
  		assert_eq!(event.detail1, 0);
  		assert_eq!(event.detail2, 0);
@@ -416,7 +503,7 @@
  	}
  
  	#[test]
-@@ -698,7 +697,7 @@
+@@ -698,7 +784,7 @@
  		assert_eq!(event.kind, "");
  		assert_eq!(event.detail1, 0);
  		assert_eq!(event.detail2, 0);
@@ -425,7 +512,7 @@
  		assert_eq!(event.properties, QtProperties);
  	}
  
-@@ -725,11 +724,28 @@
+@@ -725,11 +811,28 @@
  	}
  
  	#[test]
@@ -456,7 +543,7 @@
  
  		let (deserialized, _) = bytes.deserialize::<EventBodyOwned>().unwrap();
  
-@@ -740,8 +756,8 @@
+@@ -740,8 +843,8 @@
  	fn owned_event_body_deserialize_as_borrowed() {
  		let event = EventBodyOwned::default();
  
@@ -467,7 +554,7 @@
  
  		let (deserialized, _) = bytes.deserialize::<EventBodyBorrowed>().unwrap();
  
-@@ -756,8 +772,8 @@
+@@ -756,8 +859,8 @@
  	fn qt_owned_event_body_deserialize_as_borrowed() {
  		let event = EventBodyQtOwned::default();
  
@@ -478,7 +565,7 @@
  
  		let (deserialized, _) = bytes.deserialize::<EventBodyBorrowed>().unwrap();
  
-@@ -772,8 +788,8 @@
+@@ -772,8 +875,8 @@
  	fn event_body_default_deserialize_as_event_body() {
  		let event = EventBody::default();
  
@@ -489,7 +576,7 @@
  
  		let (deserialized, _) = bytes.deserialize::<EventBody>().unwrap();
  
-@@ -784,8 +800,8 @@
+@@ -784,8 +887,8 @@
  	fn event_body_owned_default_deserialize_as_event_body() {
  		let event = EventBodyOwned::default();
  
@@ -500,7 +587,7 @@
  
  		let (deserialized, _) = bytes.deserialize::<EventBody>().unwrap();
  
-@@ -798,18 +814,18 @@
+@@ -798,18 +901,18 @@
  	#[test]
  	fn complex_body_deserialize_as_event_body() {
  		let boots = Array::from(vec!["these", "boots", "are", "made", "for", "walking"]);
@@ -523,7 +610,7 @@
  				.unwrap();
  
  		let (deserialized, _) = bytes.deserialize::<EventBody>().unwrap();
-@@ -823,18 +839,18 @@
+@@ -823,18 +926,18 @@
  	#[test]
  	fn complex_body_deserialize_as_owned_event_body() {
  		let boots = Array::from(vec!["these", "boots", "are", "made", "for", "walking"]);
@@ -546,7 +633,7 @@
  				.unwrap();
  
  		let (deserialized, _) = bytes.deserialize::<EventBodyOwned>().unwrap();
-@@ -848,7 +864,7 @@
+@@ -848,7 +951,7 @@
  	#[test]
  	fn complex_qt_body_as_bytes_deserialize_as_event_body() {
  		let boots = Array::from(vec!["these", "boots", "are", "made", "for", "walking"]);
@@ -555,7 +642,7 @@
  		let event = (
  			"and that is what they'll do",
  			1,
-@@ -857,9 +873,10 @@
+@@ -857,9 +960,10 @@
  			(":0.0", ObjectPath::from_static_str_unchecked("/")),
  		);
  
@@ -569,7 +656,7 @@
  
  		let (deserialized, _) = bytes.deserialize::<EventBody>().unwrap();
  
-@@ -872,7 +889,7 @@
+@@ -872,7 +976,7 @@
  	#[test]
  	fn complex_qt_body_as_message_deserialize_as_event_body() {
  		let boots = Array::from(vec!["these", "boots", "are", "made", "for", "walking"]);
@@ -578,7 +665,7 @@
  		let event = (
  			"and that is what they'll do",
  			1,
-@@ -882,12 +899,11 @@
+@@ -882,12 +986,11 @@
  		);
  
  		let msg = zbus::Message::signal("/", "org.a11y.atspi.Object", "StateChange")
@@ -592,7 +679,7 @@
  
  		assert_eq!(deserialized.kind(), "and that is what they'll do");
  		assert_eq!(deserialized.detail1(), 1);
-@@ -898,7 +914,7 @@
+@@ -898,7 +1001,7 @@
  	#[test]
  	fn illegal_body_as_bytes_deserialize_as_event_body() {
  		let boots = Array::from(vec!["these", "boots", "are", "made", "for", "walking"]);
@@ -601,7 +688,7 @@
  		let event = (
  			"and that is what they'll do",
  			1,
-@@ -908,11 +924,12 @@
+@@ -908,11 +1011,12 @@
  			(":0.0", ObjectPath::from_static_str_unchecked("/")),
  		);
  
@@ -619,7 +706,7 @@
  
  		assert!(bytes.deserialize::<EventBody>().is_err());
  	}
-@@ -920,18 +937,18 @@
+@@ -920,18 +1024,18 @@
  	#[test]
  	fn complex_body_deserialize_as_borrowed_event_body() {
  		let boots = Array::from(vec!["these", "boots", "are", "made", "for", "walking"]);
@@ -642,7 +729,7 @@
  				.unwrap();
  
  		let (deserialized, _) = bytes.deserialize::<EventBodyBorrowed>().unwrap();
-@@ -945,17 +962,16 @@
+@@ -945,17 +1049,16 @@
  	#[test]
  	fn deserialize_message_from_complex_message_data() {
  		let boots = Array::from(vec!["these", "boots", "are", "made", "for", "walking"]);
@@ -662,7 +749,7 @@
  			.build(&body)
  			.unwrap();
  
-@@ -974,7 +990,6 @@
+@@ -974,7 +1077,6 @@
  		let body = "hello";
  
  		let message = zbus::Message::signal("/bus/driver/zeenix", "org.Zbus", "TicketCheck")
@@ -670,7 +757,7 @@
  			.build(&body)
  			.unwrap();
  
-@@ -986,12 +1001,12 @@
+@@ -986,12 +1088,12 @@
  
  	#[test]
  	fn test_valid_hashmap_of_string_value_deserializes_as_properties() {
@@ -686,7 +773,7 @@
  
  		let (properties, _) = bytes.deserialize::<Properties>().unwrap();
  
-@@ -1002,8 +1017,8 @@
+@@ -1002,8 +1104,8 @@
  	fn test_object_ref_deserializes_as_qt_properties() {
  		let object_ref = ObjectRef::default();
  
@@ -697,7 +784,7 @@
  
  		let (qt_props, _) = bytes.deserialize::<QtProperties>().unwrap();
  
-@@ -1013,10 +1028,10 @@
+@@ -1013,10 +1115,10 @@
  	#[test]
  	fn test_properties_serializes_as_valid_hashmap() {
  		let properties = Properties;
@@ -712,7 +799,7 @@
  
  		assert_eq!(map, HashMap::new());
  	}
-@@ -1024,8 +1039,8 @@
+@@ -1024,8 +1126,8 @@
  	#[test]
  	fn test_qt_properties_serializes_as_valid_string_objpath_tuple() {
  		let qt_properties = QtProperties;
@@ -723,7 +810,7 @@
  
  		let (tuple, _) = bytes.deserialize::<(&str, ObjectPath)>().unwrap();
  
-@@ -1035,8 +1050,8 @@
+@@ -1035,8 +1137,8 @@
  	#[test]
  	fn test_qt_properties_serializes_as_valid_object_ref() {
  		let qt_properties = QtProperties;
@@ -734,7 +821,7 @@
  
  		let (objectref, _) = bytes.deserialize::<ObjectRef>().unwrap();
  
-@@ -1047,12 +1062,13 @@
+@@ -1047,12 +1149,13 @@
  	#[cfg(test)]
  	mod signatures {
  		use crate::events::EventBodyQtOwned;
@@ -772,7 +859,39 @@
  
  impl_from_user_facing_event_for_interface_event_enum!(
  	EventListenerRegisteredEvent,
-@@ -1334,7 +1335,7 @@
+@@ -194,6 +195,7 @@
+ 		let member = hdr
+ 			.member()
+ 			.ok_or(AtspiError::MemberMatch("Event without member".into()))?;
++		super::event_body::validate_event_signature(hdr.signature())?;
+ 		match member.as_str() {
+ 			ModifiersEvent::DBUS_MEMBER => {
+ 				Ok(KeyboardEvents::Modifiers(ModifiersEvent::from_message_unchecked(msg, hdr)?))
+@@ -271,6 +273,7 @@
+ 		hdr: &Header,
+ 	) -> Result<Self, AtspiError> {
+ 		let member = hdr.member().ok_or(AtspiError::MissingMember)?;
++		super::event_body::validate_event_signature(hdr.signature())?;
+ 		match member.as_str() {
+ 			AbsEvent::DBUS_MEMBER => {
+ 				Ok(MouseEvents::Abs(AbsEvent::from_message_unchecked(msg, hdr)?))
+@@ -645,6 +648,7 @@
+ 		hdr: &Header,
+ 	) -> Result<Self, AtspiError> {
+ 		let member = hdr.member().ok_or(AtspiError::MissingMember)?;
++		super::event_body::validate_event_signature(hdr.signature())?;
+ 		match member.as_str() {
+ 			LoadCompleteEvent::DBUS_MEMBER => Ok(DocumentEvents::LoadComplete(
+ 				LoadCompleteEvent::from_message_unchecked(msg, hdr)?,
+@@ -1153,6 +1157,7 @@
+ 		hdr: &Header,
+ 	) -> Result<Self, AtspiError> {
+ 		let member = hdr.member().ok_or(AtspiError::MissingMember)?;
++		super::event_body::validate_event_signature(hdr.signature())?;
+ 		match member.as_str() {
+ 			ObjectPropertyChangeEvent::DBUS_MEMBER => Ok(ObjectEvents::PropertyChange(
+ 				ObjectPropertyChangeEvent::from_message_unchecked(msg, hdr)?,
+@@ -1334,7 +1339,7 @@
  				} else {
  					Err(AtspiError::SignatureMatch(format!(
  						"No matching event for signature {} in interface {}",
@@ -781,6 +900,30 @@
  						Self::DBUS_INTERFACE
  					)))
  				}
+@@ -1453,6 +1458,7 @@
+ 		hdr: &Header,
+ 	) -> Result<Self, AtspiError> {
+ 		let member = hdr.member().ok_or(AtspiError::MissingMember)?;
++		super::event_body::validate_event_signature(hdr.signature())?;
+ 		match member.as_str() {
+ 			FocusEvent::DBUS_MEMBER => {
+ 				Ok(FocusEvents::Focus(FocusEvent::from_message_unchecked(msg, hdr)?))
+@@ -1587,6 +1593,7 @@
+ 		let member = hdr
+ 			.member()
+ 			.ok_or(AtspiError::MemberMatch("Event without member".into()))?;
++		super::event_body::validate_event_signature(hdr.signature())?;
+ 		match member.as_str() {
+ 			LineChangedEvent::DBUS_MEMBER => {
+ 				Ok(TerminalEvents::LineChanged(LineChangedEvent::from_message_unchecked(msg, hdr)?))
+@@ -1900,6 +1907,7 @@
+ 		hdr: &Header,
+ 	) -> Result<Self, AtspiError> {
+ 		let member = hdr.member().ok_or(AtspiError::MissingMember)?;
++		super::event_body::validate_event_signature(hdr.signature())?;
+ 		match member.as_str() {
+ 			WindowPropertyChangeEvent::DBUS_MEMBER => Ok(WindowEvents::PropertyChange(
+ 				WindowPropertyChangeEvent::from_message_unchecked(msg, hdr)?,
 --- a/vendor/atspi-common/src/events/keyboard.rs
 +++ b/vendor/atspi-common/src/events/keyboard.rs
 @@ -1,3 +1,4 @@
@@ -1337,16 +1480,77 @@
  				.build(&event.body())?)
  			}
  		}
-@@ -307,7 +331,7 @@
- 			fn try_from(msg: &'msg zbus::Message) -> Result<Self, Self::Error> {
- 				use crate::events::{EventBody, EventBodyQtBorrowed};
- 				use crate::events::traits::{MessageConversion, MessageConversionExt};
+@@ -284,60 +308,27 @@
+ /// expands to:
+ ///
+ /// ```ignore
+-/// impl TryFrom<&zbus::Message> for StateChangedEvents {
++/// impl TryFrom<&zbus::Message> for StateChangedEvent {
+ ///   type Error = AtspiError;
+ ///   fn try_from(msg: &zbus::Message) -> Result<Self, Self::Error> {
+-///    let hdr = msg.header();
+-///     <$type as MessageConversion>::try_from_message(msg, hdr)
++///     let hdr = msg.header();
++///     <Self as MessageConversionExt<<Self as MessageConversion>::Body<'_>>>::try_from_message(msg, &hdr)
+ ///   }
+ /// }
+ /// ```
+ ///
+-/// There is also a variant that can be used for events whose [`crate::events::MessageConversion::Body`] is not
+-/// [`crate::events::event_body::EventBodyOwned`]. You can call this by setting the second parameter to `Explicit`.
++/// Both forms use the event's [`crate::events::MessageConversionExt`] implementation.
++/// The `Explicit` marker identifies events with their own exact body type.
++/// Only the shared event body implementation accepts Qt signatures.
+ macro_rules! impl_from_dbus_message {
+-	($type:ty) => {
+-		impl_from_dbus_message!($type, Auto);
+-	};
+-
+-	($type:ty, Auto) => {
+-		#[cfg(feature = "zbus")]
+-		impl<'msg> TryFrom<&'msg zbus::Message> for $type {
+-			type Error = AtspiError;
+-			fn try_from(msg: &'msg zbus::Message) -> Result<Self, Self::Error> {
+-				use crate::events::{EventBody, EventBodyQtBorrowed};
+-				use crate::events::traits::{MessageConversion, MessageConversionExt};
 -				use zvariant::Type;
-+				use zbus::Type;
- 				use crate::ObjectRef;
- 
+-				use crate::ObjectRef;
+-
+-				let hdr = msg.header();
+-				<Self as MessageConversionExt<<Self as MessageConversion>::Body<'_>>>::validate_interface(&hdr)?;
+-				<Self as MessageConversionExt<<Self as MessageConversion>::Body<'_>>>::validate_member(&hdr)?;
+-				let item = ObjectRef::try_from(&hdr)?;
+-
+-				let body = msg.body();
+-				let signature = body.signature();
+-
+-				if signature == EventBody::SIGNATURE || signature == EventBodyQtBorrowed::SIGNATURE {
+-					Ok(Self::from_message_unchecked_parts(item, body)?)
+-				} else {
+-					Err(AtspiError::SignatureMatch(format!(
+-						"signature mismatch: expected: {}, signal body: {}",
+-						msg.body().signature(),
+-						<Self as MessageConversion>::Body::SIGNATURE,
+-					)))
+-				}
+-			}
+-		}
+-	};
+-
+-	($type:ty, Explicit) => {
++	($type:ty $(, Explicit)?) => {
+ 		#[cfg(feature = "zbus")]
+ 		impl TryFrom<&zbus::Message> for $type {
+ 			type Error = crate::AtspiError;
+ 			fn try_from(msg: &zbus::Message) -> Result<Self, Self::Error> {
++				use crate::events::{MessageConversion, MessageConversionExt};
  				let hdr = msg.header();
-@@ -369,9 +393,7 @@
+-				<$type as crate::events::MessageConversionExt<<$type as MessageConversion>::Body<'_>>>::try_from_message(msg, &hdr)
++				<Self as MessageConversionExt<<Self as MessageConversion>::Body<'_>>>::try_from_message(msg, &hdr)
+ 			}
+ 		}
+ 	};
+@@ -369,9 +360,7 @@
  				event_struct.path().as_str(),
  				<$type as crate::events::DBusMember>::DBUS_MEMBER,
  			)
@@ -1356,7 +1560,7 @@
  			.build(&(body,))
  			.unwrap();
  			let header = body2.header();
-@@ -415,8 +437,8 @@
+@@ -415,8 +404,8 @@
  	    let possible_names: Vec<String> = xml.interfaces().iter().map(|int| int.name().as_str().to_string()).collect();
          panic!("{} has interface name {}, but it was not found in the list of interfaces defined in the XML: {:?}", std::any::type_name::<$type>(), <$type>::DBUS_INTERFACE, possible_names);
        };
@@ -1367,7 +1571,7 @@
          panic!("{} has interface name {} and member name {}, but it was not found in the list of members defined in the corresponding interface in the XML: {:?}", std::any::type_name::<$type>(), <$type>::DBUS_INTERFACE, <$type>::DBUS_MEMBER, possible_names);
        };
  		}
-@@ -441,9 +463,7 @@
+@@ -441,9 +430,7 @@
          ev.interface(),
          ev.member(),
        )
@@ -1377,7 +1581,7 @@
          .build(&(qt,))
          .unwrap();
            <$type>::try_from(&msg).expect("Should be able to use an EventBodyQtOwned for any type whose BusProperties::Body = EventBodyOwned");
-@@ -464,9 +484,7 @@
+@@ -464,9 +451,7 @@
          ev.interface(),
          ev.member(),
        )
@@ -1387,7 +1591,7 @@
          .build(&(qt,))
          .unwrap();
          assert_matches!(Event::try_from(&msg), Ok(_));
-@@ -518,9 +536,7 @@
+@@ -518,9 +503,7 @@
  				"org.a11y.atspi.technically.valid",
  				"MadeUpMember",
  			)
@@ -1397,7 +1601,7 @@
  			.build(&())
  			.unwrap();
  			let event = <$type>::try_from(&fake_msg);
-@@ -537,9 +553,7 @@
+@@ -537,9 +520,7 @@
  				"org.a11y.atspi.technically.valid",
  				"MadeUpMember",
  			)
@@ -1407,7 +1611,7 @@
  			.build(&<$type>::default().body())
  			.unwrap();
  			let hdr = fake_msg.header();
-@@ -555,9 +569,7 @@
+@@ -555,9 +536,7 @@
  				<$type as crate::events::DBusInterface>::DBUS_INTERFACE,
  				"MadeUpMember",
  			)
@@ -1417,7 +1621,7 @@
  			.build(&())
  			.unwrap();
  			let event = <$type>::try_from(&fake_msg);
-@@ -572,9 +584,7 @@
+@@ -572,9 +551,7 @@
  				<$type as crate::events::DBusInterface>::DBUS_INTERFACE,
  				<$type as crate::events::DBusMember>::DBUS_MEMBER,
  			)
@@ -1427,7 +1631,7 @@
  			.build(&())
  			.unwrap();
  			let event = <$type>::try_from(&fake_msg);
-@@ -591,9 +601,7 @@
+@@ -591,9 +568,7 @@
  				<$type as crate::events::DBusInterface>::DBUS_INTERFACE,
  				<$type as crate::events::DBusMember>::DBUS_MEMBER,
  			)
@@ -1437,7 +1641,7 @@
  			.build(&invalid_body)
  			.unwrap();
  			let event = <$type>::try_from(&fake_msg);
-@@ -609,9 +617,7 @@
+@@ -609,9 +584,7 @@
  				"org.a11y.atspi.accessible.technically.valid",
  				"FakeMember",
  			)
@@ -1447,7 +1651,7 @@
  			.build(&<$type>::default().body())
  			.unwrap();
  			let event = <$type>::try_from(&fake_msg);
-@@ -628,9 +634,7 @@
+@@ -628,9 +601,7 @@
  				"org.a11y.atspi.accessible.technically.valid",
  				<$type as crate::events::DBusMember>::DBUS_MEMBER,
  			)
@@ -1457,7 +1661,7 @@
  			.build(&<$type>::default().body())
  			.unwrap();
  			let event = <$type>::try_from(&fake_msg);
-@@ -646,9 +650,7 @@
+@@ -646,9 +617,7 @@
  				<$type as crate::events::DBusInterface>::DBUS_INTERFACE,
  				"MadeUpMember",
  			)
@@ -1467,7 +1671,7 @@
  			.build(&<$type>::default().body())
  			.unwrap();
  			let event = <$type>::try_from(&fake_msg);
-@@ -721,9 +723,7 @@
+@@ -721,9 +690,7 @@
  				"org.a11y.atspi.technically.valid.lol",
  				<$ufet as crate::events::DBusMember>::DBUS_MEMBER,
  			)
@@ -1477,7 +1681,7 @@
  			.build(&<$ufet>::default().body())
  			.unwrap();
  
-@@ -754,9 +754,7 @@
+@@ -754,9 +721,7 @@
  					<$ufet as crate::events::DBusInterface>::DBUS_INTERFACE,
  					"FakeFunctionLol",
  				)
@@ -1487,7 +1691,7 @@
  				.build(&<$ufet>::default().body())
  				.unwrap();
  				// As above, the `msg.try_into()?` is provided through the `impl_from_dbus_message` macro.
-@@ -771,9 +769,7 @@
+@@ -771,9 +736,7 @@
  					"org.a11y.atspi.technically.allowed",
  					"FakeFunctionLol",
  				)
@@ -1497,7 +1701,7 @@
  				.build(&<$ufet>::default().body())
  				.unwrap();
  				// As above, the `msg.try_into()?` is provided through the `impl_from_dbus_message` macro.
-@@ -791,9 +787,7 @@
+@@ -791,9 +754,7 @@
  					<$ufet as crate::events::DBusInterface>::DBUS_INTERFACE,
  					<$ufet as crate::events::DBusMember>::DBUS_MEMBER,
  				)
@@ -1507,15 +1711,75 @@
  				.build(&<$ufet>::default().body())
  				.unwrap();
  				// As above, the `msg.try_into()?` is provided through the `impl_from_dbus_message` macro.
-@@ -968,7 +962,7 @@
+@@ -944,51 +905,32 @@
+ ///         Self::validate_interface(header)?;
+ ///         Self::validate_member(header)?;
+ ///
+-///         let item = ObjectRefOwned::try_from(header)?;
+-///         let msg_body = msg.body();
+-///         let signature = msg_body.signature();
+-///
+-///         if signature == crate::events::EventBodyOwned::SIGNATURE
+-///             || signature == crate::events::EventBodyQtOwned::SIGNATURE
+-///         {
+-///             Self::from_message_unchecked_parts(item, msg_body)
+-///         } else {
+-///             Err(AtspiError::SignatureMatch(format!(
+-///                 "The message signature {} does not match a valid signal body signature: {} or {}",
+-///                 msg.body().signature(),
+-///                 crate::events::EventBodyOwned::SIGNATURE,
+-///                 crate::events::EventBodyQtOwned::SIGNATURE,
+-///             )))
+-///         }
++///         let item = ObjectRef::try_from(header)?;
++///         Self::validate_body(msg)?;
++///         Self::from_message_unchecked_parts(item, msg.body())
+ ///     }
+ /// }
+ /// ```
+ macro_rules! impl_msg_conversion_ext_for_target_type {
+ 	($target_type:ty) => {
  		#[cfg(feature = "zbus")]
- 		impl<'msg> crate::events::MessageConversionExt<'msg, crate::events::EventBody<'msg>> for $target_type {
- 			fn try_from_message(msg: &'msg zbus::Message, header: &Header) -> Result<Self, AtspiError> {
+-		impl<'msg> crate::events::MessageConversionExt<'msg, crate::events::EventBody<'msg>> for $target_type {
+-			fn try_from_message(msg: &'msg zbus::Message, header: &Header) -> Result<Self, AtspiError> {
 -				use zvariant::Type;
-+				use zbus::Type;
++		impl<'msg> crate::events::MessageConversionExt<'msg, crate::events::EventBody<'msg>>
++			for $target_type
++		{
++			fn validate_body(msg: &zbus::Message) -> Result<(), AtspiError> {
++				crate::events::event_body::validate_event_signature(msg.body().signature())
++			}
++
++			fn try_from_message(
++				msg: &'msg zbus::Message,
++				header: &Header,
++			) -> Result<Self, AtspiError> {
  				use crate::events::traits::MessageConversion;
  				Self::validate_interface(header)?;
  				Self::validate_member(header)?;
+-
+-				let item = ObjectRefOwned::try_from(header)?;
+-				let msg_body = msg.body();
+-				let signature = msg_body.signature();
+-
+-				if signature == crate::events::EventBodyOwned::SIGNATURE
+-					|| signature == crate::events::EventBodyQtOwned::SIGNATURE
+-				{
+-					Self::from_message_unchecked_parts(item.into_inner(), msg_body)
+-				} else {
+-					Err(AtspiError::SignatureMatch(format!(
+-						"The message signature {} does not match a valid signal body signature: {} or {}",
+-						msg.body().signature(),
+-						crate::events::EventBodyOwned::SIGNATURE,
+-						crate::events::EventBodyQtOwned::SIGNATURE,
+-					)))
+-				}
++				let item = crate::ObjectRef::try_from(header)?;
++				Self::validate_body(msg)?;
++				Self::from_message_unchecked_parts(item, msg.body())
+ 			}
+ 		}
+ 	};
 --- a/vendor/atspi-common/src/object_match.rs
 +++ b/vendor/atspi-common/src/object_match.rs
 @@ -1,7 +1,8 @@

@@ -6,6 +6,8 @@ from pathlib import Path
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
+# Keep the runtime and its macros aligned with the RUSTSEC-2026-0724 fix.
+ZBUS_VERSION = '6.9.0'
 lock = tomllib.loads((ROOT / 'Cargo.lock').read_text())
 packages = lock['package']
 by_name = {}
@@ -17,7 +19,7 @@ for obsolete in (
     'zbus-lockstep', 'zbus-lockstep-macros', 'atspi-connection',
 ):
     assert obsolete not in by_name, f'obsolete/out-of-scope package: {obsolete}'
-for name, version in [('zbus', '6.2.1'), ('zbus_macros', '6.2.1'), ('zbus_xml', '6.0.0')]:
+for name, version in [('zbus', ZBUS_VERSION), ('zbus_macros', ZBUS_VERSION), ('zbus_xml', '6.0.0')]:
     assert [p['version'] for p in by_name[name]] == [version], (name, by_name[name])
 
 workspace = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']
@@ -36,4 +38,4 @@ for crate in provenance:
         assert (directory / license_path).is_file(), (name, license_path)
     assert not (directory / 'Cargo.lock').exists(), f'{name} has a separate unaudited lock'
 
-print('Linux D-Bus stack: one zbus 6.2.1 graph; five fork test graphs and provenance verified.')
+print(f'Linux D-Bus stack: one zbus {ZBUS_VERSION} graph; five fork test graphs and provenance verified.')

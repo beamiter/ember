@@ -1098,3 +1098,8 @@ query answers, control handling and resize.
      filter and marks for a retry. A changed source pane still cancels the
      operation. A pending click on either marked-copy button cannot
      transfer to a new filter or a different marked set.
+
+207. **Linux accessibility compatibility** — the five D-Bus adapters now use
+     zbus 6.9.0. AT-SPI decodes Qt signals containing a single structure
+     alongside standard and flat Qt arguments. Typed events and wrapper
+     enums reject extra arguments and malformed structures consistently.

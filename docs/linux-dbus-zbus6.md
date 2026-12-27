@@ -1,5 +1,26 @@
 # Linux D-Bus compatibility candidate
 
+The active workspace now uses **zbus 6.9.0** and **zbus_macros 6.9.0** for
+[RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724).
+The five adapters share this version in the root lockfile. The protocol tests
+still use `zbus_xml 6.0.0`.
+
+zbus 6.9 preserves the argument list around a signal containing one structure.
+The AT-SPI event reader checks the complete signature before reading the
+shared fields. It accepts the standard `siiva{sv}` arguments and the Qt
+`siiv(so)` fields, either as separate Qt arguments or as one `(siiv(so))`
+structure. Typed events and their wrapper enums use the same check.
+The tests verify the decoded modifier values and reject incorrect property
+types, extra arguments and repeated nesting. Registry and cache events retain
+their own body types.
+
+Local Linux validation for 6.9.0 passed 1,163 unit tests and 12 doctests
+across the five adapters. The 31 upstream ignored doctests remain ignored.
+The three new AT-SPI tests cover typed and generic event decoding,
+the separate registry signature and malformed arguments.
+
+## Original migration
+
 This patch ports Ember's existing Linux accessibility and desktop-preference
 adapters to the released **zbus 6.2.1**. It does not disable AccessKit, reduced
 motion, or any existing native gate. At this D-Bus checkpoint, the production
@@ -77,10 +98,10 @@ already requires Rust 1.95.
 
 ## Validation and CI
 
-The workspace has `default-members = ["."]`. Existing application check/test/
-Clippy coverage remains `-p ember --all-targets --all-features`, and release
-builds remain application-only with `-p ember --release --all-features`; the new dedicated
-Linux D-Bus job explicitly tests and lints every fork. AccessKit upstream rejects
+The workspace has `default-members = ["."]`. Application tests and Clippy run
+with `-p ember --all-targets --locked`. Release builds use
+`-p ember --release --locked`. The Linux D-Bus job tests and lints every
+fork. AccessKit upstream rejects
 `async-io + tokio`, so its supported default and Tokio-only configurations are
 separate gates. Mundy's default, Tokio-only and additive runtime configurations
 are tested separately.
@@ -95,7 +116,7 @@ The candidate branch `candidate/zbus6` runs the same CI, UI and security workflo
 as master. Master and pull-request triggers, permissions, existing native gates,
 audit flags and advisory exceptions are retained.
 
-Local validation on Linux with Rust 1.99.1:
+### Original 6.2.1 validation on Linux with Rust 1.99.1
 
 - Full Ember all-target/all-feature `cargo check`: passed.
 - Full Ember all-target/all-feature Clippy with `-D warnings`: passed.
@@ -119,7 +140,7 @@ Local validation on Linux with Rust 1.99.1:
   The follow-up active-tree tests and live Mundy subscription test are also
   compile-only locally; they are mandatory runtime gates in candidate CI. This
   is not a local protocol or lifecycle pass.
-- `check-linux-dbus-stack.py` verifies a single active root zbus 6.2.1 graph, no
+- `check-linux-dbus-stack.py` verified a single root zbus 6.2.1 graph, no
   obsolete split crates/lockstep in that graph, and provenance for the five
   audited fork test graphs. Unrelated historical `vendor/eframe/Cargo.lock` and
   `vendor/egui-winit/Cargo.lock` snapshots are not active resolution and remain

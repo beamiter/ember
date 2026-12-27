@@ -199,7 +199,7 @@ optional = true
 default-features = false
 
 [target.'cfg(target_os = "linux")'.dependencies.zbus]
-version = "6.2.1"
+version = "6.9.0"
 features = ["proxy"]
 default-features = false
 
@@ -241,6 +241,6 @@ features = [
 
 # Private portal fixture for Linux subscription lifecycle regression tests.
 [target.'cfg(target_os = "linux")'.dev-dependencies.zbus]
-version = "6.2.1"
+version = "6.9.0"
 features = ["service"]
 default-features = false

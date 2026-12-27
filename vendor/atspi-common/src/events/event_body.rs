@@ -6,6 +6,23 @@ use serde::{
 };
 use zbus::{ObjectPath, OwnedVariant, Type, Variant};
 
+// Qt sends the event fields either directly or as one structure argument.
+// zbus 6.9 preserves the latter's outer argument list in Body::signature().
+// Match the full types here before any reader skips the unused final field.
+#[cfg(feature = "zbus")]
+pub(crate) fn validate_event_signature(signature: &zbus::Signature) -> Result<(), AtspiError> {
+	const EXPECTED: [&zbus::Signature; 3] =
+		[EventBodyOwned::SIGNATURE, EventBodyQtOwned::SIGNATURE, <(EventBodyQtOwned,)>::SIGNATURE];
+	if EXPECTED.contains(&signature) {
+		Ok(())
+	} else {
+		Err(AtspiError::SignatureMatch(format!(
+			"Expected event signature {}, {} or {}, got {signature}",
+			EXPECTED[0], EXPECTED[1], EXPECTED[2]
+		)))
+	}
+}
+
 /// Event body as used exclusively by 'Qt' toolkit.
 ///
 /// Signature:  "siiv(so)"
@@ -626,6 +643,76 @@ mod test {
 	use std::collections::HashMap;
 	use zbus::wire::{serialized::Context, LE};
 	use zbus::{Array, ObjectPath, Variant};
+
+	#[cfg(all(feature = "zbus", feature = "wrappers"))]
+	mod signals {
+		use super::{EventBodyOwned, EventBodyQtOwned, HashMap, Variant};
+		use crate::events::{
+			keyboard::ModifiersEvent, DBusInterface, DBusMember, Event, KeyboardEvents,
+			MessageConversionExt,
+		};
+		use crate::AtspiError;
+		use zbus::{Message, Type};
+
+		fn signal(body: &(impl Type + serde::Serialize)) -> Message {
+			Message::signal("/item", ModifiersEvent::DBUS_INTERFACE, ModifiersEvent::DBUS_MEMBER)
+				.sender(":0.0")
+				.build(body)
+				.unwrap()
+		}
+
+		#[test]
+		fn native_and_qt_signals_preserve_details() {
+			let native = EventBodyOwned { detail1: 7, detail2: 19, ..EventBodyOwned::default() };
+			let qt = EventBodyQtOwned::from(native.clone());
+			for msg in [signal(&native), signal(&qt), signal(&(qt,))] {
+				let event = ModifiersEvent::try_from(&msg).unwrap();
+				assert_eq!((event.previous_modifiers, event.current_modifiers), (7, 19));
+				assert_eq!(ModifiersEvent::try_from_message(&msg, &msg.header()).unwrap(), event);
+				assert_eq!(
+					KeyboardEvents::try_from(&msg).unwrap(),
+					KeyboardEvents::from(event.clone())
+				);
+				assert_eq!(Event::try_from(&msg).unwrap(), Event::from(event));
+			}
+		}
+
+		#[test]
+		fn registry_event_keeps_its_own_body_signature() {
+			use crate::events::registry::EventListenerRegisteredEvent as Registered;
+
+			let msg = Message::signal("/item", Registered::DBUS_INTERFACE, Registered::DBUS_MEMBER)
+				.sender(":0.0")
+				.build(&(EventBodyQtOwned::default(),))
+				.unwrap();
+			assert!(matches!(Registered::try_from(&msg), Err(AtspiError::SignatureMatch(_))));
+		}
+
+		#[test]
+		fn event_signatures_reject_wrong_properties_and_extra_arguments() {
+			let qt = EventBodyQtOwned::default();
+			for msg in [
+				signal(&("", 7, 19, Variant::U32(0), HashMap::<String, String>::new())),
+				signal(&("", 7, 19, Variant::U32(0), (":0.0", "/item"))),
+				signal(&(qt.clone(), 0_u32)),
+				signal(&((qt,),)),
+			] {
+				assert!(matches!(
+					ModifiersEvent::try_from(&msg),
+					Err(AtspiError::SignatureMatch(_))
+				));
+				assert!(matches!(
+					ModifiersEvent::try_from_message(&msg, &msg.header()),
+					Err(AtspiError::SignatureMatch(_))
+				));
+				assert!(matches!(
+					KeyboardEvents::try_from(&msg),
+					Err(AtspiError::SignatureMatch(_))
+				));
+				assert!(matches!(Event::try_from(&msg), Err(AtspiError::SignatureMatch(_))));
+			}
+		}
+	}
 
 	#[test]
 	fn owned_event_body_clone() {
