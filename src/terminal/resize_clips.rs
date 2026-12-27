@@ -124,18 +124,35 @@ mod tests {
     use jterm_engine::native_terminal::NativeTerminalHost;
 
     #[test]
+    fn han_prefix_leaves_the_last_wide_head_live_across_a_read_and_wrap() {
+        let mut term = TerminalState::new(8, 3);
+        assert!(term.enable_native_grapheme_model());
+        assert!(term.permits_grapheme_han_prefix());
+        term.process_batch("春夏秋冬".as_bytes());
+        term.process_batch("\u{fe0f}九".as_bytes());
+        assert_eq!(term.native_cluster_at(0, 6), Some("冬\u{fe0f}"));
+        assert_eq!(term.vt.screen.grid[1][0].character, '九');
+        assert_eq!(term.vt.screen.last_printed_char, Some('九'));
+    }
+
+    #[test]
     fn ascii_batch_resumes_on_other_rows_and_after_complete_redraw() {
         let mut term = TerminalState::new(60, 4);
         assert!(term.permits_grapheme_ascii_batch());
+        assert!(term.permits_grapheme_han_prefix());
         term.process_batch(b"tests/smoke.rs:58");
         term.on_resize("tests/smoke.rs:5".len(), 4);
         assert!(!term.permits_grapheme_ascii_batch());
+        assert!(!term.permits_grapheme_han_prefix());
         term.process_batch(b"\r\na different row");
         assert!(term.permits_grapheme_ascii_batch());
+        assert!(term.permits_grapheme_han_prefix());
         term.process_batch(b"\x1b[Htests/");
         assert!(!term.permits_grapheme_ascii_batch());
+        assert!(!term.permits_grapheme_han_prefix());
         term.process_batch(b"smoke.rs:5");
         assert!(term.permits_grapheme_ascii_batch());
+        assert!(term.permits_grapheme_han_prefix());
     }
 
     #[test]
