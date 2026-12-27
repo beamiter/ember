@@ -1544,6 +1544,14 @@ Chinese labels are `路径`, `网址` (or `链接`), `地址`, `哈希` and `标
 Use `,`, `，` or `、` without spaces inside a list. Separate terms must all
 match. An empty or unknown type displays `Invalid type` and disables copying.
 
+Use `scheme:https,ssh` or `协议：https、ssh` to filter URLs by protocol.
+For example, `scheme:https host:*.example.com port:8443` finds HTTPS
+links to subdomains on that explicit port. Only the outer URL counts.
+The supported schemes are `http`, `https`, `ws`, `wss`, `ssh`, `git`,
+`git+ssh`, `ftp`, `sftp` and `file`. An exclusion such as `-scheme:file`
+keeps ordinary paths and other non-URL items. Empty or unknown scheme
+names disable copying until corrected.
+
 Use `host:example.com` or `主机：example.com` to match the host of a URL
 or address. `host:*.example.com` matches subdomains at any depth. Include
 the root domain with `host:example.com,*.example.com`. To exclude a specific
