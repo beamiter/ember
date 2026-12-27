@@ -754,6 +754,7 @@ fn picker_window_focused(ctx: &egui::Context) -> bool {
 enum WorkflowPickerAction {
     Close,
     Accept(crate::workflows::Workflow),
+    Copy(crate::workflows::Workflow),
     Refresh,
 }
 
@@ -767,6 +768,8 @@ fn draw_workflow_picker(
     let mut focused = None;
     let mut refresh_requested = false;
     let mut page_requested = None;
+    let copy = state.take_copy_request();
+    let mut composing = false;
     let confirm = state.take_confirm_request();
     // Tab can move focus during this pass. Shift+Tab can defer it to the
     // next pass. Only confirm a Tab destination that actually gained focus.
@@ -796,6 +799,7 @@ fn draw_workflow_picker(
                 .on_hover_text(
                     "Try tag:git args:yes or filter by a declared shell with shell:bash",
                 );
+            composing = picker_composing(ctx, &response);
             if response.changed() {
                 state.sync_query();
             }
@@ -932,7 +936,7 @@ fn draw_workflow_picker(
                         } else {
                             "No workflows match".into()
                         };
-                        ui.add_space(20.0);
+                        ui.add_space((ui.clip_rect().height() - 42.0).clamp(0.0, 20.0));
                         ui.vertical_centered(|ui| {
                             ui.add(
                                 egui::Label::new(
@@ -945,24 +949,31 @@ fn draw_workflow_picker(
                 });
             ui.separator();
             let wide = ui.available_width() >= 480.0;
-            let hint = if state.filter_error().is_some() {
+            let hint = if composing {
+                "Finish or edit the search".into()
+            } else if state.filter_error().is_some() {
                 "Edit the filter · Esc Cancel".into()
-            } else if multiple_pages && wide {
-                "Enter Select · Esc Cancel · Alt+PgUp/PgDn Page · Alt+Home/End First/Last".into()
-            } else if multiple_pages || loading {
-                "Enter Select · Esc Cancel".into()
-            } else {
-                let noun = if result_count == 1 {
-                    "workflow"
-                } else {
-                    "workflows"
-                };
-                let nav = if wide {
-                    " · ↑↓ Navigate · PgUp/PgDn Jump"
+            } else if !loading && result_count > 0 {
+                let nav = if wide && multiple_pages {
+                    " · Alt+PgUp/PgDn Page"
                 } else {
                     ""
                 };
-                format!("{result_count} {noun} · Enter Select · Esc Cancel{nav}")
+                let action = if state
+                    .selected_workflow()
+                    .is_some_and(|wf| wf.args.is_empty())
+                {
+                    "Ctrl+Enter Copy"
+                } else {
+                    "Ctrl+Enter Review"
+                };
+                if wide {
+                    format!("{result_count} · Enter Select · {action} · Esc Cancel{nav}")
+                } else {
+                    format!("Enter Select · {action}")
+                }
+            } else {
+                "Esc Cancel".into()
             };
             ui.add(
                 egui::Label::new(
@@ -973,6 +984,9 @@ fn draw_workflow_picker(
                 .truncate(),
             );
         });
+    if !picker_window_focused(ctx) {
+        return None;
+    }
     if refresh_requested {
         return Some(WorkflowPickerAction::Refresh);
     }
@@ -981,11 +995,20 @@ fn draw_workflow_picker(
         ctx.request_repaint();
         return None;
     }
+    if composing {
+        return None;
+    }
     // A focused row owns Enter. Incidental pointer motion cannot retarget it.
     if let Some((index, _)) = focused {
         state.select(index);
-    } else if let Some(index) = hovered.filter(|_| !confirm) {
+    } else if let Some(index) = hovered.filter(|_| !confirm && !copy) {
         state.select(index);
+    }
+    if copy {
+        return state
+            .selected_workflow()
+            .cloned()
+            .map(WorkflowPickerAction::Copy);
     }
     if confirm && state.filter_error().is_none() && (!tab || matches!(focused, Some((_, true)))) {
         return Some(
@@ -1143,6 +1166,7 @@ fn workflow_picker_row(
 #[derive(Debug, PartialEq, Eq)]
 enum WorkflowArgsAction {
     Cancel,
+    Copy,
     Submit,
 }
 
@@ -1151,6 +1175,8 @@ fn draw_workflow_args(
     state: &mut crate::workflow_picker::WorkflowArgsState,
     current_theme: &theme::Theme,
 ) -> Option<WorkflowArgsAction> {
+    let copy = state.take_copy_request();
+    let mut composing = false;
     let confirm = state.take_confirm_request();
     // egui schedules backward Tab focus for its next pass. Keep the request
     // until that focus is visible, so Shift+Tab+Enter cannot submit a form
@@ -1298,6 +1324,7 @@ fn draw_workflow_args(
                                     .return_key(None)
                                     .id_salt(("workflow-argument", index)),
                             );
+                            composing |= picker_composing(ctx, &response);
                             if focus_first {
                                 response.request_focus();
                                 focus_first = false;
@@ -1310,16 +1337,15 @@ fn draw_workflow_args(
                             let reset = ui
                                 .add_sized(
                                     [reset_w, ui.spacing().interact_size.y],
-                                    egui::Button::new(
-                                        egui::RichText::new("Reset")
-                                            .size((crate::theme::workspace_font_size(ui) - 0.5).max(9.0)),
-                                    ),
+                                    egui::Button::new(egui::RichText::new("Reset").size(
+                                        (crate::theme::workspace_font_size(ui) - 0.5).max(9.0),
+                                    )),
                                 )
                                 .on_hover_text("Reset argument to default");
                             if block_search_result_render_activation(&reset)
                                 || (confirm && reset.has_focus())
                             {
-                                reset_index = Some(index);
+                                reset_index = Some((index, response.id));
                             }
                         };
                         if narrow {
@@ -1333,6 +1359,18 @@ fn draw_workflow_args(
                 });
             ui.separator();
             ui.horizontal(|ui| {
+                if ui.available_width() < 260.0 {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().button_padding.x = 3.0;
+                }
+                let copy_button = ui
+                    .button("Copy")
+                    .on_hover_text("Copy the command without filling the prompt (Ctrl+Enter)");
+                if block_search_result_render_activation(&copy_button)
+                    || (confirm && copy_button.has_focus())
+                {
+                    action = Some(WorkflowArgsAction::Copy);
+                }
                 let insert = ui.add(
                     egui::Button::new(
                         egui::RichText::new("Insert command")
@@ -1353,7 +1391,9 @@ fn draw_workflow_args(
                     action = Some(WorkflowArgsAction::Cancel);
                 }
             });
-            if let Some(error) = state.error.as_deref() {
+            if composing {
+                ui.label("Finish, edit or reset the composing field");
+            } else if let Some(error) = state.error.as_deref() {
                 let error = crate::workflow_picker::display_label(error);
                 ui.add(
                     egui::Label::new(
@@ -1366,7 +1406,7 @@ fn draw_workflow_args(
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(
-                            "Tab Next field · Enter Insert at Prompt · Esc Cancel · * needs a value",
+                            "Enter Insert · Ctrl+Enter Copy · Esc Cancel · * required",
                         )
                         .size(crate::theme::workspace_font_size(ui))
                         .color(ui.visuals().weak_text_color()),
@@ -1375,11 +1415,25 @@ fn draw_workflow_args(
                 );
             }
         });
+    // A deferred Shift+Tab confirmation can outlive the window focus.
+    if !picker_window_focused(ctx) {
+        return None;
+    }
     // Reset owns this activation. Never also submit the restored command.
-    if let Some(index) = reset_index {
+    if let Some((index, field)) = reset_index {
+        ctx.data_mut(|data| data.remove::<bool>(field.with("picker-preedit")));
         state.reset_arg(index);
         ctx.request_repaint();
         return None;
+    }
+    if action == Some(WorkflowArgsAction::Cancel) {
+        return action;
+    }
+    if composing {
+        return None;
+    }
+    if copy {
+        return Some(WorkflowArgsAction::Copy);
     }
     if defer_focus && action.is_none() {
         state.request_confirm();
@@ -5298,7 +5352,12 @@ impl TerminalApp {
             if let Some(action) = draw_workflow_picker(ctx, state, &self.current_theme) {
                 match action {
                     WorkflowPickerAction::Close => self.workflow_picker = None,
-                    WorkflowPickerAction::Accept(workflow) => self.workflow_picker_accept(workflow),
+                    WorkflowPickerAction::Accept(workflow) => {
+                        self.workflow_picker_accept(workflow, false)
+                    }
+                    WorkflowPickerAction::Copy(workflow) => {
+                        self.workflow_picker_accept(workflow, true)
+                    }
                     WorkflowPickerAction::Refresh => self.refresh_workflow_library(),
                 }
             }
@@ -5307,6 +5366,7 @@ impl TerminalApp {
             match draw_workflow_args(ctx, state, &self.current_theme) {
                 Some(WorkflowArgsAction::Cancel) => self.workflow_args = None,
                 Some(WorkflowArgsAction::Submit) => self.submit_workflow_args(),
+                Some(WorkflowArgsAction::Copy) => self.copy_workflow_args(),
                 None => {}
             }
         }
@@ -7707,6 +7767,76 @@ mod tests {
     }
 
     #[test]
+    fn workflow_picker_copy_uses_the_latest_match_and_ignores_empty_or_invalid_results() {
+        for (query, expected) in [("second", true), ("missing", false), ("args:?", false)] {
+            let ctx = egui::Context::default();
+            let first = workflow_ui_fixture(0);
+            let mut second = workflow_ui_fixture(1);
+            second.name = "second".into();
+            let mut state = crate::workflow_picker::WorkflowPickerState::new(vec![first, second]);
+            let mut frame = |events, copy| {
+                if copy {
+                    state.request_copy();
+                }
+                let mut action = None;
+                run_frame(
+                    &ctx,
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |_ui| {
+                        action = draw_workflow_picker(&ctx, &mut state, &theme::Theme::default());
+                    },
+                );
+                action
+            };
+            for _ in 0..3 {
+                assert!(frame(vec![], false).is_none());
+            }
+            let action = frame(vec![egui::Event::Paste(query.into())], true);
+            if expected {
+                assert!(matches!(action, Some(WorkflowPickerAction::Copy(wf))
+                    if wf.name == "second" && !wf.args.is_empty()));
+            } else {
+                assert!(action.is_none());
+            }
+            assert!(frame(vec![], false).is_none());
+        }
+    }
+
+    #[test]
+    fn workflow_picker_drops_late_confirmations_while_unfocused() {
+        let ctx = egui::Context::default();
+        let mut state =
+            crate::workflow_picker::WorkflowPickerState::new(vec![workflow_ui_fixture(0)]);
+        for (focused, copy) in [
+            (true, None),
+            (false, Some(true)),
+            (false, Some(false)),
+            (true, None),
+        ] {
+            match copy {
+                Some(true) => state.request_copy(),
+                Some(false) => state.request_confirm(),
+                None => {}
+            }
+            run_frame(
+                &ctx,
+                egui::RawInput {
+                    focused,
+                    ..Default::default()
+                },
+                |_ui| {
+                    assert!(
+                        draw_workflow_picker(&ctx, &mut state, &theme::Theme::default()).is_none()
+                    );
+                },
+            );
+        }
+    }
+
+    #[test]
     fn workflow_picker_manual_scroll_survives_idle_repaint() {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
@@ -7776,7 +7906,7 @@ mod tests {
 
     #[test]
     fn workflow_arguments_same_frame_tab_then_confirm_honors_cancel() {
-        for reverse in [false, true] {
+        for (reverse, blur) in [(false, false), (true, false), (true, true)] {
             let ctx = egui::Context::default();
             ctx.enable_accesskit();
             let mut state = crate::workflow_picker::WorkflowArgsState::new(workflow_ui_fixture(1));
@@ -7846,7 +7976,15 @@ mod tests {
             );
             if reverse {
                 assert_eq!(action, None);
-                assert_eq!(frame(vec![], false).1, Some(WorkflowArgsAction::Cancel));
+                if blur {
+                    assert_eq!(
+                        frame(vec![egui::Event::WindowFocused(false)], false).1,
+                        None
+                    );
+                    assert_eq!(frame(vec![egui::Event::WindowFocused(true)], false).1, None);
+                } else {
+                    assert_eq!(frame(vec![], false).1, Some(WorkflowArgsAction::Cancel));
+                }
             } else {
                 assert_eq!(action, Some(WorkflowArgsAction::Cancel));
             }
@@ -8186,7 +8324,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .nodes;
-            for label in ["Insert command", "Cancel"] {
+            for label in ["Insert command", "Cancel", "Copy"] {
                 let node = nodes
                     .iter()
                     .find(|(_, node)| {
@@ -8264,8 +8402,102 @@ mod tests {
         assert_eq!(action, None, "reset cannot also submit");
         assert_eq!(command, "printf A");
         assert_eq!(frame(vec![], false).1, None);
+        assert_eq!(frame(vec![focus("Copy")], false).1, None);
+        assert_eq!(frame(vec![], true).1, Some(WorkflowArgsAction::Copy));
         assert_eq!(frame(vec![focus("Cancel")], false).1, None);
         assert_eq!(frame(vec![], true).1, Some(WorkflowArgsAction::Cancel));
+    }
+
+    #[test]
+    fn workflow_copy_waits_for_committed_arguments_and_uses_same_frame_edits() {
+        use egui::{Event, ImeEvent};
+        let ctx = egui::Context::default();
+        let mut state = crate::workflow_picker::WorkflowArgsState::new(workflow_ui_fixture(1));
+        let mut frame = |events, copy| {
+            if copy {
+                state.request_copy();
+            }
+            let mut action = None;
+            run_frame(
+                &ctx,
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |_ui| {
+                    action = draw_workflow_args(&ctx, &mut state, &theme::Theme::default());
+                },
+            );
+            action
+        };
+        for _ in 0..3 {
+            assert_eq!(frame(vec![], false), None);
+        }
+        let preedit = Event::Ime(ImeEvent::Preedit {
+            text: "B".into(),
+            active_range_chars: Some(0..1),
+        });
+        assert_eq!(frame(vec![preedit], true), None);
+        assert_eq!(frame(vec![], true), None);
+        assert_eq!(
+            frame(vec![Event::Ime(ImeEvent::Commit("C".into()))], false),
+            None
+        );
+        assert_eq!(
+            frame(vec![Event::Text("D".into())], true),
+            Some(WorkflowArgsAction::Copy)
+        );
+        assert_eq!(state.render().unwrap(), "printf ACD");
+    }
+
+    #[test]
+    fn workflow_draft_survives_ime_disable_and_tab_until_reset() {
+        use egui::{Event, ImeEvent};
+        let ctx = egui::Context::default();
+        let mut state = crate::workflow_picker::WorkflowArgsState::new(workflow_ui_fixture(1));
+        let mut frame = |events, intent| {
+            match intent {
+                Some(WorkflowArgsAction::Copy) => state.request_copy(),
+                Some(WorkflowArgsAction::Submit) => state.request_confirm(),
+                _ => {}
+            }
+            let mut action = None;
+            run_frame(
+                &ctx,
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |_ui| {
+                    action = draw_workflow_args(&ctx, &mut state, &theme::Theme::default());
+                },
+            );
+            action
+        };
+        for _ in 0..3 {
+            assert_eq!(frame(vec![], None), None);
+        }
+        let preedit = Event::Ime(ImeEvent::Preedit {
+            text: "pinyin".into(),
+            active_range_chars: None,
+        });
+        let copy = || Some(WorkflowArgsAction::Copy);
+        assert_eq!(frame(vec![preedit], None), None);
+        #[allow(deprecated)]
+        let disabled = Event::Ime(ImeEvent::Disabled);
+        assert_eq!(frame(vec![disabled], copy()), None);
+        let tab = Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(frame(vec![tab], None), None);
+        assert_eq!(frame(vec![], copy()), None);
+        assert_eq!(frame(vec![], Some(WorkflowArgsAction::Submit)), None);
+        assert_eq!(frame(vec![], copy()), copy());
+        assert_eq!(state.render().unwrap(), "printf A");
     }
 
     #[test]

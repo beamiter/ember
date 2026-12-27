@@ -1341,6 +1341,13 @@ refuse it. Escape closes either surface. The library is re-read each time the
 picker opens, so a file added on disk appears the next time you press
 `Ctrl+Shift+M`.
 
+Press `Ctrl+Enter` on a template without parameters to copy its full command
+to the clipboard. For a template with parameters, this opens the form for
+review, even if every field has a default. Edit the values and choose
+**Copy** or press `Ctrl+Enter` again. Ember validates the full command
+even when the preview is shortened. Copy leaves the terminal untouched.
+If validation or copying fails, the form keeps your edits for another try.
+
 Browse up to 1,024 loaded workflows in pages of 15. Choose **Prev** or
 **Next**, or press `Alt+PageUp` or `Alt+PageDown`. Use `Alt+Home` and
 `Alt+End` to jump to the first and last match across all pages. The arrow

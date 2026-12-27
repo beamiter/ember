@@ -129,6 +129,14 @@ impl<'a> WorkflowFilter<'a> {
     }
 }
 
+/// A batch of key events can request only one action. Copy wins in either
+/// order so that Ctrl+Enter can never fall through to terminal insertion.
+#[derive(PartialEq, Eq)]
+enum WorkflowIntent {
+    Confirm,
+    Copy,
+}
+
 /// 工作流选择器状态。打开后异步接收一次库快照；重开和失败后的 Retry
 /// 会重新扫描，加载期间保留查询但不允许确认旧结果。
 pub struct WorkflowPickerState {
@@ -136,7 +144,7 @@ pub struct WorkflowPickerState {
     target_session_id: Option<String>,
     /// 是否需要聚焦搜索框（egui 文本框在浮层打开后的第一帧取焦）。
     pub needs_focus: bool,
-    confirm_requested: bool,
+    intent: Option<WorkflowIntent>,
     picker: WorkflowPicker,
     // Positions in the core ranking, reused across edits. The highlighted
     // index is absolute within these rows, including pages off screen.
@@ -162,7 +170,7 @@ impl WorkflowPickerState {
             opening_id: allocate_args_opening(&NEXT_ARGS_OPENING),
             target_session_id: None,
             needs_focus: true,
-            confirm_requested: false,
+            intent: None,
             rows: (0..entries.len().min(PICKER_POLICY.max_results())).collect(),
             selected: 0,
             filter_error: None,
@@ -192,18 +200,35 @@ impl WorkflowPickerState {
     }
 
     pub fn request_confirm(&mut self) {
-        self.confirm_requested = !self.loading && self.filter_error.is_none();
+        if !self.loading && self.filter_error.is_none() {
+            self.intent.get_or_insert(WorkflowIntent::Confirm);
+        }
     }
 
     pub fn take_confirm_request(&mut self) -> bool {
-        std::mem::take(&mut self.confirm_requested) && !self.loading
+        self.take_intent(WorkflowIntent::Confirm)
+    }
+
+    pub fn request_copy(&mut self) {
+        self.intent =
+            (!self.loading && self.filter_error.is_none()).then_some(WorkflowIntent::Copy);
+    }
+
+    pub fn take_copy_request(&mut self) -> bool {
+        self.take_intent(WorkflowIntent::Copy)
+    }
+
+    fn take_intent(&mut self, intent: WorkflowIntent) -> bool {
+        self.intent.take_if(|pending| *pending == intent).is_some()
+            && !self.loading
+            && self.filter_error.is_none()
     }
 
     pub fn begin_loading(&mut self, revision: u64) {
         self.library_revision = revision;
         self.loading = true;
         self.load_error = None;
-        self.confirm_requested = false;
+        self.intent = None;
     }
 
     pub fn is_loading(&self) -> bool {
@@ -230,7 +255,7 @@ impl WorkflowPickerState {
         }
         self.loading = snapshot.loading;
         if snapshot.loading {
-            self.confirm_requested = false;
+            self.intent = None;
             return false;
         }
         self.load_error.clone_from(&snapshot.error);
@@ -249,7 +274,7 @@ impl WorkflowPickerState {
         }
         // A workflow can be edited in place. Restoring its highlight by
         // source path must not transfer a queued Enter to the new command.
-        self.confirm_requested = false;
+        self.intent = None;
         let selected = self.selected_workflow().cloned();
         self.picker = WorkflowPicker::new(snapshot.value.workflows.clone(), PICKER_POLICY);
         self.rebuild_rows();
@@ -305,7 +330,7 @@ impl WorkflowPickerState {
             Ok(parsed) => parsed,
             Err(error) => {
                 self.filter_error = Some(error);
-                self.confirm_requested = false;
+                self.intent = None;
                 return;
             }
         };
@@ -358,7 +383,7 @@ impl WorkflowPickerState {
         }
         self.selected = position;
         // Enter then Arrow in one batch cannot accept the replacement row.
-        self.confirm_requested = false;
+        self.intent = None;
         self.needs_focus = true;
         self.scroll_to_selected = true;
     }
@@ -462,7 +487,7 @@ pub struct WorkflowArgsState {
     pub error: Option<String>,
     /// 是否需要聚焦第一个参数输入框。
     pub needs_focus: bool,
-    confirm_requested: bool,
+    intent: Option<WorkflowIntent>,
 }
 
 impl WorkflowArgsState {
@@ -482,7 +507,7 @@ impl WorkflowArgsState {
             buffers,
             error: None,
             needs_focus: true,
-            confirm_requested: false,
+            intent: None,
         }
     }
 
@@ -504,13 +529,20 @@ impl WorkflowArgsState {
             .as_deref()
             .ok_or_else(|| "The workflow's original terminal is unavailable".to_owned())
             .and_then(|target| self.render().and_then(|command| admit(target, &command)));
-        match result {
-            Ok(()) => true,
-            Err(error) => {
-                self.error = Some(error);
-                false
-            }
-        }
+        self.finish_action(result)
+    }
+
+    /// Copy the validated full command, independent of any terminal. The
+    /// display preview may be clipped, escaped or still contain placeholders.
+    pub fn copy_with(&mut self, copy: impl FnOnce(&str) -> Result<(), String>) -> bool {
+        self.sync();
+        let result = self.render().and_then(|command| copy(&command));
+        self.finish_action(result)
+    }
+
+    fn finish_action(&mut self, result: Result<(), String>) -> bool {
+        self.error = result.err();
+        self.error.is_none()
     }
 
     /// Stable while editing/retrying this form, fresh even when the same
@@ -520,11 +552,23 @@ impl WorkflowArgsState {
     }
 
     pub fn request_confirm(&mut self) {
-        self.confirm_requested = true;
+        self.intent.get_or_insert(WorkflowIntent::Confirm);
     }
 
     pub fn take_confirm_request(&mut self) -> bool {
-        std::mem::take(&mut self.confirm_requested)
+        self.intent
+            .take_if(|intent| *intent == WorkflowIntent::Confirm)
+            .is_some()
+    }
+
+    pub fn request_copy(&mut self) {
+        self.intent = Some(WorkflowIntent::Copy);
+    }
+
+    pub fn take_copy_request(&mut self) -> bool {
+        self.intent
+            .take_if(|intent| *intent == WorkflowIntent::Copy)
+            .is_some()
     }
 
     pub fn workflow(&self) -> &Workflow {
@@ -1314,6 +1358,178 @@ mod tests {
         assert!(!state.query().contains('\n'));
         assert_eq!(state.query_buffer, state.query());
         assert_eq!(state.selected(), 0);
+    }
+
+    #[test]
+    fn workflow_copy_wins_in_either_order_and_only_once() {
+        let wf = workflow("alpha", "", &[]);
+        let mut picker = WorkflowPickerState::new(vec![wf.clone(), workflow("beta", "", &[])]);
+        let mut args = WorkflowArgsState::new(wf);
+        for copy_first in [true, false] {
+            search(&mut picker, "alpha");
+            if copy_first {
+                picker.request_copy();
+                args.request_copy();
+            }
+            picker.request_confirm();
+            args.request_confirm();
+            if !copy_first {
+                picker.request_copy();
+                args.request_copy();
+            }
+            // TextEdit still applies the final query after the key prepass.
+            search(&mut picker, "beta");
+            assert_eq!(picker.selected_workflow().unwrap().name, "beta");
+            assert!(!picker.take_confirm_request());
+            assert!(!args.take_confirm_request());
+            assert!(picker.take_copy_request());
+            assert!(args.take_copy_request());
+            assert!(!picker.take_copy_request());
+            assert!(!args.take_copy_request());
+            assert!(!picker.take_confirm_request());
+            assert!(!args.take_confirm_request());
+        }
+        picker.request_confirm();
+        args.request_confirm();
+        assert!(!picker.take_copy_request());
+        assert!(!args.take_copy_request());
+        assert!(picker.take_confirm_request());
+        assert!(args.take_confirm_request());
+    }
+
+    #[test]
+    fn workflow_copy_expires_on_navigation_invalid_filters_loading_and_replacement() {
+        let entries = (0..=MAX_RESULTS)
+            .map(|i| workflow(&format!("wf-{i}"), "", &[]))
+            .collect();
+        let mut picker = WorkflowPickerState::new(entries);
+        picker.request_copy();
+        picker.select_next();
+        assert!(!picker.take_copy_request());
+        picker.request_copy();
+        picker.change_page(true);
+        assert_eq!(picker.visible_range().start, MAX_RESULTS);
+        assert!(!picker.take_copy_request());
+
+        picker.request_copy();
+        search(&mut picker, "args:unknown");
+        assert!(picker.filter_error().is_some());
+        search(&mut picker, "");
+        assert!(!picker.take_copy_request());
+        search(&mut picker, "tag:");
+        picker.request_copy();
+        search(&mut picker, "");
+        assert!(!picker.take_copy_request());
+
+        picker.request_copy();
+        picker.begin_loading(1);
+        assert!(!picker.take_copy_request());
+        picker.request_copy();
+        assert!(!picker.take_copy_request());
+        assert!(picker.apply_library_snapshot(&library_snapshot("old", 2, false, None)));
+        picker.request_copy();
+        assert!(picker.apply_library_snapshot(&library_snapshot("old", 3, false, None)));
+        assert!(
+            picker.take_copy_request(),
+            "identical snapshot keeps selection"
+        );
+        picker.request_copy();
+        assert!(picker.apply_library_snapshot(&library_snapshot("new", 4, false, None)));
+        assert!(!picker.take_copy_request());
+        assert!(!picker.take_confirm_request());
+    }
+
+    #[test]
+    fn workflow_copy_syncs_latest_edits_and_never_copies_the_clipped_preview() {
+        let mut wf = workflow("print", "", &[]);
+        wf.command = "echo {{ value }}".into();
+        wf.args = vec![arg("value", Some("old"))];
+        let mut state = WorkflowArgsState::new(wf);
+        assert_eq!(state.preview_text(), "echo old");
+        let text = "界".repeat(MAX_PREVIEW_BYTES);
+        *state.row_mut(0).unwrap().1 = text.clone();
+        assert!(state.copy_with(|command| {
+            assert_eq!(command, format!("echo {text}"));
+            Ok(())
+        }));
+        assert!(state.preview_text().ends_with('…'));
+        assert!(state.target_session_id().is_none());
+    }
+
+    #[test]
+    fn workflow_copy_rejects_missing_unsafe_oversized_and_overexpanded_arguments() {
+        let mut wf = workflow("print", "", &[]);
+        wf.command = "echo {value} {value}".into();
+        wf.args = vec![arg("value", None)];
+        let mut state = WorkflowArgsState::new(wf);
+        assert!(!state.copy_with(|_| panic!("missing value copied")));
+        assert!(state.error.as_deref().unwrap().contains("missing values"));
+        for invalid in [
+            "x\nsecond line".to_owned(),
+            "x\u{202e}y".to_owned(),
+            "x".repeat(MAX_WORKFLOW_COMMAND_BYTES / 2),
+            "界".repeat(MAX_WORKFLOW_COMMAND_BYTES / 3 + 1),
+        ] {
+            *state.row_mut(0).unwrap().1 = "valid".into();
+            state.sync();
+            assert_eq!(state.render().unwrap(), "echo valid valid");
+            *state.row_mut(0).unwrap().1 = invalid.clone();
+            assert!(!state.copy_with(|_| panic!("unsafe or stale command copied")));
+            assert_eq!(state.error, state.render().err());
+            assert!(state.error.is_some());
+            assert_eq!(state.buffers[0], invalid);
+        }
+        *state.row_mut(0).unwrap().1 = "valid".into();
+        assert!(state.copy_with(|command| {
+            assert_eq!(command, "echo valid valid");
+            Ok(())
+        }));
+        assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn workflow_copy_failure_preserves_form_for_unchanged_or_edited_retry() {
+        let mut wf = workflow("print", "", &[]);
+        wf.command = "echo {value}".into();
+        wf.args = vec![arg("value", None)];
+        let mut state = WorkflowArgsState::new(wf).with_target("original".into());
+        let opening = state.opening_id();
+        for retry in ["first", "edited"] {
+            *state.row_mut(0).unwrap().1 = "first".into();
+            assert!(!state.copy_with(|command| {
+                assert_eq!(command, "echo first");
+                Err("clipboard busy".into())
+            }));
+            state.sync();
+            assert_eq!(state.error.as_deref(), Some("clipboard busy"));
+            assert_eq!(state.target_session_id(), Some("original"));
+            assert_eq!(state.opening_id(), opening);
+            assert_eq!(state.buffers[0], "first");
+            assert!(!state.take_confirm_request());
+            assert!(!state.take_copy_request());
+            *state.row_mut(0).unwrap().1 = retry.into();
+            assert!(state.copy_with(|command| {
+                assert_eq!(command, format!("echo {retry}"));
+                Ok(())
+            }));
+            assert!(state.error.is_none());
+        }
+    }
+
+    #[test]
+    fn parameterless_workflow_copy_needs_no_terminal_and_still_checks_the_command() {
+        let mut wf = workflow("no-args", "", &[]);
+        let mut state = WorkflowArgsState::new(wf.clone());
+        assert!(!state.copy_with(|_| Err("clipboard unavailable".into())));
+        assert_eq!(state.error.as_deref(), Some("clipboard unavailable"));
+        assert!(state.copy_with(|command| {
+            assert_eq!(command, "echo ok");
+            Ok(())
+        }));
+        wf.command = "echo first\necho second".into();
+        let mut invalid = WorkflowArgsState::new(wf);
+        assert!(!invalid.copy_with(|_| panic!("unsafe template copied")));
+        assert!(invalid.error.is_some());
     }
 
     #[test]

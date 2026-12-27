@@ -3184,22 +3184,49 @@ impl TerminalApp {
     /// 的打开填写对话框。回填走与历史/块召回完全相同的守卫路径
     /// （`fill_prompt_with_history_command`：只读任务终端、alt-screen、提示符
     /// 未就绪、括号粘贴关闭、待发送输入、非空提示符都拒绝）。
-    pub(crate) fn workflow_picker_accept(&mut self, workflow: crate::workflows::Workflow) {
+    pub(crate) fn workflow_picker_accept(
+        &mut self,
+        workflow: crate::workflows::Workflow,
+        copy: bool,
+    ) {
         let target = self
             .workflow_picker
             .as_ref()
             .and_then(|picker| picker.target_session_id())
             .map(str::to_owned);
         self.workflow_picker = None;
-        let Some(target) = target else {
+        let parameterless = workflow.args.is_empty();
+        let mut state = crate::workflow_picker::WorkflowArgsState::new(workflow);
+        if let Some(target) = target {
+            state = state.with_target(target);
+        } else if !copy {
             self.set_status("The workflow's original terminal is unavailable");
             return;
-        };
-        let parameterless = workflow.args.is_empty();
-        self.workflow_args =
-            Some(crate::workflow_picker::WorkflowArgsState::new(workflow).with_target(target));
+        }
+        // Even a fully defaulted template needs explicit review before copying.
+        self.workflow_args = Some(state);
         if parameterless {
-            self.submit_workflow_args();
+            if copy {
+                self.copy_workflow_args();
+            } else {
+                self.submit_workflow_args();
+            }
+        }
+    }
+
+    pub(crate) fn copy_workflow_args(&mut self) {
+        let Some(state) = self.workflow_args.as_mut() else {
+            return;
+        };
+        if state.copy_with(|text| {
+            self.clipboard
+                .as_ref()
+                .ok_or_else(|| "Clipboard is unavailable".to_owned())?
+                .copy(text)
+                .map_err(|_| "Copy failed. Check the clipboard and try again.".to_owned())
+        }) {
+            self.workflow_args = None;
+            self.set_status("Copied workflow command");
         }
     }
 

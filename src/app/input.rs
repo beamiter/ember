@@ -175,7 +175,7 @@ fn sync_picker_keys(editor: &mut Vec<egui::Event>, routed: &[egui::Event]) {
     editor.retain(|event| key(event).is_none_or(|id| remaining.next_if_eq(&id).is_some()));
 }
 
-fn modified_history_enter(event: &egui::Event) -> bool {
+fn modified_picker_enter(event: &egui::Event) -> bool {
     matches!(event, egui::Event::Key {
         key: egui::Key::Enter, pressed: true, modifiers, ..
     } if !modifiers.is_none())
@@ -215,7 +215,7 @@ fn route_history_picker_frame(
             // gesture must never also toggle a checkbox or change pages.
             if editing
                 || history_focus_changes(&input.events)
-                || input.events.iter().any(modified_history_enter)
+                || input.events.iter().any(modified_picker_enter)
             {
                 sync_picker_keys(&mut input.events, events);
             }
@@ -233,7 +233,7 @@ pub(super) fn route_history_picker_events(
     // Tab and filter changes can move focus or change which row is first.
     // Don't fill a command before the user has seen the new selection.
     let changing_focus = owned_frame && history_focus_changes(events);
-    let modified_enter = owned_frame && events.iter().any(modified_history_enter);
+    let modified_enter = owned_frame && events.iter().any(modified_picker_enter);
     // winit X11 emits synthetic releases before Focused(false), and egui
     // drops their synthetic flag. That whole frame is ambiguous: do not
     // release the confirming key into the PTY when the window regains focus.
@@ -381,16 +381,41 @@ pub(super) fn route_workflow_events(
     // A page switch can put an entirely different command under the same
     // screen position. Require a fresh Enter after the new page is visible.
     let paging = args.is_none() && events.iter().any(is_picker_page_key);
+    let modified_enter = events.iter().any(modified_picker_enter);
+    let tab = events.iter().any(|event| {
+        matches!(
+            event,
+            egui::Event::Key {
+                key: egui::Key::Tab,
+                pressed: true,
+                ..
+            }
+        )
+    });
     let loses_focus = events
         .iter()
         .any(|event| matches!(event, egui::Event::WindowFocused(false)));
     events.retain(|event| {
         match route_prompt_fill_enter_event(enter_held, event, owned_frame, loses_focus) {
             PromptFillEnterKeyRoute::Confirm => {
-                if let Some(state) = args.as_mut() {
-                    state.request_confirm();
-                } else if let Some(state) = picker.as_mut().filter(|_| !paging) {
-                    state.request_confirm();
+                // Never let a modified Enter fall through to prompt insertion.
+                // A simultaneous Tab makes the copy destination ambiguous.
+                if !loses_focus && !paging {
+                    if !tab && matches!(event, egui::Event::Key {modifiers, ..}
+                        if modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.mac_cmd)
+                    {
+                        if let Some(state) = args.as_mut() {
+                            state.request_copy();
+                        } else if let Some(state) = picker.as_mut() {
+                            state.request_copy();
+                        }
+                    } else if !modified_enter {
+                        if let Some(state) = args.as_mut() {
+                            state.request_confirm();
+                        } else if let Some(state) = picker.as_mut() {
+                            state.request_confirm();
+                        }
+                    }
                 }
                 return false;
             }
@@ -414,8 +439,10 @@ pub(super) fn route_workflow_events(
                 // Enter after Tab still targets the destination.
                 if let Some(state) = args.as_mut() {
                     state.take_confirm_request();
+                    state.take_copy_request();
                 } else if let Some(state) = picker.as_mut() {
                     state.take_confirm_request();
+                    state.take_copy_request();
                 }
             } else if args.is_none() {
                 if let Some(state) = picker.as_mut() {
@@ -3673,6 +3700,7 @@ impl TerminalApp {
         let paging = self.workflow_picker.is_some()
             && self.workflow_args.is_none()
             && self.frame_events.iter().any(is_picker_page_key);
+        let modified_enter = self.frame_events.iter().any(modified_picker_enter);
         let owned = route_workflow_events(
             &mut self.workflow_picker,
             &mut self.workflow_args,
@@ -3682,7 +3710,9 @@ impl TerminalApp {
         if owned {
             // Keep navigation out of the editor's own event stream. Fields in
             // the arguments dialog still receive Tab, arrows and edits.
-            if self.frame_events.len() != before && (paging || ctx.text_edit_focused()) {
+            if self.frame_events.len() != before
+                && (paging || modified_enter || ctx.text_edit_focused())
+            {
                 ctx.input_mut(|input| sync_picker_keys(&mut input.events, &self.frame_events));
             }
             // Native identities may still be held even if an aliased logical
@@ -5281,6 +5311,92 @@ mod tests {
         let mut release = vec![workflow_enter(false, false)];
         track_prompt_fill_enter(&mut down, &mut latch, &mut release);
         assert!(chat_controls_allow_enter_state(down, latch));
+    }
+
+    #[test]
+    fn workflow_copy_is_exclusive_and_held_enter_never_submits() {
+        let ctrl_enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        };
+        for form in [false, true] {
+            let mut picker = (!form).then(|| {
+                crate::workflow_picker::WorkflowPickerState::new(vec![confirm_test_workflow()])
+            });
+            let mut args = form
+                .then(|| crate::workflow_picker::WorkflowArgsState::new(confirm_test_workflow()));
+            let mut held = PromptFillEnterLatch::Idle;
+            let mut route = |mut events: Vec<egui::Event>| {
+                assert!(route_workflow_events(
+                    &mut picker,
+                    &mut args,
+                    &mut held,
+                    &mut events
+                ));
+                if let Some(state) = args.as_mut() {
+                    (state.take_confirm_request(), state.take_copy_request())
+                } else {
+                    let state = picker.as_mut().unwrap();
+                    (state.take_confirm_request(), state.take_copy_request())
+                }
+            };
+            assert_eq!(route(vec![ctrl_enter.clone()]), (false, true));
+            assert_eq!(
+                route(vec![
+                    workflow_enter(true, true),
+                    workflow_enter(true, false)
+                ]),
+                (false, false)
+            );
+            let release = workflow_enter(false, false);
+            assert_eq!(
+                route(vec![
+                    release.clone(),
+                    workflow_enter(true, false),
+                    release.clone(),
+                    ctrl_enter.clone()
+                ]),
+                (false, true)
+            );
+            let tab = egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            assert_eq!(
+                route(vec![release.clone(), tab.clone(), ctrl_enter.clone()]),
+                (false, false)
+            );
+            assert_eq!(
+                route(vec![release.clone(), ctrl_enter.clone(), tab]),
+                (false, false)
+            );
+            let alt_enter = egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::ALT,
+            };
+            assert_eq!(route(vec![release.clone(), alt_enter]), (false, false));
+            assert_eq!(
+                route(vec![release.clone(), workflow_enter(true, false)]),
+                (true, false)
+            );
+            assert_eq!(
+                route(vec![
+                    release,
+                    ctrl_enter.clone(),
+                    egui::Event::WindowFocused(false)
+                ]),
+                (false, false)
+            );
+        }
     }
 
     #[test]
