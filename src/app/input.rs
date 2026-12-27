@@ -1752,20 +1752,149 @@ fn prepare_palette_batch(events: &mut [egui::Event]) -> bool {
     has_enter
 }
 
-fn take_palette_batch(events: &mut Vec<egui::Event>, quick: bool) -> (Vec<egui::Event>, bool) {
+#[derive(Clone, Copy, Default)]
+pub(super) struct PaletteKeys {
+    quick: bool,
+    pub(super) toggle_mark: bool,
+    pub(super) copy_marked: bool,
+    mark_held: bool,
+}
+
+impl PaletteKeys {
+    pub(super) fn quick(bindings: &keybindings::KeyBindings, mark_held: bool) -> Self {
+        Self {
+            quick: true,
+            toggle_mark: !bindings.bindings.contains_key("alt+m"),
+            copy_marked: !bindings.bindings.contains_key("alt+return"),
+            mark_held,
+        }
+    }
+}
+
+fn take_palette_batch(
+    events: &mut Vec<egui::Event>,
+    keys: &mut PaletteKeys,
+) -> (Vec<egui::Event>, bool) {
+    use egui::{Event, Key, Modifiers};
     // Tab and accessibility traversal resolve as the controls are drawn.
     // Claim Return through release, but don't confirm the old selection.
     let changing_focus = events.iter().any(overlay_event_may_change_focus);
     let mut actions = Vec::new();
-    take_palette_keys(events, quick, |event| actions.push(event.clone()));
+    take_palette_keys(events, keys, |event| actions.push(event.clone()));
     let claim_enter = prepare_palette_batch(&mut actions);
-    if changing_focus {
+    let marking = keys.quick
+        && actions.iter().any(|event| {
+            matches!(
+                event,
+                Event::Key {
+                    key: Key::M | Key::Enter,
+                    modifiers: Modifiers::ALT,
+                    ..
+                }
+            )
+        });
+    let other_shortcut = |event: &Event| {
+        matches!(event, Event::Key { key, pressed: true, modifiers, .. }
+            if modifiers.alt && !crate::ui::is_modifier_only_key(*key))
+    };
+    if marking && (changing_focus || actions.len() != 1 || events.iter().any(other_shortcut)) {
+        // A mark gesture never doubles as a row copy or targets the new
+        // snapshot of a simultaneous refresh. Escape still cancels the batch.
+        actions.retain(|event| {
+            matches!(
+                event,
+                Event::Key {
+                    key: Key::Escape | Key::F5,
+                    ..
+                }
+            )
+        });
+    } else if changing_focus {
         actions.retain(|event| {
             !matches!(event, egui::Event::Key { key: egui::Key::Enter, modifiers, .. }
                 if modifiers.is_none())
         });
     }
     (actions, claim_enter)
+}
+
+fn take_palette_input(
+    ctx: &egui::Context,
+    palette: &mut crate::command_palette::CommandPalette,
+    bindings: &keybindings::KeyBindings,
+    events: &mut Vec<egui::Event>,
+) -> (Vec<egui::Event>, bool) {
+    let quick = palette.quick_select.is_some();
+    let mut keys = if quick {
+        PaletteKeys::quick(bindings, palette.quick_mark_held)
+    } else {
+        PaletteKeys::default()
+    };
+    // Reserved chords stay in frame_events for configured bindings. They
+    // must not also type into the filter or activate an egui button.
+    let mut editor_keys = PaletteKeys {
+        toggle_mark: quick,
+        copy_marked: quick,
+        ..keys
+    };
+    let (actions, mut claim_enter) = take_palette_batch(events, &mut keys);
+    palette.quick_mark_held = keys.mark_held;
+    if quick && quick_control_owns_enter(ctx, palette, &actions) {
+        return (Vec::new(), true);
+    }
+    ctx.input_mut(|input| {
+        claim_enter |= input.key_pressed(egui::Key::Enter);
+        take_palette_keys(&mut input.events, &mut editor_keys, |_| {});
+    });
+    (actions, claim_enter)
+}
+
+// egui activates focused buttons on any Enter, including modified keys and
+// repeats. Leave it only one clean press on a control in this exact opening.
+fn quick_control_owns_enter(
+    ctx: &egui::Context,
+    palette: &crate::command_palette::CommandPalette,
+    actions: &[egui::Event],
+) -> bool {
+    use egui::{Event, Key, Modifiers};
+    if !matches!(
+        actions,
+        [Event::Key {
+            key: Key::Enter,
+            modifiers: Modifiers::NONE,
+            repeat: false,
+            ..
+        }]
+    ) || !palette.can_refresh_quick_select()
+        || palette.needs_focus
+    {
+        return false;
+    }
+    let Some(id) = ctx
+        .memory(|m| m.focused())
+        .filter(|&id| Some(id) != palette.query_widget_id)
+    else {
+        return false;
+    };
+    ctx.read_response(id).is_some_and(|widget| {
+        let layer = widget.layer_id.id;
+        let results = palette.quick_results_id();
+        let menu = (layer == results.with("marks-menu") || layer == results.with("copy-menu"))
+            && egui::Popup::is_id_open(ctx, layer);
+        (layer == palette.window_id() || menu) && widget.enabled() && widget.sense.senses_click()
+    }) && ctx.input(|input| {
+        input.focused
+            && input.events.iter().all(|event| {
+                event == &actions[0]
+                    || crate::command_palette::ime_lifecycle(event)
+                    || matches!(
+                        event,
+                        Event::Key { pressed: false, .. }
+                            | Event::ModifiersChanged(_)
+                            | Event::PointerMoved(_)
+                    )
+            })
+    })
 }
 
 /// Resolve only defined gestures. In particular, holding Shift after
@@ -1779,6 +1908,8 @@ fn request_palette_enter(
         palette.request_confirm();
     } else if quick && modifiers == egui::Modifiers::SHIFT {
         palette.request_copy_json();
+    } else if quick && modifiers == egui::Modifiers::ALT {
+        palette.request_copy_marked();
     } else if modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.mac_cmd {
         if quick {
             palette.request_copy_matches();
@@ -1788,40 +1919,69 @@ fn request_palette_enter(
     }
 }
 
-// Some window systems deliver Alt+digit both as a key and as text. Strip
-// only its paired digit before TextEdit applies this batch to the filter.
+// Some window systems deliver Alt+digit or Alt+M as a key and as text.
+// Only remove the paired character immediately following the shortcut.
 fn take_palette_keys(
     events: &mut Vec<egui::Event>,
-    quick: bool,
+    keys: &mut PaletteKeys,
     mut take: impl FnMut(&egui::Event),
 ) {
-    use egui::Event;
-    let mut pending_digit = None;
+    use egui::{Event, Key, Modifiers};
+    let mut paired_digit = None;
+    let mut paired_mark = false;
     events.retain(|event| {
+        // The physical M key can emit a different character on other layouts.
+        if std::mem::take(&mut paired_mark) && matches!(event, Event::Text(_)) {
+            return false;
+        }
+        if let (Some(byte), Event::Text(text)) = (paired_digit.take(), event) {
+            return text.as_bytes() != [byte];
+        }
         match event {
-            Event::Key { pressed: true, .. } => {
-                pending_digit = quick_select_digit(event)
-                    .filter(|_| quick)
-                    .map(|slot| b'1' + slot as u8);
-                let refresh = quick
-                    && matches!(
-                        event,
-                        Event::Key {
-                            key: egui::Key::F5,
-                            ..
+            Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                repeat,
+                ..
+            } => {
+                if keys.quick && *key == Key::M {
+                    let mark = keys.toggle_mark && *modifiers == Modifiers::ALT;
+                    keys.mark_held = mark || (*repeat && keys.mark_held);
+                    if keys.mark_held {
+                        paired_mark = true;
+                        if !repeat {
+                            take(event);
                         }
-                    );
-                if refresh || pending_digit.is_some() || command_palette_owns_key(event) {
+                        return false;
+                    }
+                }
+                if keys.quick
+                    && *key == Key::Enter
+                    && *modifiers == Modifiers::ALT
+                    && !keys.copy_marked
+                {
+                    return true;
+                }
+                paired_digit = quick_select_digit(event)
+                    .filter(|_| keys.quick)
+                    .map(|slot| b'1' + slot as u8);
+                if (keys.quick && *key == Key::F5)
+                    || paired_digit.is_some()
+                    || command_palette_owns_key(event)
+                {
                     take(event);
                     return false;
                 }
             }
-            Event::Text(text) => {
-                if let Some(digit) = pending_digit.take() {
-                    return text.as_bytes() != [digit];
-                }
+            Event::Key {
+                key: Key::M,
+                pressed: false,
+                ..
             }
-            Event::Ime(_) | Event::Paste(_) | Event::WindowFocused(_) => pending_digit = None,
+            | Event::WindowFocused(false) => {
+                keys.mark_held = false;
+            }
             _ => {}
         }
         true
@@ -3151,22 +3311,27 @@ impl TerminalApp {
     }
 
     pub(crate) fn finish_quick_select(&mut self, ctx: &egui::Context, text: String) {
-        let current = self.quick_select_source_is_current();
+        if !self.quick_select_source_is_current() {
+            self.set_status("The source pane changed. Reopen Quick Select.");
+        } else {
+            let result = self
+                .clipboard
+                .as_ref()
+                .map(|clipboard| clipboard.copy(&text));
+            match &result {
+                Some(Ok(())) => {
+                    self.set_status(format!("Copied {} characters", text.chars().count()))
+                }
+                Some(Err(error)) => self.set_status(format!("Copy failed: {error}")),
+                None => self.set_status("Clipboard is unavailable"),
+            }
+            if !matches!(result, Some(Ok(()))) {
+                self.command_palette.note_quick_copy_failure(ctx);
+                return;
+            }
+        }
         self.command_palette.close();
         self.restore_palette_focus(ctx);
-        if !current {
-            self.set_status("The source pane changed. Reopen Quick Select.");
-            return;
-        }
-        match self
-            .clipboard
-            .as_ref()
-            .map(|clipboard| clipboard.copy(&text))
-        {
-            Some(Ok(())) => self.set_status(format!("Copied {} characters", text.chars().count())),
-            Some(Err(error)) => self.set_status(format!("Copy failed: {error}")),
-            None => self.set_status("Clipboard is unavailable"),
-        }
     }
 
     pub(crate) fn open_command_palette(&mut self, ctx: &egui::Context) {
@@ -3713,8 +3878,12 @@ impl TerminalApp {
         // Once the palette owns these presses, neither the underlying skin
         // settings nor a focused work-card composer may act on the same keys.
         let quick = self.command_palette.quick_select.is_some();
-        let (palette_events, claim_enter) = take_palette_batch(&mut self.frame_events, quick);
-        ctx.input_mut(|input| take_palette_keys(&mut input.events, quick, |_| {}));
+        let (palette_events, claim_enter) = take_palette_input(
+            ctx,
+            &mut self.command_palette,
+            &self.keybindings,
+            &mut self.frame_events,
+        );
         if claim_enter {
             self.claim_enter_for_prompt_recall();
         }
@@ -3763,6 +3932,10 @@ impl TerminalApp {
                 egui::Key::N if ctrl_only => self.command_palette.select_next(),
                 egui::Key::Home if ctrl_only => self.command_palette.select_first(),
                 egui::Key::End if ctrl_only => self.command_palette.select_last(),
+                egui::Key::M if quick && !repeat => {
+                    self.command_palette.request_toggle_mark();
+                    break;
+                }
                 egui::Key::Enter if *repeat => {}
                 egui::Key::Enter => {
                     // Text/paste/IME in this batch has not reached TextEdit yet.
@@ -5160,10 +5333,13 @@ mod tests {
         };
         let edit = Event::Text("界".into());
         let mut events = vec![refresh.clone(), edit.clone()];
-        take_palette_keys(&mut events, false, |_| panic!("command palette took F5"));
+        take_palette_keys(&mut events, &mut PaletteKeys::default(), |_| {
+            panic!("command palette took F5")
+        });
         assert_eq!(events, vec![refresh.clone(), edit.clone()]);
         let mut taken = Vec::new();
-        take_palette_keys(&mut events, true, |event| taken.push(event.clone()));
+        let mut keys = PaletteKeys::quick(&keybindings::KeyBindings::new(), false);
+        take_palette_keys(&mut events, &mut keys, |event| taken.push(event.clone()));
         assert_eq!(taken, vec![refresh]);
         assert_eq!(events, vec![edit]);
     }
@@ -5196,12 +5372,13 @@ mod tests {
             Event::Text("path".into()),
         ];
         let original = events.clone();
-        take_palette_keys(&mut events, false, |_| {
+        take_palette_keys(&mut events, &mut PaletteKeys::default(), |_| {
             panic!("command palette must ignore Alt+3")
         });
         assert_eq!(events, original);
         let mut taken = Vec::new();
-        take_palette_keys(&mut events, true, |event| taken.push(event.clone()));
+        let mut keys = PaletteKeys::quick(&keybindings::KeyBindings::new(), false);
+        take_palette_keys(&mut events, &mut keys, |event| taken.push(event.clone()));
         assert_eq!(taken, vec![alt; 4]);
         assert_eq!(
             events,
@@ -5214,6 +5391,133 @@ mod tests {
                 Event::Text("path".into())
             ]
         );
+    }
+
+    #[test]
+    fn quick_mark_claims_paired_text_and_repeats_until_release() {
+        use egui::{Event, Key, Modifiers};
+        let mark = key_press(Key::M, Modifiers::ALT);
+        let plain = key_press(Key::M, Modifiers::NONE);
+        let text = Event::Text("m".into());
+        let mut keys = PaletteKeys::quick(&keybindings::KeyBindings::new(), false);
+        let mut events = vec![mark.clone(), Event::Text("µ".into()), text.clone()];
+        assert_eq!(
+            take_palette_batch(&mut events, &mut keys),
+            (vec![mark], false)
+        );
+        assert_eq!(events, std::slice::from_ref(&text));
+        let release = key_release(Key::M, Modifiers::NONE);
+        let mut events = vec![
+            key_repeat(Key::M, Modifiers::ALT),
+            text.clone(),
+            key_repeat(Key::M, Modifiers::NONE),
+            text.clone(),
+            release.clone(),
+            plain.clone(),
+            text.clone(),
+        ];
+        assert_eq!(take_palette_batch(&mut events, &mut keys), (vec![], false));
+        assert_eq!(events, [release, plain, text]);
+        assert!(!keys.mark_held);
+    }
+
+    #[test]
+    fn quick_marks_respect_each_custom_binding_and_cancel_ambiguous_batches() {
+        use egui::{Key, Modifiers};
+        for (key, chord) in [(Key::M, "alt+m"), (Key::Enter, "alt+return")] {
+            let mut bindings = keybindings::KeyBindings::default_bindings();
+            let press = key_press(key, Modifiers::ALT);
+            let mut events = vec![press.clone()];
+            let mut keys = PaletteKeys::quick(&bindings, false);
+            assert_eq!(
+                take_palette_batch(&mut events, &mut keys).0,
+                std::slice::from_ref(&press)
+            );
+            for conflict in [
+                key_press(Key::Tab, Modifiers::SHIFT),
+                key_press(Key::Num1, Modifiers::ALT),
+                key_press(Key::Enter, Modifiers::CTRL),
+                key_press(Key::Enter, Modifiers::ALT),
+                key_press(Key::M, Modifiers::ALT),
+            ] {
+                let mut events = vec![conflict, press.clone()];
+                let (actions, claimed) = take_palette_batch(&mut events, &mut keys);
+                assert!(actions.is_empty());
+                assert!(claimed || key != Key::Enter);
+            }
+            let refresh = key_press(Key::F5, Modifiers::NONE);
+            let mut events = vec![press.clone(), refresh.clone()];
+            assert_eq!(take_palette_batch(&mut events, &mut keys).0, [refresh]);
+            bindings
+                .bindings
+                .insert(chord.into(), "session:next".into());
+            let mut keys = PaletteKeys::quick(&bindings, false);
+            let mut events = vec![press.clone()];
+            assert_eq!(take_palette_batch(&mut events, &mut keys), (vec![], false));
+            assert_eq!(events, [press]);
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn quick_select_leaves_only_plain_enter_for_its_focused_control() {
+        use egui::{Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut palette = crate::command_palette::CommandPalette::new();
+        palette.open();
+        let mut picker = crate::quick_select::QuickSelect::new();
+        picker.scan("./item");
+        palette.set_quick_select(1, picker);
+        let mut bindings = keybindings::KeyBindings::new();
+        bindings
+            .bindings
+            .insert("alt+return".into(), "session:next".into());
+        let enter = key_press(Key::Enter, Modifiers::NONE);
+        for (events, click) in [
+            (vec![], false),
+            (vec![], false),
+            (vec![key_press(Key::Enter, Modifiers::ALT)], false),
+            (vec![key_repeat(Key::Enter, Modifiers::NONE)], false),
+            (vec![key_release(Key::Enter, Modifiers::NONE)], false),
+            (vec![enter.clone()], true),
+            (vec![key_release(Key::Enter, Modifiers::NONE)], false),
+            (
+                vec![egui::Event::Ime(egui::ImeEvent::Disabled), enter.clone()],
+                true,
+            ),
+            (vec![key_release(Key::Enter, Modifiers::NONE)], false),
+            (vec![enter, egui::Event::Ime(egui::ImeEvent::Enabled)], true),
+        ] {
+            let mut clicked = false;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut events = ui.input(|input| input.events.clone());
+                    let (actions, claimed) =
+                        take_palette_input(ui.ctx(), &mut palette, &bindings, &mut events);
+                    assert!(actions
+                        .iter()
+                        .all(|event| matches!(event, egui::Event::Key { repeat: true, .. })));
+                    if ui.input(|input| input.key_pressed(Key::Enter)) {
+                        assert!(claimed);
+                    }
+                    egui::Window::new("Quick Select")
+                        .id(palette.window_id())
+                        .show(ui.ctx(), |ui| {
+                            palette.query_edit(ui);
+                            let button = ui.button("Mark all");
+                            clicked |= button.clicked();
+                            button.request_focus();
+                        });
+                    assert_eq!(palette.take_confirm_action(), None);
+                },
+            );
+            output.textures_delta.clear();
+            assert_eq!(clicked, click);
+        }
     }
 
     #[test]
@@ -5269,13 +5573,16 @@ mod tests {
         for modifiers in [Modifiers::NONE, Modifiers::SHIFT] {
             let tab = key_press(Key::Tab, modifiers);
             let mut events = vec![tab.clone(), key_press(Key::Enter, Modifiers::NONE)];
-            let (actions, claimed) = take_palette_batch(&mut events, false);
+            let (actions, claimed) = take_palette_batch(&mut events, &mut PaletteKeys::default());
             assert!(claimed && actions.is_empty());
             assert_eq!(events, [tab]);
         }
         let enter = key_press(Key::Enter, Modifiers::NONE);
         let mut events = vec![enter.clone()];
-        assert_eq!(take_palette_batch(&mut events, false), (vec![enter], true));
+        assert_eq!(
+            take_palette_batch(&mut events, &mut PaletteKeys::default()),
+            (vec![enter], true)
+        );
         assert!(events.is_empty());
     }
 
@@ -5315,6 +5622,15 @@ mod tests {
         let mut picker = crate::quick_select::QuickSelect::new();
         picker.scan("./old.rs:12 ./new.rs:13");
         palette.set_quick_select(1, picker);
+        request_palette_enter(&mut palette, egui::Modifiers::ALT);
+        assert_eq!(palette.take_confirm_action(), None);
+        palette.request_toggle_mark();
+        assert_eq!(palette.take_confirm_action(), None);
+        request_palette_enter(&mut palette, egui::Modifiers::ALT);
+        assert_eq!(
+            palette.take_confirm_action(),
+            Some(PaletteAction::QuickCopy("./old.rs:12".into()))
+        );
         request_palette_enter(&mut palette, egui::Modifiers::CTRL);
         assert_eq!(
             palette.take_confirm_action(),

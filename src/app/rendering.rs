@@ -159,6 +159,300 @@ fn quick_select_row(
         .response
 }
 
+/// The same copy choices appear in a single menu in small windows.
+fn quick_copy_buttons(
+    ui: &mut egui::Ui,
+    picker: &crate::quick_select::QuickSelect,
+    marked_only: bool,
+    copy_key: bool,
+) -> Option<String> {
+    let (enabled, lines, lines_hint, json, json_hint) = if marked_only {
+        (
+            picker.visible_marked_count() > 0,
+            "Copy marked",
+            if copy_key {
+                "Copy visible marked values, one per line (Alt+Enter)"
+            } else {
+                "Copy visible marked values, one per line"
+            },
+            "Marked JSON",
+            "Copy visible marked values as a JSON array",
+        )
+    } else {
+        (
+            picker.len() > 0,
+            "Copy matches",
+            "Copy all filtered results, one per line (Ctrl+Enter)",
+            "Copy JSON",
+            "Copy all filtered values as a JSON array (Shift+Enter)",
+        )
+    };
+    let text_clicked = ui
+        .add_enabled(enabled, egui::Button::new(lines))
+        .on_hover_text(lines_hint)
+        .clicked();
+    let json_clicked = ui
+        .add_enabled(enabled, egui::Button::new(json))
+        .on_hover_text(json_hint)
+        .clicked();
+    match (text_clicked, json_clicked, marked_only) {
+        (true, false, true) => picker.copy_marked(),
+        (false, true, true) => picker.copy_marked_json(),
+        (true, false, false) => picker.copy_all(),
+        (false, true, false) => picker.copy_json(),
+        _ => None,
+    }
+}
+
+/// Keep row actions tied to an item in this snapshot. Bulk gestures also
+/// belong to the query and marks the user saw on pointer-down.
+fn quick_select_results(
+    ui: &mut egui::Ui,
+    palette: &mut command_palette::CommandPalette,
+    keys: &crate::keybindings::KeyBindings,
+    compact: bool,
+    pointer_moved: bool,
+) -> (Option<usize>, Option<String>) {
+    let scroll = palette.take_scroll_to_selected();
+    let window = palette.quick_results_id();
+    let filter = window.with(&palette.search_query);
+    let selected = palette.selected_index;
+    let Some((_, picker)) = &mut palette.quick_select else {
+        return (None, None);
+    };
+    let mut hovered = None;
+    let mut copy = None;
+    let mut refocus = false;
+    let total = picker.marked_count();
+    let marked = picker.visible_marked_count();
+    let shortcuts = super::input::PaletteKeys::quick(keys, false);
+    let mark_key = shortcuts.toggle_mark;
+    let copy_key = shortcuts.copy_marked;
+    let font_size = crate::theme::workspace_font_size(ui);
+    let collapsed =
+        ui.available_width() < 26.0 * font_size || ui.available_height() < 12.0 * font_size;
+    let short = ui.available_height() < 10.0 * font_size;
+    let totals = if total > marked {
+        format!("{marked} marked here · {} hidden", total - marked)
+    } else {
+        format!("{marked} marked")
+    };
+    let gesture = filter.with(("marks", picker.mark_key()));
+    ui.push_id(gesture, |ui| {
+        ui.horizontal(|ui| {
+            let mut marks = |ui: &mut egui::Ui| {
+                if ui
+                    .add_enabled(marked < picker.len(), egui::Button::new("Mark all"))
+                    .on_hover_text("Mark all filtered results and keep hidden marks")
+                    .clicked()
+                {
+                    picker.mark_visible();
+                    refocus = true;
+                }
+                if ui
+                    .add_enabled(total > 0, egui::Button::new("Clear"))
+                    .on_hover_text("Clear all marks, including hidden ones")
+                    .clicked()
+                {
+                    picker.clear_marks();
+                    refocus = true;
+                }
+                if collapsed && refocus {
+                    ui.close();
+                }
+            };
+            if collapsed {
+                egui::Popup::menu(&ui.button("Marks"))
+                    .id(window.with("marks-menu"))
+                    .show(|ui| {
+                        ui.push_id(gesture, marks);
+                    });
+                egui::Popup::menu(&ui.button("Copy"))
+                    .id(window.with("copy-menu"))
+                    .show(|ui| {
+                        ui.push_id(gesture, |ui| {
+                            let subset = quick_copy_buttons(ui, picker, true, copy_key);
+                            ui.separator();
+                            copy = subset.or(quick_copy_buttons(ui, picker, false, copy_key));
+                            if copy.is_some() {
+                                ui.close();
+                            }
+                        });
+                    });
+                if short && palette.quick_copy_failed {
+                    let failure = if ui.available_width() < 6.0 * font_size {
+                        "Failed"
+                    } else {
+                        "Copy failed"
+                    };
+                    ui.colored_label(ui.visuals().error_fg_color, failure)
+                        .on_hover_text("Marks kept. Check the clipboard and try copying again.");
+                    return;
+                }
+                let summary = if ui.available_width() < 6.0 * font_size {
+                    format!("{marked}/{total}")
+                } else if total > marked {
+                    format!("{marked}/{total} marked")
+                } else {
+                    totals.clone()
+                };
+                ui.add(egui::Label::new(summary).truncate())
+                    .on_hover_text(format!("{totals} · {}", picker.status()));
+            } else {
+                marks(ui);
+                copy = quick_copy_buttons(ui, picker, true, copy_key);
+                ui.add(egui::Label::new(egui::RichText::new(&totals).weak()).truncate())
+                    .on_hover_text(totals);
+            }
+        });
+    });
+    ui.separator();
+    let gap = ui.spacing().item_spacing.y;
+    let line = ui.spacing().interact_size.y;
+    let details_height = if compact || collapsed {
+        0.0
+    } else {
+        ui.text_style_height(&egui::TextStyle::Small) + gap
+    };
+    let footer = if short {
+        0.0
+    } else {
+        line + 3.0 * gap + 6.0 + details_height
+    };
+    let list_height = (ui.available_height() - footer).max(1.0);
+    let size = egui::vec2(ui.available_width(), list_height);
+    let scroll = scroll
+        || ui.ctx().data_mut(|data| {
+            let id = window.with("quick-select-size");
+            let changed = data.get_temp::<egui::Vec2>(id) != Some(size);
+            data.insert_temp(id, size);
+            changed
+        });
+    let mut toggle = None;
+    egui::ScrollArea::vertical()
+        .id_salt(window)
+        .min_scrolled_height(1.0)
+        .max_height(list_height)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            if picker.len() == 0 {
+                ui.add_space((list_height * 0.2).min(24.0));
+                ui.vertical_centered(|ui| {
+                    ui.weak(
+                        picker
+                            .filter_hint()
+                            .unwrap_or("No matching paths, URLs, addresses, hashes or UUIDs"),
+                    );
+                });
+            }
+            for (pos, (id, item)) in picker.results().enumerate() {
+                let active = pos == selected;
+                ui.horizontal(|ui| {
+                    let mut checked = picker.is_marked(id);
+                    let mark = ui
+                        .scope_builder(egui::UiBuilder::new().id(window.with(("mark", id))), |ui| {
+                            ui.checkbox(&mut checked, "")
+                        })
+                        .inner;
+                    ui.ctx().accesskit_node_builder(mark.id, |node| {
+                        node.set_label(format!("Mark {}", item.value));
+                    });
+                    if mark.changed() {
+                        toggle = Some(id);
+                    }
+                    let mark_focused = mark.gained_focus();
+                    mark.on_hover_text(if mark_key {
+                        "Toggle mark (Alt+M)"
+                    } else {
+                        "Toggle mark"
+                    });
+                    let row = ui
+                        .vertical(|ui| quick_select_row(ui, item, pos, active, compact))
+                        .inner;
+                    let response = ui
+                        .interact(row.rect, window.with(("quick", id)), egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            ui.is_enabled(),
+                            format!("Copy {}", item.value),
+                        )
+                    });
+                    if response.has_focus() {
+                        ui.painter().rect_stroke(
+                            row.rect,
+                            6.0,
+                            ui.visuals().selection.stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let gained_focus = mark_focused || response.gained_focus();
+                    if gained_focus || (active && scroll) {
+                        row.scroll_to_me(Some(if row.rect.height() > list_height {
+                            egui::Align::Min
+                        } else {
+                            egui::Align::Center
+                        }));
+                    }
+                    if gained_focus || (response.hovered() && pointer_moved) {
+                        hovered = Some(pos);
+                    }
+                    if response.clicked() {
+                        copy = picker.copy_row(id);
+                    }
+                });
+            }
+        });
+    if let Some(id) = toggle {
+        refocus |= picker.toggle_mark(id);
+    }
+    if refocus {
+        if let Some(id) = palette.query_widget_id {
+            ui.memory_mut(|memory| memory.request_focus(id));
+        }
+        ui.ctx().request_repaint();
+    }
+    if short {
+        return (hovered, copy);
+    }
+    ui.separator();
+    ui.push_id(filter, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if !ui.is_enabled() {
+                ui.weak("Finish or edit the search");
+            } else if palette.quick_copy_failed && picker.filter_error().is_none() {
+                ui.colored_label(ui.visuals().error_fg_color, "Copy failed · Retry")
+                    .on_hover_text("Marks kept. Check the clipboard and try copying again.");
+            } else {
+                ui.weak(picker.status());
+            }
+            if !collapsed {
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+                    |ui| {
+                        if let Some(value) = quick_copy_buttons(ui, picker, false, copy_key) {
+                            copy = Some(value);
+                        }
+                    },
+                );
+            }
+        });
+    });
+    if !compact && !collapsed {
+        let mark = if mark_key { "Alt+M Mark · " } else { "" };
+        let marked_copy = if copy_key {
+            "Alt+Enter Copy marked · "
+        } else {
+            ""
+        };
+        ui.small(format!(
+            "↑↓ Navigate · {mark}{marked_copy}Enter Copy · F5 Refresh · Esc Close"
+        ));
+    }
+    (hovered, copy)
+}
+
 // Find owns Enter/Shift+Enter for match navigation, not text submission.
 fn find_query_edit(ui: &mut egui::Ui, query: &mut String, refocus: bool) -> egui::Response {
     let id = ui.make_persistent_id("terminal-find-query");
@@ -5136,8 +5430,13 @@ impl TerminalApp {
         if self.command_palette.is_open {
             let screen_rect = ctx.viewport_rect();
             let palette_width = (screen_rect.width() - 32.0).clamp(1.0, 720.0);
-            let palette_top = (screen_rect.height() * 0.10).clamp(8.0, 48.0);
-            let palette_height = (screen_rect.height() - palette_top - 20.0).clamp(1.0, 520.0);
+            let (palette_top, bottom) =
+                if self.command_palette.quick_select.is_some() && screen_rect.height() < 300.0 {
+                    (8.0, 8.0)
+                } else {
+                    ((screen_rect.height() * 0.10).clamp(8.0, 48.0), 20.0)
+                };
+            let palette_height = (screen_rect.height() - palette_top - bottom).clamp(1.0, 520.0);
             let ask_ai_mode = self.command_palette.ask_ai_mode();
 
             egui::Window::new("Command Palette")
@@ -5152,7 +5451,9 @@ impl TerminalApp {
                     // 搜索输入框
                     ui.horizontal(|ui| {
                         if self.command_palette.quick_select.is_some() {
-                            ui.strong("Quick Select");
+                            if ui.available_width() >= 26.0 * crate::theme::workspace_font_size(ui) {
+                                ui.strong("Quick Select");
+                            }
                             quick_refresh = ui.small_button("Refresh")
                                 .on_hover_text("Refresh terminal snapshot (F5)")
                                 .clicked();
@@ -5184,77 +5485,13 @@ impl TerminalApp {
                     }
                     let list_height = (ui.available_height() - 1.8 * font_size).max(1.0);
                     if self.command_palette.quick_select.is_some() {
-                        let scroll = self.command_palette.take_scroll_to_selected();
-                        let selected = self.command_palette.selected_index;
-                        let window = self.command_palette.quick_results_id();
-                        let list_height = (list_height - 1.7 * font_size).max(1.0);
-                        let scroll = scroll || ctx.data_mut(|data| {
-                            let id = window.with("quick-select-size");
-                            let size = egui::vec2(palette_width, list_height);
-                            let changed = data.get_temp::<egui::Vec2>(id) != Some(size);
-                            data.insert_temp(id, size);
-                            changed
-                        });
-                        if let Some((_, picker)) = &self.command_palette.quick_select {
-                            egui::ScrollArea::vertical()
-                                .id_salt(window)
-                                .max_height(list_height)
-                                .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.y = 3.0;
-                                    if picker.len() == 0 {
-                                        ui.add_space(24.0);
-                                        ui.vertical_centered(|ui| {
-                                            ui.weak(picker.filter_hint().unwrap_or(
-                                                "No matching paths, URLs, addresses, hashes or UUIDs",
-                                            ));
-                                        });
-                                    }
-                                    for (pos, (id, item)) in picker.results().enumerate() {
-                                        let active = pos == selected;
-                                        let row = quick_select_row(ui, item, pos, active, compact_palette);
-                                        if active && scroll {
-                                            row.scroll_to_me(Some(if row.rect.height() > list_height {
-                                                egui::Align::Min
-                                            } else {
-                                                egui::Align::Center
-                                            }));
-                                        }
-                                        let response = ui.interact(row.rect, window.with(("quick", id)), egui::Sense::click())
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                        if response.hovered() && palette_pointer_moved {
-                                            hovered_palette_index = Some(pos);
-                                        }
-                                        if response.clicked() {
-                                            quick_copy = picker.copy_row(id);
-                                        }
-                                    }
-                                });
-                            ui.separator();
-                            ui.push_id(window, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    if ready {
-                                        ui.weak(picker.status());
-                                    } else {
-                                        ui.weak("Finish or edit the search");
-                                    }
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true), |ui| {
-                                        if ui.add_enabled(picker.len() > 0, egui::Button::new("Copy matches"))
-                                            .on_hover_text("Copy all filtered results, one per line (Ctrl+Enter)")
-                                            .clicked() {
-                                            quick_copy = picker.copy_all();
-                                        }
-                                        if ui.add_enabled(picker.len() > 0, egui::Button::new("Copy JSON"))
-                                            .on_hover_text("Copy filtered values as a JSON array (Shift+Enter)")
-                                            .clicked() {
-                                            quick_copy = picker.copy_json();
-                                        }
-                                    });
-                                });
-                            });
-                            if !compact_palette {
-                                ui.small("F5 Refresh · ↑↓ Navigate · Enter Copy · Ctrl+Enter Copy matches · Shift+Enter JSON · Esc Close");
-                            }
-                        }
+                        (hovered_palette_index, quick_copy) = quick_select_results(
+                            ui,
+                            &mut self.command_palette,
+                            &self.keybindings,
+                            compact_palette,
+                            palette_pointer_moved,
+                        );
                         return;
                     }
                     let ask_ai_mode = self.command_palette.ask_ai_mode();
@@ -7517,6 +7754,168 @@ mod tests {
         let mut output = ctx.run_ui(input, f);
         output.textures_delta.clear();
         output
+    }
+
+    fn quick_select_frame(
+        ctx: &egui::Context,
+        palette: &mut command_palette::CommandPalette,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, Option<String>) {
+        quick_select_frame_at(ctx, palette, events, egui::vec2(440.0, 280.0))
+    }
+
+    fn quick_select_frame_at(
+        ctx: &egui::Context,
+        palette: &mut command_palette::CommandPalette,
+        events: Vec<egui::Event>,
+        size: egui::Vec2,
+    ) -> (egui::FullOutput, Option<String>) {
+        let mut copied = None;
+        let keys = crate::keybindings::KeyBindings::new();
+        let output = run_frame(
+            ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                palette.query_edit(ui);
+                if !palette.query_ready(ui.ctx()) {
+                    ui.disable();
+                }
+                copied = quick_select_results(ui, palette, &keys, true, false).1;
+            },
+        );
+        (output, copied)
+    }
+
+    fn quick_button(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        let update = output.platform_output.accesskit_update.as_ref().unwrap();
+        let rect = update
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label))
+            .unwrap_or_else(|| panic!("missing {label}"))
+            .1
+            .bounds()
+            .unwrap();
+        egui::pos2(
+            (rect.x0 + rect.x1) as f32 / 2.0,
+            (rect.y0 + rect.y1) as f32 / 2.0,
+        )
+    }
+
+    fn quick_pointer(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    #[test]
+    fn quick_select_checkboxes_refocus_query_and_keep_row_copy_separate() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut palette = command_palette::CommandPalette::new();
+        palette.open();
+        let mut picker = crate::quick_select::QuickSelect::new();
+        picker.scan("./main.rs ./test.py");
+        palette.set_quick_select(1, picker);
+        quick_select_frame(&ctx, &mut palette, vec![]);
+        let output = quick_select_frame(&ctx, &mut palette, vec![]).0;
+        let mark = quick_button(&output, "Mark ./test.py");
+        let click = |palette: &mut command_palette::CommandPalette, pos| {
+            assert!(quick_select_frame(&ctx, palette, quick_pointer(pos, true))
+                .1
+                .is_none());
+            quick_select_frame(&ctx, palette, quick_pointer(pos, false)).1
+        };
+        assert_eq!(click(&mut palette, mark), None);
+        assert!(ctx.memory(|m| m.has_focus(palette.query_widget_id.unwrap())));
+        let output = quick_select_frame(&ctx, &mut palette, vec![]).0;
+        assert_eq!(
+            click(&mut palette, quick_button(&output, "Marked JSON")).as_deref(),
+            Some(r#"["./test.py"]"#)
+        );
+        assert_eq!(click(&mut palette, quick_button(&output, "Mark all")), None);
+        assert_eq!(palette.quick_select.as_ref().unwrap().1.marked_count(), 2);
+        palette.set_query("ext:rs");
+        let output = quick_select_frame(&ctx, &mut palette, vec![]).0;
+        assert_eq!(
+            click(&mut palette, quick_button(&output, "Copy marked")).as_deref(),
+            Some("./main.rs")
+        );
+        assert_eq!(click(&mut palette, quick_button(&output, "Clear")), None);
+        assert_eq!(palette.quick_select.as_ref().unwrap().1.marked_count(), 0);
+        let row = quick_button(&output, "Mark ./main.rs") + egui::vec2(64.0, 0.0);
+        assert_eq!(click(&mut palette, row).as_deref(), Some("./main.rs"));
+    }
+
+    #[test]
+    fn quick_select_small_view_keeps_rows_and_both_copy_scopes_reachable() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut palette = command_palette::CommandPalette::new();
+        palette.open();
+        let mut picker = crate::quick_select::QuickSelect::new();
+        picker.scan("./main.rs ./test.py");
+        palette.set_quick_select(1, picker);
+        let size = egui::vec2(240.0, 160.0);
+        let mut frame = |events| quick_select_frame_at(&ctx, &mut palette, events, size);
+        frame(vec![]);
+        for (button, action, expected) in [
+            ("Marks", "Mark all", None),
+            ("Copy", "Copy marked", Some("./main.rs\n./test.py")),
+            ("Copy", "Copy JSON", Some(r#"["./main.rs","./test.py"]"#)),
+        ] {
+            let output = frame(vec![]).0;
+            let row = quick_button(&output, "Mark ./main.rs");
+            let menu = quick_button(&output, button);
+            assert!(row.y > menu.y && row.y < size.y);
+            frame(quick_pointer(menu, true));
+            frame(quick_pointer(menu, false));
+            frame(vec![]);
+            let item = quick_button(&frame(vec![]).0, action);
+            assert!(egui::Rect::from_min_size(egui::Pos2::ZERO, size).contains(item));
+            frame(quick_pointer(item, true));
+            let copied = frame(quick_pointer(item, false)).1;
+            assert_eq!(copied.as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn quick_select_bulk_click_cannot_follow_a_different_mark_or_filter() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut palette = command_palette::CommandPalette::new();
+        palette.open();
+        let mut picker = crate::quick_select::QuickSelect::new();
+        picker.scan("./main.rs ./test.py");
+        palette.set_quick_select(1, picker);
+        palette.quick_select.as_mut().unwrap().1.toggle_mark(0);
+        quick_select_frame(&ctx, &mut palette, vec![]);
+        for change_query in [false, true] {
+            let output = quick_select_frame(&ctx, &mut palette, vec![]).0;
+            let pos = quick_button(&output, "Copy marked");
+            quick_select_frame(&ctx, &mut palette, quick_pointer(pos, true));
+            if change_query {
+                palette.set_query("type:path");
+            } else {
+                let picker = &mut palette.quick_select.as_mut().unwrap().1;
+                picker.toggle_mark(0);
+                picker.toggle_mark(1);
+            }
+            assert_eq!(
+                quick_select_frame(&ctx, &mut palette, quick_pointer(pos, false)).1,
+                None
+            );
+        }
     }
 
     fn find_focus_frame(

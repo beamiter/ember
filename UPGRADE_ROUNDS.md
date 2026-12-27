@@ -1082,3 +1082,19 @@ query answers, control handling and resize.
      skips impossible fuzzy matches before scoring. Help offers category
      buttons, a clear action, Chinese aliases and separate key labels that
      wrap between shortcuts.
+
+204. **Quick Select subsets** — mark individual paths, links and other
+     values across filter changes. Copy the visible marked values as lines
+     or JSON in display order. A new snapshot retires old marks. An empty
+     selection leaves the clipboard untouched.
+
+205. **Keyboard and pointer controls** — Alt+M toggles the highlighted
+     result and Alt+Enter copies the marked subset. Custom bindings take
+     precedence. A checkbox and its adjacent copy target have separate
+     accessible labels and focus follows keyboard navigation. Small windows
+     group actions under Marks and Copy. Help lists the local shortcuts.
+
+206. **Clipboard retries** — a failed Quick Select write preserves the
+     filter and marks for a retry. A changed source pane still cancels the
+     operation. A pending click on either marked-copy button cannot
+     transfer to a new filter or a different marked set.

@@ -67,6 +67,11 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 | `Ctrl+Shift+/` | 打开快捷键帮助。输入 `分类：搜索` 浏览查找操作，或用 `cat:terminal bound:no` 查看尚未绑定的终端命令。切换分类可保留其余条件，点击 **Clear** 清空筛选。 |
 | `Ctrl+Shift+F` | 查找终端输出。在查询框里用 `Alt+Home` 和 `Alt+End` 跳到已收集的首末项，用 `Alt+PageUp` 和 `Alt+PageDown` 跳到上一个或下一个有匹配的行。同一行内用 `Shift+Enter` 和 `Enter` 逐项移动。 |
 | `Ctrl+Shift+H` | 搜索最近的命令记录。`F2` 筛选失败记录，`F3` 按命令和目录去重，`F4` 限定当前目录，`F5` 重新读取，`F6` 按符合筛选条件的运行次数排序。 |
+| `Ctrl+Shift+Space` | 快速提取路径、网址、地址、哈希或 UUID。用 ↑↓ 移动，按 `Alt+M` 勾选或取消勾选，按 `Alt+Enter` 复制当前筛选中的勾选项。 |
+
+例如，从日志里勾选几条文件路径和网址后，输入 `类型：网址`。此时清空筛选，原先勾选的路径会重新出现。保留筛选并点击 **Marked JSON** 则只复制勾选的网址，复制成功后面板关闭。复制失败时保留筛选和勾选，方便重试。
+
+**Mark all** 勾选当前所有匹配项，**Clear** 清除全部勾选，含已隐藏的项目。`F5` 重新读取终端，保留筛选并清空勾选。`Alt+M` 和 `Alt+Enter` 在筛选框聚焦时生效，已有的自定义绑定优先。
 
 有多条查找结果时，在查找框按 `Alt+G` 或点击 **Go to…**，输入编号并按回车即可定位。编号从 1 开始，也支持全角数字。按 `Esc` 返回查找框。总数后有 **+** 时，编号仅涵盖已收集的结果。
 
@@ -1710,7 +1715,23 @@ Press `Ctrl+Shift+Space` to open **Quick Select**. You can also press
 matches from this pane when it opens. Filter by text or type, e.g. `path`,
 `url`, `address`, `hash` or `uuid`. Use ↑/↓ or Page Up/Down, then `Enter`
 to copy. `Alt+1` through `Alt+9` copy the corresponding filtered item.
-`Ctrl+Enter` copies all matches once each, one per line. `Esc` cancels.
+`Ctrl+Enter` copies all matches once each, one per line. `Shift+Enter` copies
+all matches as a JSON array. `Esc` cancels.
+
+To copy a subset, tick the boxes beside the values or press `Alt+M` on each
+highlighted row. Clicking the value itself still copies that one item.
+`Alt+Enter` or **Copy marked** copies the visible marked items in display
+order, one per line. **Marked JSON** copies the same subset as a JSON array.
+Both Alt shortcuts work with focus in the filter and yield to custom bindings.
+
+For example, mark paths and links, then filter by `type:url`. Clearing the
+filter brings the marked paths back. Keep the filter and choose **Marked JSON**
+to copy just the marked links. A successful copy closes the picker. **Mark all**
+adds every filtered result to the selection. **Clear** removes all marks,
+including hidden ones. In a small window, use the **Marks** and **Copy**
+menus. If the clipboard write fails, the picker stays open for another try.
+With no visible marks, copying the subset leaves the clipboard unchanged.
+
 Use space-separated keywords in any order. For example, `type:path src .rs`
 matches only paths containing both `src` and `.rs`. Line anchors such as
 `lib.rs#L7-L9` and visible `sandbox:/mnt/data/…` paths are copied as displayed.
@@ -1831,7 +1852,7 @@ up to 32 recent completed commands. Alternate-screen programs only
 contribute their own grid. The picker scans up to 128 KiB and shows at most
 128 distinct values, skipping tokens over 2,048 bytes.
 The list stays fixed as new text arrives. Press `F5` to refresh this pane,
-keep the filter and select the first match. Refresh clears old results.
+keep the filter and select the first match. Refresh clears old results and marks.
 If the pane is temporarily unavailable, press `F5` to retry.
 A **Limited snapshot** can also mean a line was clipped or had hidden
 text. Links are matched by visible text. The picker never copies an

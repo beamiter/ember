@@ -61,6 +61,62 @@ const HISTORY_KEYS: &[(&str, &str)] = &[
     ),
 ];
 
+type ContextHint = (&'static str, &'static str, &'static [&'static str]);
+
+const QUICK_SELECT_KEYS: &[ContextHint] = &[
+    (
+        "Alt+M",
+        "Mark or unmark the highlighted match",
+        &["勾选或取消勾选当前项"],
+    ),
+    (
+        "Alt+Enter",
+        "Copy only marked matches in the current filter",
+        &["复制可见勾选项"],
+    ),
+    ("Enter", "Copy the highlighted match", &["复制当前项"]),
+    (
+        "Ctrl+Enter",
+        "Copy all filtered matches, one per line",
+        &["逐行复制全部匹配项"],
+    ),
+    (
+        "Shift+Enter",
+        "Copy all filtered matches as JSON",
+        &["复制全部匹配项为 JSON"],
+    ),
+    (
+        "Alt+1..9",
+        "Copy one of the first nine matches by number",
+        &[
+            "按编号复制前九项中的一项",
+            "Alt+2 Alt+3 Alt+4 Alt+5 Alt+6 Alt+7 Alt+8 Alt+9",
+        ],
+    ),
+    ("↑ / Ctrl+P", "Move to the previous match", &["上一项"]),
+    ("↓ / Ctrl+N", "Move to the next match", &["下一项"]),
+    (
+        "PageUp / PageDown",
+        "Move up or down one page",
+        &["向上或向下翻页"],
+    ),
+    (
+        "Ctrl+Home / Ctrl+End",
+        "Jump to the first or last match",
+        &["跳到首项或末项"],
+    ),
+    (
+        "F5",
+        "Refresh the snapshot, keep the filter and clear all marks",
+        &["刷新终端快照，保留筛选条件并清空勾选"],
+    ),
+    (
+        "Esc",
+        "Close Quick Select without copying",
+        &["取消快速提取"],
+    ),
+];
+
 #[derive(Debug, Clone)]
 struct Shortcut {
     category: CommandCategory,
@@ -76,17 +132,21 @@ impl Shortcut {
     fn context_rows(
         category: CommandCategory,
         title: &'static str,
-        aliases: &'static str,
-        hints: impl Iterator<Item = &'static (&'static str, &'static str)>,
+        group_aliases: &'static str,
+        hints: impl Iterator<Item = ContextHint>,
     ) -> impl Iterator<Item = Self> {
-        hints.map(move |&(keys, description)| Self {
+        hints.map(move |(keys, description, aliases)| Self {
             category,
             context: Some(title),
             name: description.to_owned(),
-            aliases: &[],
+            aliases,
             id: String::new(),
             keys: keys.to_owned(),
-            search: format!("{title}\n{aliases}\n{keys}\n{description}").to_ascii_lowercase(),
+            search: format!(
+                "{title}\n{group_aliases}\n{keys}\n{description}\n{}",
+                aliases.join("\n")
+            )
+            .to_ascii_lowercase(),
         })
     }
 }
@@ -142,13 +202,29 @@ impl ShortcutIndex {
                 &b.id,
             ))
         });
-        // Index fixed gestures once alongside the catalog. Only Find's
-        // fallback keys yield to a binding while its query has focus.
+        // The Find fallbacks and Quick Select mark gestures yield to
+        // configured bindings. Other context keys belong to their picker.
+        let english =
+            |&(keys, name): &(&'static str, &'static str)| -> ContextHint { (keys, name, &[]) };
         rows.extend(Shortcut::context_rows(
             CommandCategory::Terminal,
             "Command block selection (context keys)",
             "命令块选择",
-            crate::block_mode::BLOCK_MODE_KEY_HINTS.iter(),
+            crate::block_mode::BLOCK_MODE_KEY_HINTS.iter().map(english),
+        ));
+        rows.extend(Shortcut::context_rows(
+            CommandCategory::Edit,
+            "Quick Select (context keys)",
+            "快速选择 快速提取",
+            QUICK_SELECT_KEYS
+                .iter()
+                .copied()
+                .filter(|(keys, _, _)| match *keys {
+                    "Alt+M" => !bindings.bindings.contains_key("alt+m"),
+                    // The binding router normalizes Enter to "return".
+                    "Alt+Enter" => !bindings.bindings.contains_key("alt+return"),
+                    _ => true,
+                }),
         ));
         rows.extend(Shortcut::context_rows(
             CommandCategory::Search,
@@ -156,13 +232,14 @@ impl ShortcutIndex {
             "查找 搜索",
             FIND_KEYS
                 .iter()
-                .filter(|(keys, _)| !bindings.bindings.contains_key(&keys.to_ascii_lowercase())),
+                .filter(|(keys, _)| !bindings.bindings.contains_key(&keys.to_ascii_lowercase()))
+                .map(english),
         ));
         rows.extend(Shortcut::context_rows(
             CommandCategory::Search,
             "Command history (context keys)",
             "命令历史 历史命令",
-            HISTORY_KEYS.iter(),
+            HISTORY_KEYS.iter().map(english),
         ));
         Self {
             bindings: bindings.clone(),
@@ -243,6 +320,9 @@ impl<'a> ShortcutFilter<'a> {
         let Some(title) = row.aliases.first().filter(|_| localized) else {
             return row.name.as_str().into();
         };
+        if row.context.is_some() {
+            return (*title).into();
+        }
         let mut name = format!("{title} · {}", row.name);
         // Keep the canonical palette label, but show why an alias matched.
         for word in &self.words {
@@ -814,6 +894,16 @@ mod tests {
             ("命令历史 次数：3+", "F6"),
             ("命令历史 Frequent", "F6"),
             ("history under:", "F4"),
+            ("cat:edit quick select F5", "F5"),
+            ("快速提取 ↑", "↑ / Ctrl+P"),
+            ("快速提取 ↓", "↓ / Ctrl+N"),
+            ("快速提取 翻页", "PageUp / PageDown"),
+            ("quick select copy highlighted", "Enter"),
+            ("快速选择 复制 Ctrl+Enter", "Ctrl+Enter"),
+            ("快速提取 复制 JSON", "Shift+Enter"),
+            ("quick select alt+9", "Alt+1..9"),
+            ("分类：编辑 快速提取 勾选 Alt+M", "Alt+M"),
+            ("快速提取 勾选 复制", "Alt+Enter"),
         ] {
             let rows = matches(&index, query);
             assert_eq!(rows.len(), 1, "{query}");
@@ -821,11 +911,47 @@ mod tests {
             assert_eq!(rows[0].keys, keys);
         }
         assert!(matches(&index, "cat:terminal find alt+home").is_empty());
+        assert!(matches(&index, "cat:search 快速提取 复制").is_empty());
         for query in ["bound:yes", "bound:no", "id:block:"] {
             assert!(matches(&index, query)
                 .iter()
                 .all(|row| row.context.is_none()));
         }
+    }
+
+    #[test]
+    fn quick_select_respects_remapped_opener_and_only_defers_mark_shortcuts() {
+        let catalog = CommandPalette::new();
+        let mut bindings = KeyBindings::default_bindings();
+        let index = ShortcutIndex::new(&catalog, &bindings);
+        let quick = |index: &ShortcutIndex| matches(index, "quick select context").len();
+        assert_eq!(quick(&index), QUICK_SELECT_KEYS.len());
+        assert_eq!(
+            matching_ids(&index, "快速提取 bound:yes Ctrl+Shift+Space"),
+            ["edit:quick_select"]
+        );
+
+        let opener = bindings.bindings.remove("ctrl+shift+space").unwrap();
+        bindings.bindings.insert("ctrl+alt+q".into(), opener);
+        for (i, key) in ["Alt+M", "Alt+Enter"].iter().enumerate() {
+            let canonical = jterm_core::keybindings::parse(key).unwrap().canonical();
+            bindings.bindings.insert(canonical, "block:clear".into());
+            let index = ShortcutIndex::new(&catalog, &bindings);
+            assert_eq!(quick(&index), QUICK_SELECT_KEYS.len() - i - 1);
+            assert!(matches(&index, &format!("快速提取 {key}")).is_empty());
+            assert_eq!(
+                matching_ids(&index, &format!("bound:yes {key} id:block:clear")),
+                ["block:clear"]
+            );
+        }
+        bindings.bindings.insert("f5".into(), "block:clear".into());
+        let index = ShortcutIndex::new(&catalog, &bindings);
+        assert_eq!(matches(&index, "快速提取 刷新 F5").len(), 1);
+        assert!(matches(&index, "快速提取 Ctrl+Shift+Space").is_empty());
+        assert_eq!(
+            matching_ids(&index, "id:edit:quick_select Ctrl+Alt+Q"),
+            ["edit:quick_select"]
+        );
     }
 
     #[test]
@@ -1044,6 +1170,22 @@ mod tests {
             assert!(labels.contains(&key), "{key} missing in {labels:?}");
         }
         assert!(labels.iter().any(|label| label == "1 shortcut"));
+        help.query = "快速提取 勾选 复制".into();
+        let labels = frame(&mut help, &bindings, egui::vec2(280.0, 200.0));
+        for expected in [
+            "Quick Select (context keys)",
+            "Alt+Enter",
+            "复制可见勾选项",
+            "1 shortcut",
+        ] {
+            assert!(labels.iter().any(|label| label == expected), "{labels:?}");
+        }
+        bindings
+            .bindings
+            .insert("alt+return".into(), "block:clear".into());
+        let labels = frame(&mut help, &bindings, narrow);
+        assert!(labels.iter().any(|label| label == "0 shortcuts"));
+        assert!(!labels.iter().any(|label| label == "Alt+Enter"));
         assert_eq!(ctx.memory(|m| m.focused()), Some(focus));
     }
 }

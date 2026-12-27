@@ -7,7 +7,8 @@ use std::{
 };
 
 pub(crate) const MAX_BYTES: usize = 128 * 1024;
-const MAX_ITEMS: usize = 128;
+// One bit per stable item ID in the snapshot's mark set.
+const MAX_ITEMS: usize = u128::BITS as usize;
 const MAX_VALUE: usize = 2048;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -533,6 +534,7 @@ pub(crate) struct QuickSelect {
     items: Vec<Item>,
     seen: HashSet<Arc<str>>,
     visible: Vec<usize>,
+    marked: u128,
     remaining: usize,
     limited: bool,
     error: Option<FilterError>,
@@ -544,6 +546,7 @@ impl QuickSelect {
             items: Vec::new(),
             seen: HashSet::new(),
             visible: Vec::new(),
+            marked: 0,
             remaining: MAX_BYTES,
             limited: false,
             error: None,
@@ -969,6 +972,44 @@ impl QuickSelect {
         self.visible.iter().map(|&id| (id, &self.items[id]))
     }
 
+    /// Marks belong to the frozen snapshot. A narrower filter can hide a
+    /// mark, but a stale row action cannot change it while it is hidden.
+    pub fn is_marked(&self, id: usize) -> bool {
+        id < MAX_ITEMS && self.marked & (1 << id) != 0
+    }
+
+    pub fn toggle_mark(&mut self, id: usize) -> bool {
+        if self.visible.binary_search(&id).is_err() {
+            return false;
+        }
+        self.marked ^= 1 << id;
+        true
+    }
+
+    pub fn mark_visible(&mut self) {
+        for &id in &self.visible {
+            self.marked |= 1 << id;
+        }
+    }
+
+    pub fn clear_marks(&mut self) {
+        self.marked = 0;
+    }
+
+    /// Combine with the snapshot and filter identity for pointer gestures.
+    /// Neither the values nor their hashes need to enter the widget ID.
+    pub fn mark_key(&self) -> u128 {
+        self.marked
+    }
+
+    pub fn marked_count(&self) -> usize {
+        self.marked.count_ones() as usize
+    }
+
+    pub fn visible_marked_count(&self) -> usize {
+        self.marked_ids().count()
+    }
+
     pub fn filter_error(&self) -> Option<&'static str> {
         match self.error? {
             FilterError::Unavailable => Some("Snapshot unavailable"),
@@ -1036,31 +1077,52 @@ impl QuickSelect {
         self.copy_row(*self.visible.get(position)?)
     }
 
-    /// Only original, visible values belong in the JSON array. Do not
-    /// overwrite the clipboard with [] while a filter is incomplete.
-    pub fn copy_json(&self) -> Option<String> {
-        if self.visible.is_empty() {
-            return None;
-        }
-        let values: Vec<&str> = self
-            .results()
-            .map(|(_, item)| item.value.as_ref())
-            .collect();
-        serde_json::to_string(&values).ok()
+    /// Filter the original visible order, so changing a query can never
+    /// export a hidden value or reorder the subset by click order.
+    fn marked_ids(&self) -> impl Iterator<Item = usize> + Clone + '_ {
+        self.visible
+            .iter()
+            .copied()
+            .filter(|&id| self.is_marked(id))
+    }
+
+    pub fn copy_marked(&self) -> Option<String> {
+        self.copy_lines(self.marked_ids())
+    }
+
+    pub fn copy_marked_json(&self) -> Option<String> {
+        self.copy_array(self.marked_ids())
     }
 
     pub fn copy_all(&self) -> Option<String> {
-        let separators = self.visible.len().checked_sub(1)?;
-        let bytes = self
-            .results()
-            .map(|(_, item)| item.value.len())
-            .sum::<usize>();
-        let mut text = String::with_capacity(bytes + separators);
-        for (pos, (_, item)) in self.results().enumerate() {
-            if pos != 0 {
+        self.copy_lines(self.visible.iter().copied())
+    }
+
+    pub fn copy_json(&self) -> Option<String> {
+        self.copy_array(self.visible.iter().copied())
+    }
+
+    /// Empty selections must leave the clipboard untouched in both formats.
+    fn copy_array(&self, ids: impl Iterator<Item = usize>) -> Option<String> {
+        let values: Vec<_> = ids.map(|id| self.items[id].value.as_ref()).collect();
+        if values.is_empty() {
+            return None;
+        }
+        serde_json::to_string(&values).ok()
+    }
+
+    fn copy_lines(&self, ids: impl Iterator<Item = usize> + Clone) -> Option<String> {
+        let bytes = ids
+            .clone()
+            .map(|id| self.items[id].value.len() + 1)
+            .sum::<usize>()
+            .checked_sub(1)?;
+        let mut text = String::with_capacity(bytes);
+        for (i, id) in ids.enumerate() {
+            if i != 0 {
                 text.push('\n');
             }
-            text.push_str(&item.value);
+            text.push_str(&self.items[id].value);
         }
         Some(text)
     }
@@ -1933,11 +1995,115 @@ mod tests {
             picker.filter(query);
             assert_eq!(picker.status(), "Snapshot unavailable");
             assert!(picker.filter_hint().unwrap().contains("F5"));
+            picker.mark_visible();
+            assert!(!picker.toggle_mark(0));
+            assert_eq!(picker.marked_count(), 0);
+            assert_eq!(picker.copy_marked(), None);
+            assert_eq!(picker.copy_marked_json(), None);
             assert_eq!(picker.copy_row(0), None);
             assert_eq!(picker.copy_at(0), None);
             assert_eq!(picker.copy_all(), None);
             assert_eq!(picker.copy_json(), None);
         }
+    }
+
+    #[test]
+    fn marked_copy_uses_visible_originals_in_display_order_across_filters() {
+        let mut picker = QuickSelect::new();
+        picker.scan(r#"“C:\My Files\工具.RS” ./skip.txt ./lib.rs:12:4"#);
+        picker.scan_archive("./lib.rs:12:4 ./old.rs", std::iter::empty());
+        picker.scan_archive("./secret.rs ./other.rs", std::iter::once(2..8));
+        assert_eq!(picker.len(), 4);
+        let all = picker.copy_all();
+        let json = picker.copy_json();
+
+        // Mark the oldest first. A repeated value has a single stable ID.
+        picker.filter("来源：历史");
+        let (old, _) = picker.results().next().unwrap();
+        assert_eq!(old, 3);
+        assert!(picker.toggle_mark(old));
+        assert!(!picker.toggle_mark(0));
+        assert_eq!(picker.copy_marked().as_deref(), Some("./old.rs"));
+
+        picker.filter("source:grid ext:rs");
+        assert!(picker.is_marked(old));
+        assert!(!picker.toggle_mark(old));
+        assert_eq!(picker.visible_marked_count(), 0);
+        assert_eq!(picker.copy_marked(), None);
+        assert_eq!(picker.copy_marked_json(), None);
+        picker.mark_visible();
+        picker.mark_visible();
+        assert_eq!(picker.marked_count(), 3);
+        assert_eq!(picker.visible_marked_count(), 2);
+        assert_eq!(
+            picker.copy_marked_json().as_deref(),
+            Some(r#"["C:\\My Files\\工具.RS","./lib.rs:12:4"]"#)
+        );
+
+        picker.filter("");
+        assert_eq!(
+            picker.copy_marked().as_deref(),
+            Some("C:\\My Files\\工具.RS\n./lib.rs:12:4\n./old.rs")
+        );
+        assert_eq!(picker.copy_all(), all);
+        assert_eq!(picker.copy_json(), json);
+        assert_eq!(picker.copy_row(1).as_deref(), Some("./skip.txt"));
+        assert!(picker.toggle_mark(2));
+        assert!(!picker.is_marked(2));
+        assert_eq!(picker.visible_marked_count(), 2);
+        picker.filter("source:history");
+        picker.clear_marks();
+        picker.filter("");
+        assert_eq!(picker.marked_count(), 0);
+        assert_eq!(picker.copy_marked(), None);
+        assert_eq!(picker.copy_marked_json(), None);
+    }
+
+    #[test]
+    fn mark_key_distinguishes_equal_counts_without_changing_on_filter_edits() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./one ./two");
+        let empty = picker.mark_key();
+        assert!(picker.toggle_mark(0));
+        let first = picker.mark_key();
+        assert_ne!(first, empty);
+        picker.filter("two");
+        assert_eq!(picker.mark_key(), first);
+        picker.clear_marks();
+        assert_eq!(picker.mark_key(), empty);
+        assert!(picker.toggle_mark(1));
+        assert_eq!(picker.marked_count(), 1);
+        assert_ne!(picker.mark_key(), first);
+    }
+
+    #[test]
+    fn invalid_and_empty_filters_never_widen_the_marked_set() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./first ./second");
+        assert!(picker.toggle_mark(1));
+        for query in ["-source:typo", "name:?", "“unfinished", "�", "type:uuid"] {
+            picker.filter(query);
+            assert_eq!(picker.len(), 0, "{query}");
+            picker.mark_visible();
+            assert!(!picker.toggle_mark(0));
+            assert!(!picker.toggle_mark(1));
+            assert_eq!(picker.marked_count(), 1);
+            assert_eq!(picker.visible_marked_count(), 0);
+            assert_eq!(picker.copy_marked(), None, "{query}");
+            assert_eq!(picker.copy_marked_json(), None, "{query}");
+        }
+        picker.filter("type:path");
+        assert_eq!(picker.copy_marked().as_deref(), Some("./second"));
+        assert_eq!(
+            picker.copy_marked_json().as_deref(),
+            Some(r#"["./second"]"#)
+        );
+        // Reusing the same IDs in a fresh snapshot cannot transfer marks.
+        let mut fresh = QuickSelect::new();
+        fresh.scan("./second ./first");
+        assert_eq!(fresh.marked_count(), 0);
+        assert_eq!(fresh.copy_marked(), None);
+        assert_eq!(fresh.copy_marked_json(), None);
     }
 
     #[test]
@@ -2475,6 +2641,18 @@ mod tests {
         let values: Vec<String> = serde_json::from_str(&encoded).unwrap();
         assert_eq!(values.len(), MAX_ITEMS);
         assert_eq!(values.join("\n"), picker.copy_all().unwrap());
+        for id in [MAX_ITEMS, usize::MAX] {
+            assert!(!picker.toggle_mark(id));
+            assert!(!picker.is_marked(id));
+        }
+        assert!(picker.toggle_mark(MAX_ITEMS - 1));
+        assert!(picker.is_marked(MAX_ITEMS - 1));
+        assert_eq!(picker.copy_marked(), values.last().cloned());
+        picker.mark_visible();
+        assert_eq!(picker.marked_count(), MAX_ITEMS);
+        assert_eq!(picker.visible_marked_count(), MAX_ITEMS);
+        assert_eq!(picker.copy_marked_json(), Some(encoded));
+        assert_eq!(picker.copy_marked(), picker.copy_all());
     }
 
     #[test]
