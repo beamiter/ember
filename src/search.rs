@@ -3,6 +3,7 @@ use crate::review_text::{bound_input_line, contains_spoofing_or_replacement};
 use crate::terminal::{ScrollbackLine, TerminalCell, TerminalState};
 use jterm_engine::native_rich_text::NativeRichRow;
 use jterm_engine::retained_history::RetainedRow;
+use regex_automata::{meta::Regex as FindRegex, util::syntax, Input};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -52,7 +53,7 @@ struct SearchMode {
 pub struct RegexCache {
     query: String,
     mode: SearchMode,
-    compiled: Result<regex::Regex, String>,
+    compiled: Result<FindRegex, String>,
 }
 
 /// 单个搜索匹配项
@@ -723,13 +724,13 @@ fn may_contain_literal_bytes(text: &str, query: &str) -> bool {
 /// byte lengths (K → k) but keeps one scalar per query scalar.
 struct Literal<'a> {
     query: &'a str,
-    folded: Option<&'a regex::Regex>,
+    folded: Option<&'a FindRegex>,
     whole_word: bool,
     chars: usize,
 }
 
 impl<'a> Literal<'a> {
-    fn new(query: &'a str, folded: Option<&'a regex::Regex>, whole_word: bool) -> Self {
+    fn new(query: &'a str, folded: Option<&'a FindRegex>, whole_word: bool) -> Self {
         Self {
             query,
             folded,
@@ -740,7 +741,9 @@ impl<'a> Literal<'a> {
 
     fn find_range(&self, text: &str, byte: usize) -> Option<std::ops::Range<usize>> {
         match self.folded {
-            Some(regex) => regex.find_at(text, byte).map(|found| found.range()),
+            Some(regex) => regex
+                .find(Input::new(text).range(byte..))
+                .map(|found| found.range()),
             None => {
                 let start = byte + text[byte..].find(self.query)?;
                 Some(start..start + self.query.len())
@@ -966,13 +969,31 @@ impl WordEdges<'_> {
             .or(ch)
     }
 
+    fn previous_is_word(&self) -> bool {
+        self.previous
+            .and_then(|(terminal, row)| Self::previous_char(terminal, row))
+            .is_some_and(crate::search_replace::is_word_char)
+    }
+
     fn allows(&self, start: usize, end: usize, len: usize) -> bool {
-        !(self.next_is_word && end == len
-            || start == 0
-                && self
-                    .previous
-                    .and_then(|(terminal, row)| Self::previous_char(terminal, row))
-                    .is_some_and(crate::search_replace::is_word_char))
+        !(self.next_is_word && end == len || start == 0 && self.previous_is_word())
+    }
+
+    /// Exclude illegal edge positions before regex alternation chooses a
+    /// branch. A bounded Input preserves the real row context for ^, $, and
+    /// Unicode boundaries. Slicing the haystack would create false anchors.
+    fn regex_input<'a>(&self, text: &'a str) -> Option<Input<'a>> {
+        let start = if self.previous_is_word() {
+            text.chars().next()?.len_utf8()
+        } else {
+            0
+        };
+        let end = if self.next_is_word {
+            text.len() - text.chars().next_back()?.len_utf8()
+        } else {
+            text.len()
+        };
+        (start <= end).then(|| Input::new(text).span(start..end))
     }
 }
 
@@ -1046,33 +1067,43 @@ impl SearchEngine {
         (matches, error, truncated)
     }
 
+    fn compile_find(query: &str, mode: SearchMode) -> Result<FindRegex, String> {
+        let owned;
+        let pattern = if !mode.use_regex {
+            owned = regex::escape(query);
+            &owned
+        } else if mode.whole_word {
+            owned = crate::search_replace::whole_word_pattern(query)?;
+            &owned
+        } else {
+            query
+        };
+        // Use the same engine and memory limits as regex::Regex, with
+        // explicit search spans for whole words at soft wraps.
+        FindRegex::builder()
+            .configure(
+                FindRegex::config()
+                    .nfa_size_limit(Some(10 * (1 << 20)))
+                    .hybrid_cache_capacity(2 * (1 << 20)),
+            )
+            .syntax(syntax::Config::new().case_insensitive(!mode.case_sensitive))
+            .build(pattern)
+            .map_err(|error| match error.syntax_error() {
+                Some(detail) => safe_regex_error(detail),
+                None => safe_regex_error(error),
+            })
+    }
+
     fn cached_regex<'a>(
         cache: &'a mut Option<RegexCache>,
         query: &str,
         mode: SearchMode,
-    ) -> Result<&'a regex::Regex, String> {
+    ) -> Result<&'a FindRegex, String> {
         if cache
             .as_ref()
             .is_none_or(|c| c.query != query || c.mode != mode)
         {
-            // Regex boundaries belong inside the expression so an alternative
-            // can still match after a shorter branch fails the end boundary.
-            // Literals check each overlap independently, after case folding.
-            let compiled = if mode.use_regex {
-                crate::search_replace::compile_regex(
-                    query,
-                    mode.case_sensitive,
-                    mode.whole_word,
-                    false,
-                )
-            } else {
-                crate::search_replace::compile_regex(
-                    &regex::escape(query),
-                    mode.case_sensitive,
-                    false,
-                    false,
-                )
-            };
+            let compiled = Self::compile_find(query, mode);
             *cache = Some(RegexCache {
                 query: query.to_owned(),
                 mode,
@@ -1347,14 +1378,14 @@ impl SearchEngine {
         line_str: &str,
         col_map: Option<&[usize]>,
         total_cols: usize,
-        regex: &regex::Regex,
+        regex: &FindRegex,
         edges: WordEdges<'_>,
     ) -> bool {
         let mut cursor = CharOffsetCursor::default();
-        for mat in regex.find_iter(line_str) {
-            if !edges.allows(mat.start(), mat.end(), line_str.len()) {
-                continue;
-            }
+        let Some(input) = edges.regex_input(line_str) else {
+            return false;
+        };
+        for mat in regex.find_iter(input) {
             let start_char = cursor.advance(line_str, mat.start());
             let end_char = cursor.advance(line_str, mat.end());
             if Self::append_match(matches, line_id, col_map, total_cols, start_char..end_char) {
@@ -1399,10 +1430,7 @@ mod tests {
 
     #[test]
     fn folded_literals_can_match_shorter_rows_and_different_final_bytes() {
-        let regex = regex::RegexBuilder::new("KK")
-            .case_insensitive(true)
-            .build()
-            .unwrap();
+        let regex = SearchEngine::compile_find("KK", SearchMode::default()).unwrap();
         let literal = Literal::new("KK", Some(&regex), false);
         for text in ["kk".to_string(), "k".repeat(300)] {
             let mut matches = Vec::new();
@@ -1463,13 +1491,14 @@ mod tests {
                     byte = found.start() + text[found.start()..].chars().next().unwrap().len_utf8();
                 }
                 let mut actual = Vec::new();
+                let folded = SearchEngine::compile_find(query, SearchMode::default()).unwrap();
                 let truncated = SearchEngine::append_literal_matches(
                     &mut actual,
                     17,
                     text,
                     Some(&columns),
                     total,
-                    &Literal::new(query, (!sensitive).then_some(&regex), false),
+                    &Literal::new(query, (!sensitive).then_some(&folded), false),
                     WordEdges::default(),
                 );
                 assert!(!truncated);
@@ -1489,7 +1518,7 @@ mod tests {
                 text,
                 Some(&columns),
                 total,
-                &regex,
+                &FindRegex::new(pattern).unwrap(),
                 WordEdges::default(),
             ));
             assert_eq!(actual, expected, "pattern={pattern:?}");
@@ -1499,7 +1528,7 @@ mod tests {
     #[test]
     fn dense_matches_retain_the_existing_result_limit() {
         let text = "a".repeat(MAX_SEARCH_MATCHES * 2);
-        let regex = regex::Regex::new("a").unwrap();
+        let regex = FindRegex::new("a").unwrap();
         for mode in 0..3 {
             let mut actual = Vec::new();
             let truncated = match mode {
@@ -2183,6 +2212,43 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn word_regex_can_retry_an_alternative_at_a_soft_wrap() {
+        for (cols, text, pattern, expected) in [
+            (5, "foo xyz", "foo x|foo", Some((0, 0, 3))),
+            (5, "12345x foo", "x foo|foo", Some((1, 2, 5))),
+            (6, "foo 界面", "foo 界|foo", Some((0, 0, 3))),
+            (5, "foo xyz", "foo x|foo $", None),
+            (5, "12345x foo", "x foo|^ foo", None),
+            (5, "abcdefoo xy", "foo x|foo", None),
+            (4, "abcd界面z", "界面|界|面", None),
+        ] {
+            let mut terminal = TerminalState::new(cols, 2);
+            terminal.process_batch(text.as_bytes());
+            let mut state = SearchState::new();
+            state.whole_word = true;
+            state.use_regex = true;
+            state.set_query(pattern);
+            for archived in [false, true] {
+                if archived {
+                    terminal.process_batch(b"\r\n\r\n");
+                }
+                state.refresh_for_terminal(&terminal, 0, "one", 0);
+                assert_eq!(state.error_message, None);
+                let hits: Vec<_> = state
+                    .matches
+                    .iter()
+                    .map(|m| (m.line_id, m.col_start, m.col_end))
+                    .collect();
+                assert_eq!(
+                    hits,
+                    expected.into_iter().collect::<Vec<_>>(),
+                    "{text:?} {pattern:?} archived={archived}"
+                );
             }
         }
     }

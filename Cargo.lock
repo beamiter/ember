@@ -1290,6 +1290,7 @@ dependencies = [
  "parking_lot",
  "pollster",
  "regex",
+ "regex-automata",
  "regex-syntax",
  "serde",
  "serde_json",

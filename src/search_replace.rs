@@ -287,7 +287,28 @@ impl SearchAndReplaceEngine {
 
 /// Find and Replace share the same boundaries. Test the text outside the
 /// match so terms such as --help or C++ can start or end with punctuation.
-pub(crate) fn compile_regex(
+pub(crate) fn whole_word_pattern(pattern: &str) -> Result<String, String> {
+    // Check the original grouping first. Wrapping an invalid expression
+    // such as "a)|(?:z" would otherwise accidentally make it valid.
+    let parsed = regex_syntax::ast::parse::Parser::new()
+        .parse_with_comments(pattern)
+        .map_err(crate::search::safe_regex_error)?;
+    // A trailing comment under (?x) must end before the closing group.
+    let separator = if parsed
+        .comments
+        .last()
+        .is_some_and(|c| c.span.end.offset == pattern.len())
+    {
+        "\n"
+    } else {
+        ""
+    };
+    Ok(format!(
+        r"\b{{start-half}}(?:{pattern}{separator})\b{{end-half}}"
+    ))
+}
+
+fn compile_regex(
     pattern: &str,
     case_sensitive: bool,
     whole_word: bool,
@@ -295,22 +316,7 @@ pub(crate) fn compile_regex(
 ) -> Result<regex::Regex, String> {
     let bounded;
     let effective = if whole_word {
-        // Check the original grouping first. Wrapping an invalid expression
-        // such as "a)|(?:z" would otherwise accidentally make it valid.
-        let parsed = regex_syntax::ast::parse::Parser::new()
-            .parse_with_comments(pattern)
-            .map_err(crate::search::safe_regex_error)?;
-        // A trailing comment under (?x) must end before the closing group.
-        let separator = if parsed
-            .comments
-            .last()
-            .is_some_and(|c| c.span.end.offset == pattern.len())
-        {
-            "\n"
-        } else {
-            ""
-        };
-        bounded = format!(r"\b{{start-half}}(?:{pattern}{separator})\b{{end-half}}");
+        bounded = whole_word_pattern(pattern)?;
         &bounded
     } else {
         pattern
