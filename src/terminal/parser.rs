@@ -654,6 +654,19 @@ impl jterm_engine::ember_csi::EmberCsiHost for TerminalState {
 }
 
 impl jterm_engine::native_terminal::NativeTerminalHost for TerminalState {
+    fn permits_grapheme_ascii_batch(&self) -> bool {
+        // A clipped row tracks the exact prefix repainted after a resize.
+        // Batches never cross rows, so a clipped history row need not slow
+        // down new output. Wraps still go through the ordinary callbacks.
+        self.resize_clips.is_empty()
+            || self
+                .vt
+                .screen
+                .grid
+                .raw_row_id(self.vt.screen.cursor_row)
+                .is_some_and(|id| !self.resize_clips.contains(id))
+    }
+
     fn native_terminal(&mut self) -> &mut jterm_engine::native_terminal::NativeTerminal {
         &mut self.vt
     }

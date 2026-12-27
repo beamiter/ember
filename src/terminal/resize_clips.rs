@@ -121,6 +121,22 @@ impl ResizeClips {
 #[cfg(test)]
 mod tests {
     use crate::terminal::TerminalState;
+    use jterm_engine::native_terminal::NativeTerminalHost;
+
+    #[test]
+    fn ascii_batch_resumes_on_other_rows_and_after_complete_redraw() {
+        let mut term = TerminalState::new(60, 4);
+        assert!(term.permits_grapheme_ascii_batch());
+        term.process_batch(b"tests/smoke.rs:58");
+        term.on_resize("tests/smoke.rs:5".len(), 4);
+        assert!(!term.permits_grapheme_ascii_batch());
+        term.process_batch(b"\r\na different row");
+        assert!(term.permits_grapheme_ascii_batch());
+        term.process_batch(b"\x1b[Htests/");
+        assert!(!term.permits_grapheme_ascii_batch());
+        term.process_batch(b"smoke.rs:5");
+        assert!(term.permits_grapheme_ascii_batch());
+    }
 
     #[test]
     fn height_transfers_keep_old_width_and_dropped_rows_release_their_markers() {
