@@ -65,6 +65,7 @@ enum FilterError {
     Type,
     Source,
     Host,
+    Port,
     Phrase,
     Extension,
     Filename,
@@ -84,6 +85,38 @@ struct Endpoint<'a> {
     port: Option<u16>,
 }
 
+fn port_number(value: &str) -> Option<u16> {
+    // An unsigned parse on its own would allow a leading plus sign.
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+struct PortGroup {
+    exclude: bool,
+    ranges: Vec<std::ops::RangeInclusive<u16>>,
+}
+
+impl PortGroup {
+    fn parse(list: &str, exclude: bool) -> Option<Self> {
+        let mut ranges = Vec::new();
+        for part in list.split([',', '，', '、']) {
+            let (first, last) = part.split_once('-').unwrap_or((part, part));
+            let (first, last) = (port_number(first)?, port_number(last)?);
+            if first > last {
+                return None;
+            }
+            ranges.push(first..=last);
+        }
+        Some(Self { exclude, ranges })
+    }
+
+    fn matches(&self, port: Option<u16>) -> bool {
+        port.is_some_and(|n| self.ranges.iter().any(|range| range.contains(&n))) != self.exclude
+    }
+}
+
 impl<'a> Endpoint<'a> {
     // The inputs are already lowercased. No DNS lookup, IDNA conversion
     // or implicit scheme port is involved in matching displayed hosts.
@@ -91,10 +124,7 @@ impl<'a> Endpoint<'a> {
         let (name, port) = match value.rsplit_once(':') {
             // Bare IPv6 uses every colon. A port requires brackets.
             Some((name, port)) if !name.contains(':') || name.ends_with(']') => {
-                if !port.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                (name, Some(port.parse().ok()?))
+                (name, Some(port_number(port)?))
             }
             _ => (value, None),
         };
@@ -128,7 +158,7 @@ impl<'a> Endpoint<'a> {
         Some(Self { host, port })
     }
 
-    fn from_item(kind: &str, value: &'a str) -> Option<Self> {
+    fn from_item(kind: &str, value: &'a str, check_host: bool) -> Option<Self> {
         let address = match kind {
             "URL" => value
                 .split_once("://")?
@@ -138,6 +168,14 @@ impl<'a> Endpoint<'a> {
                 .rsplit('@')
                 .next()?,
             "Address" => value,
+            // A bare dotted host with a port has the same shape as a
+            // diagnostic. Only a host filter can disambiguate it. Keep
+            // the original kind, filename and line for file queries.
+            "Path" if check_host && value.contains('.') => {
+                let endpoint = Self::parse(value)?;
+                return (endpoint.port.is_some() && matches!(endpoint.host, Host::Name(_)))
+                    .then_some(endpoint);
+            }
             _ => return None,
         };
         let endpoint = Self::parse(address)?;
@@ -607,6 +645,7 @@ impl QuickSelect {
         let mut directories = Vec::new();
         let mut lines = Vec::new();
         let mut hosts = Vec::new();
+        let mut ports = Vec::new();
         let mut rest = query.trim_start();
         while let Some(first) = rest.chars().next() {
             if matches!(first, '"' | '“' | '「' | '『') {
@@ -676,6 +715,14 @@ impl QuickSelect {
                 hosts.push((group, exclude));
                 continue;
             }
+            if matches!(field, "port" | "端口") {
+                let Some(group) = PortGroup::parse(list, exclude) else {
+                    self.error = Some(FilterError::Port);
+                    return;
+                };
+                ports.push(group);
+                continue;
+            }
             if matches!(field, "line" | "行号") {
                 let Some(group) = LineGroup::parse(list, exclude) else {
                     self.error = Some(FilterError::Line);
@@ -719,6 +766,7 @@ impl QuickSelect {
         phrases.dedup();
         directories.sort_unstable();
         directories.dedup();
+        let positive_host = hosts.iter().any(|(_, exclude)| !exclude);
         self.visible
             .extend(self.items.iter_mut().enumerate().filter_map(|(id, item)| {
                 if origins & item.origin as u8 == 0
@@ -730,14 +778,22 @@ impl QuickSelect {
                 // The search key starts with the ASCII category and a space.
                 // Quoted terms match only text that would reach the clipboard.
                 let value = &item.search[item.kind.len() + 1..];
-                if !hosts.is_empty() {
-                    let endpoint = Endpoint::from_item(item.kind, value);
+                if !hosts.is_empty() || !ports.is_empty() {
+                    let endpoint = Endpoint::from_item(item.kind, value, !hosts.is_empty());
                     if hosts.iter().any(|(group, exclude)| {
                         endpoint
                             .as_ref()
                             .is_some_and(|host| group.iter().any(|p| p.matches(host)))
                             == *exclude
                     }) {
+                        return None;
+                    }
+                    // An unrelated negative host filter must never promote
+                    // file:line entries into a port query.
+                    let port = endpoint
+                        .filter(|_| item.kind != "Path" || positive_host)
+                        .and_then(|endpoint| endpoint.port);
+                    if !ports.iter().all(|group| group.matches(port)) {
                         return None;
                     }
                 }
@@ -785,6 +841,7 @@ impl QuickSelect {
             FilterError::Filename => Some("Invalid filename"),
             FilterError::Directory => Some("Invalid directory"),
             FilterError::Host => Some("Invalid host"),
+            FilterError::Port => Some("Invalid port"),
             FilterError::Type => Some("Invalid type"),
             FilterError::Source => Some("Invalid source"),
             FilterError::Phrase => Some("Invalid phrase"),
@@ -807,6 +864,7 @@ impl QuickSelect {
             FilterError::Host => {
                 Some("Try host:example.com,*.example.com or -主机：localhost:3000")
             }
+            FilterError::Port => Some("Try port:443,8000-8090 or -端口：3000 · 0–65535"),
             FilterError::Type => Some("Try type:path,url or -类型：地址、哈希"),
             FilterError::Source => Some("Try source:grid, source:history or -来源：历史"),
             FilterError::Extension => Some("Try ext:rs,md or -后缀：tar.gz"),
@@ -1309,9 +1367,9 @@ fn classify(value: &str) -> Option<&'static str> {
     if (value.contains('.') || value.contains(':'))
         && (value.parse::<IpAddr>().is_ok()
             || value.parse::<SocketAddr>().is_ok()
-            || value
-                .strip_prefix("localhost:")
-                .is_some_and(|p| p.parse::<u16>().is_ok()))
+            || value.split_once(':').is_some_and(|(host, port)| {
+                host.eq_ignore_ascii_case("localhost") && port_number(port).is_some()
+            }))
     {
         return Some("Address");
     }
@@ -1451,6 +1509,123 @@ mod tests {
         }
         picker.filter("-host:example.com");
         assert_eq!(picker.copy_all().as_deref(), Some("./local"));
+    }
+
+    #[test]
+    fn localhost_ports_preserve_case_and_require_decimal_digits() {
+        let mut picker = QuickSelect::new();
+        picker.scan("LOCALHOST:8080 Localhost:443 localhost:+8080 localhost:65536");
+        picker.filter("type:address host:localhost port:443,8080");
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("LOCALHOST:8080\nLocalhost:443")
+        );
+        assert_eq!(classify("localhost:+8080"), None);
+        assert_eq!(classify("LOCALHOST:65536"), None);
+    }
+
+    #[test]
+    fn port_groups_select_only_explicit_authority_ports() {
+        let values = [
+            "https://example.com",
+            "https://user:443@example.com:8000/src/main.rs#L443",
+            "ssh://example.org:8090/a",
+            "http://example.org:8091/",
+            "https://[::1]:443/",
+            "[2001:db8::1]:65535",
+            "localhost:0",
+            "192.0.2.3:443",
+            "https://user:443@example.com/src/file.rs:443?port=443#L443",
+            "./file.rs:443",
+            "2001:db8::443",
+        ];
+        let mut picker = QuickSelect::new();
+        picker.scan(&values.join(" "));
+        for (query, indices) in [
+            ("PORT:443,8000-8090", &[1, 2, 4, 7][..]),
+            ("端口：0、08000，65535", &[1, 5, 6]),
+            ("port:0-65535 -端口：8000-8090", &[3, 4, 5, 6, 7]),
+            ("-port:0-65535", &[0, 8, 9, 10]),
+            ("port:443 type:address", &[7]),
+            ("port:8000-8091 port:8090-8090", &[2]),
+            ("port:8000 line:443 ext:rs host:example.com", &[1]),
+            ("port:443 host:example.com", &[]),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), None, "{query}");
+            let hits: Vec<_> = indices.iter().map(|&i| values[i]).collect();
+            assert_eq!(
+                picker.copy_all(),
+                (!hits.is_empty()).then(|| hits.join("\n")),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn bare_dns_ports_need_a_matching_host_to_disambiguate_file_lines() {
+        let mut picker = QuickSelect::new();
+        picker.scan("api.Example.com:443 File.rs:42 ./api.example.com:443 api.example.com:443:5");
+        for query in [
+            "host:api.example.com",
+            "host:*.example.com port:443",
+            "port:400-500 主机：API.example.com:443",
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.copy_all().as_deref(), Some("api.Example.com:443"));
+        }
+        for query in [
+            "port:42,443",
+            "port:42 -host:example.com",
+            "host:api.example.com -port:443",
+            "host:*.example.com -host:api.example.com",
+            "host:api.example.com:80",
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.copy_all(), None, "{query}");
+        }
+        picker.filter("type:path line:42 ext:rs");
+        assert_eq!(picker.copy_all().as_deref(), Some("File.rs:42"));
+        picker.filter("-host:*.example.com line:443");
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("./api.example.com:443\napi.example.com:443:5")
+        );
+    }
+
+    #[test]
+    fn malformed_port_filters_disable_copy_until_corrected() {
+        let mut picker = QuickSelect::new();
+        picker.scan("localhost:8080 ./file");
+        for invalid in [
+            "port:",
+            "port:0-",
+            "port:-3",
+            "port:+3",
+            "port:3--4",
+            "port:2-1",
+            "-port:7,8,",
+            "-port:1-2-3",
+            "-port:,80",
+            "-端口：4，、5",
+            "-port:65536",
+            "-port:0-65536",
+            "-port:３",
+            "-port:0x7",
+            "-port:80/tcp",
+            "-port:1-+2",
+            "type:path type:url -port:invalid",
+        ] {
+            picker.filter(invalid);
+            assert_eq!(picker.filter_error(), Some("Invalid port"), "{invalid}");
+            assert!(picker.filter_hint().unwrap().contains("port:"));
+            assert_eq!(picker.copy_at(0), None);
+            assert_eq!(picker.copy_row(0), None);
+            assert_eq!(picker.copy_all(), None);
+            assert_eq!(picker.copy_json(), None);
+        }
+        picker.filter("port:8080");
+        assert_eq!(picker.copy_json().as_deref(), Some(r#"["localhost:8080"]"#));
     }
 
     #[test]

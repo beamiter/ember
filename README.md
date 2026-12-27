@@ -1542,6 +1542,17 @@ matches only an explicit port. Host matching ignores usernames, paths,
 queries and fragments, and performs no network lookups. Invalid host
 filters disable copying until corrected.
 
+Use `port:443,8000-8090` to find URLs and addresses with port 443 or any
+port from 8000 through 8090. Add `-端口：8080` to exclude port 8080.
+Only explicit ports count, so `https://example.com` has no port to match.
+Port numbers run from 0 to 65535. Empty entries, reversed ranges and
+out-of-range values disable copying, including in exclusions.
+
+A bare name like `api.example.com:443` looks like a file and line number.
+Quick Select keeps it in the Path category so file filters still work.
+Use `host:*.example.com port:443` to include it in a port search. A port
+filter alone skips file locations such as `File.rs:42`.
+
 Use `source:grid` or `来源：屏幕` for the displayed grid and `source:history`
 or `来源：历史` for items from completed command output. If a value occurs
 in both, the grid copy wins. For example, `source:history ext:rs line:8`
