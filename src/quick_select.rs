@@ -64,11 +64,93 @@ enum FilterError {
     Unavailable,
     Type,
     Source,
+    Host,
     Phrase,
     Extension,
     Filename,
     Directory,
     Line,
+}
+
+#[derive(PartialEq)]
+enum Host<'a> {
+    Ip(IpAddr),
+    Name(&'a str),
+    Subdomains(&'a str),
+}
+
+struct Endpoint<'a> {
+    host: Host<'a>,
+    port: Option<u16>,
+}
+
+impl<'a> Endpoint<'a> {
+    // The inputs are already lowercased. No DNS lookup, IDNA conversion
+    // or implicit scheme port is involved in matching displayed hosts.
+    fn parse(value: &'a str) -> Option<Self> {
+        let (name, port) = match value.rsplit_once(':') {
+            // Bare IPv6 uses every colon. A port requires brackets.
+            Some((name, port)) if !name.contains(':') || name.ends_with(']') => {
+                if !port.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                (name, Some(port.parse().ok()?))
+            }
+            _ => (value, None),
+        };
+        let host = if let Some(bracketed) = name.strip_prefix('[') {
+            Host::Ip(IpAddr::V6(bracketed.strip_suffix(']')?.parse().ok()?))
+        } else if let Ok(ip) = name.parse() {
+            Host::Ip(ip)
+        } else {
+            let name = name.strip_suffix('.').unwrap_or(name);
+            let bare = name.strip_prefix("*.").unwrap_or(name);
+            if has_invisible_text(bare)
+                || (bare.contains('.') && bare.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+                || !bare.split('.').all(|label| {
+                    label.chars().any(char::is_alphanumeric)
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label.chars().all(|ch| {
+                            ch.is_alphanumeric()
+                                || matches!(ch, '_' | '-' | '\u{0300}'..='\u{036f}')
+                        })
+                })
+            {
+                return None;
+            }
+            if let Some(suffix) = name.strip_prefix('*') {
+                Host::Subdomains(suffix)
+            } else {
+                Host::Name(name)
+            }
+        };
+        Some(Self { host, port })
+    }
+
+    fn from_item(kind: &str, value: &'a str) -> Option<Self> {
+        let address = match kind {
+            "URL" => value
+                .split_once("://")?
+                .1
+                .split(['/', '\\', '?', '#'])
+                .next()?
+                .rsplit('@')
+                .next()?,
+            "Address" => value,
+            _ => return None,
+        };
+        let endpoint = Self::parse(address)?;
+        (!matches!(endpoint.host, Host::Subdomains(_))).then_some(endpoint)
+    }
+
+    fn matches(&self, item: &Self) -> bool {
+        (self.port.is_none() || self.port == item.port)
+            && match (&self.host, &item.host) {
+                (Host::Subdomains(suffix), Host::Name(name)) => name.ends_with(suffix),
+                _ => self.host == item.host,
+            }
+    }
 }
 
 struct ExtensionGroup<'a> {
@@ -524,6 +606,7 @@ impl QuickSelect {
         let mut names = Vec::new();
         let mut directories = Vec::new();
         let mut lines = Vec::new();
+        let mut hosts = Vec::new();
         let mut rest = query.trim_start();
         while let Some(first) = rest.chars().next() {
             if matches!(first, '"' | '“' | '「' | '『') {
@@ -581,6 +664,18 @@ impl QuickSelect {
                 }
                 continue;
             }
+            if matches!(field, "host" | "主机") {
+                let Some(group) = list
+                    .split([',', '，', '、'])
+                    .map(Endpoint::parse)
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    self.error = Some(FilterError::Host);
+                    return;
+                };
+                hosts.push((group, exclude));
+                continue;
+            }
             if matches!(field, "line" | "行号") {
                 let Some(group) = LineGroup::parse(list, exclude) else {
                     self.error = Some(FilterError::Line);
@@ -635,6 +730,17 @@ impl QuickSelect {
                 // The search key starts with the ASCII category and a space.
                 // Quoted terms match only text that would reach the clipboard.
                 let value = &item.search[item.kind.len() + 1..];
+                if !hosts.is_empty() {
+                    let endpoint = Endpoint::from_item(item.kind, value);
+                    if hosts.iter().any(|(group, exclude)| {
+                        endpoint
+                            .as_ref()
+                            .is_some_and(|host| group.iter().any(|p| p.matches(host)))
+                            == *exclude
+                    }) {
+                        return None;
+                    }
+                }
                 if !extensions.is_empty()
                     || !names.is_empty()
                     || !lines.is_empty()
@@ -678,6 +784,7 @@ impl QuickSelect {
             FilterError::Line => Some("Invalid line"),
             FilterError::Filename => Some("Invalid filename"),
             FilterError::Directory => Some("Invalid directory"),
+            FilterError::Host => Some("Invalid host"),
             FilterError::Type => Some("Invalid type"),
             FilterError::Source => Some("Invalid source"),
             FilterError::Phrase => Some("Invalid phrase"),
@@ -696,6 +803,9 @@ impl QuickSelect {
             }
             FilterError::Filename => {
                 Some("Try name:main.rs or -文件名：*.test.* · Only * is a wildcard")
+            }
+            FilterError::Host => {
+                Some("Try host:example.com,*.example.com or -主机：localhost:3000")
             }
             FilterError::Type => Some("Try type:path,url or -类型：地址、哈希"),
             FilterError::Source => Some("Try source:grid, source:history or -来源：历史"),
@@ -1237,6 +1347,111 @@ fn classify(value: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_filters_use_only_authorities_and_preserve_original_values() {
+        let values = [
+            "https://EXAMPLE.com:443/src/Main.rs#L9",
+            "ssh://git@dev.example.com/src/file.rs",
+            "https://api.dev.example.com:443?q=example.com",
+            "https://example.com@other.test/example.com?to=dev.example.com",
+            "https://notexample.com#example.com",
+            "https://example.com.test",
+            "https://主机.测试./",
+            "192.0.2.1:443",
+            "http://192.0.2.1/",
+            "localhost:3000",
+            "[2001:db8::1]:80",
+            "https://[2001:DB8::1]:443/x",
+            "./example.com",
+            "file:///example.com",
+            "./host:dev.example.com",
+            r"https://other.test\@example.com",
+            "https://other.test?email=user@example.com",
+        ];
+        let mut picker = QuickSelect::new();
+        picker.scan(&values.join(" "));
+        assert_eq!(picker.copy_all(), Some(values.join("\n")));
+        for (query, indices) in [
+            ("HoSt:Example.COM", &[0][..]),
+            ("host:*.example.com", &[1, 2]),
+            ("host:*.example.com:443", &[2]),
+            ("-host:*.dev.example.com host:*.example.com", &[1]),
+            ("主机：EXAMPLE.COM、*.example.com dir:src ext:rs", &[0, 1]),
+            ("host:example.com:443 line:9", &[0]),
+            ("host:example.com:80", &[]),
+            ("host:other.test", &[3, 15, 16]),
+            ("主机：主机.测试", &[6]),
+            ("host:192.0.2.1", &[7, 8]),
+            ("host:192.0.2.1:443", &[7]),
+            ("type:address -主机：192.0.2.1，localhost:3000", &[10]),
+            ("host:2001:db8::1", &[10, 11]),
+            ("host:[2001:0db8::1]:443", &[11]),
+            ("「host:dev.example.com」", &[14]),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), None, "{query}");
+            let hits: Vec<_> = indices.iter().map(|&i| values[i]).collect();
+            assert_eq!(
+                picker.copy_all(),
+                (!hits.is_empty()).then(|| hits.join("\n")),
+                "{query}"
+            );
+            assert_eq!(
+                picker.copy_json(),
+                (!hits.is_empty()).then(|| serde_json::to_string(&hits).unwrap()),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_host_exclusions_disable_all_copy_actions() {
+        let mut picker = QuickSelect::new();
+        picker.scan("https://example.com ./local");
+        for invalid in [
+            "",
+            "a,",
+            "a、",
+            "*.192.0.2.1",
+            "*",
+            "*example.com",
+            "x.*.test",
+            ".test",
+            "a..b",
+            "-host",
+            "name-",
+            "https://example.com",
+            "user@example.com",
+            "a/path",
+            "a?b",
+            "a#b",
+            "a:65536",
+            "host:-1",
+            "host:+2",
+            "host:",
+            "a:4:2",
+            "127.0.0.999",
+            "[::1",
+            "[::1]:65536",
+            "[host]",
+            "a\\b",
+            "a\u{fffd}",
+            "a\u{202e}",
+            "a\u{034f}",
+        ] {
+            let query = format!("-主机：example.com,{invalid}");
+            picker.filter(&query);
+            assert_eq!(picker.filter_error(), Some("Invalid host"), "{query}");
+            assert!(picker.filter_hint().unwrap().contains("host:"));
+            assert_eq!(picker.copy_at(0), None);
+            assert_eq!(picker.copy_row(0), None);
+            assert_eq!(picker.copy_all(), None);
+            assert_eq!(picker.copy_json(), None);
+        }
+        picker.filter("-host:example.com");
+        assert_eq!(picker.copy_all().as_deref(), Some("./local"));
+    }
 
     #[test]
     fn source_filters_distinguish_older_output_and_keep_the_displayed_duplicate() {

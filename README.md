@@ -1527,6 +1527,14 @@ Chinese labels are `路径`, `网址` (or `链接`), `地址`, `哈希` and `标
 Use `,`, `，` or `、` without spaces inside a list. Separate terms must all
 match. An empty or unknown type displays `Invalid type` and disables copying.
 
+Use `host:example.com` or `主机：example.com` to match the host of a URL
+or address. `host:*.example.com` matches subdomains at any depth. Include
+the root domain with `host:example.com,*.example.com`. To exclude a specific
+endpoint, try `-host:localhost:3000` or `-host:[::1]:3000`. A port filter
+matches only an explicit port. Host matching ignores usernames, paths,
+queries and fragments, and performs no network lookups. Invalid host
+filters disable copying until corrected.
+
 Use `source:grid` or `来源：屏幕` for the displayed grid and `source:history`
 or `来源：历史` for items from completed command output. If a value occurs
 in both, the grid copy wins. For example, `source:history ext:rs line:8`
