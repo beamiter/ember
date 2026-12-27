@@ -1,11 +1,12 @@
 //! Quick Select works on a frozen, local snapshot. No query or candidate is
 //! a command, an OSC 8 target, a path to resolve, or a request to a provider.
 use jterm_core::quick_select::{copy_path, path_components, unique_lines, WildcardPattern};
+use jterm_core::quick_select::{explicit_port, PortGroup, SchemeFilter};
 #[cfg(test)]
 use jterm_core::quick_select::{grep_location, MAX_BYTES, MAX_VALUE};
 use jterm_core::quick_select::{
     matches_location, path_text, unsafe_path_text, windows_path, Candidate, FileReference,
-    GridLine, PathText, PositionGroup, Scanner, SourceSpan, MAX_ITEMS, URL_SCHEMES,
+    GridLine, PathText, PositionGroup, Scanner, SourceSpan, MAX_ITEMS,
 };
 use std::{net::IpAddr, sync::Arc};
 
@@ -89,38 +90,6 @@ struct Endpoint<'a> {
     port: Option<u16>,
 }
 
-fn port_number(value: &str) -> Option<u16> {
-    // An unsigned parse on its own would allow a leading plus sign.
-    if !value.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    value.parse().ok()
-}
-
-struct PortGroup {
-    exclude: bool,
-    ranges: Vec<std::ops::RangeInclusive<u16>>,
-}
-
-impl PortGroup {
-    fn parse(list: &str, exclude: bool) -> Option<Self> {
-        let mut ranges = Vec::new();
-        for part in list.split([',', '，', '、']) {
-            let (first, last) = part.split_once('-').unwrap_or((part, part));
-            let (first, last) = (port_number(first)?, port_number(last)?);
-            if first > last {
-                return None;
-            }
-            ranges.push(first..=last);
-        }
-        Some(Self { exclude, ranges })
-    }
-
-    fn matches(&self, port: Option<u16>) -> bool {
-        port.is_some_and(|n| self.ranges.iter().any(|range| range.contains(&n))) != self.exclude
-    }
-}
-
 impl<'a> Endpoint<'a> {
     // The inputs are already lowercased. No DNS lookup, IDNA conversion
     // or implicit scheme port is involved in matching displayed hosts.
@@ -128,7 +97,7 @@ impl<'a> Endpoint<'a> {
         let (name, port) = match value.rsplit_once(':') {
             // Bare IPv6 uses every colon. A port requires brackets.
             Some((name, port)) if !name.contains(':') || name.ends_with(']') => {
-                (name, Some(port_number(port)?))
+                (name, Some(explicit_port(port)?))
             }
             _ => (value, None),
         };
@@ -438,7 +407,7 @@ impl QuickSelect {
         // labels before complementing a group so a typo can never widen a copy.
         let mut allowed = ALL_KINDS;
         let mut origins = Origin::Grid as u16 | Origin::History as u16;
-        let mut schemes = u16::MAX;
+        let mut schemes = SchemeFilter::default();
         let mut words = Vec::new();
         let mut phrases = Vec::new();
         let mut extensions = Vec::new();
@@ -506,11 +475,11 @@ impl QuickSelect {
                 continue;
             }
             if matches!(field, "scheme" | "协议") {
-                let Some(mask) = label_mask(list, exclude, scheme_bit) else {
+                let Some(narrower) = schemes.intersect(list, exclude) else {
                     self.error = Some(FilterError::Scheme);
                     return;
                 };
-                schemes &= mask;
+                schemes = narrower;
                 continue;
             }
             if matches!(field, "host" | "主机") {
@@ -576,7 +545,7 @@ impl QuickSelect {
             };
             allowed &= mask;
         }
-        if allowed == 0 || origins == 0 || schemes == 0 {
+        if allowed == 0 || origins == 0 || schemes.is_empty() {
             return;
         }
         words.sort_unstable();
@@ -597,16 +566,8 @@ impl QuickSelect {
                 // The search key starts with the ASCII category and a space.
                 // Quoted terms match only text that would reach the clipboard.
                 let value = &item.search[item.kind.len() + 1..];
-                if schemes != u16::MAX {
-                    // Exclusions alone keep files, addresses and other non-URLs.
-                    let bit = if item.kind == "URL" {
-                        scheme_bit(value.split_once("://")?.0)?
-                    } else {
-                        NON_URL
-                    };
-                    if schemes & bit == 0 {
-                        return None;
-                    }
+                if !schemes.matches(item.kind, &item.value) {
+                    return None;
                 }
                 if !hosts.is_empty() || !ports.is_empty() {
                     let endpoint = Endpoint::from_item(item.kind, value, !hosts.is_empty());
@@ -910,15 +871,6 @@ fn label_mask(list: &str, exclude: bool, bit: impl Fn(&str) -> Option<u16>) -> O
         group |= bit(label)?;
     }
     Some(if exclude { !group } else { group })
-}
-
-const NON_URL: u16 = 1 << URL_SCHEMES.len();
-
-fn scheme_bit(label: &str) -> Option<u16> {
-    URL_SCHEMES
-        .iter()
-        .position(|scheme| label.eq_ignore_ascii_case(scheme))
-        .map(|index| 1 << index)
 }
 
 fn origin_bit(label: &str) -> Option<u16> {
