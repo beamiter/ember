@@ -49,6 +49,97 @@ fn explicit_rich_product_parser_host_archive_and_copy_all_six() {
         }
     }
 }
+
+#[test]
+fn rich_command_capture_preserves_source_bytes_and_style_across_history() {
+    let mut t = terminal();
+    assert!(t.enable_native_grapheme_model());
+    let rich = "e\u{301}👩🏽\u{200d}💻🇨🇳✈\u{fe0f}";
+    let expected = format!("{rich}\n2\n3\n4\n👍🏽");
+    t.process_input(b"\x1b]133;A\x07\x1b]133;C;id=rich\x07\x1b[1m");
+    for byte in rich.as_bytes() {
+        t.process_input(std::slice::from_ref(byte));
+    }
+    assert_eq!(t.command_output_text("rich", 1024).unwrap().text, rich);
+    // Complete the command in the same parser feed as the final cluster.
+    t.process_input("\x1b[0m\r\n2\r\n3\r\n4\r\n👍🏽\x1b]133;D;0;id=rich\x07".as_bytes());
+    assert!(t.scrollback_len() > 0);
+    let record = t.command_record("rich").unwrap();
+    let captured = record.captured_output.as_ref().unwrap();
+    assert_eq!(captured.text, expected);
+    assert_eq!(captured.total_bytes, expected.len());
+    assert!(!captured.truncated);
+    let styles = record.captured_annotations.as_ref().unwrap();
+    assert_eq!(styles.spans[0].bytes, 0..rich.len());
+    assert!(styles.spans[0].style.flags.bold());
+    assert!(styles.valid_for(&expected));
+    let first = record.output_start.unwrap().line_id;
+    let last = record.output_end.unwrap().line_id;
+    assert_eq!(
+        t.extract_text_by_line_ids(first, last, 1024).unwrap().text,
+        expected
+    );
+    for limit in 0..expected.len() {
+        let capped = t.command_output_text("rich", limit).unwrap();
+        assert_eq!(capped.total_bytes, expected.len());
+        assert!(capped.truncated && capped.text.len() <= limit);
+    }
+}
+
+#[test]
+fn rich_command_output_match_uses_scalar_offsets_across_soft_wraps() {
+    let mut t =
+        TerminalState::new_with_host_context(4, 2, TerminalHostContext::new(None, "rich match"));
+    assert!(t.enable_native_grapheme_model());
+    t.process_input(
+        ">\x1b]133;A\x07\x1b]133;C;id=rich\x07e\u{301}👩\u{200d}💻Z\r\nx \u{301}  \x1b]133;D;0;id=rich\x07"
+            .as_bytes(),
+    );
+    let expected = "e\u{301}👩\u{200d}💻Z\nx \u{301}";
+    assert_eq!(t.command_output_text("rich", 1024).unwrap().text, expected);
+    let anchor = |start, end| t.command_output_match_anchor("rich", 1, start, end);
+    let first = t.command_output_line_anchor("rich", 1).unwrap();
+    assert_eq!(first.column, 1);
+    assert_eq!(anchor(1, 2), Some(first));
+    assert_eq!(anchor(4, 6), Some(BufferAnchor { column: 2, ..first }));
+    assert_eq!(anchor(5, 6).unwrap().line_id, first.line_id + 1);
+    assert!(anchor(5, 7).is_none());
+    let second = t.command_output_line_anchor("rich", 2).unwrap();
+    assert_eq!(
+        t.command_output_match_anchor("rich", 2, 2, 3),
+        Some(BufferAnchor {
+            column: 1,
+            ..second
+        })
+    );
+}
+
+#[test]
+fn rich_command_limits_never_split_a_cluster_in_live_or_captured_text() {
+    for (text, limit, expected) in [
+        ("👍🏽", 4, ""),
+        ("👍🏽", 8, "👍🏽"),
+        ("👍🏽xyz", 8, "xyz"),
+        ("a👍🏽xyz", 10, "axyz"),
+        ("abce\u{301}", 5, "abe\u{301}"),
+        ("abcde\u{301}", 4, "ab"),
+        ("ae\u{301}xxxxz", 5, "axxxz"),
+        ("x👩\u{200d}💻z", 10, "xz"),
+        ("🇨🇳abcdefghij", 10, "abcdefghij"),
+    ] {
+        let mut t = terminal();
+        assert!(t.enable_native_grapheme_model());
+        t.process_input(b"\x1b]133;A\x07\x1b]133;C;id=rich\x07");
+        t.process_input(text.as_bytes());
+        let live = t.command_output_text("rich", limit).unwrap();
+        assert_eq!(live.text, expected, "{text:?} at {limit}");
+        assert_eq!(live.total_bytes, text.len());
+        assert_eq!(live.truncated, text.len() > limit);
+        t.process_input(b"\x1b]133;D;0;id=rich\x07");
+        assert_eq!(t.command_output_text("rich", limit).unwrap(), live);
+    }
+}
+
 #[test]
 fn explicit_rich_lifetimes_handle_noop_resize_real_resize_and_ris() {
     let mut t = terminal();

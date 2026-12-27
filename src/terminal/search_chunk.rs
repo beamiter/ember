@@ -2,6 +2,7 @@
 //! history-wide identity search. Copy/render extraction is deliberately separate.
 use super::{BufferAnchor, RawRowId, TerminalState, MAX_COMMAND_MARKS, MAX_OSC_133_ID_BYTES};
 use crate::block_mode::{block_search_literal_normalize, block_search_literal_scalar};
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_SOURCE: AtomicU64 = AtomicU64::new(1);
@@ -84,6 +85,7 @@ pub struct RawSearchSeal {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawSearchSpan {
+    /// One UTF-8 scalar. Scalars of a cluster share their head's anchor.
     pub bytes: std::ops::Range<usize>,
     pub row_id: RawRowId,
     pub anchor: BufferAnchor,
@@ -144,6 +146,15 @@ pub enum SearchChunkError {
 pub type SearchChunkOutcome = Result<RawSearchChunk, SearchChunkError>;
 
 impl TerminalState {
+    /// The same immutable history generation used by sealed output searches.
+    /// Appends and prefix eviction preserve the remaining absolute line IDs.
+    pub(crate) fn find_scrollback_epoch(&self) -> Option<u64> {
+        (!self.vt.screen.use_alt_buffer
+            && self.search_scrollback_epoch != 0
+            && self.total_lines_scrolled != u64::MAX)
+            .then_some(self.search_scrollback_epoch)
+    }
+
     pub(super) fn invalidate_search_scrollback_seals(&mut self) {
         #[cfg(test)]
         super::parser::vertical_motion_oracles::observe(
@@ -172,10 +183,7 @@ impl TerminalState {
         id: &str,
     ) -> Result<(RawSearchSeal, usize), SearchChunkError> {
         use SearchChunkError::*;
-        if self.vt.screen.use_alt_buffer
-            || self.search_scrollback_epoch == 0
-            || self.total_lines_scrolled == u64::MAX
-        {
+        if self.find_scrollback_epoch().is_none() {
             return Err(Unsupported("unsealable scrollback source"));
         }
         let mut records_examined = 0;
@@ -360,7 +368,14 @@ impl TerminalState {
         let starts_logical_line = line_start;
         let chunk_start = next;
         let mut text = String::with_capacity(budget.bytes);
-        let mut spans = Vec::with_capacity((budget.cells + budget.rows).min(budget.bytes));
+        // A rich cell can contribute multiple scalar spans. Each span still
+        // consumes at least one emitted byte, including hard line breaks.
+        let span_limit = if self.native_grapheme_model_enabled() {
+            budget.bytes
+        } else {
+            (budget.cells + budget.rows).min(budget.bytes)
+        };
+        let mut spans = Vec::with_capacity(span_limit);
         let mut complete = false;
         loop {
             if text.len() == budget.bytes {
@@ -407,50 +422,60 @@ impl TerminalState {
                 else {
                     return Err(Unsupported("invalid compressed row"));
                 };
-                cells
+                Cow::Owned(cells)
             } else {
-                self.vt.screen.grid[absolute - self.scrollback.len()].to_vec()
+                Cow::Borrowed(&self.vt.screen.grid[absolute - self.scrollback.len()])
             };
             if cells.len() != width || width > super::MAX_TERMINAL_COLS {
                 return Err(Unsupported("invalid row width"));
             }
-            let mut row_end = if next.line_id == end.line_id {
-                end.column.min(width)
+            let end_column = if next.line_id == end.line_id {
+                end.column
             } else {
                 width
             };
-            let row_start = next.column.min(width);
-            while row_end > row_start
-                && matches!(cells[row_end - 1].character, ' ' | '\0')
-                && !cells[row_end - 1].flags.wide_continuation()
-            {
-                row_end -= 1;
-            }
+            let columns = self.output_row_columns(absolute, &cells, next.column, end_column);
+            let row_end = columns.end.max(columns.start);
             let mut stopped = false;
-            for (column, cell) in cells.iter().enumerate().take(row_end).skip(row_start) {
+            for column in columns {
+                let cell = &cells[column];
                 next.column = column;
                 if cell.flags.wide_continuation() {
                     next.column = column + 1;
                     continue;
                 }
-                if text.len() + cell.character.len_utf8() > budget.bytes {
+                let cluster = self.native_cluster_at(absolute, column);
+                let len = cluster.map_or_else(|| cell.character.len_utf8(), str::len);
+                // Cursors address physical cells. Never resume mid-cluster
+                // or return an empty chunk pointing at the same head.
+                if len > budget.bytes - text.len() {
+                    if text.is_empty() {
+                        return Err(BudgetTooSmall);
+                    }
                     stopped = true;
                     break;
                 }
-                let offset = text.len();
-                text.push(cell.character);
-                spans.push(RawSearchSpan {
-                    bytes: offset..text.len(),
-                    row_id,
-                    anchor: next,
-                });
+                let mut emit = |ch| {
+                    let offset = text.len();
+                    text.push(ch);
+                    spans.push(RawSearchSpan {
+                        bytes: offset..text.len(),
+                        row_id,
+                        anchor: next,
+                    });
+                };
+                if let Some(cluster) = cluster {
+                    cluster.chars().for_each(emit);
+                } else {
+                    emit(cell.character);
+                }
                 line_start = false;
                 next.column = column + 1;
             }
             if stopped {
                 break;
             }
-            next.column = row_end.max(row_start);
+            next.column = row_end;
             if next.line_id == end.line_id {
                 complete = true;
                 line_start = true;
@@ -532,6 +557,65 @@ mod tests {
         match t.search_output_chunk(record.sequence, &record.id, c, b) {
             Ok(c) => c,
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn search_chunk_retains_cluster_heads_across_byte_boundaries_and_archival() {
+        let mut t = TerminalState::new(16, 4);
+        assert!(t.enable_native_grapheme_model());
+        let emoji = "👍🏽";
+        let output = format!("e\u{301}{emoji}界z \u{301}");
+        t.process_input(b"\x1b]133;A\x07\x1b]133;C;id=raw\x07");
+        t.process_input(output.as_bytes());
+        t.process_input(b"\x1b]133;D;0;id=raw\x07");
+        let sequence = t.command_record("raw").unwrap().sequence;
+        let budget = SearchChunkBudget {
+            bytes: emoji.len(),
+            ..SearchChunkBudget::default()
+        };
+        for archived in [false, true] {
+            let seal = if archived {
+                t.process_input(b"\r\n\r\n\r\n\r\n");
+                Some(t.seal_search_output(sequence, "raw").unwrap())
+            } else {
+                None
+            };
+            let read = |cursor: Option<&RawSearchCursor>, budget| match &seal {
+                Some(seal) => t.search_sealed_output_chunk(seal, cursor, budget),
+                None => t.search_output_chunk(sequence, "raw", cursor, budget),
+            };
+            let first = read(None, budget).unwrap();
+            assert_eq!(first.text, "e\u{301}");
+            assert_eq!(first.spans[0].anchor, first.spans[1].anchor);
+            let resume = first.continuation.as_ref().unwrap();
+            assert_eq!(resume.next.column, 1);
+            assert!(matches!(
+                read(
+                    Some(resume),
+                    SearchChunkBudget {
+                        bytes: emoji.len() - 1,
+                        ..budget
+                    }
+                ),
+                Err(SearchChunkError::BudgetTooSmall)
+            ));
+            let second = read(Some(resume), budget).unwrap();
+            assert_eq!(second.text, emoji);
+            assert_eq!(second.work.bytes_emitted, budget.bytes);
+            assert_eq!(second.spans.len(), emoji.chars().count());
+            assert!(second.spans.iter().all(|span| span.anchor == resume.next));
+            let third = read(second.continuation.as_ref(), budget).unwrap();
+            assert_eq!(third.text, "界z \u{301}");
+            assert!(third.continuation.is_none());
+            assert_eq!(third.spans[0].anchor.column, 3);
+            let mut matcher = RawLiteralOverlap::new(&format!("\u{301}{emoji}界"), true).unwrap();
+            assert!(matcher.consume(&first).unwrap().hits.is_empty());
+            assert!(matcher.consume(&second).unwrap().hits.is_empty());
+            let matches = matcher.consume(&third).unwrap();
+            assert_eq!(matches.hits.len(), 1);
+            assert_eq!(matches.hits[0].start.anchor.column, 0);
+            assert_eq!(matches.hits[0].end.anchor.column, 3);
         }
     }
     #[test]

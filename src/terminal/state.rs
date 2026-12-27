@@ -4,6 +4,7 @@ use super::projection::{
     TransformedViewportCacheKey,
 };
 use super::*;
+use unicode_segmentation::UnicodeSegmentation;
 
 impl InlineTextSelection {
     fn column_bounds(
@@ -205,14 +206,29 @@ struct Osc133ExitMetadata<'a> {
     position: Option<ShellMarkerPosition>,
 }
 
+/// Captures lose the physical cell map. Recover cluster boundaries when
+/// re-limiting their text, retaining scalar behavior for the legacy model.
+fn visit_output_units(text: &str, rich: bool, mut visit: impl FnMut(&str)) {
+    if rich && !text.is_ascii() {
+        text.graphemes(true).for_each(visit);
+    } else {
+        for (start, ch) in text.char_indices() {
+            visit(&text[start..start + ch.len_utf8()]);
+        }
+    }
+}
+
 /// Streaming UTF-8 head+tail collector. It retains the full value while it
 /// fits; only after the first overflow does it repartition into bounded head
 /// and rolling tail storage.
 struct BoundedTextBuilder {
     max_bytes: usize,
+    rich: bool,
     total_bytes: usize,
     head: String,
-    tail: std::collections::VecDeque<char>,
+    // One queue for all text, with a head flag on each unit's first scalar.
+    // This avoids an allocation per cluster and keeps eviction linear.
+    tail: std::collections::VecDeque<(char, bool)>,
     tail_bytes: usize,
     tail_budget: usize,
     marker: &'static str,
@@ -220,9 +236,10 @@ struct BoundedTextBuilder {
 }
 
 impl BoundedTextBuilder {
-    fn new(max_bytes: usize) -> Self {
+    fn new(max_bytes: usize, rich: bool) -> Self {
         Self {
             max_bytes,
+            rich,
             total_bytes: 0,
             head: String::with_capacity(max_bytes.min(4096)),
             tail: std::collections::VecDeque::new(),
@@ -233,11 +250,10 @@ impl BoundedTextBuilder {
         }
     }
 
-    fn push(&mut self, ch: char) {
-        let ch_bytes = ch.len_utf8();
-        self.total_bytes = self.total_bytes.saturating_add(ch_bytes);
-        if !self.truncated && self.head.len().saturating_add(ch_bytes) <= self.max_bytes {
-            self.head.push(ch);
+    fn push(&mut self, unit: &str) {
+        self.total_bytes = self.total_bytes.saturating_add(unit.len());
+        if !self.truncated && self.total_bytes <= self.max_bytes {
+            self.head.push_str(unit);
             return;
         }
 
@@ -250,42 +266,42 @@ impl BoundedTextBuilder {
             };
             let payload_budget = self.max_bytes.saturating_sub(self.marker.len());
             let requested_head_bytes = payload_budget / 2;
-            let mut split = requested_head_bytes.min(self.head.len());
-            while !self.head.is_char_boundary(split) {
-                split -= 1;
-            }
-
             let previous = std::mem::take(&mut self.head);
-            self.head.push_str(&previous[..split]);
-            self.tail_budget = self
-                .max_bytes
-                .saturating_sub(self.marker.len())
-                .saturating_sub(self.head.len());
-            for previous_ch in previous[split..].chars() {
-                self.push_tail(previous_ch);
-            }
+            self.tail_budget = payload_budget;
+            let mut in_head = true;
+            visit_output_units(&previous, self.rich, |prior| {
+                if in_head && self.head.len() + prior.len() <= requested_head_bytes {
+                    self.head.push_str(prior);
+                    self.tail_budget -= prior.len();
+                } else {
+                    in_head = false;
+                    self.push_tail(prior);
+                }
+            });
         }
-        self.push_tail(ch);
+        self.push_tail(unit);
     }
 
-    fn push_tail(&mut self, ch: char) {
-        let ch_bytes = ch.len_utf8();
-        while self.tail_bytes.saturating_add(ch_bytes) > self.tail_budget {
-            let Some(removed) = self.tail.pop_front() else {
+    fn push_tail(&mut self, unit: &str) {
+        while self.tail_bytes.saturating_add(unit.len()) > self.tail_budget
+            || matches!(self.tail.front(), Some((_, false)))
+        {
+            let Some((removed, _)) = self.tail.pop_front() else {
                 break;
             };
-            self.tail_bytes = self.tail_bytes.saturating_sub(removed.len_utf8());
+            self.tail_bytes -= removed.len_utf8();
         }
-        if ch_bytes <= self.tail_budget {
-            self.tail.push_back(ch);
-            self.tail_bytes = self.tail_bytes.saturating_add(ch_bytes);
+        if unit.len() <= self.tail_budget {
+            self.tail
+                .extend(unit.char_indices().map(|(i, ch)| (ch, i == 0)));
+            self.tail_bytes += unit.len();
         }
     }
 
     fn finish(mut self) -> ExtractedText {
         if self.truncated {
             self.head.push_str(self.marker);
-            self.head.extend(self.tail);
+            self.head.extend(self.tail.into_iter().map(|(ch, _)| ch));
         }
         debug_assert!(self.head.len() <= self.max_bytes);
         ExtractedText {
@@ -4075,15 +4091,57 @@ impl super::TerminalState {
         Some(BufferAnchor { line_id, column })
     }
 
-    fn absolute_row_cells(&self, absolute_row: usize) -> Option<Vec<TerminalCell>> {
-        if absolute_row < self.scrollback.len() {
-            return self
-                .scrollback
-                .get(absolute_row)
-                .map(ScrollbackLine::decompress);
+    fn absolute_row_cells(
+        &self,
+        absolute_row: usize,
+    ) -> Option<std::borrow::Cow<'_, [TerminalCell]>> {
+        use std::borrow::Cow;
+        if let Some(line) = self.scrollback.get(absolute_row) {
+            return Some(Cow::Owned(line.decompress()));
         }
         let grid_row = absolute_row - self.scrollback.len();
-        (grid_row < self.vt.screen.grid.rows()).then(|| self.vt.screen.grid[grid_row].to_vec())
+        self.vt.screen.grid.row_slice(grid_row).map(Cow::Borrowed)
+    }
+
+    /// Original UTF-8 for a multi-scalar head in physical buffer coordinates.
+    /// The parser temporarily takes `native_rich` while dispatching OSC 133,
+    /// so captures during a feed must use the model flag and row annotations.
+    pub(crate) fn native_cluster_at(&self, absolute_row: usize, column: usize) -> Option<&str> {
+        use jterm_engine::native_rich_text::NativeRichRow;
+        if !self.native_rich_enabled {
+            return None;
+        }
+        if let Some(line) = self.scrollback.get(absolute_row) {
+            NativeRichRow::retained_cluster(line, column)
+        } else {
+            let row = absolute_row - self.scrollback.len();
+            let grid = &self.vt.screen.grid;
+            if row >= grid.rows() {
+                return None;
+            }
+            NativeRichRow::live_cluster(grid, row, column)
+        }
+    }
+
+    /// Keep command capture, hit navigation and resumable search aligned.
+    /// A space carrying a combining mark is content, even at the margin.
+    pub(super) fn output_row_columns(
+        &self,
+        absolute: usize,
+        cells: &[TerminalCell],
+        start: usize,
+        end: usize,
+    ) -> std::ops::Range<usize> {
+        let start = start.min(cells.len());
+        let mut end = end.min(cells.len());
+        while end > start
+            && matches!(cells[end - 1].character, ' ' | '\0')
+            && !cells[end - 1].flags.wide_continuation()
+            && self.native_cluster_at(absolute, end - 1).is_none()
+        {
+            end -= 1;
+        }
+        start..end
     }
 
     pub(crate) fn absolute_row_is_wrapped(&self, absolute_row: usize) -> Option<bool> {
@@ -4107,8 +4165,8 @@ impl super::TerminalState {
         end: BufferAnchor,
         max_bytes: usize,
     ) -> Option<ExtractedText> {
-        let mut extracted = BoundedTextBuilder::new(max_bytes);
-        self.visit_text_range(start, end, |character, _| extracted.push(character))?;
+        let mut extracted = BoundedTextBuilder::new(max_bytes, self.native_rich_enabled);
+        self.visit_text_range(start, end, |unit, _| extracted.push(unit))?;
         Some(extracted.finish())
     }
 
@@ -4118,11 +4176,11 @@ impl super::TerminalState {
         end: BufferAnchor,
         max_bytes: usize,
     ) -> Option<(ExtractedText, Option<ArchiveAnnotations>)> {
-        let mut extracted = BoundedTextBuilder::new(max_bytes);
+        let mut extracted = BoundedTextBuilder::new(max_bytes, self.native_rich_enabled);
         let mut attributes = ArchiveAnnotationBuilder::default();
-        self.visit_text_range(start, end, |character, cell| {
+        self.visit_text_range(start, end, |unit, cell| {
             let offset = extracted.total_bytes;
-            extracted.push(character);
+            extracted.push(unit);
             if let Some(cell) = cell {
                 attributes.push(
                     offset..extracted.total_bytes,
@@ -4155,7 +4213,7 @@ impl super::TerminalState {
         &self,
         start: BufferAnchor,
         end: BufferAnchor,
-        mut visit: impl FnMut(char, Option<&TerminalCell>),
+        mut visit: impl FnMut(&str, Option<&TerminalCell>),
     ) -> Option<()> {
         if end < start {
             return None;
@@ -4168,32 +4226,36 @@ impl super::TerminalState {
 
         for absolute_row in start_row..=end_row {
             let cells = self.absolute_row_cells(absolute_row)?;
-            let row_start = if absolute_row == start_row {
-                start_col.min(cells.len())
-            } else {
-                0
-            };
-            let mut row_end = if absolute_row == end_row {
-                end_col.min(cells.len())
-            } else {
-                cells.len()
-            };
-            while row_end > row_start
-                && matches!(cells[row_end - 1].character, ' ' | '\0')
-                && !cells[row_end - 1].flags.wide_continuation()
-            {
-                row_end -= 1;
-            }
-            for cell in &cells[row_start..row_end] {
-                if !cell.flags.wide_continuation() {
-                    visit(cell.character, Some(cell));
+            let columns = self.output_row_columns(
+                absolute_row,
+                &cells,
+                if absolute_row == start_row {
+                    start_col
+                } else {
+                    0
+                },
+                if absolute_row == end_row {
+                    end_col
+                } else {
+                    cells.len()
+                },
+            );
+            for column in columns {
+                let cell = &cells[column];
+                if cell.flags.wide_continuation() {
+                    continue;
                 }
+                let mut scalar = [0; 4];
+                let unit = self
+                    .native_cluster_at(absolute_row, column)
+                    .unwrap_or_else(|| cell.character.encode_utf8(&mut scalar));
+                visit(unit, Some(cell));
             }
 
             if absolute_row < end_row
                 && !self.absolute_row_is_wrapped(absolute_row).unwrap_or(false)
             {
-                visit('\n', None);
+                visit("\n", None);
             }
         }
         Some(())
@@ -4228,7 +4290,7 @@ impl super::TerminalState {
             line_id: end_line_id,
             column: 0,
         })?;
-        let end_cells = self.absolute_row_cells(end_absolute.0)?;
+        let (_, end_width) = self.retained_raw_row(end_absolute.0)?;
         self.extract_text_range(
             BufferAnchor {
                 line_id: start_line_id,
@@ -4236,7 +4298,7 @@ impl super::TerminalState {
             },
             BufferAnchor {
                 line_id: end_line_id,
-                column: end_cells.len(),
+                column: end_width,
             },
             max_bytes,
         )
@@ -4248,10 +4310,10 @@ impl super::TerminalState {
             if captured.text.len() <= max_bytes {
                 return Some(captured.clone());
             }
-            let mut builder = BoundedTextBuilder::new(max_bytes);
-            for ch in captured.text.chars() {
-                builder.push(ch);
-            }
+            let mut builder = BoundedTextBuilder::new(max_bytes, self.native_rich_enabled);
+            visit_output_units(&captured.text, self.native_rich_enabled, |unit| {
+                builder.push(unit)
+            });
             let mut recapped = builder.finish();
             recapped.total_bytes = captured.total_bytes;
             recapped.truncated = true;
@@ -4340,9 +4402,9 @@ impl super::TerminalState {
         }
         let start = record.output_start?;
         let end = record.output_end?;
-        let (start_row, _) = self.buffer_anchor_to_absolute(start)?;
+        let (start_row, start_col) = self.buffer_anchor_to_absolute(start)?;
         let (end_row, end_col) = self.buffer_anchor_to_absolute(end)?;
-        if end_row < start_row {
+        if end_row < start_row || (end_row == start_row && end_col < start_col) {
             return None;
         }
         let last_row = if end_col == 0 && end_row > start_row {
@@ -4353,7 +4415,9 @@ impl super::TerminalState {
         let mut logical_line = 1usize;
         for row in start_row..=last_row {
             if logical_line == line_no {
-                return self.absolute_to_buffer_anchor((row, 0));
+                // The prompt can remain visible before hidden same-row output.
+                let column = if row == start_row { start_col } else { 0 };
+                return self.absolute_to_buffer_anchor((row, column));
             }
             if row < last_row && !self.absolute_row_is_wrapped(row)? {
                 logical_line = logical_line.checked_add(1)?;
@@ -4362,7 +4426,7 @@ impl super::TerminalState {
         None
     }
 
-    /// Resolve the retained physical row containing the start of a cached
+    /// Resolve the retained physical cell containing the start of a cached
     /// search match. `match_start..match_end` is a Unicode-scalar range in the
     /// complete original logical line. The walk mirrors `extract_text_range`:
     /// the first output column is honored, trailing padding and wide
@@ -4401,42 +4465,42 @@ impl super::TerminalState {
             return None;
         }
 
-        let mut remaining_start = match_start;
-        let mut remaining_end = match_end;
-        let mut target_row = None;
+        let mut offset = 0usize;
+        let mut target = None;
         for row in line_start_row..=last_row {
             let cells = self.absolute_row_cells(row)?;
-            let row_start = if row == output_start_row {
-                output_start_col.min(cells.len())
-            } else {
-                0
-            };
-            let mut row_end = if row == output_end_row {
-                output_end_col.min(cells.len())
-            } else {
-                cells.len()
-            };
-            while row_end > row_start
-                && matches!(cells[row_end - 1].character, ' ' | '\0')
-                && !cells[row_end - 1].flags.wide_continuation()
-            {
-                row_end -= 1;
-            }
-            let chars = cells[row_start..row_end]
-                .iter()
-                .filter(|cell| !cell.flags.wide_continuation())
-                .count();
-            if target_row.is_none() && remaining_start < chars {
-                target_row = Some(row);
-            }
-            if remaining_end <= chars {
-                return target_row.and_then(|row| self.absolute_to_buffer_anchor((row, 0)));
+            let columns = self.output_row_columns(
+                row,
+                &cells,
+                if row == output_start_row {
+                    output_start_col
+                } else {
+                    0
+                },
+                if row == output_end_row {
+                    output_end_col
+                } else {
+                    cells.len()
+                },
+            );
+            for column in columns {
+                if cells[column].flags.wide_continuation() {
+                    continue;
+                }
+                let scalars = self
+                    .native_cluster_at(row, column)
+                    .map_or(1, |text| text.chars().count());
+                offset = offset.checked_add(scalars)?;
+                if target.is_none() && match_start < offset {
+                    target = self.absolute_to_buffer_anchor((row, column));
+                }
+                if match_end <= offset {
+                    return target;
+                }
             }
             if !self.absolute_row_is_wrapped(row)? {
                 return None;
             }
-            remaining_start = remaining_start.saturating_sub(chars);
-            remaining_end = remaining_end.saturating_sub(chars);
         }
         None
     }
@@ -5646,17 +5710,7 @@ impl super::TerminalState {
                 let Some(absolute) = absolute else {
                     return frame.native_rich_unavailable();
                 };
-                use jterm_engine::native_rich_text::NativeRichRow;
-                let text = if absolute < self.scrollback.len() {
-                    NativeRichRow::retained_cluster(&self.scrollback[absolute], anchor.column)
-                } else {
-                    NativeRichRow::live_cluster(
-                        &self.vt.screen.grid,
-                        absolute - self.scrollback.len(),
-                        anchor.column,
-                    )
-                };
-                if let Some(text) = text {
+                if let Some(text) = self.native_cluster_at(absolute, anchor.column) {
                     bytes = bytes.saturating_add(640 + text.len());
                     if bytes > 512 * 1024 {
                         return frame.native_rich_unavailable();
@@ -5676,9 +5730,13 @@ impl super::TerminalState {
         let Some(lease) = budget.reserve(bytes) else {
             return frame.native_rich_unavailable();
         };
+        let heads = pending
+            .into_iter()
+            .map(|(point, text)| (point, Arc::from(text)))
+            .collect::<std::collections::BTreeMap<_, _>>();
         // Media repaints can reuse the same text viewport for many frames.
         // Cache only completed scalar scans. Revision zero denotes overflow.
-        if pending.is_empty() && source.1 != 0 && frame.is_available() {
+        if heads.is_empty() && source.1 != 0 && frame.is_available() {
             if let Some(cached) = &mut self.projected_viewport_cache {
                 cached.remember_scalar_source(&frame, source);
             }
@@ -5686,10 +5744,6 @@ impl super::TerminalState {
                 cached.remember_scalar_source(&frame, source);
             }
         }
-        let heads = pending
-            .into_iter()
-            .map(|(point, text)| (point, Arc::from(text)))
-            .collect();
         frame.with_native_rich_snapshot(
             source,
             super::projection::NativeRichSnapshot {
@@ -8353,6 +8407,29 @@ impl super::TerminalState {
 
 #[path = "chat.rs"]
 mod chat;
+
+#[test]
+fn rich_command_truncation_relocates_style_spans_at_whole_cluster_edges() {
+    let mut t = TerminalState::new(64, 2);
+    assert!(t.enable_native_grapheme_model());
+    let content = format!("A👍🏽{}e\u{301}Z", "x".repeat(40));
+    t.process_input(format!("\x1b[1m{content}\x1b[0m").as_bytes());
+    let (output, attrs) = t
+        .extract_finished_output(
+            t.absolute_to_buffer_anchor((0, 0)).unwrap(),
+            t.current_buffer_anchor(),
+            OUTPUT_TRUNCATION_MARKER.len() + 8,
+        )
+        .unwrap();
+    let expected = format!("A{OUTPUT_TRUNCATION_MARKER}xxxe\u{301}Z");
+    assert_eq!(output.text, expected);
+    assert_eq!(output.total_bytes, content.len());
+    let attrs = attrs.unwrap();
+    assert!(attrs.valid_for(&output.text));
+    assert_eq!(attrs.spans.len(), 2);
+    assert_eq!(attrs.spans[0].bytes, 0..1);
+    assert_eq!(attrs.spans[1].bytes, expected.len() - 7..expected.len());
+}
 
 #[cfg(test)]
 #[path = "vertical_motion_frozen.rs"]

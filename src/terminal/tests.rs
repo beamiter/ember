@@ -230,6 +230,20 @@ fn same_row_output_suffix_keeps_columns_around_a_hard_summary() {
     assert_eq!(viewport.cells()[summary + 1][5].character, 'T');
     assert!(!viewport.row_wrapped()[summary]);
     assert_eq!(viewport.raw_anchor_at(DisplayPoint::new(summary, 0)), None);
+
+    // The same physical row contains a visible prompt, hidden output and
+    // visible suffix. Both browse and exact-match navigation must reveal OUT.
+    let start = terminal.command_output_line_anchor("same", 1).unwrap();
+    let hit = terminal
+        .command_output_match_anchor("same", 1, 1, 3)
+        .unwrap();
+    assert_eq!((start.column, hit.column), (2, 3));
+    for anchor in [start, hit] {
+        assert_eq!(
+            terminal.reveal_buffer_anchor_in_projection(&policy, &mut state, anchor),
+            ProjectedBufferAnchorLocation::Hidden { zone_id }
+        );
+    }
 }
 
 #[test]

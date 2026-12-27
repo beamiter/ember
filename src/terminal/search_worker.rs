@@ -122,7 +122,8 @@ impl SearchWorkerLimits {
         let limits = self.bounded();
         let span = std::mem::size_of::<RawSearchSpan>();
         let hit = std::mem::size_of::<RawLiteralHit>();
-        let raw_spans = (limits.chunk.cells + limits.chunk.rows).min(limits.chunk.bytes);
+        // Multiple scalars can share a physical cell in the rich model.
+        let raw_spans = limits.chunk.bytes;
         // Unicode lowercase yields <= 3 scalars, each <= 4 UTF-8 bytes.
         let carry = 3 * RAW_LITERAL_QUERY_MAX_BYTES;
         SearchWorkerPayloadAccounting {

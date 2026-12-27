@@ -1296,6 +1296,7 @@ dependencies = [
  "smallvec",
  "toml",
  "unicode-normalization",
+ "unicode-segmentation",
  "unicode-width",
  "uuid",
  "wgpu",

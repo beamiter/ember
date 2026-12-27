@@ -231,7 +231,7 @@ unsafe impl std::alloc::GlobalAlloc for AllocationTracking {
 with tempfile.TemporaryDirectory(prefix='ember-ui-history-') as temp:
  t=Path(temp);(t/'test.rs').write_text(source)
  cmd=[os.environ.get('RUSTC','rustc'),'--edition=2021','--test','-C','debuginfo=0',str(t/'test.rs'),'-L','dependency='+str(deps)]
- for crate in ['unicode_normalization','uuid','parking_lot','jterm_core','jterm_engine','dirs','base64','smallvec','unicode_width','regex','log','image','flate2','serde','serde_json','memchr','libc']:
+ for crate in ['unicode_normalization','unicode_segmentation','uuid','parking_lot','jterm_core','jterm_engine','dirs','base64','smallvec','unicode_width','regex','log','image','flate2','serde','serde_json','memchr','libc']:
   choices=sorted(deps.glob('lib'+crate+'-*.rlib'),key=lambda p:p.stat().st_mtime,reverse=True);cmd+=['--extern',crate+'='+str(choices[0])]
  cmd+=['-o',str(t/'tests')];subprocess.run(cmd,check=True,env={**os.environ, 'CARGO_MANIFEST_DIR': str(r)})
  subprocess.run([str(t/'tests'),'full_100000','--test-threads=1','--nocapture'] if a.compositor_probe else [str(t/'tests'),'controller_allocation','--test-threads=1','--nocapture'] if a.allocation_probe else [str(t/'tests'),'--test-threads=1','--nocapture'] if a.regression else [str(t/'tests'),'--skip','terminal::','--skip','block_mode::','--test-threads=1','--nocapture'],check=True)

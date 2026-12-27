@@ -12,7 +12,7 @@ if a.allocation_probe: source += (r/'scripts/raw-worker-allocation-probe.rs').re
 with tempfile.TemporaryDirectory(prefix='ember-raw-chunks-') as temp:
  t=Path(temp);(t/'test.rs').write_text(source)
  cmd=[os.environ.get('RUSTC','rustc'),'--edition=2021','--test','-C','debuginfo=0',str(t/'test.rs'),'-L','dependency='+str(deps)]
- for crate in ['unicode_normalization','uuid','parking_lot','jterm_core','jterm_engine','dirs','base64','smallvec','unicode_width','regex','log','image','flate2','serde','serde_json','memchr','libc']:
+ for crate in ['unicode_normalization','unicode_segmentation','uuid','parking_lot','jterm_core','jterm_engine','dirs','base64','smallvec','unicode_width','regex','log','image','flate2','serde','serde_json','memchr','libc']:
   choices=list(deps.glob('lib'+crate+'-*.rlib'))
   if not choices: raise RuntimeError((crate,choices))
   choices.sort(key=lambda p:p.stat().st_mtime,reverse=True)
