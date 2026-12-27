@@ -1341,6 +1341,13 @@ refuse it. Escape closes either surface. The library is re-read each time the
 picker opens, so a file added on disk appears the next time you press
 `Ctrl+Shift+M`.
 
+Browse up to 1,024 loaded workflows in pages of 15. Choose **Prev** or
+**Next**, or press `Alt+PageUp` or `Alt+PageDown`. Use `Alt+Home` and
+`Alt+End` to jump to the first and last match across all pages. The arrow
+keys and plain `PageUp` and `PageDown` navigate within the current page.
+Changing the search starts on the first page. Press `Enter` after the new
+page appears to select a workflow.
+
 The picker fits narrow windows and preserves your reading position when you
 scroll. Parameter forms keep their actions visible while long templates and
 up to 64 fields scroll. Tab and Shift+Tab stay within the workflow dialog.

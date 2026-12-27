@@ -320,6 +320,18 @@ pub(super) fn route_history_picker_events(
     owned_frame
 }
 
+fn is_workflow_page_key(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::Key {
+            key: egui::Key::PageUp | egui::Key::PageDown | egui::Key::Home | egui::Key::End,
+            modifiers: egui::Modifiers::ALT,
+            pressed: true,
+            ..
+        }
+    )
+}
+
 /// Queue workflow confirmation until egui has applied this frame's edits.
 /// The opening Enter remains owned if acceptance creates an argument dialog.
 pub(super) fn route_workflow_events(
@@ -332,6 +344,9 @@ pub(super) fn route_workflow_events(
     if !owned_frame {
         return false;
     }
+    // A page switch can put an entirely different command under the same
+    // screen position. Require a fresh Enter after the new page is visible.
+    let paging = args.is_none() && events.iter().any(is_workflow_page_key);
     let loses_focus = events
         .iter()
         .any(|event| matches!(event, egui::Event::WindowFocused(false)));
@@ -340,7 +355,7 @@ pub(super) fn route_workflow_events(
             PromptFillEnterKeyRoute::Confirm => {
                 if let Some(state) = args.as_mut() {
                     state.request_confirm();
-                } else if let Some(state) = picker.as_mut() {
+                } else if let Some(state) = picker.as_mut().filter(|_| !paging) {
                     state.request_confirm();
                 }
                 return false;
@@ -348,6 +363,7 @@ pub(super) fn route_workflow_events(
             PromptFillEnterKeyRoute::Suppress => return false,
             PromptFillEnterKeyRoute::Pass => {}
         }
+        let page_key = paging && is_workflow_page_key(event);
         if let egui::Event::Key {
             key,
             modifiers,
@@ -373,6 +389,12 @@ pub(super) fn route_workflow_events(
                     match key {
                         egui::Key::ArrowUp => state.select_prev(),
                         egui::Key::ArrowDown => state.select_next(),
+                        egui::Key::PageUp | egui::Key::PageDown if page_key => {
+                            state.change_page(*key == egui::Key::PageDown);
+                        }
+                        egui::Key::Home | egui::Key::End if page_key => {
+                            state.jump_to_boundary(*key == egui::Key::End);
+                        }
                         egui::Key::PageUp => state.select_page(-6),
                         egui::Key::PageDown => state.select_page(6),
                         egui::Key::P if ctrl_only => state.select_prev(),
@@ -3563,6 +3585,9 @@ impl TerminalApp {
     /// viewport close.
     pub fn handle_workflow_picker_input(&mut self, ctx: &egui::Context) -> bool {
         let before = self.frame_events.len();
+        let paging = self.workflow_picker.is_some()
+            && self.workflow_args.is_none()
+            && self.frame_events.iter().any(is_workflow_page_key);
         let owned = route_workflow_events(
             &mut self.workflow_picker,
             &mut self.workflow_args,
@@ -3572,7 +3597,7 @@ impl TerminalApp {
         if owned {
             // Keep navigation out of the editor's own event stream. Fields in
             // the arguments dialog still receive Tab, arrows and edits.
-            if self.frame_events.len() != before && ctx.text_edit_focused() {
+            if self.frame_events.len() != before && (paging || ctx.text_edit_focused()) {
                 ctx.input_mut(|input| input.events.clone_from(&self.frame_events));
             }
             // Native identities may still be held even if an aliased logical
@@ -5161,6 +5186,64 @@ mod tests {
         route_workflow_events(&mut picker, &mut None, &mut held, &mut events);
         assert_eq!(events, [tab]);
         assert!(!picker.as_mut().unwrap().take_confirm_request());
+    }
+
+    #[test]
+    fn workflow_alt_navigation_needs_a_fresh_enter_and_leaves_arguments_alone() {
+        let entries = (0..33)
+            .map(|index| {
+                let mut workflow = confirm_test_workflow();
+                workflow.name = format!("choice {index}");
+                workflow
+            })
+            .collect();
+        let mut picker = Some(crate::workflow_picker::WorkflowPickerState::new(entries));
+        let alt = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::ALT,
+        };
+        for (key, expected) in [
+            (egui::Key::PageDown, 15),
+            (egui::Key::End, 32),
+            (egui::Key::PageUp, 15),
+            (egui::Key::Home, 0),
+        ] {
+            let mut latch = PromptFillEnterLatch::Idle;
+            let mut events = vec![alt(key), workflow_enter(true, false)];
+            if expected == 15 {
+                events.reverse();
+            }
+            assert!(route_workflow_events(
+                &mut picker,
+                &mut None,
+                &mut latch,
+                &mut events
+            ));
+            assert!(events.is_empty());
+            assert_eq!(latch, PromptFillEnterLatch::Held);
+            let state = picker.as_mut().unwrap();
+            assert!(!state.take_confirm_request());
+            assert_eq!(
+                state.selected_workflow().unwrap().name,
+                format!("choice {expected}")
+            );
+        }
+        let mut args = Some(crate::workflow_picker::WorkflowArgsState::new(
+            confirm_test_workflow(),
+        ));
+        let mut latch = PromptFillEnterLatch::Idle;
+        let mut events = vec![alt(egui::Key::End), workflow_enter(true, false)];
+        assert!(route_workflow_events(
+            &mut None,
+            &mut args,
+            &mut latch,
+            &mut events
+        ));
+        assert_eq!(events, [alt(egui::Key::End)]);
+        assert!(args.unwrap().take_confirm_request());
     }
 
     #[test]

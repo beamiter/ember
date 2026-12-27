@@ -28,7 +28,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// 一次渲染/导航的最大结果数。与历史选择器一致：键盘选择与绘制共用
 /// `filtered()`，上限同时约束两者。
 pub const MAX_RESULTS: usize = 15;
-const PICKER_POLICY: PickerPolicy = PickerPolicy::new(MAX_RESULTS, false);
+// Rank the entire bounded library once per query. Both navigation and the
+// renderer use one page of that ranking.
+const PICKER_POLICY: PickerPolicy = PickerPolicy::new(jterm_core::workflows::MAX_WORKFLOWS, false);
 /// 展示用名称/描述/命令预览的字节预算（仅影响显示，不影响回填文本）。
 const MAX_LABEL_BYTES: usize = 256;
 const MAX_PREVIEW_BYTES: usize = 4 * 1024;
@@ -52,6 +54,7 @@ pub struct WorkflowPickerState {
     pub needs_focus: bool,
     confirm_requested: bool,
     picker: WorkflowPicker,
+    match_count: usize,
     scroll_to_selected: bool,
     /// egui 的 `TextEdit` 所需可变缓冲。核心仍是查询的唯一真相；
     /// [`Self::sync_query`] 在编辑后立即规范化并写回。
@@ -72,6 +75,7 @@ impl WorkflowPickerState {
             target_session_id: None,
             needs_focus: true,
             confirm_requested: false,
+            match_count: entries.len().min(PICKER_POLICY.max_results()),
             picker: WorkflowPicker::new(entries, PICKER_POLICY),
             scroll_to_selected: true,
             query_buffer: String::new(),
@@ -158,13 +162,18 @@ impl WorkflowPickerState {
         let query = self.picker.query().to_owned();
         let selected = self.picker.selected_workflow().cloned();
         self.picker = WorkflowPicker::new(snapshot.value.workflows.clone(), PICKER_POLICY);
-        self.picker.set_query(query);
+        self.set_query(query);
         if let Some(selected) = selected {
-            let index = self.filtered().iter().position(|candidate| {
-                selected.source_path.as_ref().map_or_else(
-                    || *candidate == &selected,
-                    |path| candidate.source_path.as_ref() == Some(path),
-                )
+            // Edits can move the same source to another page in the ranking.
+            let index = (0..self.match_count).find(|&index| {
+                self.picker
+                    .workflow_at_filtered(index)
+                    .is_some_and(|candidate| {
+                        selected.source_path.as_ref().map_or_else(
+                            || candidate == &selected,
+                            |path| candidate.source_path.as_ref() == Some(path),
+                        )
+                    })
             });
             if let Some(index) = index {
                 self.picker.select(index);
@@ -189,60 +198,113 @@ impl WorkflowPickerState {
             return;
         }
         let query = std::mem::take(&mut self.query_buffer);
-        self.picker.set_query(query);
+        self.set_query(query);
         self.scroll_to_selected = true;
         self.query_buffer.push_str(self.picker.query());
     }
 
+    fn set_query(&mut self, query: String) {
+        self.picker.set_query(query);
+        // Core exposes indexed lookups but filtered() allocates a Vec. Find
+        // the first missing index once, without copying the entire ranking.
+        let mut end = self.picker.entries().len().min(PICKER_POLICY.max_results());
+        if !self.picker.query().is_empty() {
+            let mut start = 0;
+            while start < end {
+                let mid = (start + end) / 2;
+                if self.picker.workflow_at_filtered(mid).is_some() {
+                    start = mid + 1;
+                } else {
+                    end = mid;
+                }
+            }
+        }
+        self.match_count = end;
+    }
+
+    pub fn match_count(&self) -> usize {
+        self.match_count
+    }
+
+    /// The core selection is absolute. Deriving the page from it also
+    /// restores the right page on refresh and resets it on a query edit.
+    pub fn visible_range(&self) -> std::ops::Range<usize> {
+        let start = self.picker.selected() / MAX_RESULTS * MAX_RESULTS;
+        start..(start + MAX_RESULTS).min(self.match_count)
+    }
+
     pub fn selected(&self) -> usize {
-        self.picker.selected()
+        self.picker.selected() % MAX_RESULTS
     }
 
     pub fn select(&mut self, index: usize) -> bool {
-        !self.loading && self.picker.select(index)
+        let range = self.visible_range();
+        !self.loading && index < range.len() && self.picker.select(range.start + index)
     }
 
-    /// Borrow the core's cached ranking without allocating a Vec per frame.
+    /// Borrow the current page without allocating a Vec per frame.
     pub fn filtered(&self) -> smallvec::SmallVec<[&Workflow; MAX_RESULTS]> {
-        (0..MAX_RESULTS)
+        self.visible_range()
             .map_while(|i| self.picker.workflow_at_filtered(i))
             .collect()
     }
 
-    fn navigate(&mut self, select: impl FnOnce(&mut WorkflowPicker)) {
-        if self.loading {
+    fn navigate_to(&mut self, position: usize) {
+        if self.loading || !self.picker.select(position) {
             return;
         }
         // Enter then Arrow in one batch cannot accept the replacement row.
         self.confirm_requested = false;
         self.needs_focus = true;
         self.scroll_to_selected = true;
-        select(&mut self.picker);
+    }
+
+    pub fn change_page(&mut self, forward: bool) {
+        let range = self.visible_range();
+        if forward {
+            self.navigate_to(range.end);
+        } else if range.start > 0 {
+            self.navigate_to(range.start - MAX_RESULTS);
+        }
+    }
+
+    pub fn jump_to_boundary(&mut self, last: bool) {
+        self.navigate_to(if last {
+            self.match_count.saturating_sub(1)
+        } else {
+            0
+        });
     }
 
     pub fn select_next(&mut self) {
-        self.navigate(WorkflowPicker::select_next);
+        let range = self.visible_range();
+        let next = self.picker.selected() + 1;
+        self.navigate_to(if next < range.end { next } else { range.start });
     }
 
     pub fn select_prev(&mut self) {
-        self.navigate(WorkflowPicker::select_prev);
+        if self.selected() == 0 {
+            self.select_last();
+        } else {
+            self.navigate_to(self.picker.selected() - 1);
+        }
     }
 
     pub fn select_page(&mut self, delta: isize) {
-        let last = self.filtered().len().saturating_sub(1);
-        self.navigate(|picker| {
-            picker.select(picker.selected().saturating_add_signed(delta).min(last));
-        });
+        let range = self.visible_range();
+        let index = self
+            .selected()
+            .saturating_add_signed(delta)
+            .min(range.len().saturating_sub(1));
+        self.navigate_to(range.start + index);
     }
 
     pub fn select_first(&mut self) {
-        self.navigate(|picker| {
-            picker.select(0);
-        });
+        self.navigate_to(self.visible_range().start);
     }
 
     pub fn select_last(&mut self) {
-        self.select_page(MAX_RESULTS as isize);
+        self.navigate_to(self.visible_range().end.saturating_sub(1));
     }
 
     /// Reveal only after query or keyboard navigation, not on idle repaint.
@@ -774,7 +836,10 @@ mod tests {
         let mut state = WorkflowPickerState::new(entries);
         assert_eq!(state.filtered().len(), MAX_RESULTS);
         assert!(!state.filtered().spilled());
-        assert_eq!(state.filtered().as_slice(), state.picker.filtered());
+        assert_eq!(
+            state.filtered().as_slice(),
+            &state.picker.filtered()[..MAX_RESULTS]
+        );
         assert_eq!(state.picker.policy(), PICKER_POLICY);
         assert!(!state.picker.policy().search_command());
 
@@ -786,6 +851,123 @@ mod tests {
             state.selected_workflow().map(|w| w.name.as_str()),
             Some("wf-00")
         );
+    }
+
+    #[test]
+    fn paging_keeps_navigation_and_confirmation_inside_the_drawn_page() {
+        let entries = (0..32)
+            .map(|i| workflow(&format!("wf-{i:02}"), "", &[]))
+            .collect();
+        let mut state = WorkflowPickerState::new(entries);
+        assert_eq!(state.match_count(), 32);
+        state.needs_focus = false;
+        state.take_scroll_to_selected();
+        state.request_confirm();
+        state.change_page(true);
+        assert!(state.needs_focus && state.take_scroll_to_selected());
+        assert!(!state.take_confirm_request());
+        assert_eq!(state.visible_range(), 15..30);
+        assert!(!state.select(15));
+        assert_eq!(state.selected(), 0);
+        assert_eq!(state.selected_workflow().unwrap().name, "wf-15");
+        state.select_prev();
+        assert_eq!(state.selected(), 14);
+        assert_eq!(state.selected_workflow().unwrap().name, "wf-29");
+        state.select_next();
+        assert_eq!(state.selected(), 0);
+        state.request_confirm();
+        state.jump_to_boundary(true);
+        assert!(!state.take_confirm_request());
+        assert_eq!(state.visible_range(), 30..32);
+        assert_eq!(state.selected(), 1);
+        assert!(!state.select(usize::MAX));
+        state.change_page(true);
+        assert_eq!(state.selected_workflow().unwrap().name, "wf-31");
+        state.select_page(isize::MIN);
+        assert_eq!(state.selected(), 0);
+        state.select_page(isize::MAX);
+        assert_eq!(state.selected(), 1);
+        state.change_page(false);
+        assert_eq!(state.selected_workflow().unwrap().name, "wf-15");
+        state.jump_to_boundary(false);
+        assert_eq!(state.visible_range(), 0..15);
+        assert_eq!(state.selected_workflow().unwrap().name, "wf-00");
+    }
+
+    #[test]
+    fn every_page_follows_core_ranking_and_a_new_query_resets_the_page() {
+        let entries = (0..jterm_core::workflows::MAX_WORKFLOWS)
+            .map(|i| {
+                workflow(
+                    &format!("wf-{i}"),
+                    if i % 2 == 0 { "测试" } else { "" },
+                    &[],
+                )
+            })
+            .collect();
+        let mut state = WorkflowPickerState::new(entries);
+        for query in ["", "测试", "wf-10", "absent"] {
+            *state.query_buffer_mut() = query.into();
+            state.sync_query();
+            let expected = state
+                .picker
+                .filtered()
+                .into_iter()
+                .map(|w| w.name.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(state.match_count(), expected.len());
+            assert_eq!(state.visible_range().start, 0);
+            let mut seen = Vec::new();
+            loop {
+                let rows = state.filtered();
+                assert!(!rows.spilled());
+                assert_eq!(rows.len(), state.visible_range().len());
+                assert_eq!(rows.first().copied(), state.selected_workflow());
+                seen.extend(rows.into_iter().map(|w| w.name.clone()));
+                if state.visible_range().end == state.match_count() {
+                    break;
+                }
+                state.change_page(true);
+            }
+            assert_eq!(seen, expected);
+        }
+        state.jump_to_boundary(true);
+        state.change_page(false);
+        assert_eq!(state.visible_range(), 0..0);
+        assert!(state.selected_workflow().is_none());
+    }
+
+    #[test]
+    fn refresh_tracks_a_moved_source_beyond_page_one_without_transferring_enter() {
+        let mut entries: Vec<_> = (0..32)
+            .map(|i| workflow(&format!("wf-{i:02}"), "", &[]))
+            .collect();
+        entries[17].source_path = Some("target.toml".into());
+        let mut state = WorkflowPickerState::new(entries.clone());
+        *state.query_buffer_mut() = "wf".into();
+        state.sync_query();
+        state.change_page(true);
+        assert!(state.select(2));
+        state.begin_loading(1);
+        state.change_page(false);
+        state.jump_to_boundary(true);
+        assert_eq!(state.selected_workflow().unwrap().name, "wf-17");
+        let mut snapshot = library_snapshot("", 2, false, None);
+        std::sync::Arc::make_mut(&mut snapshot.value).workflows = entries;
+        assert!(state.apply_library_snapshot(&snapshot));
+        assert_eq!(state.visible_range(), 15..30);
+        assert_eq!(state.selected(), 2);
+
+        state.request_confirm();
+        let entries = &mut std::sync::Arc::make_mut(&mut snapshot.value).workflows;
+        entries.swap(17, 31);
+        entries[31].command = "echo edited".into();
+        snapshot.revision += 1;
+        assert!(state.apply_library_snapshot(&snapshot));
+        assert_eq!(state.visible_range(), 30..32);
+        assert_eq!(state.selected(), 1);
+        assert_eq!(state.selected_workflow().unwrap().command, "echo edited");
+        assert!(!state.take_confirm_request());
     }
 
     #[test]

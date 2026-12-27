@@ -667,6 +667,7 @@ fn draw_workflow_picker(
     let mut hovered = None;
     let mut focused = None;
     let mut refresh_requested = false;
+    let mut page_requested = None;
     let confirm = state.take_confirm_request();
     // Tab can move focus during this pass. Shift+Tab can defer it to the
     // next pass. Only confirm a Tab destination that actually gained focus.
@@ -730,10 +731,62 @@ fn draw_workflow_picker(
                     ui.label("Showing previously loaded workflows.");
                 }
             }
-            let result_count = results.len();
+            let result_count = state.match_count();
+            let page = state.visible_range();
+            let multiple_pages = !loading && result_count > crate::workflow_picker::MAX_RESULTS;
+            if multiple_pages {
+                let controls = (
+                    "workflow-pages",
+                    state.library_revision(),
+                    state.query(),
+                    page.start,
+                );
+                ui.push_id(controls, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (forward, enabled, label, hint) in [
+                            (
+                                false,
+                                page.start > 0,
+                                "Prev",
+                                "Previous workflows (Alt+PgUp)",
+                            ),
+                            (
+                                true,
+                                page.end < result_count,
+                                "Next",
+                                "Next workflows (Alt+PgDn)",
+                            ),
+                        ] {
+                            let button = ui
+                                .add_enabled(enabled, egui::Button::new(label))
+                                .on_hover_text(hint);
+                            if enabled
+                                && (block_search_result_render_activation(&button)
+                                    || (confirm
+                                        && button.has_focus()
+                                        && (!tab || button.gained_focus())))
+                            {
+                                page_requested = Some(forward);
+                            }
+                        }
+                        ui.add(
+                            egui::Label::new(format!(
+                                "{}–{} / {result_count}",
+                                page.start + 1,
+                                page.end
+                            ))
+                            .truncate(),
+                        )
+                        .on_hover_text("First or last match (Alt+Home / Alt+End)");
+                    });
+                });
+            }
+            let footer = ui.spacing().interact_size.y + 3.0 * ui.spacing().item_spacing.y + 8.0;
             egui::ScrollArea::vertical()
                 .id_salt("workflow-results")
-                .max_height((rect.height() - 96.0).max(1.0))
+                .min_scrolled_height(1.0)
+                .max_height((ui.available_height() - footer).max(1.0))
                 .show(ui, |ui| {
                     ui.add_enabled_ui(!loading, |ui| {
                         for (index, workflow) in results.iter().enumerate() {
@@ -744,7 +797,7 @@ fn draw_workflow_picker(
                                     "workflow-row",
                                     state.library_revision(),
                                     state.query(),
-                                    index,
+                                    page.start + index,
                                 )),
                                 workflow,
                                 selected_row,
@@ -786,33 +839,40 @@ fn draw_workflow_picker(
                     }
                 });
             ui.separator();
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(
-                            "↑↓ Navigate · PgUp/PgDn Jump · Enter Select · Esc Cancel",
-                        )
+            let wide = ui.available_width() >= 480.0;
+            let hint = if multiple_pages && wide {
+                "Enter Select · Esc Cancel · Alt+PgUp/PgDn Page · Alt+Home/End First/Last".into()
+            } else if multiple_pages || loading {
+                "Enter Select · Esc Cancel".into()
+            } else {
+                let noun = if result_count == 1 {
+                    "workflow"
+                } else {
+                    "workflows"
+                };
+                let nav = if wide {
+                    " · ↑↓ Navigate · PgUp/PgDn Jump"
+                } else {
+                    ""
+                };
+                format!("{result_count} {noun} · Enter Select · Esc Cancel{nav}")
+            };
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(hint)
                         .size(crate::theme::workspace_font_size(ui))
                         .color(ui.visuals().weak_text_color()),
-                    )
-                    .truncate(),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let label = if result_count == 1 {
-                        "1 workflow".to_owned()
-                    } else {
-                        format!("{result_count} workflows")
-                    };
-                    ui.label(
-                        egui::RichText::new(label)
-                            .size((crate::theme::workspace_font_size(ui) - 0.5).max(9.0))
-                            .color(ui.visuals().weak_text_color()),
-                    );
-                });
-            });
+                )
+                .truncate(),
+            );
         });
     if refresh_requested {
         return Some(WorkflowPickerAction::Refresh);
+    }
+    if let Some(forward) = page_requested {
+        state.change_page(forward);
+        ctx.request_repaint();
+        return None;
     }
     // A focused row owns Enter. Incidental pointer motion cannot retarget it.
     if let Some((index, _)) = focused {
@@ -7609,6 +7669,86 @@ mod tests {
                 assert_eq!(action, Some(WorkflowArgsAction::Cancel));
             }
         }
+    }
+
+    #[test]
+    fn workflow_page_controls_do_not_reuse_row_clicks_or_pending_confirmations() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut state = crate::workflow_picker::WorkflowPickerState::new(
+            (0..33)
+                .map(|index| {
+                    let mut workflow = workflow_ui_fixture(0);
+                    workflow.name = format!("Build {index:02}");
+                    workflow.command = format!("printf {index}");
+                    workflow
+                })
+                .collect(),
+        );
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 200.0));
+        let frame = |state: &mut crate::workflow_picker::WorkflowPickerState, events| {
+            let mut action = None;
+            let output = run_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |_ui| action = draw_workflow_picker(&ctx, state, &theme::Theme::default()),
+            );
+            (output, action)
+        };
+        let control = |output: &egui::FullOutput, label: &str| {
+            let (id, node) = output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.role() == egui::accesskit::Role::Button
+                        && node.label().is_some_and(|s| s.starts_with(label))
+                })
+                .unwrap();
+            let bounds = node.bounds().unwrap();
+            assert!(
+                bounds.x0 >= 0.0 && bounds.x1 <= 280.0 && bounds.y0 >= 0.0 && bounds.y1 <= 200.0,
+                "{label}: {bounds:?}"
+            );
+            *id
+        };
+        let click = |target_node| {
+            egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node,
+                data: None,
+            })
+        };
+        frame(&mut state, vec![]);
+        frame(&mut state, vec![]);
+        let first = frame(&mut state, vec![]).0;
+        let next = control(&first, "Next");
+        let old = control(&first, "Workflow Build 00;");
+        state.request_confirm();
+        assert!(frame(&mut state, vec![click(next)]).1.is_none());
+        assert_eq!(state.visible_range(), 15..30);
+        for _ in 0..3 {
+            assert!(frame(&mut state, vec![]).1.is_none());
+        }
+        let second = frame(&mut state, vec![click(old)]);
+        assert!(second.1.is_none());
+        let current = control(&second.0, "Workflow Build 15;");
+        assert_ne!(old, current);
+        assert!(matches!(
+            frame(&mut state, vec![click(current)]).1,
+            Some(WorkflowPickerAction::Accept(workflow)) if workflow.command == "printf 15"
+        ));
+        let prev = control(&second.0, "Prev");
+        assert!(frame(&mut state, vec![click(prev)]).1.is_none());
+        assert_eq!(state.visible_range(), 0..15);
     }
 
     #[test]
