@@ -146,6 +146,23 @@ struct SearchKey {
     aliases: &'static [&'static str],
 }
 
+impl SearchKey {
+    fn fuzzy_score(&self, matcher: &SkimMatcherV2, query: &str) -> Option<i64> {
+        // Skim requires an ordered subsequence and folds only ASCII case.
+        // Every matching character sequence is also a UTF-8 byte subsequence.
+        // Reject misses before Skim builds character buffers, leaving smart
+        // case, multibyte boundaries and all scoring to the matcher.
+        if query.len() > self.text.len() {
+            return None;
+        }
+        let mut bytes = self.text.bytes();
+        for needle in query.bytes() {
+            bytes.find(|byte| byte.eq_ignore_ascii_case(&needle))?;
+        }
+        matcher.fuzzy_match(&self.text, query)
+    }
+}
+
 /// 命令调色板
 pub struct CommandPalette {
     opening: u64,
@@ -1926,7 +1943,7 @@ impl CommandPalette {
                 for (index, key) in candidates {
                     if preferred.as_ref() == Some(&self.all_commands[index].command) {
                         self.search_results.push((index, i64::MAX));
-                    } else if let Some(score) = self.matcher.fuzzy_match(&key.text, query) {
+                    } else if let Some(score) = key.fuzzy_score(&self.matcher, query) {
                         self.search_results.push((index, score));
                     }
                 }
@@ -3732,6 +3749,41 @@ mod tests {
         assert!(palette
             .ranked_commands()
             .any(|(cmd, _)| { cmd.name.to_lowercase().contains("session") }));
+    }
+
+    #[test]
+    fn fuzzy_prefilter_preserves_skim_scores_and_tie_order_across_edits() {
+        let mut palette = CommandPalette::new();
+        // "ü©" contains the bytes of "é" in order, but no matching character.
+        palette.search_keys[0].text.push_str(" αβ🌍 ü©");
+        let long = "x".repeat(MAX_PALETTE_QUERY_BYTES);
+        for input in [
+            "s",
+            "session",
+            "cat:session session",
+            "分类：终端 split",
+            "SpLiT",
+            "line:column",
+            "α🌍",
+            "é",
+            "→",
+            &long,
+            "split",
+        ] {
+            palette.set_query(input);
+            let (filter, query) = split_category(input);
+            let mut expected = Vec::new();
+            for (index, key) in palette.search_keys.iter().enumerate() {
+                let category = palette.all_commands[index].category;
+                if filter == CategoryFilter::All || filter == CategoryFilter::Only(category) {
+                    if let Some(score) = palette.matcher.fuzzy_match(&key.text, query) {
+                        expected.push((index, score));
+                    }
+                }
+            }
+            expected.sort_by_key(|&(_, score)| std::cmp::Reverse(score));
+            assert_eq!(palette.search_results, expected, "{input:?}");
+        }
     }
 
     #[test]

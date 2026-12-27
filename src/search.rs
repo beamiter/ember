@@ -80,6 +80,8 @@ pub enum FindStep {
     Last,
     NextRow,
     PreviousRow,
+    /// One-based ordinal in the collected, oldest-to-newest result list.
+    Number(usize),
 }
 
 impl SearchMatch {
@@ -150,6 +152,9 @@ pub struct SearchState {
     /// 搜索框是否有焦点
     pub search_focused: bool,
 
+    /// Ephemeral input, scoped to the current query and terminal.
+    pub number_draft: Option<String>,
+
     /// 搜索历史队列（最近在前）
     pub history: VecDeque<SearchHistoryEntry>,
 
@@ -180,6 +185,7 @@ pub struct SearchState {
     /// 避免搜索面板显示旧会话的匹配计数与高亮。
     pub results_grid_version: Option<u64>,
     results_source: Option<SearchSourceVersion>,
+    results_alternate: bool,
     pub results_session_idx: Option<usize>,
     /// Stable owner for the result set. Session indices can be reused or
     /// reordered, while this id follows the terminal session itself.
@@ -261,6 +267,14 @@ impl SearchState {
         self.results_criteria
             .as_ref()
             .is_some_and(|(query, mode)| query == &self.query && *mode == self.mode())
+    }
+
+    fn same_session(&self, session_id: &str, source: SearchSourceVersion) -> bool {
+        self.results_session_id.as_deref() == Some(session_id)
+            && source.epoch != 0
+            && self
+                .results_source
+                .is_some_and(|old| old.epoch == source.epoch)
     }
 
     pub(crate) fn content_current(&self, terminal: &TerminalState) -> bool {
@@ -384,11 +398,7 @@ impl SearchState {
         policy_revision: u64,
     ) -> bool {
         let source = terminal.search_source_version();
-        let same_session = self.results_session_id.as_deref() == Some(session_id)
-            && source.epoch != 0
-            && self
-                .results_source
-                .is_some_and(|old| old.epoch == source.epoch);
+        let same_session = self.same_session(session_id, source);
         let criteria_changed = !self.criteria_current();
         if criteria_changed {
             self.results_criteria = Some((self.query.clone(), self.mode()));
@@ -410,6 +420,14 @@ impl SearchState {
         );
         let grid_version = terminal.get_grid_version();
         self.matches = matches;
+        if self.matches.len() < 2
+            || !same_session
+            || criteria_changed
+            || self.results_alternate != terminal.is_alt_buffer()
+        {
+            self.number_draft = None;
+        }
+        self.results_alternate = terminal.is_alt_buffer();
         self.error_message = error;
         self.results_truncated = truncated;
         let retained_index = selected_match.and_then(|selected| {
@@ -477,7 +495,24 @@ impl SearchState {
         policy_revision: u64,
         step: FindStep,
     ) -> Option<SearchMatch> {
+        // A number refers to the result set the user was reading. Never
+        // interpret it against a different pane or a replacement query.
+        if matches!(step, FindStep::Number(_))
+            && (!self.criteria_current()
+                || self.results_alternate != terminal.is_alt_buffer()
+                || !self.same_session(session_id, terminal.search_source_version()))
+        {
+            return None;
+        }
         let current = self.validated_match(terminal, session_idx, session_id, policy_revision);
+        if let FindStep::Number(number) = step {
+            // Recheck under the terminal lock. Live output can shrink the
+            // list between painting the input and confirming the jump.
+            if !(1..=self.matches.len()).contains(&number) {
+                return None;
+            }
+        }
+        self.number_draft = None;
         if self.matches.is_empty() {
             self.navigation_pending = true;
             return None;
@@ -485,6 +520,7 @@ impl SearchState {
         self.navigation_pending = false;
         let last = self.matches.len() - 1;
         match (step, current) {
+            (FindStep::Number(number), _) => self.current_match_index = number - 1,
             (FindStep::Last, _) | (FindStep::Previous | FindStep::PreviousRow, None) => {
                 self.current_match_index = last;
             }
@@ -528,6 +564,7 @@ impl SearchState {
             matches: Vec::new(),
             current_match_index: 0,
             search_focused: false,
+            number_draft: None,
             history: VecDeque::new(),
             history_nav_index: None,
             history_draft: None,
@@ -538,6 +575,7 @@ impl SearchState {
             results_truncated: false,
             results_grid_version: None,
             results_source: None,
+            results_alternate: false,
             results_session_idx: None,
             results_session_id: None,
             results_refreshed_at: None,
@@ -581,12 +619,14 @@ impl SearchState {
     pub fn open(&mut self) {
         self.is_open = true;
         self.search_focused = true;
+        self.number_draft = None;
     }
 
     /// 关闭搜索面板
     pub fn close(&mut self) {
         self.is_open = false;
         self.search_focused = false;
+        self.number_draft = None;
         self.save_to_history();
         self.history_nav_index = None;
         self.history_draft = None;
@@ -607,6 +647,7 @@ impl SearchState {
     }
 
     fn reset_query_selection(&mut self) {
+        self.number_draft = None;
         // History and its draft can have identical criteria. Treat recall as
         // a fresh search so index zero never inherits a different hit's row.
         self.current_match_index = 0;
@@ -2046,6 +2087,73 @@ mod tests {
             state.navigate_in_terminal(&terminal, 0, "one", 0, false);
             assert_eq!(state.current_match(), Some(state.matches[expected]));
         }
+    }
+
+    #[test]
+    fn find_number_uses_the_presented_one_based_order_and_rechecks_live_results() {
+        let mut terminal = TerminalState::new(20, 3);
+        terminal.process_batch(b"aaa\r\naa\r\naa");
+        let mut state = SearchState::new();
+        state.set_query("aa");
+        state.refresh_for_terminal(&terminal, 0, "one", 1);
+        let hits = state.matches.clone();
+        assert_eq!(hits.len(), 4);
+        for n in [4, 1, 3, 2] {
+            state.number_draft = Some(n.to_string());
+            assert_eq!(
+                state.navigate_to(&terminal, 0, "one", 1, FindStep::Number(n)),
+                Some(hits[n - 1])
+            );
+            assert_eq!(state.current_match_index, n - 1);
+            assert!(state.number_draft.is_none());
+        }
+        for bad in [0, 5, usize::MAX] {
+            assert_eq!(
+                state.navigate_to(&terminal, 0, "one", 1, FindStep::Number(bad)),
+                None
+            );
+            assert_eq!(state.current_match(), Some(hits[1]));
+        }
+        // Older matches survive a live rewrite. An out-of-range number must
+        // not silently clamp to the last remaining match.
+        terminal.process_batch(b"\rxx");
+        assert_eq!(
+            state.navigate_to(&terminal, 0, "one", 1, FindStep::Number(4)),
+            None
+        );
+        assert_eq!(state.matches.len(), 3);
+        assert_eq!(state.current_match(), Some(hits[1]));
+        assert_eq!(
+            state.navigate_to(&terminal, 0, "one", 1, FindStep::Number(3)),
+            Some(hits[2])
+        );
+    }
+
+    #[test]
+    fn find_number_never_migrates_between_queries_screens_or_sessions() {
+        let mut terminal = TerminalState::new(20, 3);
+        terminal.process_batch(b"word word word");
+        let mut state = SearchState::new();
+        state.set_query("word");
+        state.refresh_for_terminal(&terminal, 0, "one", 1);
+        let second = FindStep::Number(2);
+        assert_eq!(state.navigate_to(&terminal, 0, "two", 1, second), None);
+        terminal.process_batch(b"\x1b[?1049h\x1b[Hword word word");
+        assert_eq!(state.navigate_to(&terminal, 0, "one", 1, second), None);
+        let mut replacement = TerminalState::new(20, 3);
+        replacement.process_batch(b"word word word");
+        assert_eq!(state.navigate_to(&replacement, 0, "one", 1, second), None);
+        state.number_draft = Some("2".into());
+        state.refresh_for_terminal(&replacement, 0, "one", 1);
+        assert!(state.number_draft.is_none());
+        state.number_draft = Some("2".into());
+        state.set_query("ord");
+        assert!(state.number_draft.is_none());
+        assert_eq!(state.navigate_to(&replacement, 0, "one", 1, second), None);
+        state.refresh_for_terminal(&replacement, 0, "one", 1);
+        state.number_draft = Some("2".into());
+        state.close();
+        assert!(state.number_draft.is_none());
     }
 
     #[test]

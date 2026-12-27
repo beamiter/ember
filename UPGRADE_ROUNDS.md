@@ -1067,3 +1067,18 @@ query answers, control handling and resize.
      complete groups of 64 immutable history rows with no matches while
      charging the original byte cost. Whole-word searches still inspect
      adjacent rows to account for soft wraps.
+
+201. **Numbered Find results** — Alt+G and the Go to button open a bounded
+     match-number field. The query and the number receive separate input
+     even within one event batch. Confirmation rechecks the live result range,
+     terminal, screen and query. Escape returns to the original search.
+
+202. **Run count filters** — combine exact counts, inclusive ranges and
+     minimums with existing history filters. Counts are computed per command
+     and directory after filtering the eligible runs. Editing only the count
+     reuses the existing groups and fuzzy scores.
+
+203. **Palette performance and shortcut help** — a byte subsequence check
+     skips impossible fuzzy matches before scoring. Help offers category
+     buttons, a clear action, Chinese aliases and separate key labels that
+     wrap between shortcuts.

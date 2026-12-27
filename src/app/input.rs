@@ -626,12 +626,38 @@ pub(crate) fn should_block_terminal_input(
         || text_edit_focused
 }
 
+pub(crate) enum DeferredFind {
+    Step(FindStep),
+    OpenNumber(Vec<egui::Event>),
+    RefocusQuery,
+}
+
+fn take_find_number_events(events: &mut Vec<egui::Event>) -> Vec<egui::Event> {
+    let Some(start) = events.iter().position(|event| {
+        matches!(
+            event,
+            egui::Event::Key {
+                key: egui::Key::G,
+                pressed: true,
+                modifiers: egui::Modifiers::ALT,
+                ..
+            }
+        )
+    }) else {
+        return Vec::new();
+    };
+    let mut after = events.split_off(start);
+    consume_bound_key_event(&mut after, egui::Key::G, egui::Modifiers::ALT);
+    after
+}
+
 /// These are local fallbacks, never global bindings. Leave even a command
 /// that cannot run in a modal alone if the user claimed its chord.
 #[derive(Clone, Copy)]
 pub(super) struct FindShortcuts {
     pub next: bool,
     pub previous: bool,
+    pub number: bool,
     pub jumps: [bool; 4],
 }
 
@@ -648,6 +674,7 @@ impl FindShortcuts {
         Self {
             next: !bindings.bindings.contains_key("f3"),
             previous: !bindings.bindings.contains_key("shift+f3"),
+            number: !bindings.bindings.contains_key("alt+g"),
             jumps: FIND_JUMPS.map(|(_, chord, _)| !bindings.bindings.contains_key(chord)),
         }
     }
@@ -758,6 +785,15 @@ fn dispatch_search_panel_keys(
                 egui::Key::Escape => {
                     dispatch(*key, *modifiers, pending_edit);
                     break;
+                }
+                egui::Key::G
+                    if query_owns_navigation
+                        && shortcuts.number
+                        && *modifiers == egui::Modifiers::ALT =>
+                {
+                    dispatch(*key, *modifiers, pending_edit);
+                    // Following keys in this batch belong to the number field.
+                    query_owns_navigation = false;
                 }
                 _ if query_owns_navigation
                     && (matches!(key, egui::Key::ArrowUp | egui::Key::ArrowDown)
@@ -3623,12 +3659,25 @@ impl TerminalApp {
             query_owns_navigation,
             shortcuts,
             |key, modifiers, pending_edit| {
+                // TextEdit reads a copy of the event list. Split at the
+                // shortcut so a paste can never populate both fields.
+                if key == egui::Key::G {
+                    let after = ctx.input_mut(|input| take_find_number_events(&mut input.events));
+                    self.deferred_find.push(DeferredFind::OpenNumber(after));
+                    return;
+                }
                 ctx.input_mut(|input| consume_bound_key_event(&mut input.events, key, modifiers));
                 match key {
                     egui::Key::Escape => {
-                        self.deferred_find_steps.clear();
-                        self.search_state.close();
-                        self.save_ui_history();
+                        let opening =
+                            matches!(self.deferred_find.last(), Some(DeferredFind::OpenNumber(_)));
+                        self.deferred_find.clear();
+                        if self.search_state.number_draft.take().is_some() || opening {
+                            self.deferred_find.push(DeferredFind::RefocusQuery);
+                        } else {
+                            self.search_state.close();
+                            self.save_ui_history();
+                        }
                     }
                     egui::Key::ArrowUp => {
                         self.search_state.history_prev();
@@ -3641,7 +3690,7 @@ impl TerminalApp {
                     _ => {
                         if let Some(step) = shortcuts.step(key, modifiers) {
                             if pending_edit {
-                                self.deferred_find_steps.push(step);
+                                self.deferred_find.push(DeferredFind::Step(step));
                             } else {
                                 self.reveal_search_match(Some(step));
                             }
@@ -8354,6 +8403,47 @@ mod tests {
         let (actions, routed) = search_event_frame(&ctx, vec![f3.clone()], &mut state, &terminal);
         assert!(actions.is_empty());
         assert_eq!(routed, [f3]);
+    }
+
+    #[test]
+    fn find_number_shortcut_separates_edits_and_yields_to_configured_keys() {
+        use egui::{Event, Key, Modifiers};
+        let mut bindings = keybindings::KeyBindings::default();
+        let mut events = vec![
+            Event::Paste("word".into()),
+            key_press(Key::G, Modifiers::ALT),
+            Event::Text("g".into()),
+            Event::Paste("42".into()),
+            key_press(Key::Enter, Modifiers::NONE),
+        ];
+        let mut actions = Vec::new();
+        dispatch_search_panel_keys(
+            &events,
+            true,
+            true,
+            FindShortcuts::unbound(&bindings),
+            |key, _, _| actions.push(key),
+        );
+        assert_eq!(actions, [Key::G]);
+        let after = take_find_number_events(&mut events);
+        assert_eq!(events, [Event::Paste("word".into())]);
+        assert_eq!(
+            after,
+            [
+                Event::Paste("42".into()),
+                key_press(Key::Enter, Modifiers::NONE)
+            ]
+        );
+        bindings
+            .bindings
+            .insert("alt+g".into(), "session:next".into());
+        dispatch_search_panel_keys(
+            &[key_press(Key::G, Modifiers::ALT)],
+            true,
+            true,
+            FindShortcuts::unbound(&bindings),
+            |_, _, _| panic!("custom shortcut"),
+        );
     }
 
     #[test]

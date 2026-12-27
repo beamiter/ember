@@ -233,9 +233,102 @@ fn find_mode_controls(
     })
 }
 
+fn open_find_number(
+    ctx: &egui::Context,
+    query_id: egui::Id,
+    state: &mut crate::search::SearchState,
+) {
+    if state.matches.len() < 2 {
+        return;
+    }
+    let id = query_id.with("match-number");
+    state.number_draft = Some(String::new());
+    state.search_focused = false;
+    crate::edit_guard::clear(ctx, id);
+    egui::text_edit::TextEditState::default().store(ctx, id);
+    ctx.memory_mut(|memory| memory.request_focus(id));
+    ctx.request_repaint();
+}
+
+// Accept ASCII or full-width decimal digits, with no sign or separators.
+// Keep one extra character in the editor so truncating an oversized paste
+// can never turn it into a valid match number.
+const MATCH_NUMBER_DIGITS: usize = crate::search::MAX_SEARCH_MATCHES.ilog10() as usize + 1;
+
+fn parse_match_number(draft: &str, count: usize) -> Option<usize> {
+    if draft.chars().count() > MATCH_NUMBER_DIGITS {
+        return None;
+    }
+    let mut number = 0;
+    for ch in draft.chars() {
+        let digit = match ch {
+            '0'..='9' => ch as usize - '0' as usize,
+            '０'..='９' => ch as usize - '０' as usize,
+            _ => return None,
+        };
+        number = number * 10 + digit;
+    }
+    (1..=count).contains(&number).then_some(number)
+}
+
+fn find_number_controls(
+    ui: &mut egui::Ui,
+    query_id: egui::Id,
+    draft: &mut String,
+    count: usize,
+) -> (Option<crate::search::FindStep>, bool) {
+    let id = query_id.with("match-number");
+    let label = ui.label("Match");
+    let (field, composing) = crate::edit_guard::field(ui, |ui| {
+        ui.add(
+            egui::TextEdit::singleline(draft)
+                .id(id)
+                .desired_width(72.0)
+                .char_limit(MATCH_NUMBER_DIGITS + 1)
+                .hint_text(format!("1–{count}"))
+                .return_key(None),
+        )
+    });
+    let field = field.labelled_by(label.id);
+    ui.label(format!("of {count}"));
+    let number = parse_match_number(draft, count);
+    let enabled = number.is_some() && !composing && crate::edit_guard::window_focused(ui.ctx());
+    let enter = field.has_focus()
+        && ui.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Enter,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                        ..
+                    }
+                )
+            }) && !input
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Ime(_)))
+        });
+    let go = ui.add_enabled(enabled, egui::Button::new("Go")).clicked();
+    let cancel = ui
+        .button("Cancel")
+        .on_hover_text("Return to Find (Esc)")
+        .clicked();
+    if !draft.is_empty() && number.is_none() && !composing {
+        ui.colored_label(ui.visuals().warn_fg_color, format!("Enter 1–{count}"));
+    }
+    let step = number
+        .filter(|_| enabled && (go || enter) && !cancel)
+        .map(crate::search::FindStep::Number);
+    (step, cancel)
+}
+
 fn find_jump_controls(
     ui: &mut egui::Ui,
-    state: &crate::search::SearchState,
+    query_id: egui::Id,
+    state: &mut crate::search::SearchState,
     shortcuts: super::input::FindShortcuts,
 ) -> Option<crate::search::FindStep> {
     if state.matches.len() < 2 {
@@ -243,6 +336,15 @@ fn find_jump_controls(
     }
     let mut action = None;
     ui.horizontal_wrapped(|ui| {
+        if let Some(draft) = &mut state.number_draft {
+            let (step, cancel) = find_number_controls(ui, query_id, draft, state.matches.len());
+            if cancel {
+                state.number_draft = None;
+                refocus_find_query(ui.ctx(), query_id);
+            }
+            action = step;
+            return;
+        }
         let labels = [
             ("First", "First collected match"),
             ("Prev row", "Last match on the previous matching row"),
@@ -263,6 +365,17 @@ fn find_jump_controls(
             if response.clicked() {
                 action = Some(step);
             }
+        }
+        if ui
+            .button("Go to…")
+            .on_hover_text(if shortcuts.number {
+                "Go to a match by number (Alt+G)"
+            } else {
+                "Go to a match by number"
+            })
+            .clicked()
+        {
+            open_find_number(ui.ctx(), query_id, state);
         }
         if let Some((index, total)) = state.match_in_row().filter(|&(_, total)| total > 1) {
             ui.weak(format!("{index}/{total} on this row"));
@@ -511,7 +624,7 @@ fn draw_history_picker(
                     })
                     .inner
                     .on_hover_text(
-                        "Try cmd:git cwd:\"/work/My App\" -cmd:fetch\nInclude subfolders with under:/work -under:/work/tmp\nCombine with exit:1,126-130, within:24h or older:7d",
+                        "Try cmd:git cwd:\"/work/My App\" -cmd:fetch\nInclude subfolders with under:/work -under:/work/tmp\nCombine with exit:1,126-130, within:24h or older:7d\nFilter by count with runs:3+, runs:2-5 or 次数：3+",
                     );
 
                 ui.horizontal_wrapped(|ui| {
@@ -4808,7 +4921,12 @@ impl TerminalApp {
             (false, None)
         };
         if search_needs_refresh {
+            let editing_number = self.search_state.number_draft.is_some();
             self.refresh_search_matches();
+            if editing_number && self.search_state.number_draft.is_none() {
+                self.deferred_find
+                    .push(super::input::DeferredFind::RefocusQuery);
+            }
             // Terminal content was painted before the floating panel refreshed.
             ctx.request_repaint();
         } else if let Some(delay) = delayed_refresh {
@@ -4829,108 +4947,146 @@ impl TerminalApp {
                 .max_width(search_width)
                 .frame(crate::theme::workspace_frame(6))
                 .show(ctx, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        // 搜索输入框
-                        let refocus = std::mem::take(&mut self.search_state.search_focused);
-                        let search_response =
-                            find_query_edit(ui, &mut self.search_state.query, refocus);
-                        self.find_query_focus_id = Some(search_response.id);
+                    let mut query_events = None;
+                    let query_id = ui
+                        .horizontal_wrapped(|ui| {
+                            // 搜索输入框
+                            let refocus = std::mem::take(&mut self.search_state.search_focused);
+                            let search_response =
+                                find_query_edit(ui, &mut self.search_state.query, refocus);
+                            self.find_query_focus_id = Some(search_response.id);
 
-                        let controls =
-                            find_mode_controls(ui, &search_response, &mut self.search_state);
-                        if search_response.changed() || controls.iter().any(egui::Response::clicked)
-                        {
-                            if search_response.changed() {
-                                let query = std::mem::take(&mut self.search_state.query);
-                                self.search_state.set_query(query);
+                            let controls =
+                                find_mode_controls(ui, &search_response, &mut self.search_state);
+                            if search_response.changed()
+                                || controls.iter().any(egui::Response::clicked)
+                            {
+                                if search_response.changed() {
+                                    let query = std::mem::take(&mut self.search_state.query);
+                                    self.search_state.set_query(query);
+                                }
+                                self.refresh_search_matches();
                             }
-                            self.refresh_search_matches();
-                        }
-                        for step in std::mem::take(&mut self.deferred_find_steps) {
-                            self.reveal_search_match(Some(step));
-                            ctx.request_repaint();
-                        }
+                            for action in std::mem::take(&mut self.deferred_find) {
+                                use super::input::DeferredFind;
+                                match action {
+                                    DeferredFind::Step(step) => {
+                                        self.reveal_search_match(Some(step))
+                                    }
+                                    DeferredFind::OpenNumber(after) => {
+                                        query_events = Some(ui.input_mut(|i| {
+                                            std::mem::replace(&mut i.events, after)
+                                        }));
+                                        open_find_number(
+                                            ctx,
+                                            search_response.id,
+                                            &mut self.search_state,
+                                        );
+                                    }
+                                    DeferredFind::RefocusQuery => {
+                                        refocus_find_query(ctx, search_response.id)
+                                    }
+                                }
+                                ctx.request_repaint();
+                            }
 
-                        if ui
-                            .button("↑")
-                            .on_hover_text(if shortcuts.previous {
-                                "Previous match (Shift+Enter or Shift+F3)"
-                            } else {
-                                "Previous match (Shift+Enter)"
-                            })
-                            .clicked()
-                        {
-                            self.select_prev_search_match();
-                            self.search_state.search_focused = true;
-                        }
-                        if ui
-                            .button("↓")
-                            .on_hover_text(if shortcuts.next {
-                                "Next match (Enter or F3)"
-                            } else {
-                                "Next match (Enter)"
-                            })
-                            .clicked()
-                        {
-                            self.select_next_search_match();
-                            self.search_state.search_focused = true;
-                        }
-                        if ui.button("✕").on_hover_text("Close search (Esc)").clicked() {
-                            self.search_state.close();
-                            self.save_ui_history();
-                        }
+                            if ui
+                                .button("↑")
+                                .on_hover_text(if shortcuts.previous {
+                                    "Previous match (Shift+Enter or Shift+F3)"
+                                } else {
+                                    "Previous match (Shift+Enter)"
+                                })
+                                .clicked()
+                            {
+                                self.select_prev_search_match();
+                                self.search_state.search_focused = true;
+                            }
+                            if ui
+                                .button("↓")
+                                .on_hover_text(if shortcuts.next {
+                                    "Next match (Enter or F3)"
+                                } else {
+                                    "Next match (Enter)"
+                                })
+                                .clicked()
+                            {
+                                self.select_next_search_match();
+                                self.search_state.search_focused = true;
+                            }
+                            if ui.button("✕").on_hover_text("Close search (Esc)").clicked() {
+                                self.search_state.close();
+                                self.save_ui_history();
+                            }
 
-                        // 显示匹配计数（带语义胶囊反馈）
-                        let accent =
-                            crate::glass_shell::paint_color(crate::glass_shell::color::ACCENT);
-                        if !self.search_state.matches.is_empty() {
-                            let count_str = self.search_state.match_count_label();
-                            egui::Frame::NONE
-                                .fill(accent.gamma_multiply(0.18))
-                                .stroke(egui::Stroke::new(1.0, accent.gamma_multiply(0.45)))
-                                .corner_radius(egui::CornerRadius::same(8))
-                                .inner_margin(egui::Margin::symmetric(6, 1))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new(count_str)
-                                            .monospace()
-                                            .size(
-                                                (crate::theme::workspace_font_size(ui) - 0.5)
-                                                    .max(9.0),
+                            // 显示匹配计数（带语义胶囊反馈）
+                            let accent =
+                                crate::glass_shell::paint_color(crate::glass_shell::color::ACCENT);
+                            if !self.search_state.matches.is_empty() {
+                                let count_str = self.search_state.match_count_label();
+                                egui::Frame::NONE
+                                    .fill(accent.gamma_multiply(0.18))
+                                    .stroke(egui::Stroke::new(1.0, accent.gamma_multiply(0.45)))
+                                    .corner_radius(egui::CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::symmetric(6, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(count_str)
+                                                .monospace()
+                                                .size(
+                                                    (crate::theme::workspace_font_size(ui) - 0.5)
+                                                        .max(9.0),
+                                                )
+                                                .color(egui::Color32::from_rgb(192, 214, 255)),
+                                        );
+                                    });
+                            } else if !self.search_state.query.is_empty()
+                                && self.search_state.error_message.is_none()
+                            {
+                                egui::Frame::NONE
+                                    .fill(egui::Color32::from_rgba_unmultiplied(245, 188, 108, 28))
+                                    .stroke(egui::Stroke::new(
+                                        1.0,
+                                        egui::Color32::from_rgba_unmultiplied(245, 188, 108, 90),
+                                    ))
+                                    .corner_radius(egui::CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::symmetric(6, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                self.search_state.empty_match_label(),
                                             )
-                                            .color(egui::Color32::from_rgb(192, 214, 255)),
-                                    );
-                                });
-                        } else if !self.search_state.query.is_empty()
-                            && self.search_state.error_message.is_none()
-                        {
-                            egui::Frame::NONE
-                                .fill(egui::Color32::from_rgba_unmultiplied(245, 188, 108, 28))
-                                .stroke(egui::Stroke::new(
-                                    1.0,
-                                    egui::Color32::from_rgba_unmultiplied(245, 188, 108, 90),
-                                ))
-                                .corner_radius(egui::CornerRadius::same(8))
-                                .inner_margin(egui::Margin::symmetric(6, 1))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new(self.search_state.empty_match_label())
                                             .size(
                                                 (crate::theme::workspace_font_size(ui) - 0.5)
                                                     .max(9.0),
                                             )
                                             .color(egui::Color32::from_rgb(245, 198, 118)),
-                                    );
-                                });
-                        }
-                    });
+                                        );
+                                    });
+                            }
+                            search_response.id
+                        })
+                        .inner;
 
                     if self.search_state.is_open {
-                        if let Some(step) = find_jump_controls(ui, &self.search_state, shortcuts) {
+                        if let Some(step) =
+                            find_jump_controls(ui, query_id, &mut self.search_state, shortcuts)
+                        {
+                            if matches!(step, crate::search::FindStep::Number(_)) {
+                                self.claim_enter_for_prompt_recall();
+                            }
                             self.reveal_search_match(Some(step));
-                            self.search_state.search_focused = true;
+                            if self.search_state.number_draft.is_none() {
+                                refocus_find_query(ctx, query_id);
+                            }
                             ctx.request_repaint();
                         }
+                    }
+                    if let Some(mut before) = query_events {
+                        ui.input_mut(|i| {
+                            before.append(&mut i.events);
+                            i.events = before;
+                        });
                     }
                     // 显示错误信息（如正则表达式错误）
                     if let Some(error) = &self.search_state.error_message {
@@ -7420,6 +7576,91 @@ mod tests {
         state.store(ctx, id);
         ctx.memory_mut(|m| m.request_focus(id));
         range
+    }
+
+    #[test]
+    fn find_match_numbers_reject_ambiguous_and_out_of_range_input() {
+        for invalid in [
+            "",
+            "0",
+            " 2",
+            "2 ",
+            "+2",
+            "-2",
+            "2.0",
+            "1\n2",
+            "1\u{200b}2",
+            "000002",
+            "20001",
+            "100000000000000",
+        ] {
+            assert_eq!(parse_match_number(invalid, 20000), None, "{invalid:?}");
+        }
+        assert_eq!(parse_match_number("１2", 12), Some(12));
+        assert_eq!(parse_match_number("１２", 11), None);
+        assert_eq!(parse_match_number("20000", 20000), Some(20000));
+    }
+
+    #[test]
+    fn find_number_field_waits_for_explicit_confirmation_and_rejects_clipped_pastes() {
+        use crate::search::{FindStep, SearchState};
+        use egui::{Event, Key};
+        let ctx = egui::Context::default();
+        let mut state = SearchState::new();
+        let mut terminal = crate::terminal::TerminalState::new(24, 2);
+        terminal.process_batch(b"abc abc abc");
+        state.set_query("abc");
+        state.refresh_for_terminal(&terminal, 0, "one", 0);
+        let query = egui::Id::new("test-find");
+        let mut frame = |open: bool, events| {
+            let mut step = None;
+            run_frame(
+                &ctx,
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    if open {
+                        open_find_number(ui.ctx(), query, &mut state);
+                    }
+                    let shortcuts = super::super::input::FindShortcuts::unbound(
+                        &crate::keybindings::KeyBindings::default(),
+                    );
+                    step = find_jump_controls(ui, query, &mut state, shortcuts);
+                },
+            );
+            step
+        };
+        let enter = || find_focus_key(Key::Enter, false);
+        let release = || Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(frame(true, vec![]), None);
+        assert_eq!(frame(false, vec![Event::Text("２".into())]), None);
+        assert_eq!(frame(false, vec![enter()]), Some(FindStep::Number(2)));
+        // A held confirmation cannot trigger a second jump.
+        assert_eq!(frame(false, vec![enter(), release()]), None);
+        assert_eq!(
+            frame(
+                true,
+                vec![Event::Paste("0000111111".into()), enter(), release()]
+            ),
+            None
+        );
+        assert_eq!(
+            frame(true, vec![Event::Paste("3".into()), enter(), release()]),
+            Some(FindStep::Number(3))
+        );
+        assert_eq!(
+            frame(false, vec![Event::WindowFocused(false), enter()]),
+            None
+        );
+        assert_eq!(state.query, "abc");
     }
 
     #[test]

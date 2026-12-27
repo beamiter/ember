@@ -64,11 +64,15 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 | 快捷键 | 用法 |
 | --- | --- |
 | `Ctrl+Shift+P` | 打开命令面板。点击分类，或输入 `分类：终端 分屏`、`cat:terminal id:block:`。点击 **All** 清除分类，保留搜索词。 |
-| `Ctrl+Shift+/` | 打开快捷键帮助。输入 `分类：搜索` 浏览查找操作，或用 `cat:terminal bound:no` 查看尚未绑定的终端命令。 |
+| `Ctrl+Shift+/` | 打开快捷键帮助。输入 `分类：搜索` 浏览查找操作，或用 `cat:terminal bound:no` 查看尚未绑定的终端命令。切换分类可保留其余条件，点击 **Clear** 清空筛选。 |
 | `Ctrl+Shift+F` | 查找终端输出。在查询框里用 `Alt+Home` 和 `Alt+End` 跳到已收集的首末项，用 `Alt+PageUp` 和 `Alt+PageDown` 跳到上一个或下一个有匹配的行。同一行内用 `Shift+Enter` 和 `Enter` 逐项移动。 |
 | `Ctrl+Shift+H` | 搜索最近的命令记录。`F2` 筛选失败记录，`F3` 按命令和目录去重，`F4` 限定当前目录，`F5` 重新读取，`F6` 按符合筛选条件的运行次数排序。 |
 
-例如，输入 `under:/work/ember -under:/work/ember/target cargo` 可在项目及其子目录中查找 cargo 相关命令，同时排除构建目录。目录名含空格时可写成 `目录树：「/work/我的 项目」`。按 `F2` 再按 `F6`，即可找到失败次数最多的命令，并查看最近一次失败的记录。按 `Enter` 仅回填到提示符，按 `Ctrl+Enter` 复制。
+有多条查找结果时，在查找框按 `Alt+G` 或点击 **Go to…**，输入编号并按回车即可定位。编号从 1 开始，也支持全角数字。按 `Esc` 返回查找框。总数后有 **+** 时，编号仅涵盖已收集的结果。
+
+在命令历史里输入 `under:/work/ember -under:/work/ember/target cargo` 可查找项目及子目录中的 cargo 相关命令，同时排除构建目录。目录名含空格时可写成 `目录树：「/work/我的 项目」`。按 `Enter` 仅回填到提示符，按 `Ctrl+Enter` 复制。
+
+查找反复失败的命令时，输入 `次数：3+`，按 `F2` 筛选失败记录，再按 `F6` 查看各目录中失败至少 3 次的命令。次数按已加载的历史记录计算。`runs:3` 匹配恰好 3 次，`runs:2-5` 匹配 2 到 5 次，`-runs:1` 排除仅运行一次的命令。
 
 ## Codex IDE
 
@@ -1556,6 +1560,11 @@ among them. A **+** on the overall count means the scan hit a limit.
 Custom bindings take precedence over the Alt shortcuts. The corresponding
 buttons are still available.
 
+With two or more results, press `Alt+G` in the query field or click
+**Go to…**. Enter a match number and press `Enter` or click **Go**.
+Numbers start at 1 and cover only the collected matches. ASCII and
+full-width digits work. Press `Esc` to return to the query without jumping.
+
 Find matches within a single terminal row. **Word** checks the neighboring
 characters across soft wraps, so wrapping `port_id` after `port` still
 excludes it. The selected result follows its row when nearby lines move.
@@ -1580,6 +1589,14 @@ latest matching run and counts matching runs in the loaded history window.
 Groups with the most runs come first, with ties resolved by search score
 and then recency. Press `F6` again to keep grouping without ranking by
 frequency. Turning off **Unique** restores individual runs.
+
+Start a query with `runs:3` for exactly three runs per command and directory,
+`runs:2-5` for an inclusive range, or `runs:3+` for at least three. Use
+`-runs:1` to exclude one-off commands. Counts range from 1 to 2,000 and
+reflect the other filters in the loaded history window. For example,
+`under:/work within:7d exit:1 runs:3+ git` finds Git commands that returned
+status 1 at least three times in the same directory during the last week.
+All matching runs are shown until you enable **Unique** or **Frequent**.
 
 Start a history search with `exit:0` for successes or `exit:1,126-130 git`
 to find Git commands with status 1 or 126 through 130. Use `-exit:0` to
@@ -1861,6 +1878,8 @@ word “unbound”.
 In shortcut help (`Ctrl+Shift+/`), search by command name, ID or key chord.
 Use the same category names as in the command palette. Try `cat:search alt+`
 to see navigation keys, including shortcuts local to the Find query field.
+When space permits, click a category to keep the rest of the query.
+Click **All** to remove the category or **Clear** to remove every filter.
 Combine terms to narrow the list. For example, `bound:no id:block:` lists
 block commands without a shortcut, and `bound:yes` shows commands with
 shortcuts. Chinese filters work too, as in `绑定：无 标识：block:`. The ID and

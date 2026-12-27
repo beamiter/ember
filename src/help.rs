@@ -1,5 +1,7 @@
 //! 快捷键帮助面板模块
 
+use std::borrow::Cow;
+
 use crate::theme::ThemeExt as _;
 
 use egui::{Color32, RichText, Window};
@@ -13,6 +15,7 @@ use crate::review_text::{bounded_picker_filter, contains_spoofing_or_replacement
 const FIND_KEYS: &[(&str, &str)] = &[
     ("F3", "Go to the next match"),
     ("Shift+F3", "Go to the previous match"),
+    ("Alt+G", "Go to a match by number"),
     ("Alt+Home", "Go to the first match"),
     ("Alt+End", "Go to the last match"),
     (
@@ -41,7 +44,7 @@ const HISTORY_KEYS: &[(&str, &str)] = &[
     ("F5", "Refresh history and keep the current filters"),
     (
         "F6",
-        "Toggle Frequent to rank commands by matching runs per folder",
+        "Toggle Frequent to rank by matching runs per folder. Use runs:3+ or 次数：3+ for at least three.",
     ),
     ("Alt+Home / Alt+End", "Jump to the first or last result"),
     (
@@ -63,7 +66,7 @@ struct Shortcut {
     category: CommandCategory,
     context: Option<&'static str>,
     name: String,
-    localized_name: Option<String>,
+    aliases: &'static [&'static str],
     id: String,
     keys: String,
     search: String,
@@ -80,7 +83,7 @@ impl Shortcut {
             category,
             context: Some(title),
             name: description.to_owned(),
-            localized_name: None,
+            aliases: &[],
             id: String::new(),
             keys: keys.to_owned(),
             search: format!("{title}\n{aliases}\n{keys}\n{description}").to_ascii_lowercase(),
@@ -123,9 +126,7 @@ impl ShortcutIndex {
                     category: command.category,
                     context: None,
                     name: command.name.clone(),
-                    localized_name: aliases
-                        .first()
-                        .map(|title| format!("{title} · {}", command.name)),
+                    aliases,
                     id,
                     keys,
                     search,
@@ -237,6 +238,135 @@ impl<'a> ShortcutFilter<'a> {
             && self.ids.iter().all(|id| row.id.contains(id))
             && self.words.iter().all(|word| row.search.contains(word))
     }
+
+    fn display_name<'b>(&self, row: &'b Shortcut, localized: bool) -> Cow<'b, str> {
+        let Some(title) = row.aliases.first().filter(|_| localized) else {
+            return row.name.as_str().into();
+        };
+        let mut name = format!("{title} · {}", row.name);
+        // Keep the canonical palette label, but show why an alias matched.
+        for word in &self.words {
+            if !word.is_ascii() && !name.contains(word) {
+                if let Some(alias) = row.aliases.iter().find(|alias| alias.contains(word)) {
+                    name.push_str(" · ");
+                    name.push_str(alias);
+                }
+            }
+        }
+        name.into()
+    }
+}
+
+// A category can appear anywhere in a help query, including after an ID or
+// a chord. Keep every other term, even if the remaining filter is invalid.
+fn without_category(query: &str) -> String {
+    query
+        .split_whitespace()
+        .filter(|word| {
+            !word
+                .split_once([':', '：'])
+                .is_some_and(|(key, _)| key.eq_ignore_ascii_case("cat") || key == "分类")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn filter_controls(ui: &mut egui::Ui, query: &mut String, focus: bool, compact: bool) -> bool {
+    // Resizing can change the optional widgets around the filter. Keep its focus ID stable.
+    let id = ui.make_persistent_id("shortcut-help-filter");
+    let mut replacement = None;
+    let response = ui
+        .horizontal(|ui| {
+            let clear = egui::WidgetText::from("Clear").into_galley(
+                ui,
+                None,
+                f32::INFINITY,
+                egui::TextStyle::Button,
+            );
+            let width = (ui.available_width()
+                - clear.size().x
+                - ui.spacing().button_padding.x * 2.0
+                - ui.spacing().item_spacing.x)
+                .max(1.0);
+            let hint = if compact {
+                "Filter shortcuts"
+            } else {
+                "Filter by command, shortcut or ID"
+            };
+            let response = ui.add(
+                egui::TextEdit::singleline(query)
+                    .id(id)
+                    .hint_text(hint)
+                    .desired_width(width),
+            );
+            if ui
+                .add_enabled(!query.is_empty(), egui::Button::new(clear))
+                .on_hover_text("Clear all shortcut filters")
+                .clicked()
+            {
+                replacement = Some(String::new());
+            }
+            response
+        })
+        .inner;
+    if response.changed() || focus {
+        *query = bounded_picker_filter(query);
+    }
+
+    let font = crate::theme::workspace_font_size(ui);
+    if ui.available_width() >= 16.0 * font && ui.available_height() >= 13.0 * font {
+        let lower = query.to_ascii_lowercase();
+        let selected = ShortcutFilter::parse(&lower).map(|f| f.category);
+        let localized = !query.is_ascii();
+        let rest = without_category(query);
+        let safe = !contains_spoofing_or_replacement(query);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for category in std::iter::once(None).chain(CommandCategory::ALL.map(Some)) {
+                let active = selected == Some(category);
+                let title = match category {
+                    Some(cat) if localized => cat.chinese_name(),
+                    Some(cat) => cat.name(),
+                    None if localized => "全部",
+                    None => "All",
+                };
+                let prefix = match category.filter(|_| !active) {
+                    None => String::new(),
+                    Some(cat) if localized => format!("分类：{} ", cat.chinese_name()),
+                    Some(cat) => format!("cat:{} ", cat.name().to_ascii_lowercase()),
+                };
+                let fits =
+                    prefix.len() + rest.len() <= jterm_core::workflows::MAX_PICKER_QUERY_BYTES;
+                let button = ui.add_enabled(safe && fits, egui::Button::selectable(active, title));
+                if button.clicked() {
+                    replacement = Some(prefix + &rest);
+                }
+                button.on_hover_ui(|ui| {
+                    if let Some(cat) = category {
+                        ui.label(format!("cat:{} · 分类：{}", cat.name(), cat.chinese_name()));
+                    } else {
+                        ui.label("Remove the category filter");
+                    }
+                });
+            }
+        });
+    }
+    if let Some(updated) = replacement {
+        *query = updated;
+        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
+            let end = egui::text::CCursor::new(query.chars().count());
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(end)));
+            state.store(ui.ctx(), id);
+        }
+        response.request_focus();
+        return true;
+    }
+    if focus {
+        response.request_focus();
+    }
+    response.changed() || focus
 }
 
 /// 帮助面板状态
@@ -316,58 +446,69 @@ impl HelpPanel {
             return;
         }
 
-        let draw_keycap = |ui: &mut egui::Ui, text: &str, fg: Color32, is_bound: bool, width| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(width, 0.0),
-                egui::Layout::left_to_right(egui::Align::Min),
-                |ui| {
-                    ui.set_width(width);
-                    if is_bound {
-                        egui::Frame::NONE
-                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 16))
-                            .stroke(egui::Stroke::new(1.0, border_color))
-                            .corner_radius(egui::CornerRadius::same(4))
-                            .inner_margin(egui::Margin::symmetric(6, 2))
-                            .show(ui, |ui| {
+        let keycap = egui::Frame::NONE
+            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 16))
+            .stroke(egui::Stroke::new(1.0, border_color))
+            .corner_radius(egui::CornerRadius::same(4))
+            .inner_margin(egui::Margin::symmetric(6, 2));
+        let shortcut_row =
+            |ui: &mut egui::Ui, keys: &str, name: &str, key_color, name_color, bound: bool| {
+                let available = ui.available_width().max(1.0);
+                let font_size = crate::theme::workspace_font_size(ui);
+                let key_width = (available * 0.42).min(16.0 * font_size);
+                let font = egui::FontId::monospace((font_size - 0.5).max(9.0));
+                let padding = keycap.total_margin().sum();
+                let mono_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, 'M'));
+                // Keep each alternative intact whenever it fits a whole row.
+                // Only the spaced separator is special: Ctrl+/ is one chord.
+                let stacked = available < 14.0 * font_size
+                    || keys.split(" / ").any(|chord| {
+                        chord.chars().count() as f32 * mono_width + padding.x > key_width
+                    });
+                let width = if stacked { available } else { key_width };
+                let description = || egui::Label::new(RichText::new(name).color(name_color)).wrap();
+                let draw_keys = |ui: &mut egui::Ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, 0.0),
+                        egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(bound),
+                        |ui| {
+                            ui.set_width(width);
+                            if !bound {
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(text)
-                                            .monospace()
-                                            .size(
-                                                (crate::theme::workspace_font_size(ui) - 0.5)
-                                                    .max(9.0),
-                                            )
-                                            .color(fg),
+                                        RichText::new(keys).font(font).color(dim_color),
                                     )
                                     .wrap(),
                                 );
-                            });
-                    } else {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(text)
-                                    .monospace()
-                                    .size((crate::theme::workspace_font_size(ui) - 0.5).max(9.0))
-                                    .color(dim_color),
-                            )
-                            .wrap(),
-                        );
-                    }
-                },
-            );
-        };
-        let shortcut_row =
-            |ui: &mut egui::Ui, keys: &str, name: &str, key_color, name_color, bound| {
-                let available = ui.available_width().max(1.0);
-                let compact = available < 18.0 * crate::theme::workspace_font_size(ui);
-                let description = || egui::Label::new(RichText::new(name).color(name_color)).wrap();
-                if compact {
-                    draw_keycap(ui, keys, key_color, bound, available);
+                                return;
+                            }
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for chord in keys.split(" / ") {
+                                let label = egui::WidgetText::from(
+                                    RichText::new(chord).font(font.clone()).color(key_color),
+                                )
+                                .into_galley(
+                                    ui,
+                                    Some(egui::TextWrapMode::Wrap),
+                                    (width - padding.x).max(1.0),
+                                    egui::TextStyle::Monospace,
+                                );
+                                ui.allocate_ui_with_layout(
+                                    label.size() + padding,
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| keycap.show(ui, |ui| ui.label(label)),
+                                );
+                            }
+                        },
+                    );
+                };
+                if stacked {
                     ui.add(description());
+                    draw_keys(ui);
                     ui.add_space(4.0);
                 } else {
                     ui.horizontal_top(|ui| {
-                        draw_keycap(ui, keys, key_color, bound, (available * 0.42).min(216.0));
+                        draw_keys(ui);
                         ui.add(description());
                     });
                 }
@@ -409,51 +550,16 @@ impl HelpPanel {
                     close_requested = true;
                 }
                 let compact_body = ui.available_width() < 380.0 || ui.available_height() < 260.0;
-                // Resizing can change the optional widgets around the filter. Keep its focus ID stable.
-                let filter_id = ui.make_persistent_id("shortcut-help-filter");
                 if !compact_body {
                     ui.label(
-                        RichText::new("Ember keyboard shortcuts")
-                            .size(16.0)
-                            .strong()
-                            .color(text_color),
+                        RichText::new("Combine filters like cat:terminal bound:no id:block: or 分类：搜索 查找")
+                            .size(11.5)
+                            .color(dim_color),
                     );
-                    ui.label(
-                        RichText::new(
-                            "Combine filters like cat:terminal bound:no id:block: or 分类：搜索 查找",
-                        )
-                        .size(11.5)
-                        .color(dim_color),
-                    );
-                    ui.add_space(6.0);
                 }
-
-                let filter = egui::TextEdit::singleline(&mut self.query).id(filter_id);
-                let filter_resp = if compact_body {
-                    ui.add(
-                        filter
-                            .hint_text("Filter shortcuts")
-                            .desired_width(f32::INFINITY),
-                    )
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("🔍").color(accent));
-                        ui.add_sized(
-                            [ui.available_width(), ui.spacing().interact_size.y],
-                            filter.hint_text("Filter shortcuts, commands, or key chords…"),
-                        )
-                    })
-                    .inner
-                };
-                let changed = filter_resp.changed() || self.needs_focus;
-                if changed {
-                    self.query = bounded_picker_filter(&self.query);
-                }
-                if self.needs_focus {
-                    filter_resp.request_focus();
-                    self.needs_focus = false;
-                }
-                ui.add_space(4.0);
+                let changed = filter_controls(
+                    ui, &mut self.query, std::mem::take(&mut self.needs_focus), compact_body,
+                );
                 ui.separator();
 
                 let needle = self.query.trim().to_ascii_lowercase();
@@ -472,10 +578,15 @@ impl HelpPanel {
                 }
                 scroll.show(ui, |ui| {
                     let Some(filter) = filter else {
-                        ui.label("Invalid filter. Try cat:terminal, bound:yes, bound:no or id:block:");
+                        ui.label("Invalid filter");
+                        ui.weak(if contains_spoofing_or_replacement(&needle) {
+                            "Remove hidden characters or shorten the filter."
+                        } else {
+                            "Try cat:terminal, bound:yes, bound:no or id:block:"
+                        });
                         return;
                     };
-                    if needle.is_empty() {
+                    if needle.is_empty() && !compact_body {
                         if !palette_binding.is_empty() {
                             shortcut_row(
                                 ui,
@@ -511,7 +622,9 @@ impl HelpPanel {
                             if localized { category.chinese_name() } else { category.name() }
                         });
                         let cat_color = Self::category_color(category, theme);
-                        ui.add_space(6.0);
+                        if !compact_body {
+                            ui.add_space(6.0);
+                        }
                         egui::Frame::NONE
                             .fill(cat_color.gamma_multiply(0.14))
                             .stroke(egui::Stroke::new(1.0, cat_color.gamma_multiply(0.32)))
@@ -525,19 +638,17 @@ impl HelpPanel {
                                         .color(cat_color),
                                 );
                             });
-                        ui.add_space(4.0);
+                        if !compact_body {
+                            ui.add_space(4.0);
+                        }
 
                         for row in rows {
                             total_shown += 1;
-                            let name = if localized {
-                                row.localized_name.as_deref().unwrap_or(&row.name)
-                            } else {
-                                &row.name
-                            };
+                            let name = filter.display_name(row, localized);
                             if row.keys.is_empty() {
-                                shortcut_row(ui, &row.id, name, dim_color, dim_color, false);
+                                shortcut_row(ui, &row.id, &name, dim_color, dim_color, false);
                             } else {
-                                shortcut_row(ui, &row.keys, name, cat_color, text_color, true);
+                                shortcut_row(ui, &row.keys, &name, cat_color, text_color, true);
                             }
                         }
                     }
@@ -546,8 +657,15 @@ impl HelpPanel {
                         ui.add_space(if compact_body { 6.0 } else { 28.0 });
                         ui.vertical_centered(|ui| {
                             ui.label(
-                                RichText::new("No shortcuts match your filter").color(dim_color),
+                                RichText::new("No shortcuts match your filter").color(text_color),
                             );
+                            ui.weak(if filter.category.is_some() {
+                                "Remove the category to search all shortcuts."
+                            } else if filter.bound.is_some() || !filter.ids.is_empty() {
+                                "Remove bound: and id: to include context keys."
+                            } else {
+                                "Try a shorter name or key, e.g. split or Ctrl."
+                            });
                         });
                     }
                 });
@@ -691,6 +809,9 @@ mod tests {
             ("cat:terminal newest ctrl", "Ctrl+↑"),
             ("分类：搜索 查找 Alt+Home", "Alt+Home"),
             ("cat:search Find previous row", "Alt+PageUp"),
+            ("cat:search Find by number", "Alt+G"),
+            ("history runs:3+", "F6"),
+            ("命令历史 次数：3+", "F6"),
             ("命令历史 Frequent", "F6"),
             ("history under:", "F4"),
         ] {
@@ -723,6 +844,7 @@ mod tests {
             "alt+end",
             "alt+pageup",
             "alt+pagedown",
+            "alt+g",
         ]
         .iter()
         .enumerate()
@@ -764,6 +886,79 @@ mod tests {
             assert!(bounded.len() <= jterm_core::workflows::MAX_PICKER_QUERY_BYTES);
             assert!(ShortcutFilter::parse(&bounded).is_none(), "{query:?}");
         }
+    }
+
+    #[test]
+    fn category_buttons_keep_other_terms_and_clear_restores_filter_focus() {
+        let ctx = egui::Context::default();
+        let frame = |query: &mut String, focus, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640.0, 420.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    filter_controls(ui, query, focus, false);
+                },
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+        let click = |query: &mut String, label: &str| {
+            let pos = frame(query, false, vec![])
+                .into_iter()
+                .find_map(|shape| match shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            for pressed in [true, false] {
+                frame(
+                    query,
+                    false,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        let mut query = "id:block: CAT:edit bound:yes".to_owned();
+        frame(&mut query, true, vec![]);
+        let focus = ctx.memory(|m| m.focused()).unwrap();
+        click(&mut query, "Terminal");
+        assert_eq!(query, "cat:terminal id:block: bound:yes");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(focus));
+        frame(
+            &mut query,
+            false,
+            vec![egui::Event::Text(" 查找".to_owned())],
+        );
+        assert_eq!(query, "cat:terminal id:block: bound:yes 查找");
+        click(&mut query, "编辑");
+        assert_eq!(query, "分类：编辑 id:block: bound:yes 查找");
+        click(&mut query, "全部");
+        assert_eq!(query, "id:block: bound:yes 查找");
+        query = "a".repeat(jterm_core::workflows::MAX_PICKER_QUERY_BYTES);
+        click(&mut query, "Terminal");
+        assert_eq!(query.len(), jterm_core::workflows::MAX_PICKER_QUERY_BYTES);
+        query = bounded_picker_filter("cat:\u{202e}edit");
+        click(&mut query, "全部");
+        assert!(contains_spoofing_or_replacement(&query));
+        click(&mut query, "Clear");
+        assert!(query.is_empty());
+        assert_eq!(ctx.memory(|m| m.focused()), Some(focus));
     }
 
     #[test]
@@ -822,7 +1017,7 @@ mod tests {
         let labels = frame(&mut help, &bindings, wide);
         for expected in [
             "编辑",
-            "快速选择 · Quick Select",
+            "快速选择 · Quick Select · 复制路径",
             "edit:quick_select",
             "1 shortcut",
         ] {
@@ -838,6 +1033,17 @@ mod tests {
         assert!(labels
             .iter()
             .any(|label| label == "No shortcuts match your filter"));
+        assert!(labels.iter().any(|label| label == "0 shortcuts"));
+        help.query = "id:block:clear".into();
+        for key in ["ctrl+/", "ctrl+shift+alt+end", "ctrl+shift+pageup"] {
+            bindings.bindings.insert(key.into(), "block:clear".into());
+        }
+        let narrow = egui::vec2(260.0, 340.0);
+        let labels = frame(&mut help, &bindings, narrow);
+        for key in bindings.pretty_bindings_for("block:clear") {
+            assert!(labels.contains(&key), "{key} missing in {labels:?}");
+        }
+        assert!(labels.iter().any(|label| label == "1 shortcut"));
         assert_eq!(ctx.memory(|m| m.focused()), Some(focus));
     }
 }
