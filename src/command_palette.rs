@@ -84,13 +84,18 @@ impl CommandInfo {
     }
 }
 
+struct SearchKey {
+    text: String,
+    id: String,
+}
+
 /// 命令调色板
 pub struct CommandPalette {
     opening: u64,
     /// 所有可用的命令
     all_commands: Vec<CommandInfo>,
-    // Parallel to the immutable catalog. Build each fuzzy-search key once.
-    haystacks: Vec<String>,
+    // Keep binding IDs out of ordinary fuzzy scores. Both keys are immutable.
+    search_keys: Vec<SearchKey>,
     pub(crate) organism_target: Option<String>,
     pub(crate) query_widget_id: Option<egui::Id>,
     pub(crate) previous_focus: Option<egui::Id>,
@@ -182,6 +187,31 @@ fn chinese_terminal_action(query: &str) -> Option<crate::keybindings::Command> {
     }
 }
 
+// A complete binding ID is an exact lookup. An explicit field also accepts
+// contiguous fragments such as "id:focus_" or a namespace like "id:block:".
+enum IdQuery<'a> {
+    Exact { namespace: &'a str, id: &'a str },
+    Fragment(&'a str),
+}
+
+fn id_query(query: &str) -> Option<IdQuery<'_>> {
+    let query = query.trim_matches(' ');
+    let (field, term) = query.split_once([':', '：'])?;
+    if field.eq_ignore_ascii_case("id") || field == "标识" {
+        Some(IdQuery::Fragment(term.trim_matches(' ')))
+    } else if query
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':'))
+    {
+        Some(IdQuery::Exact {
+            namespace: field,
+            id: query,
+        })
+    } else {
+        None
+    }
+}
+
 // An IME can commit a whole phrase with ideographic spaces. Normalize
 // only recognized local commands, before the general review-text filter.
 // Keep prompt text, Quick Select values and other Unicode controls untouched.
@@ -192,7 +222,12 @@ fn terminal_query(query: &str) -> String {
     {
         return query.replace('　', " ");
     }
-    bound_input_line(query, MAX_PALETTE_QUERY_BYTES)
+    let mut bounded = bound_input_line(query, MAX_PALETTE_QUERY_BYTES);
+    // Never turn a truncated or joined paste into a different binding ID.
+    if query.trim_ascii() != bounded.trim_ascii() && id_query(&bounded).is_some() {
+        bounded = bound_input_line(&format!("\u{fffd}{bounded}"), MAX_PALETTE_QUERY_BYTES);
+    }
+    bounded
 }
 
 // A short, explicit agent query can put the provider before or after
@@ -254,15 +289,18 @@ impl CommandPalette {
     pub fn new() -> Self {
         let matcher = SkimMatcherV2::default();
         let all_commands = Self::build_commands();
-        let haystacks = all_commands
+        let search_keys = all_commands
             .iter()
-            .map(|cmd| format!("{} {}", cmd.name, cmd.description))
+            .map(|cmd| SearchKey {
+                text: format!("{} {}", cmd.name, cmd.description),
+                id: cmd.command.to_string(),
+            })
             .collect();
 
         Self {
             opening: 0,
             all_commands,
-            haystacks,
+            search_keys,
             organism_target: None,
             query_widget_id: None,
             previous_focus: None,
@@ -1439,7 +1477,7 @@ impl CommandPalette {
                 .hint_text(if self.quick_select.is_some() {
                     "Filter, e.g. dir:src ext:rs line:7-20…"
                 } else {
-                    "Search commands... (? asks AI)"
+                    "Search commands, id:… or ? for AI"
                 })
                 .desired_width(ui.available_width())
                 .return_key(None),
@@ -1532,14 +1570,47 @@ impl CommandPalette {
             if contains_spoofing_or_replacement(&self.search_query) {
                 return;
             }
+            // A description can contain tokens such as "line:column". Only
+            // reserve bare prefixes that belong to a real binding namespace.
+            let lookup = id_query(&self.search_query).filter(|lookup| match lookup {
+                IdQuery::Fragment(_) => true,
+                IdQuery::Exact { namespace, .. } => self.search_keys.iter().any(|key| {
+                    key.id
+                        .split_once(':')
+                        .is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case(namespace))
+                }),
+            });
+            if let Some(lookup) = lookup {
+                let (term, partial) = match lookup {
+                    IdQuery::Exact { id, .. } => (id, false),
+                    IdQuery::Fragment(fragment) => (fragment, true),
+                };
+                if term.is_empty() || term.starts_with(':') || term.contains("::") {
+                    return;
+                }
+                let term = term.to_ascii_lowercase();
+                for (cmd, key) in self.all_commands.iter().zip(&self.search_keys) {
+                    let score = if key.id == term {
+                        i64::MAX
+                    } else if partial && key.id.contains(&term) {
+                        i64::from(key.id.starts_with(&term))
+                    } else {
+                        continue;
+                    };
+                    self.search_results.push((cmd.clone(), score));
+                }
+                self.search_results
+                    .sort_by_key(|result| std::cmp::Reverse(result.1));
+                return;
+            }
             let preferred = chinese_terminal_action(&self.search_query)
                 .or_else(|| preferred_agent_action(&self.search_query));
-            for (cmd, haystack) in self.all_commands.iter().zip(&self.haystacks) {
+            for (cmd, key) in self.all_commands.iter().zip(&self.search_keys) {
                 if preferred.as_ref() == Some(&cmd.command) {
                     self.search_results.push((cmd.clone(), i64::MAX));
                     continue;
                 }
-                if let Some(score) = self.matcher.fuzzy_match(haystack, &self.search_query) {
+                if let Some(score) = self.matcher.fuzzy_match(&key.text, &self.search_query) {
                     self.search_results.push((cmd.clone(), score));
                 }
             }
@@ -2601,6 +2672,138 @@ mod tests {
         assert!(!palette.is_open);
         palette.open();
         assert!(palette.is_open);
+    }
+
+    #[test]
+    fn every_palette_binding_id_selects_only_its_own_action() {
+        use crate::keybindings::Command;
+        let mut palette = CommandPalette::new();
+        palette.open();
+        for item in palette.all_commands.clone() {
+            let id = item.command.to_string();
+            assert_eq!(id.parse::<Command>().unwrap(), item.command);
+            palette.set_query(&id);
+            assert_eq!(palette.get_results().len(), 1, "{id}");
+            palette.request_confirm();
+            assert_eq!(
+                palette.take_confirm_action(),
+                Some(PaletteAction::Command(item.command)),
+                "{id}"
+            );
+        }
+        palette.set_query(" BLOCK:TOGGLE_COLLAPSE ");
+        assert_eq!(
+            palette.get_selected_command(),
+            Some(Command::BlockToggleCollapse)
+        );
+        // The keybindings parser accepts jump:8, but the palette only offers 0..7.
+        palette.set_query("session:jump:8");
+        assert!(palette.get_results().is_empty());
+    }
+
+    #[test]
+    fn colon_in_a_description_is_not_a_binding_namespace() {
+        let mut palette = CommandPalette::new();
+        palette.set_query("line:column");
+        assert_eq!(
+            palette.get_selected_command(),
+            Some(crate::keybindings::Command::Vim9Goto)
+        );
+        palette.set_query("id:line:column");
+        assert!(palette.get_results().is_empty());
+        palette.set_query("session:ju");
+        assert!(palette.get_results().is_empty());
+    }
+
+    #[test]
+    fn id_fragments_match_only_canonical_bindings_and_rank_exact_ids_first() {
+        use crate::keybindings::Command;
+        let mut palette = CommandPalette::new();
+        for (query, expected) in [
+            ("id:block:", "block:"),
+            ("标识：FOCUS_", "focus_"),
+            (" ID： session:new ", "session:new"),
+            ("标识:replace:toggle", "replace:toggle"),
+        ] {
+            palette.set_query(query);
+            let ids: Vec<_> = palette
+                .get_results()
+                .iter()
+                .map(|(item, _)| item.command.to_string())
+                .collect();
+            assert!(!ids.is_empty(), "{query}");
+            assert!(ids.iter().all(|id| id.contains(expected)), "{query}");
+            assert_eq!(
+                ids.len(),
+                palette
+                    .all_commands()
+                    .iter()
+                    .filter(|item| item.command.to_string().contains(expected))
+                    .count()
+            );
+        }
+        palette.set_query("id:session:new");
+        assert_eq!(palette.get_selected_command(), Some(Command::SessionNew));
+        palette.select_next();
+        assert_ne!(palette.get_selected_command(), Some(Command::SessionNew));
+        palette.set_query("id:toggle_collapse");
+        assert_eq!(
+            palette.get_selected_command(),
+            Some(Command::BlockToggleCollapse)
+        );
+    }
+
+    #[test]
+    fn invalid_id_filters_never_confirm_a_recent_or_fuzzy_fallback() {
+        let mut palette = CommandPalette::new();
+        palette.execute_command(crate::keybindings::Command::EditCopy);
+        palette.open();
+        for bad in [
+            "id:",
+            "标识： ",
+            "id::",
+            "id:b::",
+            "id:new tab",
+            "id:???",
+            "id:se\nssion:new",
+            "session:ne\tw",
+            "id:block:\u{202e}clear",
+            "id:missing",
+            "id:sesion:new",
+        ] {
+            palette.request_confirm();
+            palette.set_query(bad);
+            assert!(palette.get_results().is_empty(), "{bad:?}");
+            assert_eq!(palette.take_confirm_action(), None);
+        }
+        palette.set_query(format!(
+            "id:session:new{}oops",
+            " ".repeat(MAX_PALETTE_QUERY_BYTES)
+        ));
+        assert!(palette.get_results().is_empty());
+        palette.set_query("session:new");
+        assert!(palette.get_selected_command().is_some());
+    }
+
+    #[test]
+    fn binding_id_tokens_do_not_override_ai_or_quick_select() {
+        let mut palette = CommandPalette::new();
+        palette.open();
+        palette.set_query("? id:session:new");
+        palette.request_confirm();
+        assert_eq!(
+            palette.take_confirm_action(),
+            Some(PaletteAction::AskAi("id:session:new".into()))
+        );
+        let mut picker = crate::quick_select::QuickSelect::new();
+        picker.scan("./id:session:new");
+        palette.set_quick_select(1, picker);
+        palette.set_query("id:session:new");
+        palette.request_confirm();
+        assert_eq!(
+            palette.take_confirm_action(),
+            Some(PaletteAction::QuickCopy("./id:session:new".into()))
+        );
     }
 
     #[test]

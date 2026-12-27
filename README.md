@@ -1529,6 +1529,12 @@ Open the command palette with `Ctrl+Shift+P` and type `查找文本` (Find),
 panes and `上下分屏` for stacked panes. Complete phrases
 also match with spaces, including full-width spaces as in `左右　分屏`.
 
+You can also find a command by its ID from `keybindings.toml`. Enter
+`block:toggle_collapse` for that exact palette action. Use `id:block:`
+to browse the block commands, or `标识：focus_` to find IDs containing
+`focus_`. The filter ignores case and ranks exact matches first. An empty
+or unmatched ID filter leaves the list empty.
+
 Press `Ctrl+Shift+Space` to open **Quick Select**. You can also press
 `Ctrl+Shift+P`, search for `Quick Select` and press `Enter`. The picker freezes
 matches from this pane when it opens. Filter by text or type, e.g. `path`,
