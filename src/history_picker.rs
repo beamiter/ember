@@ -137,6 +137,68 @@ fn sanitize_entries(entries: &mut Vec<CommandHistoryRecord>) {
     });
 }
 
+#[derive(PartialEq, Eq)]
+struct ExitFilter {
+    exclude: bool,
+    codes: Vec<std::ops::RangeInclusive<i32>>,
+}
+
+impl ExitFilter {
+    fn prefix(text: &str) -> Option<(bool, &str)> {
+        let exclude = text.starts_with('-');
+        let (key, values) = text
+            .strip_prefix('-')
+            .unwrap_or(text)
+            .split_once([':', '：'])?;
+        (key.eq_ignore_ascii_case("exit") || key == "退出码").then_some((exclude, values))
+    }
+
+    // The shared JSONL format stores signed i32 statuses. Skip a leading
+    // minus when looking for the separator, so -3--1 is a valid interval.
+    fn range(value: &str) -> Option<std::ops::RangeInclusive<i32>> {
+        if value.contains('+') {
+            return None;
+        }
+        let start = usize::from(value.starts_with('-'));
+        if let Some(separator) = value[start..].find('-') {
+            let (left, right) = value.split_at(start + separator);
+            let low = left.parse::<i32>().ok()?;
+            let high = right[1..].parse::<i32>().ok()?;
+            (low <= high).then_some(low..=high)
+        } else {
+            let code = value.parse::<i32>().ok()?;
+            Some(code..=code)
+        }
+    }
+
+    // Only consecutive leading filters are special. The remaining text,
+    // including spaces and literal exit: strings, uses the existing scorer.
+    fn parse(query: &str) -> Option<(Vec<Self>, &str)> {
+        let mut filters = Vec::new();
+        let mut rest = query;
+        while let Some((exclude, values)) = Self::prefix(rest.trim_start()) {
+            let end = values.find(char::is_whitespace).unwrap_or(values.len());
+            let codes = values[..end]
+                .split([',', '，', '、'])
+                .map(Self::range)
+                .collect::<Option<Vec<_>>>()?;
+            filters.push(Self { exclude, codes });
+            rest = values[end..].trim_start();
+        }
+        Some((filters, rest))
+    }
+
+    fn matches(&self, code: i32) -> bool {
+        self.exclude != self.codes.iter().any(|range| range.contains(&code))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryIntent {
+    Fill,
+    Copy,
+}
+
 /// 历史选择器状态。`entries` 最新在前（`read_recent` 的顺序），在打开浮层
 /// 时加载一次；期间新完成的命令会在下一次打开时出现。
 pub struct HistoryPickerState {
@@ -150,6 +212,10 @@ pub struct HistoryPickerState {
     tail_truncated: bool,
     query: String,
     query_buffer: String,
+    // Scores belong to the fuzzy suffix alone. A malformed filter hides
+    // all rows without discarding the last valid candidate set.
+    fuzzy_query: String,
+    exit_filters: Option<Vec<ExitFilter>>,
     /// 当前过滤结果中的高亮位置。
     pub selected: usize,
     /// 是否需要聚焦搜索框（egui 文本框在浮层打开后的第一帧取焦）。
@@ -172,7 +238,7 @@ pub struct HistoryPickerState {
     page_start: usize,
     results: Vec<usize>,
     scroll_to_selected: bool,
-    confirm_requested: bool,
+    intent: Option<HistoryIntent>,
     #[cfg(test)]
     rebuild_count: usize,
 }
@@ -195,6 +261,8 @@ impl HistoryPickerState {
             tail_truncated: false,
             query: String::new(),
             query_buffer: String::new(),
+            fuzzy_query: String::new(),
+            exit_filters: Some(Vec::new()),
             selected: 0,
             needs_focus: true,
             entries,
@@ -211,7 +279,7 @@ impl HistoryPickerState {
             page_start: 0,
             results: Vec::new(),
             scroll_to_selected: true,
-            confirm_requested: false,
+            intent: None,
             #[cfg(test)]
             rebuild_count: 0,
         };
@@ -259,7 +327,7 @@ impl HistoryPickerState {
         self.library_revision = revision;
         self.loading = true;
         self.load_error = None;
-        self.confirm_requested = false;
+        self.intent = None;
     }
 
     pub fn source_path(&self) -> Option<&Path> {
@@ -295,7 +363,7 @@ impl HistoryPickerState {
         }
         self.loading = snapshot.loading;
         if snapshot.loading {
-            self.confirm_requested = false;
+            self.intent = None;
             return false;
         }
         self.load_error = snapshot
@@ -324,7 +392,7 @@ impl HistoryPickerState {
             .get(self.selected)
             .map(|&i| self.entries.swap_remove(i));
         // A refresh may remove the command an earlier Enter targeted.
-        self.confirm_requested = false;
+        self.intent = None;
         self.newest.clear();
         self.in_directory.clear();
         self.entries = snapshot.value.records.clone();
@@ -386,16 +454,48 @@ impl HistoryPickerState {
 
     /// Only a changed normalized query invalidates matching and navigation.
     pub fn set_query(&mut self, query: impl Into<String>) {
-        let query = bound_input_line(&query.into(), MAX_HISTORY_QUERY_BYTES);
+        let raw = query.into();
+        let mut query = bound_input_line(&raw, MAX_HISTORY_QUERY_BYTES);
+        if raw != query {
+            if let Some((_, value)) = ExitFilter::prefix(query.trim_start()) {
+                // A removed control or a clipped exclusion can silently
+                // change the requested status. Keep the edit visibly invalid.
+                query.insert(query.len() - value.len(), '\u{fffd}');
+                query = bound_input_line(&query, MAX_HISTORY_QUERY_BYTES);
+            }
+        }
         self.query_buffer.clone_from(&query);
         if self.query == query {
             return;
         }
-        // Both Skim scorers require a subsequence. Appending can only
-        // narrow that set, including when an uppercase letter enables smart case.
-        let extending = !self.query.is_empty() && query.starts_with(&self.query);
+
         self.query = query;
+        let Some((filters, fuzzy)) = ExitFilter::parse(&self.query) else {
+            self.exit_filters = None;
+            self.newest.clear();
+            self.apply_filter();
+            return;
+        };
+        if self.exit_filters.as_ref() != Some(&filters) {
+            self.exit_filters = Some(filters);
+            self.newest.clear();
+        }
+        if self.fuzzy_query == fuzzy {
+            self.apply_filter();
+            return;
+        }
+        // Both Skim scorers require a subsequence. Only appending to the
+        // fuzzy suffix itself guarantees a subset of the current candidates.
+        let extending = !self.fuzzy_query.is_empty() && fuzzy.starts_with(&self.fuzzy_query);
+        self.fuzzy_query.clear();
+        self.fuzzy_query.push_str(fuzzy);
         self.rebuild_results(extending);
+    }
+
+    pub fn filter_error(&self) -> Option<&'static str> {
+        self.exit_filters
+            .is_none()
+            .then_some("Invalid exit filter. Try exit:0 or exit:1,126-130")
     }
 
     fn rebuild_results(&mut self, extending: bool) {
@@ -403,7 +503,7 @@ impl HistoryPickerState {
         {
             self.rebuild_count += 1;
         }
-        if self.query.is_empty() || contains_spoofing_or_replacement(&self.query) {
+        if self.fuzzy_query.is_empty() || contains_spoofing_or_replacement(&self.fuzzy_query) {
             self.candidates.clear();
             self.apply_filter();
             return;
@@ -429,12 +529,12 @@ impl HistoryPickerState {
             } else {
                 record.command.as_str()
             };
-            let matcher = if use_linear_history_match(haystack, &self.query) {
+            let matcher = if use_linear_history_match(haystack, &self.fuzzy_query) {
                 &self.linear_matcher
             } else {
                 &self.matcher
             };
-            let Some(value) = matcher.fuzzy_match(haystack, &self.query) else {
+            let Some(value) = matcher.fuzzy_match(haystack, &self.fuzzy_query) else {
                 return false;
             };
             *score = value;
@@ -448,7 +548,14 @@ impl HistoryPickerState {
         // Equal (command, cwd) pairs always have the same fuzzy score.
         // Hash borrowed keys only when enabling Unique or changing the source
         // or exit filter. A recent success must not hide an older failure.
-        let eligible = |i: usize| !self.failed_only || self.entries[i].exit_code != 0;
+        let Some(filters) = &self.exit_filters else {
+            self.show_page(0);
+            return;
+        };
+        let eligible = |i: usize| {
+            let code = self.entries[i].exit_code;
+            (!self.failed_only || code != 0) && filters.iter().all(|filter| filter.matches(code))
+        };
         if self.unique_only && self.newest.is_empty() {
             let mut seen = std::collections::HashSet::with_capacity(self.entries.len());
             self.newest
@@ -475,7 +582,7 @@ impl HistoryPickerState {
                 eligible(i)
             }
         };
-        if self.query.is_empty() {
+        if self.fuzzy_query.is_empty() {
             self.ranked
                 .extend((0..self.entries.len()).map(|i| (0, i)).filter(include));
         } else {
@@ -490,7 +597,7 @@ impl HistoryPickerState {
         let end = (start + MAX_RESULTS).min(self.ranked.len());
         // Only order the displayed slice. Explicit recency ties make its
         // contents independent of partitions made for previous pages.
-        if !self.query.is_empty() {
+        if !self.fuzzy_query.is_empty() {
             let by_rank = |&item: &(i64, usize)| rank(item);
             if end < self.ranked.len() {
                 self.ranked.select_nth_unstable_by_key(end, by_rank);
@@ -532,7 +639,7 @@ impl HistoryPickerState {
 
     pub fn toggle_directory(&mut self) {
         if self.current_directory.is_none() {
-            self.confirm_requested = false;
+            self.intent = None;
             return;
         }
         self.directory_only = !self.directory_only;
@@ -542,7 +649,7 @@ impl HistoryPickerState {
     fn filter_changed(&mut self) {
         self.apply_filter();
         self.needs_focus = true;
-        self.confirm_requested = false;
+        self.intent = None;
     }
 
     pub fn visible_range(&self) -> std::ops::Range<usize> {
@@ -582,11 +689,33 @@ impl HistoryPickerState {
     /// The input prepass records intent; the renderer confirms only after
     /// TextEdit applies this frame's text, paste and IME events.
     pub fn request_confirm(&mut self) {
-        self.confirm_requested = !self.loading;
+        if !self.loading && !self.copy_requested() {
+            self.intent = Some(HistoryIntent::Fill);
+        }
     }
 
     pub fn take_confirm_request(&mut self) -> bool {
-        std::mem::take(&mut self.confirm_requested) && !self.loading
+        self.take_intent(HistoryIntent::Fill)
+    }
+
+    pub fn request_copy(&mut self) {
+        self.intent = (!self.loading).then_some(HistoryIntent::Copy);
+    }
+
+    pub fn copy_requested(&self) -> bool {
+        self.intent == Some(HistoryIntent::Copy)
+    }
+
+    pub fn take_copy_request(&mut self) -> bool {
+        self.take_intent(HistoryIntent::Copy)
+    }
+
+    fn take_intent(&mut self, intent: HistoryIntent) -> bool {
+        if self.intent != Some(intent) {
+            return false;
+        }
+        self.intent = None;
+        !self.loading && self.filter_error().is_none()
     }
 
     /// One-shot keyboard/query scroll intent; pointer and wheel retain control.
@@ -606,7 +735,7 @@ impl HistoryPickerState {
         }
         // A navigation key after Enter in one batch cannot confirm the
         // replacement row. A subsequent Enter can confirm it normally.
-        self.confirm_requested = false;
+        self.intent = None;
         self.selected = index;
         self.scroll_to_selected = true;
         self.needs_focus = true;
@@ -1184,6 +1313,187 @@ mod tests {
         state.set_query(format!("{}z", "x".repeat(MAX_HISTORY_QUERY_BYTES)));
         assert_eq!(state.query.len(), MAX_HISTORY_QUERY_BYTES);
         assert!(!state.query.contains('z'));
+    }
+
+    #[test]
+    fn exit_filters_accept_signed_statuses_and_only_leading_tokens() {
+        let mut picker = HistoryPickerState::new(
+            [i32::MIN, -2, -1, 0, 1, 2, 126, 127, 130, 131, i32::MAX]
+                .map(|code| record("printf exit:0", Some("/proj"), code))
+                .into(),
+        );
+        for (query, expected) in [
+            ("exit:0", vec![0]),
+            ("退出码：1，2、126-130", vec![1, 2, 126, 127, 130]),
+            ("  EXIT:-2--1,1 -退出码：-1 proj", vec![-2, 1]),
+            (
+                "exit:-2147483648-2147483647 -exit:-2-131",
+                vec![i32::MIN, i32::MAX],
+            ),
+            ("exit:127 printf exit:0", vec![127]),
+        ] {
+            picker.set_query(query);
+            assert_eq!(picker.filter_error(), None, "{query}");
+            let codes: Vec<_> = picker.filtered().iter().map(|row| row.exit_code).collect();
+            assert_eq!(codes, expected, "{query}");
+        }
+        picker.set_query("printf exit:0");
+        assert_eq!(picker.match_count(), 11);
+        picker.set_query("-exit:0");
+        assert_eq!(picker.match_count(), 10);
+    }
+
+    #[test]
+    fn invalid_exit_filters_never_reveal_or_confirm_rows() {
+        let mut picker = HistoryPickerState::new(vec![record("ok", None, 0)]);
+        for query in [
+            "exit:",
+            "-exit:1,",
+            "exit:1,,2",
+            "-exit:2-1",
+            "exit:1-",
+            "exit:1-+2",
+            "exit:+1",
+            "exit:--1",
+            "exit:1-2-3",
+            "exit:1--2",
+            "-exit:-2147483649",
+            "exit:2147483648",
+            "exit:0 -exit:bad ok",
+            "-退出码：3，",
+            "exit:0\n1",
+            "exit:0\u{202e}",
+            "ex\tit:0",
+            &format!("-exit:{}911", "1,".repeat(MAX_HISTORY_QUERY_BYTES / 2 - 4)),
+        ] {
+            picker.set_query(query);
+            assert!(picker.query().len() <= MAX_HISTORY_QUERY_BYTES);
+            assert!(picker.filter_error().is_some(), "{query:?}");
+            picker.toggle_unique();
+            assert_eq!(picker.match_count(), 0);
+            assert_eq!(picker.selected_command(), None);
+            picker.request_confirm();
+            assert!(!picker.take_confirm_request());
+            picker.request_copy();
+            assert!(!picker.take_copy_request());
+            assert!(!picker.copy_requested());
+        }
+        picker.set_query("exit:0");
+        assert_eq!(picker.selected_command().as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn exit_edits_reuse_scores_and_recompute_unique_after_eligibility() {
+        let mut picker = HistoryPickerState::new(vec![
+            record("make", Some("/one"), 0),
+            record("make", Some("/one"), 1),
+            record("make", Some("/one"), 2),
+            record("make", Some("/two"), 2),
+        ])
+        .with_current_directory(Some("/one".into()));
+        picker.set_query("make");
+        picker.toggle_unique();
+        let scores = picker.rebuild_count;
+        assert_eq!(picker.results, [0, 3]);
+        picker.set_query("exit:1,2 make");
+        assert_eq!(picker.results, [1, 3]);
+        picker.set_query("exit: make");
+        assert!(picker.results.is_empty());
+        picker.set_query("exit:2 make");
+        assert_eq!(picker.results, [2, 3]);
+        picker.toggle_directory();
+        assert_eq!(picker.results, [2]);
+        picker.toggle_failed();
+        picker.set_query("exit:0 make");
+        assert!(picker.results.is_empty());
+        picker.toggle_failed();
+        assert_eq!(picker.results, [0]);
+        assert_eq!(picker.rebuild_count, scores);
+        // Typing the colon switches from a literal to a filter. It must
+        // restore candidates even when the previous fuzzy search found none.
+        picker.set_query("exit");
+        assert!(picker.results.is_empty());
+        picker.set_query("exit:2 make");
+        assert_eq!(picker.results, [2]);
+    }
+
+    #[test]
+    fn copy_wins_over_fill_and_uses_full_command_after_final_edit() {
+        let long = "abcdef".repeat(200);
+        let mut picker =
+            HistoryPickerState::new(vec![record("other", None, 0), record(&long, None, 1)]);
+        for copy_first in [true, false] {
+            picker.set_query("exit:0");
+            if copy_first {
+                picker.request_copy();
+                picker.request_confirm();
+            } else {
+                picker.request_confirm();
+                picker.request_copy();
+            }
+            *picker.query_buffer_mut() = "exit:1".into();
+            picker.sync_query();
+            assert!(!picker.take_confirm_request());
+            assert!(picker.copy_requested());
+            assert!(picker.take_copy_request());
+            assert!(!picker.take_copy_request());
+            assert_eq!(picker.selected_command().as_deref(), Some(long.as_str()));
+            assert_ne!(display_command(&long), long);
+        }
+        picker.request_confirm();
+        assert!(!picker.take_copy_request());
+        assert!(picker.take_confirm_request());
+    }
+
+    #[test]
+    fn history_copy_expires_on_navigation_filters_and_source_changes() {
+        let rows: Vec<_> = (0..=MAX_RESULTS)
+            .map(|i| record(&format!("make {i}"), Some("/work"), 1))
+            .collect();
+        let mut picker =
+            HistoryPickerState::new(rows.clone()).with_current_directory(Some("/work".into()));
+        picker.set_query("exit:1");
+        for action in [
+            HistoryPickerState::toggle_directory,
+            HistoryPickerState::toggle_failed,
+            HistoryPickerState::toggle_unique,
+            HistoryPickerState::select_next,
+        ] {
+            picker.request_copy();
+            action(&mut picker);
+            assert!(!picker.take_copy_request());
+        }
+        picker.request_copy();
+        picker.change_page(true);
+        assert_eq!(picker.visible_range().start, MAX_RESULTS);
+        assert!(!picker.take_copy_request());
+        let path = PathBuf::from("/history.jsonl");
+        picker.request_copy();
+        picker.begin_loading(path.clone(), 0);
+        assert!(!picker.copy_requested());
+        picker.request_copy();
+        assert!(!picker.copy_requested());
+        let snapshot = |revision, records| jterm_core::workflows::RefreshSnapshot {
+            value: Arc::new(HistoryLibrary {
+                path: Some(path.clone()),
+                records,
+                ..Default::default()
+            }),
+            revision,
+            loading: false,
+            error: None,
+        };
+        assert!(picker.apply_library_snapshot(&snapshot(1, rows)));
+        picker.request_copy();
+        assert!(picker.apply_library_snapshot(&snapshot(
+            2,
+            vec![
+                record("replacement", Some("/work"), 2),
+                record("matching", Some("/work"), 1),
+            ]
+        )));
+        assert!(!picker.take_copy_request());
+        assert_eq!(picker.selected_command().as_deref(), Some("matching"));
     }
 
     #[test]

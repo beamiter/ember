@@ -148,7 +148,7 @@ pub(crate) fn guard_prompt_fill_enter(
     let before = events.len();
     track_prompt_fill_enter(down, latch, events);
     if events.len() != before {
-        ctx.input_mut(|input| input.events.clone_from(events));
+        ctx.input_mut(|input| sync_picker_keys(&mut input.events, events));
     }
 }
 
@@ -158,21 +158,45 @@ fn claim_prompt_fill_enter(down: bool, latch: &mut PromptFillEnterLatch) {
     }
 }
 
+/// Modal routing only removes key events. The PTY's frame copy can
+/// already have discarded IME input that the editor still needs. Preserve
+/// all editor events and their order, including a commit before Enter.
+fn sync_picker_keys(editor: &mut Vec<egui::Event>, routed: &[egui::Event]) {
+    let key = |event: &egui::Event| match event {
+        egui::Event::Key {
+            key,
+            pressed,
+            modifiers,
+            ..
+        } => Some((*key, *pressed, *modifiers)),
+        _ => None,
+    };
+    let mut remaining = routed.iter().filter_map(key).peekable();
+    editor.retain(|event| key(event).is_none_or(|id| remaining.next_if_eq(&id).is_some()));
+}
+
+fn modified_history_enter(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Key {
+        key: egui::Key::Enter, pressed: true, modifiers, ..
+    } if !modifiers.is_none())
+}
+
 fn history_focus_changes(events: &[egui::Event]) -> bool {
     events.iter().any(|event| {
-        matches!(
-            event,
-            egui::Event::Key {
-                key: egui::Key::Tab,
-                pressed: true,
-                ..
-            } | egui::Event::Key {
-                key: egui::Key::F2 | egui::Key::F3 | egui::Key::F4,
-                modifiers: egui::Modifiers::NONE,
-                pressed: true,
-                ..
-            }
-        )
+        is_picker_page_key(event)
+            || matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::Tab,
+                    pressed: true,
+                    ..
+                } | egui::Event::Key {
+                    key: egui::Key::F2 | egui::Key::F3 | egui::Key::F4,
+                    modifiers: egui::Modifiers::NONE,
+                    pressed: true,
+                    ..
+                }
+            )
     })
 }
 
@@ -187,10 +211,13 @@ fn route_history_picker_frame(
     if owned && events.len() != before {
         let editing = ctx.text_edit_focused();
         ctx.input_mut(|input| {
-            // A standalone Enter still activates a focused control. During
-            // a filter or Tab transition it could toggle that control twice.
-            if editing || history_focus_changes(&input.events) {
-                input.events.clone_from(events);
+            // A plain Enter can still activate a focused button. A copy
+            // gesture must never also toggle a checkbox or change pages.
+            if editing
+                || history_focus_changes(&input.events)
+                || input.events.iter().any(modified_history_enter)
+            {
+                sync_picker_keys(&mut input.events, events);
             }
         });
     }
@@ -206,6 +233,7 @@ pub(super) fn route_history_picker_events(
     // Tab and filter changes can move focus or change which row is first.
     // Don't fill a command before the user has seen the new selection.
     let changing_focus = owned_frame && history_focus_changes(events);
+    let modified_enter = owned_frame && events.iter().any(modified_history_enter);
     // winit X11 emits synthetic releases before Focused(false), and egui
     // drops their synthetic flag. That whole frame is ambiguous: do not
     // release the confirming key into the PTY when the window regains focus.
@@ -215,8 +243,14 @@ pub(super) fn route_history_picker_events(
     events.retain(|event| {
         match route_prompt_fill_enter_event(enter_held, event, owned_frame, loses_focus) {
             PromptFillEnterKeyRoute::Confirm => {
-                if let Some(state) = picker.as_mut().filter(|_| !changing_focus) {
-                    state.request_confirm();
+                if let Some(state) = picker.as_mut().filter(|_| !changing_focus && !loses_focus) {
+                    if matches!(event, egui::Event::Key {modifiers, ..}
+                        if modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.mac_cmd)
+                    {
+                        state.request_copy();
+                    } else if !modified_enter {
+                        state.request_confirm();
+                    }
                 }
                 return false;
             }
@@ -320,7 +354,7 @@ pub(super) fn route_history_picker_events(
     owned_frame
 }
 
-fn is_workflow_page_key(event: &egui::Event) -> bool {
+fn is_picker_page_key(event: &egui::Event) -> bool {
     matches!(
         event,
         egui::Event::Key {
@@ -346,7 +380,7 @@ pub(super) fn route_workflow_events(
     }
     // A page switch can put an entirely different command under the same
     // screen position. Require a fresh Enter after the new page is visible.
-    let paging = args.is_none() && events.iter().any(is_workflow_page_key);
+    let paging = args.is_none() && events.iter().any(is_picker_page_key);
     let loses_focus = events
         .iter()
         .any(|event| matches!(event, egui::Event::WindowFocused(false)));
@@ -363,7 +397,7 @@ pub(super) fn route_workflow_events(
             PromptFillEnterKeyRoute::Suppress => return false,
             PromptFillEnterKeyRoute::Pass => {}
         }
-        let page_key = paging && is_workflow_page_key(event);
+        let page_key = paging && is_picker_page_key(event);
         if let egui::Event::Key {
             key,
             modifiers,
@@ -3609,7 +3643,7 @@ impl TerminalApp {
     /// Handle keys the history picker owns (same routing pattern as the
     /// command palette; the `history:picker` chord itself toggles through the
     /// modal-command path in `handle_keybindings`). Enter fills the highlighted
-    /// command at the prompt and closes — it never executes; Escape closes.
+    /// command at the prompt for review. Ctrl+Enter only copies it.
     /// Returns whether the picker owned this frame's input; it never requests
     /// a viewport close.
     pub fn handle_history_picker_input(&mut self, ctx: &egui::Context) -> bool {
@@ -3638,7 +3672,7 @@ impl TerminalApp {
         let before = self.frame_events.len();
         let paging = self.workflow_picker.is_some()
             && self.workflow_args.is_none()
-            && self.frame_events.iter().any(is_workflow_page_key);
+            && self.frame_events.iter().any(is_picker_page_key);
         let owned = route_workflow_events(
             &mut self.workflow_picker,
             &mut self.workflow_args,
@@ -3649,7 +3683,7 @@ impl TerminalApp {
             // Keep navigation out of the editor's own event stream. Fields in
             // the arguments dialog still receive Tab, arrows and edits.
             if self.frame_events.len() != before && (paging || ctx.text_edit_focused()) {
-                ctx.input_mut(|input| input.events.clone_from(&self.frame_events));
+                ctx.input_mut(|input| sync_picker_keys(&mut input.events, &self.frame_events));
             }
             // Native identities may still be held even if an aliased logical
             // release ended this frame with an idle egui latch.
@@ -5644,6 +5678,141 @@ mod tests {
             PromptFillEnterKeyRoute::Pass,
             "an observed release permits the next intentional Enter"
         );
+    }
+
+    #[test]
+    fn history_copy_owns_return_and_never_falls_back_to_fill() {
+        use egui::{Event, Key, Modifiers};
+        let press = |key, modifiers| Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let copy = press(Key::Enter, Modifiers::CTRL | Modifiers::COMMAND);
+        for (mut events, expected) in [
+            (vec![copy.clone()], true),
+            (vec![copy.clone(), press(Key::Enter, Modifiers::NONE)], true),
+            (
+                vec![press(Key::Enter, Modifiers::CTRL | Modifiers::SHIFT)],
+                false,
+            ),
+            (vec![press(Key::F2, Modifiers::NONE), copy.clone()], false),
+            (
+                vec![press(Key::PageDown, Modifiers::ALT), copy.clone()],
+                false,
+            ),
+            (
+                vec![copy.clone(), press(Key::ArrowDown, Modifiers::NONE)],
+                false,
+            ),
+            (vec![copy.clone(), Event::WindowFocused(false)], false),
+        ] {
+            let mut picker = Some(crate::history_picker::HistoryPickerState::new(vec![
+                jterm_core::command_history::CommandHistoryRecord {
+                    command: "cargo test".into(),
+                    cwd: None,
+                    exit_code: 1,
+                    end_time_ms: None,
+                },
+            ]));
+            let mut latch = PromptFillEnterLatch::default();
+            assert!(route_history_picker_events(
+                &mut picker,
+                &mut latch,
+                &mut events
+            ));
+            assert_ne!(latch, PromptFillEnterLatch::Idle);
+            let state = picker.as_mut().unwrap();
+            assert!(!state.take_confirm_request());
+            assert_eq!(state.take_copy_request(), expected);
+            assert!(!state.take_copy_request());
+        }
+    }
+
+    #[test]
+    fn history_copy_retry_keeps_commit_between_old_release_and_new_press() {
+        use egui::{Event, ImeEvent, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut latch = PromptFillEnterLatch::Held;
+        let mut down = true;
+        let key = |pressed| Event::Key {
+            key: Key::Enter,
+            physical_key: Some(Key::Enter),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::CTRL,
+        };
+        let commit = Event::Ime(ImeEvent::Commit("文字".into()));
+        let mut picker = Some(crate::history_picker::HistoryPickerState::new(Vec::new()));
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events: vec![key(false), commit.clone(), key(true)],
+                ..Default::default()
+            },
+            |_| {
+                let mut frame = ctx.input(|i| i.events.clone());
+                frame.retain(|event| !matches!(event, Event::Ime(_)));
+                guard_prompt_fill_enter(&ctx, &mut down, &mut latch, &mut frame);
+                assert!(route_history_picker_frame(
+                    &ctx,
+                    &mut picker,
+                    &mut latch,
+                    &mut frame
+                ));
+                ctx.input(|i| assert_eq!(i.events.as_slice(), std::slice::from_ref(&commit)));
+            },
+        );
+        output.textures_delta.clear();
+        assert!(picker.unwrap().take_copy_request());
+        assert_eq!(latch, PromptFillEnterLatch::Held);
+    }
+
+    #[test]
+    fn history_routing_keeps_editor_ime_and_suppresses_copy_on_focused_controls() {
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut picker = Some(crate::history_picker::HistoryPickerState::new(Vec::new()));
+        let mut latch = PromptFillEnterLatch::default();
+        let enter = Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL,
+        };
+        let commit = Event::Ime(egui::ImeEvent::Commit("测试".into()));
+        let mut checked = false;
+        for events in [vec![], vec![commit.clone(), enter]] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut routed = ctx.input(|input| input.events.clone());
+                    let has_commit = routed.contains(&commit);
+                    routed.retain(|event| !matches!(event, Event::Ime(_)));
+                    assert!(route_history_picker_frame(
+                        &ctx,
+                        &mut picker,
+                        &mut latch,
+                        &mut routed
+                    ));
+                    if has_commit {
+                        ctx.input(|input| {
+                            assert!(input.events.contains(&commit));
+                            assert!(!input.key_pressed(Key::Enter));
+                        });
+                    }
+                    ui.checkbox(&mut checked, "Failed").request_focus();
+                },
+            );
+            output.textures_delta.clear();
+        }
+        assert!(!checked);
+        assert!(picker.unwrap().take_copy_request());
     }
 
     #[test]

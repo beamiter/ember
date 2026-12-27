@@ -406,6 +406,7 @@ fn history_picker_row(
 #[derive(Debug, PartialEq, Eq)]
 enum HistoryPickerAction {
     Close,
+    Copy(String),
     Fill(String),
     Retry,
 }
@@ -415,6 +416,8 @@ fn draw_history_picker(
     state: &mut crate::history_picker::HistoryPickerState,
     current_theme: &theme::Theme,
 ) -> Option<HistoryPickerAction> {
+    let copying = state.copy_requested();
+    let mut composing = false;
     let mut accepted_history_command = None;
     let mut hovered_history_index = None;
     let mut focused_history_index = None;
@@ -437,14 +440,42 @@ fn draw_history_picker(
                         let search_response = ui.add_sized(
                             [ui.available_width(), ui.spacing().interact_size.y],
                             egui::TextEdit::singleline(state.query_buffer_mut())
-                                .hint_text("Recall a command…"),
+                                .return_key(None)
+                                .hint_text("Search history or try exit:1 git"),
                         );
                         if search_response.changed() {
                             state.sync_query();
                         }
                         search_response
                     })
-                    .inner;
+                    .inner
+                    .on_hover_text("Filter by exit code, e.g. exit:1,126-130 or -exit:0");
+
+                // Preedit text may appear in the query while the IME still
+                // owns Return. Never copy a selection based on that draft.
+                let preedit = query.id.with("history-preedit");
+                if query.has_focus() {
+                    // Edits such as Backspace or undo can replace the IME
+                    // draft without a separate composition-end event.
+                    composing = !query.changed()
+                        && ctx.data(|d| d.get_temp::<bool>(preedit).unwrap_or_default());
+                    ctx.input(|input| {
+                        for event in &input.events {
+                            match event {
+                                egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
+                                    composing = !text.is_empty();
+                                }
+                                egui::Event::Paste(_) | egui::Event::Text(_) | egui::Event::Cut
+                                    if query.changed() => composing = false,
+                                #[allow(deprecated)]
+                                egui::Event::Ime(egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled)
+                                | egui::Event::WindowFocused(false) => composing = false,
+                                _ => {}
+                            }
+                        }
+                    });
+                }
+                ctx.data_mut(|d| d.insert_temp(preedit, composing));
 
                 ui.horizontal_wrapped(|ui| {
                     let mut failed = state.failed_only();
@@ -603,7 +634,9 @@ fn draw_history_picker(
                         });
                         if results.is_empty() && !state.is_loading() && state.load_error().is_none()
                         {
-                            let hint = if state.directory_only() && state.failed_only() {
+                            let hint = if let Some(error) = state.filter_error() {
+                                error
+                            } else if state.directory_only() && state.failed_only() {
                                 "No failed commands match in this folder"
                             } else if state.directory_only() {
                                 "No commands match in this folder"
@@ -625,14 +658,18 @@ fn draw_history_picker(
 
                 // 底部提示：Enter 只回填，不执行
                 ui.separator();
-                let hint = if ui.available_width() >= 620.0
+                let hint = if state.filter_error().is_some() {
+                    "Edit the filter · Esc Cancel"
+                } else if ui.available_width() >= 600.0
                     && state.match_count() > crate::history_picker::MAX_RESULTS
                 {
-                    "Enter Fill · F2 Failed · F3 Unique · F4 Folder · Alt+PgUp/PgDn Page · Alt+Home/End First/Last · Esc Cancel"
-                } else if ui.available_width() >= 500.0 {
-                    "Enter Fill · F2 Failed · F3 Unique · F4 Folder · Alt+PgUp/PgDn Page · Esc Cancel"
+                    "Enter Fill · Ctrl+Enter Copy · F2 Failed · F3 Unique · F4 Folder · Alt+PgUp/PgDn Page · Esc Cancel"
+                } else if ui.available_width() >= 480.0 {
+                    "Enter Fill · Ctrl+Enter Copy · F2 Failed · F3 Unique · F4 Folder · Esc Cancel"
+                } else if ui.available_width() >= 280.0 {
+                    "Enter Fill · Ctrl+Enter Copy · Esc Cancel"
                 } else {
-                    "Enter Fill at Prompt · Esc Cancel"
+                    "Enter Fill · Ctrl+Enter Copy"
                 };
                 ui.add(
                     egui::Label::new(
@@ -655,7 +692,13 @@ fn draw_history_picker(
     }
     // Text edits above may change the matches. Hovering a different row in
     // this same frame must not retarget the keyboard's confirmation.
-    if state.take_confirm_request() {
+    if copying {
+        if state.take_copy_request() && !composing {
+            return state.selected_command().map(HistoryPickerAction::Copy);
+        }
+        return None;
+    }
+    if state.take_confirm_request() && !composing {
         return Some(
             state
                 .selected_command()
@@ -5190,6 +5233,22 @@ impl TerminalApp {
                             self.refresh_history_library(path);
                         }
                     }
+                    HistoryPickerAction::Copy(command) => {
+                        match self
+                            .clipboard
+                            .as_ref()
+                            .map(|clipboard| clipboard.copy(&command))
+                        {
+                            Some(Ok(())) => {
+                                self.history_picker = None;
+                                self.set_status("Copied history command");
+                            }
+                            Some(Err(_)) => self.set_status(
+                                "Copy failed. Check the system clipboard and try again.",
+                            ),
+                            None => self.set_status("Clipboard is unavailable"),
+                        }
+                    }
                     HistoryPickerAction::Fill(command) => {
                         let target = state.target_session_id().map(str::to_owned);
                         self.history_picker = None;
@@ -8874,6 +8933,87 @@ mod tests {
             frame(&mut state, vec![]),
             Some(HistoryPickerAction::Fill("printf new".into()))
         );
+    }
+
+    #[test]
+    fn history_copy_resolves_full_command_after_paste_without_filling_or_closing_on_error() {
+        use egui::{Event, ImeEvent};
+        for (edit, matches) in [
+            (Event::Paste("退出码：127".into()), true),
+            (Event::Paste("exit:0-".into()), false),
+            (Event::Paste("exit:99".into()), false),
+            (
+                Event::Ime(ImeEvent::Preedit {
+                    text: "exit:127".into(),
+                    active_range_chars: None,
+                }),
+                false,
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            let long = format!("printf {}", "long-".repeat(64));
+            let mut state = crate::history_picker::HistoryPickerState::new(
+                [("echo first".to_owned(), 0), (long.clone(), 127)]
+                    .into_iter()
+                    .map(
+                        |(command, exit_code)| jterm_core::command_history::CommandHistoryRecord {
+                            command,
+                            cwd: None,
+                            exit_code,
+                            end_time_ms: None,
+                        },
+                    )
+                    .collect(),
+            );
+            let input = |events| egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(360.0, 260.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            for _ in 0..3 {
+                run_frame(&ctx, input(vec![]), |_ui| {
+                    assert!(
+                        draw_history_picker(&ctx, &mut state, &theme::Theme::default()).is_none()
+                    );
+                });
+            }
+            let is_preedit = matches!(edit, Event::Ime(ImeEvent::Preedit { .. }));
+            state.request_copy();
+            let mut action = None;
+            run_frame(&ctx, input(vec![edit]), |_ui| {
+                action = draw_history_picker(&ctx, &mut state, &theme::Theme::default());
+            });
+            assert_eq!(action, matches.then_some(HistoryPickerAction::Copy(long)));
+            assert!(!state.take_copy_request());
+            assert!(!state.take_confirm_request());
+            if is_preedit {
+                state.request_confirm();
+                run_frame(&ctx, input(vec![]), |_ui| {
+                    assert!(
+                        draw_history_picker(&ctx, &mut state, &theme::Theme::default()).is_none()
+                    );
+                });
+                state.request_copy();
+                let select_all = Event::Key {
+                    key: egui::Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+                };
+                run_frame(
+                    &ctx,
+                    input(vec![select_all, Event::Paste("exit:0".into())]),
+                    |_ui| {
+                        action = draw_history_picker(&ctx, &mut state, &theme::Theme::default());
+                    },
+                );
+                assert_eq!(action, Some(HistoryPickerAction::Copy("echo first".into())));
+            }
+        }
     }
 
     #[test]

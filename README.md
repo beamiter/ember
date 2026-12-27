@@ -1521,6 +1521,14 @@ with `F3` to keep the latest matching run of each command per working
 directory. Turn on both to find the last failure even if a later run
 succeeded.
 
+Start a history search with `exit:0` for successes or `exit:1,126-130 git`
+to find Git commands with status 1 or 126 through 130. Use `-exit:0` to
+exclude successes. Chinese filters such as `退出码：1，127` also work.
+Separate filters with spaces to require all of them. These filters run
+before **Unique**, so a newer success cannot hide a matching failure.
+After the first ordinary search word, `exit:` is literal search text.
+An incomplete or reversed range blocks copying and filling the prompt.
+
 Toggle **Folder** with `F4` to show only commands recorded in the directory
 the shell reported when you opened the picker. Paths must match exactly,
 so commands from subdirectories stay hidden. Hover over **Folder** to see
@@ -1533,6 +1541,9 @@ is disabled. All three filters work together and leave saved history unchanged.
 - Within a page, use the arrow keys or `PageUp` and `PageDown` to select a row.
   Click a row or press `Enter` to fill the prompt for review. The command
   stays unexecuted until you submit it in the shell. Press `Esc` to cancel.
+- Press `Ctrl+Enter` to copy the full highlighted command, even when the
+  row shows an ellipsis. The shell prompt stays unchanged. If copying
+  fails, the picker stays open for another attempt.
 
 Select text and press `Ctrl+Alt+R` to replace text in a copy of the selection.
 Turn on **Word** to match a whole term such as `--help` or `C++` without
