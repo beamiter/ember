@@ -768,8 +768,7 @@ impl TerminalApp {
             .map(|pending| &pending.session_id)
             == removed_session_id.as_ref()
         {
-            self.pending_paste_confirm = None;
-            self.paste_dont_ask_again = false;
+            self.cancel_pending_paste();
         }
         if self
             .terminal_mouse_capture

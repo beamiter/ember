@@ -24,6 +24,8 @@ use std::sync::{atomic::AtomicBool, Arc};
 /// exceeds [`PASTE_CONFIRM_THRESHOLD_BYTES`], carries an embedded frame marker,
 /// or contains visual-spoof Unicode that requires an explicit one-shot review.
 pub struct PendingPasteConfirm {
+    /// Route the final receipt to the surface that initiated this paste.
+    pub(crate) origin: crate::PasteOrigin,
     /// A dialog created during this OS input batch must not consume the same
     /// batch's trailing Enter/Escape/click as approval. Its first render only
     /// presents the preview and arms decisions for the following frame.

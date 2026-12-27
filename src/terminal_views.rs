@@ -72,7 +72,7 @@ impl crate::TerminalApp {
                 .as_ref()
                 .is_some_and(|pending| pending.session_id == id)
             {
-                self.pending_paste_confirm = None;
+                self.cancel_pending_paste();
             }
             if self
                 .pending_link_activation

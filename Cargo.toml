@@ -45,6 +45,8 @@ regex = "1.13"
 regex-automata = { version = "0.4", default-features = false, features = ["std", "meta", "unicode"] }
 regex-syntax = "0.8"
 serde_json = { version = "1.0", features = ["raw_value"] }
+# Bind replacement previews to the selection without retaining the source text.
+sha2 = "0.10"
 fuzzy-matcher = "0.3"
 base64 = "0.23"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
@@ -66,8 +68,6 @@ harfrust = "0.14.0"
 pollster = "1"
 # Frozen pre-migration NFC bodies stay independent of shared screen composition.
 unicode-normalization = "=0.1.26"
-# Test-only integrity check for losslessly sharded original-production evidence.
-sha2 = "0.10"
 # Test-only lossless original-production oracle transport.
 flate2 = "=1.1.9"
 jterm_core = { version = "0.2.0", features = ["session-parity-tests", "terminal-session-actor-test-hooks"], git = "https://github.com/beamiter/jterm_core.git", rev = "8c5ae2ab654ff72df348a1b8ff71dcdf72f7e02f" }

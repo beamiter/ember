@@ -1505,13 +1505,18 @@ succeeded. These filters leave the saved history unchanged.
 Select text and press `Ctrl+Alt+R` to replace text in a copy of the selection.
 Turn on **Word** to match a whole term such as `--help` or `C++` without
 matching it inside a longer word. Leave the replacement empty to delete
-matches. Copy and Type accept a result of up to 256 KiB. If it is larger,
+matches. Choose **Preview** to see the replacement count and the first 512
+Unicode characters without writing to the clipboard or terminal. The quoted
+sample shows tabs and line endings as escapes and flags truncated or empty
+results. If the selected text changes before you copy or type, preview it
+again. Copy and Type accept a result of up to 256 KiB. If it is larger,
 the panel keeps the selection and both fields so you can refine the query.
 
 Open the command palette with `Ctrl+Shift+P` and type `查找文本` (Find),
-`跨块搜索` (cross-block search), `命令历史` (command history) or `快速提取`
-(Quick Select). Press `Enter` to run the highlighted command. Use `左右分屏`
-for side-by-side panes and `上下分屏` for stacked panes. Complete phrases
+`查找替换` (Find and Replace), `跨块搜索` (cross-block search), `命令历史`
+(command history), `工作流` (workflows) or `快速提取` (Quick Select). Press
+`Enter` to run the highlighted command. Use `左右分屏` for side-by-side
+panes and `上下分屏` for stacked panes. Complete phrases
 also match with spaces, including full-width spaces as in `左右　分屏`.
 
 Press `Ctrl+Shift+Space` to open **Quick Select**. You can also press

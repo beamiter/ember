@@ -985,9 +985,10 @@ use app::state::TerminalApp;
 // normalize_terminal_shortcut_events moved to app::events module
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PasteOrigin {
+pub(crate) enum PasteOrigin {
     Clipboard,
     PromptInsert,
+    SelectionReplacement,
 }
 
 #[derive(Debug)]
@@ -1260,7 +1261,7 @@ fn paste_text_into_session(
             usize::MAX,
             crate::review_text::VisualSpoofDisposition::PreserveForConfirmation,
         ),
-        PasteOrigin::PromptInsert => (
+        PasteOrigin::PromptInsert | PasteOrigin::SelectionReplacement => (
             crate::review_text::MAX_PROMPT_INSERT_BYTES,
             crate::review_text::VisualSpoofDisposition::Reject,
         ),
@@ -1275,6 +1276,7 @@ fn paste_text_into_session(
 
     if paste_requires_confirmation(origin, paste_confirm, &risk, sanitized.had_visual_spoofing) {
         *pending_paste_confirm = Some(crate::app::state::PendingPasteConfirm {
+            origin,
             decision_armed: false,
             text: body,
             session_id,
@@ -1293,6 +1295,7 @@ fn paste_text_into_session(
         Err(error) => {
             if error.is_retryable() {
                 *pending_paste_confirm = Some(crate::app::state::PendingPasteConfirm {
+                    origin,
                     decision_armed: false,
                     text: body,
                     session_id,

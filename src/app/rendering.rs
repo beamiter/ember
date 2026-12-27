@@ -2304,6 +2304,55 @@ fn collapse_availability_check_needed(
     finished_revision == 0 || cached != Some((policy_revision, finished_revision))
 }
 
+/// Only an explicit Type action can return text to the paste path. Release
+/// the terminal lock before calling this, including for clipboard transfers.
+fn route_replacement(
+    panel: &mut search_replace_panel::SearchReplacePanel,
+    action: search_replace_panel::SearchReplaceAction,
+    selection: Option<&str>,
+    copy: impl FnOnce(&str) -> Option<anyhow::Result<()>>,
+) -> Option<String> {
+    use search_replace_panel::SearchReplaceAction;
+    let Some(text) = selection else {
+        panel.clear_preview();
+        panel.status = "No selection".into();
+        return None;
+    };
+    match action {
+        SearchReplaceAction::Preview => panel.preview(text),
+        SearchReplaceAction::TypeIntoTerminal => return panel.apply(text),
+        SearchReplaceAction::ReplaceToClipboard => {
+            let output = panel.apply(text)?;
+            match copy(&output) {
+                Some(Ok(())) => panel.status.insert_str(0, "Copied · "),
+                Some(Err(error)) => {
+                    log::warn!("Replacement copy failed: {error}");
+                    panel.status = "Copy failed. Check the system clipboard and try again.".into();
+                }
+                None => panel.status = "Clipboard is unavailable".into(),
+            }
+        }
+    }
+    None
+}
+
+fn report_replacement_paste(
+    panel: &mut search_replace_panel::SearchReplacePanel,
+    origin: crate::PasteOrigin,
+    delivery: Option<&Result<bool, crate::PasteWriteError>>,
+) {
+    if origin != crate::PasteOrigin::SelectionReplacement || !panel.is_open {
+        return;
+    }
+    panel.status = match delivery {
+        None => "Paste canceled".into(),
+        Some(Ok(true)) => "Typed into terminal".into(),
+        Some(Ok(false)) => "Nothing to type".into(),
+        Some(Err(error)) if error.is_retryable() => "Awaiting paste confirmation".into(),
+        Some(Err(error)) => format!("Terminal paste failed: {error}"),
+    };
+}
+
 fn paste_confirmation_decision(
     armed: bool,
     requested: Option<bool>,
@@ -5848,76 +5897,50 @@ impl TerminalApp {
             }
         }
 
-        // Find & Replace 面板（对当前选中文本操作）
-        if let Some(sr_action) = self.search_replace_panel.show(ctx, &self.current_theme) {
-            // 先读取选中文本并释放终端锁，再 mutate panel/clipboard/PTY
+        if let Some(action) = self.search_replace_panel.show(ctx, &self.current_theme) {
             let selection = {
                 let session = self.session_manager.get_active_session_mut();
-                let terminal = session.terminal.lock();
-                terminal.copy_selection()
+                session.terminal.lock().copy_selection()
             };
-            match selection {
-                Some(text) => {
-                    if let Some(result) = self.search_replace_panel.apply(&text) {
-                        match sr_action {
-                            search_replace_panel::SearchReplaceAction::ReplaceToClipboard => {
-                                if let Some(clipboard) = &self.clipboard {
-                                    if let Err(e) = clipboard.copy(&result) {
-                                        log::warn!("{}", e);
-                                    }
-                                }
-                            }
-                            search_replace_panel::SearchReplaceAction::TypeIntoTerminal => {
-                                let active_session_id = self
-                                    .session_manager
-                                    .sessions()
-                                    .get(self.session_manager.active_index())
-                                    .map(|session| session.metadata.session_id.clone());
-                                let direct_input_blocked =
-                                    active_session_id.as_deref().is_none_or(|session_id| {
-                                        self.direct_input_is_blocked_for_session(session_id)
-                                    });
-                                let paste_result = {
-                                    let session = self.session_manager.get_active_session_mut();
-                                    crate::paste_text_into_session(
-                                        session,
-                                        result,
-                                        self.config.paste_confirm,
-                                        crate::PasteOrigin::PromptInsert,
-                                        false,
-                                        direct_input_blocked,
-                                        &mut self.pending_paste_confirm,
-                                    )
-                                };
-                                match paste_result {
-                                    Ok(true) if self.pending_paste_confirm.is_some() => {
-                                        self.search_replace_panel.status =
-                                            "Awaiting paste confirmation".to_string();
-                                    }
-                                    Ok(true) => {
-                                        if let Some(session_id) = active_session_id {
-                                            self.clear_block_selection_for_session(&session_id);
-                                        }
-                                        self.search_replace_panel.status =
-                                            "Typed into terminal".to_string();
-                                    }
-                                    Ok(false) => {
-                                        self.search_replace_panel.status =
-                                            "Nothing to type".to_string();
-                                    }
-                                    Err(error) => {
-                                        self.search_replace_panel.status =
-                                            format!("Terminal paste failed: {error}");
-                                    }
-                                }
-                            }
-                        }
+            if let Some(result) = route_replacement(
+                &mut self.search_replace_panel,
+                action,
+                selection.as_deref(),
+                |text| {
+                    self.clipboard
+                        .as_ref()
+                        .map(|clipboard| clipboard.copy(text))
+                },
+            ) {
+                let session_id = self
+                    .session_manager
+                    .get_active_session_mut()
+                    .metadata
+                    .session_id
+                    .clone();
+                let blocked = self.direct_input_is_blocked_for_session(&session_id);
+                let paste_result = crate::paste_text_into_session(
+                    self.session_manager.get_active_session_mut(),
+                    result,
+                    self.config.paste_confirm,
+                    crate::PasteOrigin::SelectionReplacement,
+                    false,
+                    blocked,
+                    &mut self.pending_paste_confirm,
+                );
+                self.search_replace_panel.status = match paste_result {
+                    Ok(true) if self.pending_paste_confirm.is_some() => {
+                        "Awaiting paste confirmation".into()
                     }
-                }
-                None => {
-                    self.search_replace_panel.status = "No selection".to_string();
-                }
+                    Ok(true) => {
+                        self.clear_block_selection_for_session(&session_id);
+                        "Typed into terminal".into()
+                    }
+                    Ok(false) => "Nothing to type".into(),
+                    Err(error) => format!("Terminal paste failed: {error}"),
+                };
             }
+            ctx.request_repaint();
         }
 
         if let Some(recovery) = &mut self.session_recovery {
@@ -6400,6 +6423,13 @@ impl TerminalApp {
         }
     }
 
+    pub(crate) fn cancel_pending_paste(&mut self) {
+        self.paste_dont_ask_again = false;
+        if let Some(pending) = self.pending_paste_confirm.take() {
+            report_replacement_paste(&mut self.search_replace_panel, pending.origin, None);
+        }
+    }
+
     fn show_paste_confirm_dialog(&mut self, ctx: &egui::Context) {
         // Snapshot what we need from the pending paste and decide outside of
         // the dialog closure so we can mutably touch session_manager / shell
@@ -6636,21 +6666,21 @@ impl TerminalApp {
                 }
             }
         }
+        // A closed or changed pane cannot receive another pane's paste.
+        let active = self
+            .session_manager
+            .sessions()
+            .get(self.session_manager.active_index());
+        if !confirmed
+            || self.pending_paste_confirm.as_ref().is_none_or(|pending| {
+                active.is_none_or(|session| session.metadata.session_id != pending.session_id)
+            })
+        {
+            self.cancel_pending_paste();
+            return;
+        }
         self.paste_dont_ask_again = false;
         let pending = self.pending_paste_confirm.take().expect("pending was Some");
-        if !confirmed {
-            return;
-        }
-        // 只在仍是同一个 tab 时投递,避免误粘到刚切换过去的会话。
-        if self
-            .session_manager
-            .get_active_session_mut()
-            .metadata
-            .session_id
-            != pending.session_id
-        {
-            return;
-        }
         // Encoded here rather than when the dialog opened: the shell may have
         // entered or left bracketed-paste mode while the modal was up, and the
         // framing has to match the mode that is live at delivery time.
@@ -6664,6 +6694,11 @@ impl TerminalApp {
                 direct_input_blocked,
             )
         };
+        report_replacement_paste(
+            &mut self.search_replace_panel,
+            pending.origin,
+            Some(&write_result),
+        );
         match write_result {
             Ok(true) => self.clear_block_selection_for_session(&pending.session_id),
             Ok(false) => {}
@@ -9792,6 +9827,81 @@ mod tests {
             );
         }
         assert_eq!(low, MIN_FRAME_BUDGET);
+    }
+
+    #[test]
+    fn replacement_preview_and_copy_cannot_reach_the_paste_path() {
+        use search_replace_panel::SearchReplaceAction::{
+            Preview, ReplaceToClipboard, TypeIntoTerminal,
+        };
+        let mut panel = search_replace_panel::SearchReplacePanel::new();
+        panel.search_input = "cat".into();
+        panel.replace_input = "猫".into();
+        let no_copy =
+            |_: &str| -> Option<anyhow::Result<()>> { panic!("unexpected clipboard write") };
+        assert!(route_replacement(&mut panel, Preview, Some("cat"), no_copy).is_none());
+        assert!(route_replacement(&mut panel, ReplaceToClipboard, Some("cat!"), no_copy).is_none());
+        assert!(route_replacement(&mut panel, Preview, Some("cat"), no_copy).is_none());
+        assert!(route_replacement(&mut panel, TypeIntoTerminal, None, no_copy).is_none());
+        assert_eq!(panel.status, "No selection");
+        assert_eq!(
+            route_replacement(&mut panel, TypeIntoTerminal, Some("cat!"), no_copy).as_deref(),
+            Some("猫!")
+        );
+        let mut copied = String::new();
+        assert!(
+            route_replacement(&mut panel, ReplaceToClipboard, Some("cat!"), |value| {
+                copied.push_str(value);
+                Some(Ok(()))
+            })
+            .is_none()
+        );
+        assert_eq!(copied, "猫!");
+        assert!(panel.status.contains("Copied"));
+    }
+
+    #[test]
+    fn replacement_reports_missing_or_failed_clipboard_without_sending_text() {
+        use search_replace_panel::SearchReplaceAction::ReplaceToClipboard;
+        let mut panel = search_replace_panel::SearchReplacePanel::new();
+        panel.search_input = "old".into();
+        panel.replace_input = "new".into();
+        assert!(route_replacement(&mut panel, ReplaceToClipboard, Some("old"), |_| None).is_none());
+        assert_eq!(panel.status, "Clipboard is unavailable");
+        assert!(
+            route_replacement(&mut panel, ReplaceToClipboard, Some("old"), |_| {
+                Some(Err(anyhow::anyhow!("private backend detail")))
+            })
+            .is_none()
+        );
+        assert!(panel.status.starts_with("Copy failed"));
+        assert!(!panel.status.contains("private"));
+    }
+
+    #[test]
+    fn replacement_paste_status_tracks_only_its_own_confirmation() {
+        use crate::PasteOrigin::{Clipboard, PromptInsert, SelectionReplacement};
+        let mut panel = search_replace_panel::SearchReplacePanel::new();
+        panel.toggle();
+        panel.status = "Preview".into();
+        for origin in [Clipboard, PromptInsert] {
+            report_replacement_paste(&mut panel, origin, Some(&Ok(true)));
+            report_replacement_paste(&mut panel, origin, None);
+            assert_eq!(panel.status, "Preview");
+        }
+        report_replacement_paste(
+            &mut panel,
+            SelectionReplacement,
+            Some(&Err(crate::PasteWriteError::Busy)),
+        );
+        assert_eq!(panel.status, "Awaiting paste confirmation");
+        report_replacement_paste(&mut panel, SelectionReplacement, None);
+        assert_eq!(panel.status, "Paste canceled");
+        report_replacement_paste(&mut panel, SelectionReplacement, Some(&Ok(true)));
+        assert_eq!(panel.status, "Typed into terminal");
+        panel.toggle();
+        report_replacement_paste(&mut panel, SelectionReplacement, None);
+        assert!(panel.status.is_empty());
     }
 
     #[test]

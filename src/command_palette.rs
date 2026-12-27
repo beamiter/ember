@@ -156,6 +156,10 @@ fn chinese_terminal_action(query: &str) -> Option<crate::keybindings::Command> {
         "查找文本" | "查找终端" | "搜索终端" | "终端查找" | "终端搜索" => {
             Some(Command::SearchOpen)
         }
+        "查找替换" | "查找和替换" | "查找与替换" | "替换选区" => {
+            Some(Command::SearchReplaceToggle)
+        }
+        "工作流" | "打开工作流" | "搜索工作流" => Some(Command::WorkflowPickerToggle),
         "跨块搜索" | "跨块查找" | "搜索命令块" | "查找命令块" => {
             Some(Command::BlockSearchToggle)
         }
@@ -484,13 +488,13 @@ impl CommandPalette {
             CommandInfo::new(
                 "Find and Replace",
                 CommandCategory::Search,
-                "Open find-and-replace on the selection",
+                "Preview replacements in the selection, copy the result or type it into the terminal",
                 crate::keybindings::Command::SearchReplaceToggle,
             ),
             CommandInfo::new(
                 "Search Command History",
                 CommandCategory::Search,
-                "Fuzzy-search persisted shell commands; Enter fills the prompt without running it",
+                "Search saved commands, filter failures or hide repeats. Enter fills the prompt for review",
                 crate::keybindings::Command::HistoryPickerToggle,
             ),
             CommandInfo::new(
@@ -3007,6 +3011,11 @@ mod tests {
         for (text, action) in [
             ("快速提取", Command::QuickSelect),
             ("查找文本", Command::SearchOpen),
+            ("查找　替换", Command::SearchReplaceToggle),
+            ("查找和替换", Command::SearchReplaceToggle),
+            ("替换选区", Command::SearchReplaceToggle),
+            ("打开工作流", Command::WorkflowPickerToggle),
+            ("工作流", Command::WorkflowPickerToggle),
             ("跨块 搜索", Command::BlockSearchToggle),
             ("命令历史", Command::HistoryPickerToggle),
             ("重载界面历史", Command::UiHistoryReload),
