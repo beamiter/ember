@@ -1474,7 +1474,8 @@ lines move. If the row is deleted or the terminal switches screens, use
 Next or Previous to pick a fresh result. With native grapheme handling on,
 Find searches the original text in live rows and scrollback. Matching part of a
 combined character highlights the whole cell, including both columns of a wide
-glyph. Command output capture and Block Search also keep the original text.
+glyph. Command output capture, Block Search and saved screen snapshots also
+keep the original text, including when a full-screen program clears the screen.
 Input checks for invisible formatting characters still apply.
 
 Press `Ctrl+Shift+H` to browse the most recent 2,000 available shell commands.

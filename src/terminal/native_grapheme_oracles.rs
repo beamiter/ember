@@ -51,6 +51,63 @@ fn explicit_rich_product_parser_host_archive_and_copy_all_six() {
 }
 
 #[test]
+fn rich_screen_clear_copies_original_text_rendition_and_physical_cells() {
+    let mut t = terminal();
+    assert!(t.enable_native_grapheme_model());
+    let text = "e\u{301}👍🏽";
+    // Both the input and ED 2 are dispatched while the parser owns the
+    // native grapheme state. The retained text must survive later writes.
+    t.process_input(format!("\x1b[1m{text}\x1b[0m\x1b[2J\rnew").as_bytes());
+    assert_eq!(t.scrollback_len(), 1);
+    assert_eq!(copy(&mut t, 0, 2), text);
+    assert_eq!(t.native_cluster_at(0, 0), Some("e\u{301}"));
+    assert_eq!(t.native_cluster_at(0, 1), Some("👍🏽"));
+    let cells = t.scrollback[0].decompress();
+    assert!(cells[0].flags.bold() && cells[1].flags.bold());
+    assert!(cells[2].flags.wide_continuation());
+    t.scroll(1);
+    let view = t.projected_viewport(HistoryProjection::identity(), false);
+    assert_eq!(t.native_grapheme_paint_text(&view, 0, 1), Ok(Some("👍🏽")));
+}
+
+#[test]
+fn rich_sync_alt_snapshot_deduplicates_original_text_and_keeps_separate_identity() {
+    let mut t = terminal();
+    assert!(t.enable_native_grapheme_model());
+    t.set_max_scrollback(2);
+    t.process_input(b"\x1b[?1049h");
+    let frame = |t: &mut TerminalState, text: &str| {
+        t.process_input(format!("\x1b[?2026h\r{text}\x1b[?2026l").as_bytes());
+    };
+    frame(&mut t, "e\u{301}");
+    assert_eq!(t.scrollback_len(), 1);
+    let original = t.scrollback[0].raw_row_id();
+    assert_ne!(original, t.vt.screen.grid.row_id(0));
+    frame(&mut t, "e\u{301}");
+    assert_eq!(t.scrollback_len(), 1);
+    frame(&mut t, "e\u{300}");
+    assert_eq!(t.scrollback_len(), 2);
+    assert_eq!(copy(&mut t, 0, 0), "e\u{301}");
+    assert_eq!(copy(&mut t, 1, 0), "e\u{300}");
+    frame(&mut t, "e\u{302}");
+    assert_eq!(t.scrollback_len(), 2);
+    assert_eq!(copy(&mut t, 0, 0), "e\u{300}");
+    assert_eq!(copy(&mut t, 1, 0), "e\u{302}");
+}
+
+#[test]
+fn rich_sync_primary_distinguishes_combining_marks_even_on_a_space() {
+    let mut t = terminal();
+    assert!(t.enable_native_grapheme_model());
+    t.process_input("\x1b[?2026h \u{301}\x1b[?2026l".as_bytes());
+    t.process_input("\x1b[?2026h\r\x1b[2J \u{301}\x1b[?2026l".as_bytes());
+    assert_eq!(t.scrollback_len(), 0);
+    t.process_input("\r \u{300}\x1b[?2026h\r\x1b[2J\x1b[?2026l".as_bytes());
+    assert_eq!(t.scrollback_len(), 1);
+    assert_eq!(copy(&mut t, 0, 0), " \u{300}");
+}
+
+#[test]
 fn rich_command_capture_preserves_source_bytes_and_style_across_history() {
     let mut t = terminal();
     assert!(t.enable_native_grapheme_model());

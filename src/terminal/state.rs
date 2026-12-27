@@ -4,6 +4,7 @@ use super::projection::{
     TransformedViewportCacheKey,
 };
 use super::*;
+use jterm_engine::native_rich_text::NativeRichRow;
 use unicode_segmentation::UnicodeSegmentation;
 
 impl InlineTextSelection {
@@ -847,12 +848,15 @@ impl super::TerminalState {
 
     pub(super) fn line_is_blank(&self, row: usize) -> bool {
         let blank = self.create_blank_cell();
-        self.vt.screen.grid[row].iter().all(|cell| {
+        let grid = &self.vt.screen.grid;
+        grid[row].iter().enumerate().all(|(col, cell)| {
             cell.character == blank.character
                 && cell.foreground == blank.foreground
                 && cell.background == blank.background
                 && cell.flags == blank.flags
                 && cell.hyperlink_id == blank.hyperlink_id
+                && (!self.native_rich_enabled
+                    || NativeRichRow::live_cluster(grid, row, col).is_none())
         })
     }
 
@@ -860,38 +864,51 @@ impl super::TerminalState {
         self.archive_visible_screen_to_scrollback_with_options(false, false);
     }
 
+    fn visible_screen_bounds(&self) -> Option<(usize, usize)> {
+        let mut rows = 0..self.vt.screen.grid.rows();
+        let first = rows.find(|&row| !self.line_is_blank(row))?;
+        let last = rows.rfind(|&row| !self.line_is_blank(row)).unwrap_or(first);
+        Some((first, last))
+    }
+
+    // This is only a deduplication key. Keep the existing maximum UTF-8
+    // payload (one scalar per physical cell) even when clusters are longer.
+    // A frame that cannot fit must still be archived, never compared partially.
+    fn snapshot_key(&self, first: usize, last: usize) -> Option<Vec<String>> {
+        let mut remaining = MAX_TERMINAL_ROWS * MAX_TERMINAL_COLS * char::MAX.len_utf8();
+        let grid = &self.vt.screen.grid;
+        (first..=last)
+            .map(|row| {
+                let cells = &grid[row];
+                if !self.native_rich_enabled {
+                    return Some(cells.iter().map(|cell| cell.character).collect());
+                }
+                let mut text = String::with_capacity(cells.len());
+                for (col, cell) in cells.iter().enumerate() {
+                    if let Some(original) = NativeRichRow::live_cluster(grid, row, col) {
+                        text.push_str(original);
+                    } else {
+                        text.push(cell.character);
+                    }
+                }
+                remaining = remaining.checked_sub(text.len())?;
+                Some(text)
+            })
+            .collect()
+    }
+
     pub(super) fn visible_screen_snapshot(&self) -> Option<Vec<String>> {
-        if self.vt.screen.grid.rows() == 0 {
-            return None;
-        }
-
-        let first = (0..self.vt.screen.grid.rows()).find(|&row| !self.line_is_blank(row));
-        let last = (0..self.vt.screen.grid.rows()).rfind(|&row| !self.line_is_blank(row));
-        let (Some(first), Some(last)) = (first, last) else {
-            return None;
-        };
-
-        Some(
-            (first..=last)
-                .map(|row| {
-                    self.vt.screen.grid[row]
-                        .iter()
-                        .map(|cell| cell.character)
-                        .collect()
-                })
-                .collect(),
-        )
+        let (first, last) = self.visible_screen_bounds()?;
+        self.snapshot_key(first, last)
     }
 
     pub(super) fn archive_primary_screen_unless_last_synced_snapshot(&mut self) {
-        let Some(snapshot) = self.visible_screen_snapshot() else {
-            return;
-        };
-
-        if snapshot == self.last_synced_primary_screen_snapshot {
+        if self
+            .visible_screen_snapshot()
+            .is_some_and(|snapshot| snapshot == self.last_synced_primary_screen_snapshot)
+        {
             return;
         }
-
         self.archive_visible_screen_to_scrollback();
     }
 
@@ -909,15 +926,13 @@ impl super::TerminalState {
             return;
         }
 
-        let first = (0..self.vt.screen.grid.rows()).find(|&row| !self.line_is_blank(row));
-        let last = (0..self.vt.screen.grid.rows()).rfind(|&row| !self.line_is_blank(row));
-        let (Some(first), Some(last)) = (first, last) else {
+        let Some((first, last)) = self.visible_screen_bounds() else {
             return;
         };
 
         if dedupe_snapshot {
-            let snapshot = self.visible_screen_snapshot().unwrap_or_default();
-            if snapshot == self.last_archived_screen_snapshot {
+            let snapshot = self.snapshot_key(first, last).unwrap_or_default();
+            if !snapshot.is_empty() && snapshot == self.last_archived_screen_snapshot {
                 return;
             }
             self.last_archived_screen_snapshot = snapshot;
@@ -932,10 +947,16 @@ impl super::TerminalState {
         // while live-grid endpoints follow the final grid base only.
         let selection = self.selection.take();
         for row in first..=last {
-            let line = ScrollbackLine::compress(
-                &self.vt.screen.grid[row],
-                self.vt.screen.grid.row_wrapped[row],
-            );
+            // Capture the same text annotations as an ordinary scroll. The
+            // copy receives a fresh identity below while the live row stays put.
+            let line = if self.native_rich_enabled {
+                self.vt.screen.archive_frost_rich_text_row(row)
+            } else {
+                ScrollbackLine::compress(
+                    &self.vt.screen.grid[row],
+                    self.vt.screen.grid.row_wrapped[row],
+                )
+            };
             self.push_scrollback_compressed_with_options(line, allow_alt_buffer);
         }
         self.selection = selection;
@@ -4107,7 +4128,6 @@ impl super::TerminalState {
     /// The parser temporarily takes `native_rich` while dispatching OSC 133,
     /// so captures during a feed must use the model flag and row annotations.
     pub(crate) fn native_cluster_at(&self, absolute_row: usize, column: usize) -> Option<&str> {
-        use jterm_engine::native_rich_text::NativeRichRow;
         if !self.native_rich_enabled {
             return None;
         }
@@ -7771,7 +7791,6 @@ impl super::TerminalState {
         jterm_engine::native_rich_text::NativeRichRow<'_>,
         jterm_engine::native_rich_text::CopyError,
     > {
-        use jterm_engine::{native_rich_text::NativeRichRow, MAX_TERMINAL_COLS};
         if row < self.scrollback.len() {
             NativeRichRow::retained(&self.scrollback[row], MAX_TERMINAL_COLS)
         } else {
