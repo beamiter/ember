@@ -67,13 +67,20 @@ pub(crate) fn field(
     })
 }
 
+/// Return the last known draft state before the editor paints this frame.
+pub(crate) fn has_preedit(ctx: &egui::Context, id: egui::Id) -> bool {
+    ctx.data(|data| {
+        data.get_temp::<bool>(id.with("picker-preedit"))
+            .unwrap_or_default()
+    })
+}
+
 // egui writes preedit text into the buffer. Moving focus or disabling
 // the IME can leave that text in place. Keep the guard on the field until
 // a commit, cancellation or an explicit edit actually changes the buffer.
 fn composing(ctx: &egui::Context, field: &egui::Response) -> bool {
-    let key = field.id.with("picker-preedit");
     if !field.changed() {
-        return ctx.data(|data| data.get_temp::<bool>(key).unwrap_or_default());
+        return has_preedit(ctx, field.id);
     }
     let composing = ctx.input(|input| {
         input
@@ -91,7 +98,7 @@ fn composing(ctx: &egui::Context, field: &egui::Response) -> bool {
             .unwrap_or_default()
     });
     if composing {
-        ctx.data_mut(|data| data.insert_temp(key, true));
+        ctx.data_mut(|data| data.insert_temp(field.id.with("picker-preedit"), true));
     } else {
         clear(ctx, field.id);
     }

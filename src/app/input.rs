@@ -182,22 +182,84 @@ fn modified_picker_enter(event: &egui::Event) -> bool {
     } if !modifiers.is_none())
 }
 
+pub(super) fn history_picker_window_id(opening_id: u64) -> egui::Id {
+    egui::Id::new(("Command History", opening_id))
+}
+
+// The PTY copy has already dropped IME events. Inspect the editor stream
+// without removing an edit or changing the physical Enter latch. A commit
+// before the press is a finished edit; one after it belongs to the IME.
+#[derive(Default)]
+struct HistoryEditGuard {
+    unfocused: bool,
+    block_filters: bool,
+    modified_enter: bool,
+    candidates: Vec<usize>,
+}
+
+impl HistoryEditGuard {
+    fn boundary(event: &egui::Event) -> bool {
+        matches!(
+            event,
+            egui::Event::Key {
+                key: egui::Key::Enter,
+                pressed: false,
+                ..
+            } | egui::Event::WindowFocused(false)
+        )
+    }
+
+    fn from_editor(events: &[egui::Event]) -> Self {
+        use egui::{Event, Key};
+        let mut guard = Self::default();
+        for (index, gesture) in events.split_inclusive(Self::boundary).enumerate() {
+            let mut pressed = false;
+            let mut candidate = false;
+            for event in gesture {
+                match event {
+                    Event::Key {
+                        key: Key::Enter,
+                        pressed: true,
+                        ..
+                    } => pressed = true,
+                    Event::Ime(_) if !crate::command_palette::ime_lifecycle(event) => {
+                        guard.block_filters = true;
+                        candidate |= pressed;
+                    }
+                    _ => {}
+                }
+            }
+            if candidate {
+                guard.candidates.push(index);
+            } else {
+                guard.modified_enter |= gesture.iter().any(modified_picker_enter);
+            }
+        }
+        guard
+    }
+}
+
+fn history_toolbar_shortcut(event: &egui::Event) -> bool {
+    use egui::{Event, Key, Modifiers};
+    matches!(
+        event,
+        Event::Key {
+            key: Key::F2 | Key::F3 | Key::F4 | Key::F5 | Key::F6 | Key::F7,
+            modifiers: Modifiers::NONE,
+            pressed: true,
+            ..
+        }
+    )
+}
+
 fn history_focus_changes(events: &[egui::Event]) -> bool {
     events.iter().any(|event| {
         is_picker_page_key(event)
+            || history_toolbar_shortcut(event)
             || matches!(
                 event,
                 egui::Event::Key {
                     key: egui::Key::Tab,
-                    pressed: true,
-                    ..
-                } | egui::Event::Key {
-                    key: egui::Key::F2
-                        | egui::Key::F3
-                        | egui::Key::F4
-                        | egui::Key::F5
-                        | egui::Key::F6,
-                    modifiers: egui::Modifiers::NONE,
                     pressed: true,
                     ..
                 }
@@ -212,15 +274,29 @@ fn route_history_picker_frame(
     events: &mut Vec<egui::Event>,
 ) -> bool {
     let before = events.len();
-    let owned = route_history_picker_events(picker, enter_held, events);
+    let guard = if let Some(state) = picker.as_ref() {
+        let mut guard = ctx.input(|input| HistoryEditGuard {
+            unfocused: !input.focused,
+            ..HistoryEditGuard::from_editor(&input.events)
+        });
+        if events.iter().any(history_toolbar_shortcut) {
+            let query = history_picker_window_id(state.opening_id()).with("query");
+            guard.block_filters |= crate::edit_guard::has_preedit(ctx, query);
+        }
+        guard
+    } else {
+        HistoryEditGuard::default()
+    };
+    let owned = route_history_picker_input(picker, enter_held, events, &guard);
     if owned && events.len() != before {
         let editing = ctx.text_edit_focused();
         ctx.input_mut(|input| {
             // A plain Enter can still activate a focused button. A copy
             // gesture must never also toggle a checkbox or change pages.
             if editing
+                || !guard.candidates.is_empty()
                 || history_focus_changes(&input.events)
-                || input.events.iter().any(modified_picker_enter)
+                || guard.modified_enter
             {
                 sync_picker_keys(&mut input.events, events);
             }
@@ -229,31 +305,46 @@ fn route_history_picker_frame(
     owned
 }
 
+#[cfg(test)]
 pub(super) fn route_history_picker_events(
     picker: &mut Option<crate::history_picker::HistoryPickerState>,
     enter_held: &mut PromptFillEnterLatch,
     events: &mut Vec<egui::Event>,
 ) -> bool {
+    let guard = HistoryEditGuard::from_editor(events);
+    route_history_picker_input(picker, enter_held, events, &guard)
+}
+
+fn route_history_picker_input(
+    picker: &mut Option<crate::history_picker::HistoryPickerState>,
+    enter_held: &mut PromptFillEnterLatch,
+    events: &mut Vec<egui::Event>,
+    guard: &HistoryEditGuard,
+) -> bool {
     let owned_frame = picker.is_some();
     // Tab and filter changes can move focus or change which row is first.
     // Don't fill a command before the user has seen the new selection.
     let changing_focus = owned_frame && history_focus_changes(events);
-    let modified_enter = owned_frame && events.iter().any(modified_picker_enter);
     // winit X11 emits synthetic releases before Focused(false), and egui
     // drops their synthetic flag. That whole frame is ambiguous: do not
     // release the confirming key into the PTY when the window regains focus.
     let loses_focus = events
         .iter()
         .any(|event| matches!(event, egui::Event::WindowFocused(false)));
+    let mut gesture = 0;
     events.retain(|event| {
+        gesture += usize::from(HistoryEditGuard::boundary(event));
         match route_prompt_fill_enter_event(enter_held, event, owned_frame, loses_focus) {
             PromptFillEnterKeyRoute::Confirm => {
+                if guard.candidates.binary_search(&gesture).is_ok() {
+                    return false;
+                }
                 if let Some(state) = picker.as_mut().filter(|_| !changing_focus && !loses_focus) {
                     if matches!(event, egui::Event::Key {modifiers, ..}
                         if modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.mac_cmd)
                     {
                         state.request_copy();
-                    } else if !modified_enter {
+                    } else if !guard.modified_enter {
                         state.request_confirm();
                     }
                 }
@@ -297,15 +388,20 @@ pub(super) fn route_history_picker_events(
                     }
                     return false;
                 }
-                egui::Key::F2 | egui::Key::F3 | egui::Key::F4 | egui::Key::F5 | egui::Key::F6 if modifiers.is_none() => {
-                    if !repeat && !loses_focus {
+                _ if history_toolbar_shortcut(event) => {
+                    // Refresh preserves the query and filter settings, even
+                    // during composition. Only the toggles change filters.
+                    let blocked = guard.block_filters && *key != egui::Key::F5;
+                    if !repeat && !loses_focus && !guard.unfocused && !blocked {
                         if let Some(state) = picker.as_mut() {
                             match key {
                                 egui::Key::F2 => state.toggle_failed(),
                                 egui::Key::F3 => state.toggle_unique(),
                                 egui::Key::F4 => state.toggle_directory(),
                                 egui::Key::F5 => state.request_refresh(),
-                                _ => state.toggle_frequent(),
+                                egui::Key::F6 => state.toggle_frequent(),
+                                egui::Key::F7 => state.toggle_mixed(),
+                                _ => {}
                             }
                         }
                     }
@@ -6327,6 +6423,124 @@ mod tests {
         assert_eq!(latch, PromptFillEnterLatch::Held);
     }
 
+    fn finish_history_loading(state: &mut crate::history_picker::HistoryPickerState) {
+        assert!(
+            state.apply_library_snapshot(&jterm_core::workflows::RefreshSnapshot {
+                value: std::sync::Arc::new(crate::history_picker::HistoryLibrary {
+                    path: state.source_path().map(std::path::Path::to_owned),
+                    ..Default::default()
+                }),
+                revision: 1,
+                loading: false,
+                error: None,
+            })
+        );
+    }
+
+    // Mirror the native path: the terminal stream drops IME events but the
+    // editor keeps the original edits, even if they consume a shortcut.
+    fn history_editor_frame(
+        events: Vec<egui::Event>,
+        focused: bool,
+        draft: bool,
+    ) -> crate::history_picker::HistoryPickerState {
+        use egui::{Event, Key};
+        let ctx = egui::Context::default();
+        let mut state = crate::history_picker::HistoryPickerState::new(Vec::new())
+            .with_current_directory(Some("/work".into()));
+        state.begin_loading("/history.jsonl".into(), 0);
+        finish_history_loading(&mut state);
+        let id = history_picker_window_id(state.opening_id()).with("query");
+        let mut picker = Some(state);
+        let mut query = String::new();
+        let mut render = |events| {
+            let raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                let (field, _) = crate::edit_guard::field(ui, |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut query).id(id))
+                });
+                field.request_focus();
+            });
+            output.textures_delta.clear();
+        };
+        render(Vec::new());
+        if draft {
+            render(vec![Event::Ime(egui::ImeEvent::Preedit {
+                text: "文".into(),
+                active_range_chars: None,
+            })]);
+            assert!(crate::edit_guard::has_preedit(&ctx, id));
+        }
+        let raw = egui::RawInput {
+            events,
+            focused,
+            ..Default::default()
+        };
+        let mut held = PromptFillEnterLatch::Idle;
+        let mut output = ctx.run_ui(raw, |_| {
+            let (ime, mut frame): (Vec<_>, Vec<_>) = ctx.input(|input| {
+                input
+                    .events
+                    .iter()
+                    .cloned()
+                    .partition(|e| matches!(e, Event::Ime(_)))
+            });
+            assert!(route_history_picker_frame(
+                &ctx,
+                &mut picker,
+                &mut held,
+                &mut frame
+            ));
+            assert!(!frame.iter().any(|e| matches!(e, Event::Key { .. })));
+            ctx.input(|input| {
+                assert!(input
+                    .events
+                    .iter()
+                    .filter(|e| matches!(e, Event::Ime(_)))
+                    .eq(&ime));
+                assert!(!input.key_pressed(Key::Enter));
+                assert!(!input.events.iter().any(history_toolbar_shortcut));
+            });
+        });
+        output.textures_delta.clear();
+        picker.unwrap()
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn history_late_ime_edit_consumes_only_the_candidate_enter() {
+        use egui::{Event, ImeEvent, Key, Modifiers};
+        let enter = || key_press(Key::Enter, Modifiers::NONE);
+        let copy = || key_press(Key::Enter, Modifiers::CTRL);
+        let release = || key_release(Key::Enter, Modifiers::NONE);
+        let commit = || Event::Ime(ImeEvent::Commit("测试".into()));
+        let delete = Event::Ime(ImeEvent::DeleteSurrounding {
+            before_chars: 1,
+            after_chars: 0,
+        });
+        let draft = Event::Ime(ImeEvent::Preedit {
+            text: "测".into(),
+            active_range_chars: None,
+        });
+        for (events, fill, copied) in [
+            (vec![enter(), commit(), release()], false, false),
+            (vec![copy(), commit()], false, false),
+            (vec![enter(), draft], false, false),
+            (vec![copy(), delete], false, false),
+            (vec![commit(), enter()], true, false),
+            (vec![enter(), Event::Ime(ImeEvent::Disabled)], true, false),
+            (vec![copy(), commit(), release(), enter()], true, false),
+            (vec![enter(), commit(), release(), copy()], false, true),
+        ] {
+            let mut state = history_editor_frame(events, true, false);
+            assert_eq!(state.take_confirm_request(), fill);
+            assert_eq!(state.take_copy_request(), copied);
+        }
+    }
+
     #[test]
     fn history_routing_keeps_editor_ime_and_suppresses_copy_on_focused_controls() {
         use egui::{Event, Key, Modifiers};
@@ -6475,10 +6689,9 @@ mod tests {
 
     #[test]
     fn history_f5_refreshes_once_only_after_loading_and_suppresses_same_batch_enter() {
-        use crate::history_picker::{HistoryLibrary, HistoryPickerState};
+        use crate::history_picker::HistoryPickerState;
         use egui::{Key, Modifiers};
 
-        let path = std::path::PathBuf::from("/history.jsonl");
         let mut picker = Some(HistoryPickerState::new(Vec::new()));
         let mut held = PromptFillEnterLatch::Idle;
         let refresh = key_press(Key::F5, Modifiers::NONE);
@@ -6489,22 +6702,12 @@ mod tests {
         route(&mut picker, vec![refresh.clone()]);
         let state = picker.as_mut().unwrap();
         assert!(!state.take_refresh_request());
-        state.begin_loading(path.clone(), 0);
+        state.begin_loading("/history.jsonl".into(), 0);
         state.set_query("git");
         route(&mut picker, vec![refresh.clone()]);
         let state = picker.as_mut().unwrap();
         assert!(!state.take_refresh_request());
-        assert!(
-            state.apply_library_snapshot(&jterm_core::workflows::RefreshSnapshot {
-                value: std::sync::Arc::new(HistoryLibrary {
-                    path: Some(path),
-                    ..Default::default()
-                }),
-                revision: 1,
-                loading: false,
-                error: None,
-            })
-        );
+        finish_history_loading(state);
         route(
             &mut picker,
             vec![refresh, key_press(Key::Enter, Modifiers::NONE)],
@@ -6559,6 +6762,95 @@ mod tests {
             assert!(!state.take_confirm_request());
             assert!(!state.take_copy_request());
         }
+    }
+
+    #[test]
+    fn history_f7_filters_once_and_never_confirms_a_new_selection() {
+        use egui::{Key, Modifiers};
+        for frequent in [false, true] {
+            let records = [("pwd", 0), ("test", 1), ("test", 0)]
+                .map(
+                    |(command, exit_code)| jterm_core::command_history::CommandHistoryRecord {
+                        command: command.into(),
+                        cwd: Some("/work".into()),
+                        exit_code,
+                        end_time_ms: None,
+                    },
+                )
+                .into();
+            let mut picker = Some(crate::history_picker::HistoryPickerState::new(records));
+            if frequent {
+                picker.as_mut().unwrap().toggle_frequent();
+            }
+            let toggle = || key_press(Key::F7, Modifiers::NONE);
+            let repeat = key_repeat(Key::F7, Modifiers::NONE);
+            let copy = key_press(Key::Enter, Modifiers::CTRL);
+            let fill = key_press(Key::Enter, Modifiers::NONE);
+            for (mut events, mixed) in [
+                (vec![copy, toggle(), repeat], true),
+                (vec![toggle(), fill], false),
+            ] {
+                let mut held = PromptFillEnterLatch::Idle;
+                assert!(route_history_picker_events(
+                    &mut picker,
+                    &mut held,
+                    &mut events
+                ));
+                assert!(events.is_empty());
+                assert_eq!(held, PromptFillEnterLatch::Held);
+                let state = picker.as_mut().unwrap();
+                assert_eq!(state.mixed_only(), mixed);
+                assert!(state.unique_only());
+                assert_eq!(state.frequent(), frequent);
+                assert_eq!(state.match_count(), if mixed { 1 } else { 2 });
+                assert!(!state.take_confirm_request());
+                assert!(!state.take_copy_request());
+            }
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn history_toolbar_respects_composition_focus_and_modified_bindings() {
+        use egui::{Event, ImeEvent, Key, Modifiers};
+        for key in [Key::F2, Key::F3, Key::F4, Key::F5, Key::F6, Key::F7] {
+            let press = || key_press(key, Modifiers::NONE);
+            let blur = Event::WindowFocused(false);
+            let commit = || Event::Ime(ImeEvent::Commit("文".into()));
+            let enabled = Event::Ime(ImeEvent::Enabled);
+            let refresh = key == Key::F5;
+            for (events, focused, draft, expected) in [
+                (vec![press(), blur], true, false, false),
+                (vec![press()], false, false, false),
+                (vec![press()], true, true, refresh),
+                (vec![press(), commit()], true, false, refresh),
+                (vec![commit(), press()], true, false, refresh),
+                (vec![enabled, press()], true, false, true),
+            ] {
+                let mut state = history_editor_frame(events, focused, draft);
+                let applied = match key {
+                    Key::F2 => state.failed_only(),
+                    Key::F3 => state.unique_only(),
+                    Key::F4 => state.directory_only(),
+                    Key::F5 => state.take_refresh_request(),
+                    Key::F6 => state.frequent(),
+                    Key::F7 => state.mixed_only(),
+                    _ => unreachable!(),
+                };
+                assert_eq!(applied, expected, "{key:?} focused={focused} draft={draft}");
+            }
+        }
+        let chord = || key_press(Key::F7, Modifiers::CTRL);
+        let mut events = vec![chord()];
+        let mut picker = Some(crate::history_picker::HistoryPickerState::new(Vec::new()));
+        let mut held = PromptFillEnterLatch::Idle;
+        assert!(route_history_picker_events(
+            &mut picker,
+            &mut held,
+            &mut events
+        ));
+        assert_eq!(events, [chord()]);
+        assert!(!picker.unwrap().mixed_only());
     }
 
     #[test]
@@ -6667,6 +6959,7 @@ mod tests {
             press(egui::Key::F4, egui::Modifiers::NONE),
             press(egui::Key::F5, egui::Modifiers::NONE),
             press(egui::Key::F6, egui::Modifiers::NONE),
+            press(egui::Key::F7, egui::Modifiers::NONE),
             press(egui::Key::PageUp, egui::Modifiers::ALT),
             press(egui::Key::PageDown, egui::Modifiers::ALT),
             press(egui::Key::Home, egui::Modifiers::ALT),

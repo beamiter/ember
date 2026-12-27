@@ -1103,3 +1103,16 @@ query answers, control handling and resize.
      zbus 6.9.0. AT-SPI decodes Qt signals containing a single structure
      alongside standard and flat Qt arguments. Typed events and wrapper
      enums reject extra arguments and malformed structures consistently.
+
+208. **Command outcomes** — press F7 in Command History to see commands
+     that have both succeeded and failed in the same directory. Grouped
+     results show the latest exit status and separate counts for successes
+     and failures. Use `outcome:recovered` or `结果：再失败` to narrow the list
+     by the most recent matching run. Counts respect the other filters and
+     the loaded history window. Short windows prioritize the first result
+     when the shortcut hint would crowd it out.
+
+209. **History input** — an Enter press followed by an input method edit
+     within the same gesture and frame cannot fill or copy a command.
+     While the editor has a pending draft, F2, F3, F4, F6 and F7 leave the
+     filters unchanged. F5 can still reload history in the focused window.

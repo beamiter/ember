@@ -66,7 +66,7 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 | `Ctrl+Shift+P` | 打开命令面板。点击分类，或输入 `分类：终端 分屏`、`cat:terminal id:block:`。点击 **All** 清除分类，保留搜索词。 |
 | `Ctrl+Shift+/` | 打开快捷键帮助。输入 `分类：搜索` 浏览查找操作，或用 `cat:terminal bound:no` 查看尚未绑定的终端命令。切换分类可保留其余条件，点击 **Clear** 清空筛选。 |
 | `Ctrl+Shift+F` | 查找终端输出。在查询框里用 `Alt+Home` 和 `Alt+End` 跳到已收集的首末项，用 `Alt+PageUp` 和 `Alt+PageDown` 跳到上一个或下一个有匹配的行。同一行内用 `Shift+Enter` 和 `Enter` 逐项移动。 |
-| `Ctrl+Shift+H` | 搜索最近的命令记录。`F2` 筛选失败记录，`F3` 按命令和目录去重，`F4` 限定当前目录，`F5` 重新读取，`F6` 按符合筛选条件的运行次数排序。 |
+| `Ctrl+Shift+H` | 搜索最近的命令记录。`F2` 筛选失败记录，`F3` 按命令和目录去重，`F4` 限定当前目录，`F5` 重新读取，`F6` 按运行次数排序，`F7` 查找在同一目录中既成功过又失败过的命令。 |
 | `Ctrl+Shift+Space` | 快速提取路径、网址、地址、哈希或 UUID。用 ↑↓ 移动，按 `Alt+M` 勾选或取消勾选，按 `Alt+Enter` 复制当前筛选中的勾选项。 |
 
 例如，从日志里勾选几条文件路径和网址后，输入 `类型：网址`。此时清空筛选，原先勾选的路径会重新出现。保留筛选并点击 **Marked JSON** 则只复制勾选的网址，复制成功后面板关闭。复制失败时保留筛选和勾选，方便重试。
@@ -78,6 +78,10 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 在命令历史里输入 `under:/work/ember -under:/work/ember/target cargo` 可查找项目及子目录中的 cargo 相关命令，同时排除构建目录。目录名含空格时可写成 `目录树：「/work/我的 项目」`。按 `Enter` 仅回填到提示符，按 `Ctrl+Enter` 复制。
 
 查找反复失败的命令时，输入 `次数：3+`，按 `F2` 筛选失败记录，再按 `F6` 查看各目录中失败至少 3 次的命令。次数按已加载的历史记录计算。`runs:3` 匹配恰好 3 次，`runs:2-5` 匹配 2 到 5 次，`-runs:1` 排除仅运行一次的命令。
+
+按 `F7` 打开 **Mixed** 时，历史面板会自动分组，显示成功和失败次数。再按一次会保留分组。按 `F3` 可展开每次运行。若同时开启 `F2`，由于只剩下失败记录，**Mixed** 会得到空列表。
+
+例如，输入 `次数：3+ 结果：再失败 命令：cargo` 查找命令文本含 cargo、在同一目录里至少运行三次、曾经成功但最近一次失败的命令。`结果：已恢复` 查找曾经失败但最近一次成功的命令。还可使用 `结果：混合`、`结果：全成功`、`结果：全失败`。统计和最近一次结果都只考虑已加载且符合其他筛选条件的记录。
 
 ## Codex IDE
 
@@ -1602,6 +1606,23 @@ reflect the other filters in the loaded history window. For example,
 `under:/work within:7d exit:1 runs:3+ git` finds Git commands that returned
 status 1 at least three times in the same directory during the last week.
 All matching runs are shown until you enable **Unique** or **Frequent**.
+
+Press `F7` to show commands that both succeeded and failed in the same
+directory. **Mixed** enables grouping and keeps **Frequent** if already on.
+Each group shows success and failure counts alongside its latest result.
+Press `F7` again to clear **Mixed** while keeping groups, or `F3` to see
+individual runs. Turn off **Failed** first if you want mixed results,
+because `F2` removes successes before the groups are counted.
+
+Use `under:/work/ember runs:3+ outcome:regressed cmd:cargo` to find commands
+containing `cargo` with at least three matching runs, an earlier success and
+a latest failure.
+`outcome:recovered` requires an earlier failure and a latest success.
+`outcome:mixed` accepts either case. Use `outcome:success` or
+`outcome:failed` for groups with only that result, or `-outcome:mixed` to
+exclude mixed groups. All of these filters use only loaded runs matching
+the other search conditions. A typed outcome filter preserves the current
+grouping and sort order.
 
 Start a history search with `exit:0` for successes or `exit:1,126-130 git`
 to find Git commands with status 1 or 126 through 130. Use `-exit:0` to

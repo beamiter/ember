@@ -28,40 +28,60 @@ const FIND_KEYS: &[(&str, &str)] = &[
     ),
 ];
 
-const HISTORY_KEYS: &[(&str, &str)] = &[
+type ContextHint = (&'static str, &'static str, &'static [&'static str]);
+
+const HISTORY_KEYS: &[ContextHint] = &[
     (
         "F2",
         "Toggle Failed to show commands with a nonzero exit status",
+        &["切换失败筛选，只显示退出码非零的记录"],
     ),
     (
         "F3",
         "Toggle Unique to see match counts per command and folder.",
+        &["切换去重，按命令和目录统计匹配次数"],
     ),
     (
         "F4",
         "Toggle Folder for this exact directory. Use under:/path to include subdirectories.",
+        &["切换当前目录筛选。用 under:/path 包含子目录"],
     ),
-    ("F5", "Refresh history and keep the current filters"),
+    (
+        "F5",
+        "Refresh history and keep the current filters",
+        &["刷新命令历史并保留筛选条件"],
+    ),
     (
         "F6",
-        "Toggle Frequent to rank by matching runs per folder. Use runs:3+ or 次数：3+ for at least three.",
+        "Toggle Frequent to rank by matching runs per folder. Use runs:3+ for at least three.",
+        &["切换高频排序，按每个目录内的匹配次数排名。次数：3+ 表示至少三次"],
     ),
-    ("Alt+Home / Alt+End", "Jump to the first or last result"),
+    (
+        "F7",
+        "Toggle Mixed to show commands that both succeeded and failed in one folder after filtering. Turning it off keeps groups.",
+        &["切换混合结果，仅显示筛选后在同一目录内既成功又失败过的命令。关闭后保留分组", "结果：混合", "outcome:mixed"],
+    ),
+    (
+        "Alt+Home / Alt+End",
+        "Jump to the first or last result",
+        &["跳到首条或末条结果"],
+    ),
     (
         "Alt+PageUp / Alt+PageDown",
         "Go to the previous or next page",
+        &["跳到上一页或下一页"],
     ),
     (
         "Enter",
         "Fill the prompt for review without running the command",
+        &["将命令回填到提示符供检查，不执行"],
     ),
     (
         "Ctrl+Enter",
         "Copy the full command and leave the prompt unchanged",
+        &["复制完整命令，保留提示符内容"],
     ),
 ];
-
-type ContextHint = (&'static str, &'static str, &'static [&'static str]);
 
 const QUICK_SELECT_KEYS: &[ContextHint] = &[
     (
@@ -239,7 +259,7 @@ impl ShortcutIndex {
             CommandCategory::Search,
             "Command history (context keys)",
             "命令历史 历史命令",
-            HISTORY_KEYS.iter().map(english),
+            HISTORY_KEYS.iter().copied(),
         ));
         Self {
             bindings: bindings.clone(),
@@ -893,6 +913,11 @@ mod tests {
             ("history runs:3+", "F6"),
             ("命令历史 次数：3+", "F6"),
             ("命令历史 Frequent", "F6"),
+            ("history Mixed", "F7"),
+            ("history outcome:mixed", "F7"),
+            ("命令历史 混合", "F7"),
+            ("历史命令 结果：混合", "F7"),
+            ("分类：搜索 命令历史 成功 失败", "F7"),
             ("history under:", "F4"),
             ("cat:edit quick select F5", "F5"),
             ("快速提取 ↑", "↑ / Ctrl+P"),
@@ -917,6 +942,17 @@ mod tests {
                 .iter()
                 .all(|row| row.context.is_none()));
         }
+    }
+
+    #[test]
+    fn local_history_f7_hint_coexists_with_a_global_binding() {
+        let mut bindings = KeyBindings::new();
+        bindings.bindings.insert("f7".into(), "block:clear".into());
+        let index = ShortcutIndex::new(&CommandPalette::new(), &bindings);
+        assert_eq!(matching_ids(&index, "F7 bound:yes"), ["block:clear"]);
+        let rows = matches(&index, "命令历史 F7");
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].aliases[0].contains("混合"));
     }
 
     #[test]

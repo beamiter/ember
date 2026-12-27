@@ -280,6 +280,59 @@ impl RunFilter {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct RunCounts {
+    success: usize,
+    failed: usize,
+}
+
+impl RunCounts {
+    fn total(self) -> usize {
+        self.success + self.failed
+    }
+
+    fn mixed(self) -> bool {
+        self.success != 0 && self.failed != 0
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Mixed,
+    Recovered,
+    Regressed,
+    Success,
+    Failed,
+}
+
+impl Outcome {
+    fn parse(value: &str) -> Option<Self> {
+        if value.eq_ignore_ascii_case("mixed") || value == "混合" {
+            Some(Self::Mixed)
+        } else if value.eq_ignore_ascii_case("recovered") || value == "已恢复" {
+            Some(Self::Recovered)
+        } else if value.eq_ignore_ascii_case("regressed") || value == "再失败" {
+            Some(Self::Regressed)
+        } else if value.eq_ignore_ascii_case("success") || value == "全成功" {
+            Some(Self::Success)
+        } else if value.eq_ignore_ascii_case("failed") || value == "全失败" {
+            Some(Self::Failed)
+        } else {
+            None
+        }
+    }
+
+    fn matches(self, counts: RunCounts, latest_success: bool) -> bool {
+        match self {
+            Self::Mixed => counts.mixed(),
+            Self::Recovered => counts.mixed() && latest_success,
+            Self::Regressed => counts.mixed() && !latest_success,
+            Self::Success => counts.failed == 0,
+            Self::Failed => counts.success == 0,
+        }
+    }
+}
+
 const MINUTE_MS: u64 = 60_000;
 const HOUR_MS: u64 = 60 * MINUTE_MS;
 const DAY_MS: u64 = 24 * HOUR_MS;
@@ -379,6 +432,7 @@ enum FilterKey {
     Field { field: HistoryField, exclude: bool },
     Exit { exclude: bool },
     Runs { exclude: bool },
+    Outcome { exclude: bool },
     Within,
     Older,
 }
@@ -388,6 +442,7 @@ struct HistoryFilters {
     exits: Vec<ExitFilter>,
     fields: Vec<FieldFilter>,
     runs: Vec<RunFilter>,
+    outcomes: Vec<(Outcome, bool)>,
     within_ms: Option<u64>,
     older_ms: Option<u64>,
 }
@@ -406,6 +461,8 @@ impl HistoryFilters {
                 FilterKey::Exit { exclude }
             } else if name.eq_ignore_ascii_case("runs") || name == "次数" {
                 FilterKey::Runs { exclude }
+            } else if name.eq_ignore_ascii_case("outcome") || name == "结果" {
+                FilterKey::Outcome { exclude }
             } else if name.eq_ignore_ascii_case("cmd") || name == "命令" {
                 FilterKey::Field {
                     field: HistoryField::Command,
@@ -433,6 +490,7 @@ impl HistoryFilters {
     fn parse(query: &str) -> Result<(Self, &str), &'static str> {
         const BAD_EXIT: &str = "Invalid exit filter. Try exit:0 or exit:1,126-130";
         const BAD_RUNS: &str = "Use counts from 1 to 2000, e.g. runs:3, runs:2-5 or runs:3+";
+        const BAD_OUTCOME: &str = "Use outcome:mixed, recovered, regressed, success or failed";
         const BAD_AGE: &str = "Invalid age filter. Try within:30m, within:24h or older:7d";
         const BAD_FIELD: &str =
             r#"Try cmd:git, cwd:app or under:"/work/My App" with paired quotes."#;
@@ -484,6 +542,12 @@ impl HistoryFilters {
                         filters.runs.push(filter);
                     }
                 }
+                FilterKey::Outcome { exclude } => {
+                    let filter = (Outcome::parse(value).ok_or(BAD_OUTCOME)?, exclude);
+                    if !filters.outcomes.contains(&filter) {
+                        filters.outcomes.push(filter);
+                    }
+                }
                 FilterKey::Within => {
                     let ms = duration_ms(value).ok_or(BAD_AGE)?;
                     filters.within_ms = Some(filters.within_ms.unwrap_or(ms).min(ms));
@@ -513,6 +577,16 @@ impl HistoryFilters {
         self.exits
             .iter()
             .all(|filter| filter.matches(record.exit_code))
+    }
+
+    fn matches_group(&self, counts: RunCounts, latest_success: bool) -> bool {
+        self.runs
+            .iter()
+            .all(|filter| filter.matches(counts.total()))
+            && self
+                .outcomes
+                .iter()
+                .all(|&(outcome, exclude)| outcome.matches(counts, latest_success) != exclude)
     }
 }
 
@@ -544,9 +618,9 @@ struct HistoryGroups {
     // directory at most once per snapshot, on the first fuzzy or grouped view.
     ids: Vec<usize>,
     // Only the newest eligible record of a group has a nonzero count.
-    counts: Vec<usize>,
+    counts: Vec<RunCounts>,
     // Each eligible occurrence points to that record. Keeping membership
-    // lets an ungrouped view show every hit without rerunning field filters.
+    // also caches the latest outcome via the representative's exit code.
     representatives: Vec<Option<usize>>,
     #[cfg(test)]
     count_passes: usize,
@@ -565,7 +639,11 @@ impl HistoryGroups {
             }));
     }
 
-    fn count_matches(&mut self, mut eligible: impl FnMut(usize) -> bool) {
+    fn count_matches(
+        &mut self,
+        entries: &[CommandHistoryRecord],
+        mut eligible: impl FnMut(usize) -> bool,
+    ) {
         if !self.counts.is_empty() {
             return;
         }
@@ -574,13 +652,17 @@ impl HistoryGroups {
             self.count_passes += 1;
         }
         let mut newest = vec![None; self.ids.len()];
-        self.counts.resize(self.ids.len(), 0);
+        self.counts.resize(self.ids.len(), RunCounts::default());
         self.representatives.clear();
         for (i, &group) in self.ids.iter().enumerate() {
             let member = eligible(i).then(|| *newest[group].get_or_insert(i));
             self.representatives.push(member);
             if let Some(representative) = member {
-                self.counts[representative] += 1;
+                if entries[i].exit_code == 0 {
+                    self.counts[representative].success += 1;
+                } else {
+                    self.counts[representative].failed += 1;
+                }
             }
         }
     }
@@ -617,6 +699,7 @@ pub struct HistoryPickerState {
     candidates: Vec<(i64, usize)>,
     // Filter/page changes reuse scores, even for very long commands.
     failed_only: bool,
+    mixed_only: bool,
     grouping: Grouping,
     current_directory: Option<String>,
     directory_only: bool,
@@ -665,6 +748,7 @@ impl HistoryPickerState {
             linear_matcher: SkimMatcherV2::default().element_limit(1),
             candidates: Vec::new(),
             failed_only: false,
+            mixed_only: false,
             grouping: Grouping::All,
             current_directory: None,
             directory_only: false,
@@ -714,13 +798,29 @@ impl HistoryPickerState {
         })
     }
 
+    fn counts_runs(&self, filters: &HistoryFilters) -> bool {
+        self.unique_only()
+            || self.mixed_only
+            || !filters.runs.is_empty()
+            || !filters.outcomes.is_empty()
+    }
+
+    /// Successes and failures for a grouped row on the current page.
+    pub fn run_outcomes(&self, position: usize) -> Option<(usize, usize)> {
+        if !self.unique_only() {
+            return None;
+        }
+        let counts = self.groups.counts.get(*self.results.get(position)?)?;
+        Some((counts.success, counts.failed))
+    }
+
     pub fn row_detail(&self, position: usize) -> Option<String> {
         let index = *self.results.get(position)?;
         let age = self.age_label(&self.entries[index]);
-        if !self.unique_only() && self.filters.as_ref().is_ok_and(|f| f.runs.is_empty()) {
+        if !self.counts_runs(self.filters.as_ref().ok()?) {
             return age;
         }
-        let count = self.groups.counts[self.groups.representatives[index]?];
+        let count = self.groups.counts[self.groups.representatives[index]?].total();
         let mut detail = if count == 1 {
             "1 run".to_owned()
         } else {
@@ -915,7 +1015,7 @@ impl HistoryPickerState {
             if fields_changed {
                 self.field_hits.clear();
             }
-            // runs: predicates use the resulting counts, never their inputs.
+            // runs: and outcome: consume the same group summary after row filters.
             if fields_changed
                 || previous.is_none_or(|old| {
                     old.exits != filters.exits
@@ -1011,6 +1111,7 @@ impl HistoryPickerState {
             self.show_page(0);
             return;
         };
+        let count_runs = self.counts_runs(filters);
         if !filters.fields.is_empty() {
             self.field_hits.resize(self.entries.len(), None);
         }
@@ -1023,10 +1124,9 @@ impl HistoryPickerState {
                         filters.fields.iter().all(|field| field.matches(record))
                     }))
         };
-        let count_runs = grouped || !filters.runs.is_empty();
         if count_runs {
             self.groups.ensure_ids(&self.entries);
-            self.groups.count_matches(&mut eligible);
+            self.groups.count_matches(&self.entries, &mut eligible);
         }
         // Unique already groups by directory. Compare potentially deep paths
         // just once per source, regardless of query edits or filters.
@@ -1046,15 +1146,21 @@ impl HistoryPickerState {
                 if grouped && i != representative {
                     return None;
                 }
-                let count = self.groups.counts[representative];
-                if !filters.runs.iter().all(|filter| filter.matches(count)) {
+                let counts = self.groups.counts[representative];
+                if (self.mixed_only && !counts.mixed())
+                    || !filters.matches_group(counts, self.entries[representative].exit_code == 0)
+                {
                     return None;
                 }
             } else if !eligible(i) {
                 return None;
             }
             Some(RankedHit {
-                frequency: Reverse(if frequent { self.groups.counts[i] } else { 0 }),
+                frequency: Reverse(if frequent {
+                    self.groups.counts[i].total()
+                } else {
+                    0
+                }),
                 score: Reverse(score),
                 index: i,
             })
@@ -1097,6 +1203,18 @@ impl HistoryPickerState {
     pub fn toggle_failed(&mut self) {
         self.failed_only = !self.failed_only;
         self.groups.counts.clear();
+        self.filter_changed();
+    }
+
+    pub fn mixed_only(&self) -> bool {
+        self.mixed_only
+    }
+
+    pub fn toggle_mixed(&mut self) {
+        self.mixed_only = !self.mixed_only;
+        if self.mixed_only && !self.unique_only() {
+            self.grouping = Grouping::Unique;
+        }
         self.filter_changed();
     }
 
@@ -2254,6 +2372,179 @@ mod tests {
     }
 
     #[test]
+    fn outcomes_classify_command_directory_pairs_without_hiding_individual_runs() {
+        let mut picker = HistoryPickerState::new(vec![
+            record("make", Some("/work"), 0),
+            record("make", Some("/other"), -9),
+            record("make", None, 0),
+            record("make", Some("/work"), 1),
+            record("make", Some("/other"), 0),
+            record("make", Some("/work"), 2),
+            record("make", None, 0),
+            record("check", Some("/work"), 1),
+            record("check", Some("/work"), -1),
+            record("printf outcome:mixed", None, 0),
+        ]);
+        for (query, expected) in [
+            ("outcome:mixed", vec![0, 1, 3, 4, 5]),
+            ("OuTcOmE:ReCoVeReD", vec![0, 3, 5]),
+            ("outcome:regressed", vec![1, 4]),
+            ("outcome:success", vec![2, 6, 9]),
+            ("outcome:failed", vec![7, 8]),
+            ("结果：混合 次数：3", vec![0, 3, 5]),
+            ("结果：已恢复", vec![0, 3, 5]),
+            ("结果：再失败", vec![1, 4]),
+            ("结果：全成功 -runs:1", vec![2, 6]),
+            ("结果：全失败", vec![7, 8]),
+            ("-outcome:mixed", vec![2, 6, 7, 8, 9]),
+            ("outcome:mixed -结果：已恢复", vec![1, 4]),
+            ("outcome:regressed outcome:recovered", vec![]),
+            ("outcome:mixed -outcome:mixed", vec![]),
+            ("printf outcome:mixed", vec![9]),
+        ] {
+            picker.set_query(query);
+            assert_eq!(picker.filter_error(), None, "{query}");
+            assert_eq!(picker.results, expected, "{query}");
+            assert!(!picker.unique_only());
+            assert_eq!(picker.run_outcomes(0), None);
+        }
+        picker.set_query("outcome:mixed 结果：混合");
+        assert_eq!(picker.filters.as_ref().unwrap().outcomes.len(), 1);
+        assert_eq!(picker.row_detail(3).as_deref(), Some("2 runs"));
+        picker.toggle_unique();
+        assert_eq!(picker.results, [0, 1]);
+        assert_eq!(picker.run_outcomes(0), Some((1, 2)));
+        assert_eq!(picker.run_outcomes(1), Some((1, 1)));
+        assert_eq!(picker.groups.count_passes, 1);
+    }
+
+    #[test]
+    fn outcomes_use_latest_eligible_status_and_share_counts_with_runs() {
+        let mut picker = HistoryPickerState::new(vec![
+            timed_record(0, "/work", 2),
+            timed_record(MINUTE_MS, "/work", 0),
+            timed_record(HOUR_MS, "/work", 1),
+            timed_record(DAY_MS, "/work", 0),
+            timed_record(MINUTE_MS, "/work/src", 1),
+            timed_record(HOUR_MS, "/work/src", 0),
+            timed_record(MINUTE_MS, "/other", 1),
+            timed_record(HOUR_MS, "/other", 0),
+        ])
+        .with_current_directory(Some("/work".into()));
+        picker.opened_at_ms = Some(OPENED_MS);
+        picker.set_query("under:/work within:1h outcome:regressed make");
+        let rebuilds = picker.rebuild_count;
+        picker.toggle_unique();
+        assert_eq!(picker.results, [0, 4]);
+        assert_eq!(picker.run_outcomes(0), Some((1, 2)));
+        picker.toggle_directory();
+        assert_eq!(picker.results, [0]);
+        picker.set_query("under:/work within:1h outcome:mixed runs:3 make");
+        assert_eq!(picker.results, [0]);
+        assert_eq!(picker.groups.count_passes, 1);
+        picker.set_query("-exit:2 under:/work within:1h outcome:recovered runs:2 make");
+        assert_eq!(picker.results, [1]);
+        assert_eq!(picker.run_outcomes(0), Some((1, 1)));
+        picker.toggle_failed();
+        assert!(picker.results.is_empty());
+        picker.set_query("-exit:2 under:/work within:1h outcome:failed make");
+        assert_eq!(picker.results, [2]);
+        assert_eq!(picker.run_outcomes(0), Some((0, 1)));
+        assert_eq!(picker.groups.count_passes, 3);
+        picker.toggle_failed();
+        picker.set_query("older:1m outcome:regressed make");
+        assert_eq!(picker.results, [2]);
+        assert_eq!(picker.run_outcomes(0), Some((1, 1)));
+        picker.set_query("exit:0 outcome:success make");
+        assert_eq!(picker.results, [1]);
+        assert_eq!(picker.run_outcomes(0), Some((2, 0)));
+        picker.set_query("exit:0 outcome:mixed make");
+        assert!(picker.results.is_empty());
+        assert_eq!(picker.rebuild_count, rebuilds);
+    }
+
+    #[test]
+    fn mixed_toggle_keeps_group_order_and_refresh_replaces_counts_and_old_actions() {
+        let mut rows = vec![
+            record("make", None, 1),
+            record("test", None, 0),
+            record("pwd", None, 0),
+            record("test", None, 0),
+            record("make", None, 0),
+            record("test", None, 2),
+        ];
+        let mut picker = HistoryPickerState::new(rows.clone());
+        picker.request_confirm();
+        picker.toggle_mixed();
+        assert!(!picker.take_confirm_request());
+        assert!(picker.mixed_only() && picker.unique_only() && !picker.frequent());
+        assert_eq!(picker.results, [0, 1]);
+        picker.request_copy();
+        picker.toggle_mixed();
+        assert!(!picker.take_copy_request());
+        assert!(!picker.mixed_only() && picker.unique_only());
+        assert_eq!(picker.results, [0, 1, 2]);
+        picker.toggle_frequent();
+        picker.toggle_mixed();
+        assert!(picker.frequent());
+        assert_eq!(picker.results, [1, 0]);
+        assert_eq!(picker.run_outcomes(0), Some((2, 1)));
+        picker.toggle_unique();
+        assert_eq!(picker.results, [0, 1, 3, 4, 5]);
+        assert_eq!(picker.run_outcomes(0), None);
+        picker.toggle_frequent();
+        assert_eq!(picker.groups.count_passes, 1);
+        picker.select_next();
+        assert_eq!(picker.selected_command().as_deref(), Some("make"));
+        picker.request_copy();
+        rows.insert(0, record("make", None, 0));
+        assert!(
+            picker.apply_library_snapshot(&jterm_core::workflows::RefreshSnapshot {
+                value: Arc::new(HistoryLibrary {
+                    records: rows,
+                    ..Default::default()
+                }),
+                revision: 1,
+                loading: false,
+                error: None,
+            })
+        );
+        assert!(!picker.take_copy_request());
+        assert!(picker.mixed_only() && picker.frequent());
+        assert_eq!(picker.results, [0, 2]);
+        assert_eq!(picker.selected, 0);
+        assert_eq!(picker.run_outcomes(0), Some((2, 1)));
+        picker.set_query("outcome:recovered");
+        assert_eq!(picker.results, [0, 2]);
+        picker.set_query("-outcome:mixed");
+        assert!(picker.selected_command().is_none());
+        assert_eq!(picker.run_outcomes(0), None);
+    }
+
+    #[test]
+    fn run_outcomes_use_page_local_positions_and_follow_frequency_sorting() {
+        let mut rows = Vec::new();
+        for i in 0..=MAX_RESULTS {
+            let command = format!("make {i}");
+            rows.push(record(&command, None, 0));
+            rows.push(record(&command, None, 1));
+        }
+        rows.push(record(&format!("make {MAX_RESULTS}"), None, 2));
+        let mut picker = HistoryPickerState::new(rows);
+        picker.toggle_mixed();
+        assert_eq!(picker.run_outcomes(0), Some((1, 1)));
+        assert_eq!(picker.run_outcomes(MAX_RESULTS), None);
+        picker.change_page(true);
+        assert_eq!(picker.run_outcomes(0), Some((1, 2)));
+        assert_eq!(picker.run_outcomes(1), None);
+        picker.toggle_frequent();
+        assert_eq!(picker.visible_range(), 0..MAX_RESULTS);
+        assert_eq!(picker.run_outcomes(0), Some((1, 2)));
+        assert_eq!(picker.run_outcomes(1), Some((1, 1)));
+        assert_eq!(picker.groups.count_passes, 1);
+    }
+
+    #[test]
     fn invalid_history_filters_never_reveal_or_confirm_rows() {
         let mut picker = HistoryPickerState::new(vec![record("ok", None, 0)]);
         for query in [
@@ -2304,6 +2595,17 @@ mod tests {
             ),
             &format!("-cmd:{}", "x".repeat(MAX_HISTORY_QUERY_BYTES)),
             &format!("{}-cwd:abc", " ".repeat(MAX_HISTORY_QUERY_BYTES)),
+            "outcome:",
+            "-outcome: mixed",
+            "结果：恢复",
+            "-结果：全成功或全失败",
+            "outcome:mixed,failed",
+            "outcome:success -outcome:bad",
+            "runs:1 结果：混合x",
+            "outcome:mix\ned",
+            "out\tcome:success",
+            &format!("{}-outcome:failed", " ".repeat(MAX_HISTORY_QUERY_BYTES)),
+            &format!("-outcome:mixed {}", "x".repeat(MAX_HISTORY_QUERY_BYTES)),
             "exit:",
             "-exit:1,",
             "exit:1,,2",
@@ -2935,6 +3237,10 @@ mod tests {
         assert_eq!(picker.match_count(), 3);
         assert_eq!(picker.selected_command().as_deref(), Some("make"));
         assert!(picker.row_detail(0).unwrap().starts_with("2 runs"));
+        assert_eq!(picker.filtered()[0].end_time_ms, Some(120));
+        picker.set_query("under:/work outcome:recovered");
+        assert_eq!(picker.match_count(), 1);
+        assert_eq!(picker.run_outcomes(0), Some((1, 1)));
         assert_eq!(picker.filtered()[0].end_time_ms, Some(120));
         picker.set_query("under:/work exit:1,2 make");
         assert_eq!(picker.match_count(), 2);

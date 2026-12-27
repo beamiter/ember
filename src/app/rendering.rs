@@ -722,6 +722,7 @@ fn history_picker_row(
     metadata: Option<String>,
     selected: bool,
     _current_theme: &theme::Theme,
+    outcomes: Option<(usize, usize)>,
 ) -> egui::Response {
     let line_height = ui.text_style_height(&egui::TextStyle::Body);
     let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), line_height * 2.0 + 10.0));
@@ -769,6 +770,17 @@ fn history_picker_row(
     } else {
         format!("Exit {}", record.exit_code)
     };
+    let summary = outcomes.filter(|(ok, failed)| ok + failed > 1);
+    let metadata = match (metadata, summary) {
+        // Keep the two counts together even when the age or path is elided.
+        (Some(detail), Some((ok, failed)))
+            if rect.width() < 22.0 * crate::theme::workspace_font_size(ui) =>
+        {
+            Some(format!("{ok} OK · {failed} failed · {detail}"))
+        }
+        (Some(detail), Some((ok, failed))) => Some(format!("{detail} · {ok} OK · {failed} failed")),
+        (detail, _) => detail,
+    };
     let detail = metadata.as_deref().unwrap_or(&status);
     let inner = rect.shrink2(egui::vec2(10.0, 4.0));
     let badge_text = if record.exit_code == 0 {
@@ -792,15 +804,47 @@ fn history_picker_row(
     let badge_galley = ui
         .painter()
         .layout_no_wrap(badge_text, badge_font, badge_fg);
-    let badge_w = (badge_galley.size().x + 10.0).min(inner.width() * 0.35);
+    let badge_w = (badge_galley.size().x + 10.0).min(inner.width() * 0.5);
     let command_rect = egui::Rect::from_min_size(
         inner.min,
         egui::vec2((inner.width() - badge_w - 6.0).max(1.0), line_height),
     );
-    let detail_rect = egui::Rect::from_min_size(
+    let mut detail_rect = egui::Rect::from_min_size(
         inner.min + egui::vec2(0.0, line_height + 2.0),
         egui::vec2(inner.width(), line_height),
     );
+    // The badge describes the latest matching run. A separate bar shows
+    // the whole group, with exact counts in the text and accessible label.
+    if let Some((ok, failed)) = summary {
+        let em = crate::theme::workspace_font_size(ui);
+        if detail_rect.width() >= 30.0 * em {
+            let width = 5.0 * em;
+            let bar = egui::Rect::from_center_size(
+                detail_rect.right_center() - egui::vec2(width / 2.0, 0.0),
+                egui::vec2(width, (em * 0.32).max(3.0)),
+            );
+            detail_rect.max.x = bar.left() - em;
+            let share = width * ok as f32 / (ok + failed) as f32;
+            let split = bar.left()
+                + if ok > 0 && failed > 0 {
+                    share.clamp(2.0, width - 2.0)
+                } else {
+                    share
+                };
+            let mut success = bar;
+            success.max.x = split;
+            let mut failure = bar;
+            failure.min.x = split;
+            if ok != 0 {
+                ui.painter()
+                    .rect_filled(success, 1.0, egui::Color32::from_rgb(105, 200, 150));
+            }
+            if failed != 0 {
+                ui.painter()
+                    .rect_filled(failure, 1.0, egui::Color32::from_rgb(235, 127, 128));
+            }
+        }
+    }
     // Ui::place centers short labels even when the text itself is left
     // aligned. Keep commands and their counts on the same left edge.
     let line = |ui: &mut egui::Ui, rect, text: egui::RichText| {
@@ -851,7 +895,16 @@ fn history_picker_row(
             },
         )
     });
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if let Some((ok, failed)) = summary {
+        response.on_hover_ui(|ui| {
+            ui.label(format!("{ok} succeeded · {failed} failed"));
+            ui.label(format!("Latest matching run · {status}"));
+            ui.monospace(cwd);
+        })
+    } else {
+        response
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -876,21 +929,23 @@ fn draw_history_picker(
     let pointer_moved = ctx.input(|input| input.pointer.delta() != egui::Vec2::ZERO);
     {
         let picker_rect = history_picker_rect(ctx.content_rect());
+        let compact = picker_rect.height() < 210.0;
+        let window_id = super::input::history_picker_window_id(state.opening_id());
         egui::Window::new("Command History")
-            .id(egui::Id::new(("Command History", state.opening_id())))
+            .id(window_id)
             .title_bar(false)
             .resizable(false)
             .movable(false)
             .fixed_rect(picker_rect)
-            .frame(crate::theme::workspace_frame(8))
+            .frame(crate::theme::workspace_frame(if compact { 4 } else { 8 }))
             .show(ctx, |ui| {
                 // Leave space for a readable row when controls wrap onto
-                // two lines. Keep the user's font size and trim padding.
-                if ui.available_height() < 210.0 {
+                // several lines. Keep the user's font size and trim padding.
+                if compact {
                     let line = ui.text_style_height(&egui::TextStyle::Body);
                     let spacing = ui.spacing_mut();
                     spacing.interact_size.y = spacing.interact_size.y.min(line + 2.0);
-                    spacing.item_spacing.y = spacing.item_spacing.y.min(2.0);
+                    spacing.item_spacing.y = spacing.item_spacing.y.min(1.0);
                 }
                 // 搜索输入框：编辑即重置高亮（与 frost 的 on_input 一致）。
                 let query = ui
@@ -907,6 +962,7 @@ fn draw_history_picker(
                         let (search_response, draft) = crate::edit_guard::field(ui, |ui| ui.add_sized(
                             [ui.available_width(), ui.spacing().interact_size.y],
                             egui::TextEdit::singleline(state.query_buffer_mut())
+                                .id(window_id.with("query"))
                                 .return_key(None)
                                 .hint_text("Search history or try exit:1 git"),
                         ));
@@ -918,10 +974,19 @@ fn draw_history_picker(
                     })
                     .inner
                     .on_hover_text(
-                        "Try cmd:git cwd:\"/work/My App\" -cmd:fetch\nInclude subfolders with under:/work -under:/work/tmp\nCombine with exit:1,126-130, within:24h or older:7d\nFilter by count with runs:3+, runs:2-5 or 次数：3+",
+                        "Try cmd:git cwd:\"/work/My App\" -cmd:fetch\nInclude subfolders with under:/work -under:/work/tmp\nCombine with exit:1,126-130, within:24h or older:7d\nFilter by count with runs:3+, runs:2-5 or 次数：3+\nTry outcome:mixed, outcome:recovered or outcome:regressed",
                     );
 
                 ui.horizontal_wrapped(|ui| {
+                    // Keep both filters and paging stable while the query
+                    // contains an uncommitted draft or the window is inactive.
+                    if composing || !crate::edit_guard::window_focused(ctx) {
+                        ui.disable();
+                    }
+                    if ui.available_width() < 320.0 {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().icon_spacing = 2.0;
+                    }
                     let mut failed = state.failed_only();
                     if ui
                         .checkbox(&mut failed, "Failed")
@@ -950,7 +1015,11 @@ fn draw_history_picker(
                                 ui.monospace(crate::review_text::visible_bounded_chars(path, 1024, 200));
                             }
                         })
-                        .on_disabled_hover_text("The shell has not reported a usable directory")
+                        .on_disabled_hover_text(if composing {
+                            "Finish or edit the search"
+                        } else {
+                            "The shell has not reported a usable directory"
+                        })
                         .changed()
                     {
                         state.toggle_directory();
@@ -963,11 +1032,20 @@ fn draw_history_picker(
                     {
                         state.toggle_frequent();
                     }
+                    let mut mixed = state.mixed_only();
+                    if ui
+                        .checkbox(&mut mixed, "Mixed")
+                        .on_disabled_hover_text("Finish or edit the search")
+                        .on_hover_text("Only commands with both successful and failed runs in the same directory (F7). Enables Unique.")
+                        .changed()
+                    {
+                        state.toggle_mixed();
+                    }
                     if !state.is_loading() {
                         let count = state.match_count();
                         if count > crate::history_picker::MAX_RESULTS {
-                            // On small windows share the second line with
-                            // Frequent, leaving room for a complete result.
+                            // Keep the navigation buttons together when the
+                            // filters wrap on a narrow window.
                             let remaining = ui.available_size_before_wrap().x;
                             if remaining < 130.0 {
                                 ui.end_row();
@@ -1048,7 +1126,15 @@ fn draw_history_picker(
                 let results = state.filtered();
                 let selected_index = state.selected;
 
-                let footer = ui.spacing().interact_size.y + 3.0 * ui.spacing().item_spacing.y + 8.0;
+                let line = ui.text_style_height(&egui::TextStyle::Body);
+                let footer = if compact {
+                    line + 2.0 * ui.spacing().item_spacing.y + 1.0
+                } else {
+                    ui.spacing().interact_size.y + 3.0 * ui.spacing().item_spacing.y + 8.0
+                };
+                // At large font sizes prioritize a full result over the shortcut hint.
+                let show_hint = ui.available_height() >= footer + 2.0 * line;
+                let footer = if show_hint { footer } else { 0.0 };
                 egui::ScrollArea::vertical()
                     .min_scrolled_height(1.0)
                     .max_height((ui.available_height() - footer).max(1.0))
@@ -1067,12 +1153,14 @@ fn draw_history_picker(
                                         state.unique_only(),
                                         state.directory_only(),
                                         state.frequent(),
+                                        state.mixed_only(),
                                         state.visible_range().start + idx,
                                     )),
                                     record,
                                     state.row_detail(idx),
                                     is_selected,
                                     current_theme,
+                                    state.run_outcomes(idx),
                                 );
                                 if (is_selected && scroll_to_selected)
                                     || click_response.gained_focus()
@@ -1096,6 +1184,10 @@ fn draw_history_picker(
                         {
                             let hint = if let Some(error) = state.filter_error() {
                                 error
+                            } else if state.mixed_only() && state.failed_only() {
+                                "Mixed needs successful runs too. Turn off Failed (F2)."
+                            } else if state.mixed_only() {
+                                "No commands have both successes and failures in this selection."
                             } else if state.directory_only() && state.failed_only() {
                                 "No failed commands match in this folder"
                             } else if state.directory_only() {
@@ -1117,29 +1209,42 @@ fn draw_history_picker(
                     });
 
                 // 底部提示：Enter 只回填，不执行
+                if !show_hint {
+                    return;
+                }
                 ui.separator();
-                let width_em = ui.available_width() / crate::theme::workspace_font_size(ui);
+                let font_size = crate::theme::workspace_font_size(ui);
                 let hint = if composing {
                     "Finish or edit the search"
                 } else if state.filter_error().is_some() {
                     "Edit the filter · Esc Cancel"
-                } else if width_em >= 49.0
-                    && state.match_count() > crate::history_picker::MAX_RESULTS
-                {
-                    "Enter Fill · Ctrl+Enter Copy · F2 Failed · F3 Unique · F4 Folder · F6 Frequent · Alt+PgUp/PgDn Page · Esc Cancel"
-                } else if width_em >= 39.0 {
-                    "Enter Fill · Ctrl+Enter Copy · F2 Failed · F3 Unique · F4 Folder · F6 Frequent · Esc Cancel"
-                } else if width_em >= 22.0 {
-                    "Enter Fill · Ctrl+Enter Copy · F6 Frequent · Esc"
-                } else if width_em >= 16.0 {
-                    "Enter Fill · Ctrl+Enter Copy · F6 Sort"
                 } else {
-                    "Enter Fill · F6 Sort"
+                    let full = if state.match_count() > crate::history_picker::MAX_RESULTS {
+                        "Enter Fill · Ctrl+Enter Copy · F6 Frequent · F7 Mixed · Alt+PgUp/PgDn Page · Esc"
+                    } else {
+                        "Enter Fill · Ctrl+Enter Copy · F2 Failed · F3 Unique · F4 Folder · F6 Frequent · F7 Mixed · Esc"
+                    };
+                    // Choose a complete hint even when glyph widths vary by font.
+                    [
+                        full,
+                        "Enter Fill · Ctrl+Enter Copy · F6 Sort · F7 Mixed",
+                        "Enter Fill · Ctrl+Enter Copy · F7 Mixed",
+                        "Enter Fill · Ctrl+Enter Copy",
+                    ]
+                    .into_iter()
+                    .find(|text| {
+                        ui.painter().layout_no_wrap(
+                            (*text).to_owned(),
+                            egui::FontId::proportional(font_size),
+                            ui.visuals().weak_text_color(),
+                        ).size().x <= ui.available_width()
+                    })
+                    .unwrap_or("Enter Fill")
                 };
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(hint)
-                            .size(crate::theme::workspace_font_size(ui))
+                            .size(font_size)
                             .color(ui.visuals().weak_text_color()),
                     )
                     .truncate(),
@@ -9510,6 +9615,7 @@ mod tests {
                         None,
                         false,
                         &theme,
+                        None,
                     );
                     rect = response.rect;
                     clicked = response.clicked_by(egui::PointerButton::Primary);
@@ -9556,7 +9662,7 @@ mod tests {
         let mut clicked = false;
         let render = |ui: &mut egui::Ui| {
             ui.set_width(240.0);
-            let response = history_picker_row(ui, row_id, &record, None, true, &theme);
+            let response = history_picker_row(ui, row_id, &record, None, true, &theme, None);
             assert!(response.rect.width() <= 240.0);
             response.clicked()
         };
@@ -9960,6 +10066,100 @@ mod tests {
     }
 
     #[test]
+    fn history_mixed_filter_reports_each_directory_and_retires_old_actions() {
+        use egui::accesskit::{Action, ActionRequest, Role, TreeId};
+        use jterm_core::command_history::CommandHistoryRecord;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut state = crate::history_picker::HistoryPickerState::new(
+            [
+                ("pwd", "/work", 0),
+                ("cargo test", "/work", 0),
+                ("cargo test", "/other", 1),
+                ("cargo test", "/work", 1),
+                ("cargo test", "/work", 0),
+            ]
+            .map(|(command, cwd, exit_code)| CommandHistoryRecord {
+                command: command.into(),
+                cwd: Some(cwd.into()),
+                exit_code,
+                end_time_ms: None,
+            })
+            .to_vec(),
+        );
+        state.toggle_unique();
+        let theme = theme::Theme::default();
+        let frame = |state: &mut crate::history_picker::HistoryPickerState, events| {
+            let mut action = None;
+            let output = run_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 430.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |_ui| action = draw_history_picker(&ctx, state, &theme),
+            );
+            (
+                output.platform_output.accesskit_update.unwrap().nodes,
+                action,
+            )
+        };
+        let click = |target_node| {
+            egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node,
+                data: None,
+            })
+        };
+        frame(&mut state, vec![]);
+        let (nodes, _) = frame(&mut state, vec![]);
+        let id = |role, prefix: &str| {
+            nodes
+                .iter()
+                .find_map(|(id, node)| {
+                    (node.role() == role
+                        && node.label().is_some_and(|text| text.starts_with(prefix)))
+                    .then_some(*id)
+                })
+                .unwrap()
+        };
+        let mixed = id(Role::CheckBox, "Mixed");
+        let old_row = id(Role::Button, "Recall pwd");
+        state.request_copy();
+        let (results, action) = frame(&mut state, vec![click(mixed)]);
+        assert_eq!(action, None);
+        assert!(state.mixed_only() && state.unique_only());
+        assert_eq!(state.match_count(), 1);
+        let (row, node) = results
+            .iter()
+            .find(|(_, node)| {
+                node.label()
+                    .is_some_and(|text| text.starts_with("Recall cargo test"))
+            })
+            .unwrap();
+        let label = node.label().unwrap();
+        assert!(label.contains("3 runs · 2 OK · 1 failed") && label.contains("/work"));
+        assert_eq!(frame(&mut state, vec![click(old_row)]).1, None);
+        assert_eq!(
+            frame(&mut state, vec![click(*row)]).1,
+            Some(HistoryPickerAction::Fill("cargo test".into()))
+        );
+        state.toggle_failed();
+        let (empty, action) = frame(&mut state, vec![]);
+        assert_eq!(action, None);
+        assert!(empty.iter().any(|(_, node)| {
+            node.value()
+                .or_else(|| node.label())
+                .is_some_and(|s| s.contains("Turn off Failed"))
+        }));
+    }
+
+    #[test]
     fn history_loading_keeps_query_and_requires_fresh_confirmation() {
         let ctx = egui::Context::default();
         let mut state = crate::history_picker::HistoryPickerState::new(Vec::new())
@@ -10192,30 +10392,39 @@ mod tests {
         if let Some(path) = &destination {
             std::fs::create_dir_all(path).unwrap();
         }
-        for (name, width, height) in [
-            ("history-wide", 1000, 680),
-            ("history-narrow", 360, 640),
-            ("history-short", 280, 200),
+        for (name, width, height, size) in [
+            ("history-wide", 1000, 680, 14.0),
+            ("history-narrow", 360, 640, 14.0),
+            ("history-short", 280, 200, 14.0),
+            ("history-large-type", 280, 200, 18.0),
         ] {
             let ctx = egui::Context::default();
             ctx.enable_accesskit();
             let theme = theme::Theme::default();
             crate::apply_theme_visuals(&ctx, &theme);
-            ctx.all_styles_mut(|style| crate::theme::configure_workspace_text(style, 14.0));
+            ctx.all_styles_mut(|style| crate::theme::configure_workspace_text(style, size));
             let mut state = crate::history_picker::HistoryPickerState::new(
                 (0..crate::history_picker::PICKER_MAX_ENTRIES)
                     .map(|index| jterm_core::command_history::CommandHistoryRecord {
                         command: format!(
-                            "cargo test {} {index}",
-                            "long-command-argument-".repeat(40)
+                            "cargo test {} {}",
+                            "long-command-argument-".repeat(40),
+                            if size > 14.0 { index / 2 } else { index }
                         ),
                         cwd: Some(format!("/work/{}", "deep-directory/".repeat(40))),
-                        exit_code: if index == 0 { 101 } else { 0 },
+                        exit_code: if index == 0 || (size > 14.0 && index % 2 == 0) {
+                            101
+                        } else {
+                            0
+                        },
                         end_time_ms: None,
                     })
                     .collect(),
             )
             .with_current_directory(Some(format!("/work/{}", "deep-directory/".repeat(40))));
+            if size > 14.0 {
+                state.toggle_mixed();
+            }
             let mut capture = super::super::visual_test_support::OffscreenCapture::default();
             for pass in 0..3 {
                 let mut output = ctx.run_ui(
@@ -10262,8 +10471,16 @@ mod tests {
                     };
                     let first = bounds("Recall cargo test");
                     assert!(bounds("Refresh command history (F5)").y1 <= first.y0);
+                    assert!(bounds("Mixed").y1 <= first.y0);
                     assert!(bounds("Next").y1 <= first.y0);
-                    assert!(first.y1 <= bounds("Enter Fill · Ctrl+Enter Copy · F").y0);
+                    if size > 14.0 {
+                        assert!(first.y1 <= height as f64);
+                        let counts = bounds("1 OK · 1 failed");
+                        assert!(counts.y0 >= first.y0 && counts.y1 <= first.y1);
+                    } else {
+                        let footer = bounds("Enter Fill · Ctrl+Enter Copy");
+                        assert!(first.y1 <= footer.y0 && footer.y1 <= height as f64);
+                    }
                     for (_, node) in nodes {
                         if matches!(
                             node.role(),
