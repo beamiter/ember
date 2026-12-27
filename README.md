@@ -1545,6 +1545,19 @@ Use positive whole minutes, hours or days. Chinese filters such as
 The picker measures age when it opens, so results stay stable as you
 browse. Time filters exclude entries with missing or future finish times.
 
+Use `cmd:` to search only the command text and `cwd:` to search only the
+recorded working directory. Both look for a case-sensitive substring.
+For example, `cwd:"/work/My App" cmd:"git log" -cmd:--stat` finds runs
+of `git log` in matching directories and excludes commands containing
+`--stat`. Entries without a recorded directory can pass a negative
+directory filter such as `-cwd:/tmp`.
+
+Put these filters before ordinary search words. You can combine them
+with time and exit filters, as in `within:24h exit:1 cmd:cargo test`.
+Enclose a value containing spaces in paired quotes. Backslashes stay
+literal. Chinese filters such as `目录：「我的项目」 命令：“git log”` work
+too. Incomplete quotes block copying and filling until corrected.
+
 Toggle **Folder** with `F4` to show only commands recorded in the directory
 the shell reported when you opened the picker. Paths must match exactly,
 so commands from subdirectories stay hidden. Hover over **Folder** to see

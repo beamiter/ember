@@ -190,7 +190,60 @@ fn duration_ms(value: &str) -> Option<u64> {
         .filter(|&ms| ms > 0)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum HistoryField {
+    Command,
+    Directory,
+}
+
+#[derive(PartialEq, Eq)]
+struct FieldFilter {
+    field: HistoryField,
+    exclude: bool,
+    literal: String,
+}
+
+impl FieldFilter {
+    // Use the same paired delimiters as Quick Select. Backslashes stay
+    // literal, including a trailing separator in a quoted Windows path.
+    fn value(input: &str) -> Option<(&str, &str)> {
+        let first = input.chars().next()?;
+        let close = match first {
+            '"' => Some('"'),
+            '“' => Some('”'),
+            '「' => Some('」'),
+            '『' => Some('』'),
+            _ => None,
+        };
+        let (literal, tail) = if let Some(close) = close {
+            let (literal, tail) = input[first.len_utf8()..].split_once(close)?;
+            if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+                return None;
+            }
+            (literal, tail)
+        } else {
+            let end = input.find(char::is_whitespace).unwrap_or(input.len());
+            let (literal, tail) = input.split_at(end);
+            if literal.contains(['"', '“', '”', '「', '」', '『', '』']) {
+                return None;
+            }
+            (literal, tail)
+        };
+        (!literal.trim().is_empty() && !contains_spoofing_or_replacement(literal))
+            .then_some((literal, tail))
+    }
+
+    fn matches(&self, record: &CommandHistoryRecord) -> bool {
+        let text = match self.field {
+            HistoryField::Command => Some(record.command.as_str()),
+            HistoryField::Directory => record.cwd.as_deref(),
+        };
+        self.exclude != text.is_some_and(|text| text.contains(&self.literal))
+    }
+}
+
 enum FilterKey {
+    Field { field: HistoryField, exclude: bool },
     Exit { exclude: bool },
     Within,
     Older,
@@ -199,6 +252,7 @@ enum FilterKey {
 #[derive(Default, PartialEq, Eq)]
 struct HistoryFilters {
     exits: Vec<ExitFilter>,
+    fields: Vec<FieldFilter>,
     within_ms: Option<u64>,
     older_ms: Option<u64>,
 }
@@ -212,11 +266,21 @@ impl HistoryFilters {
             FilterKey::Older
         } else {
             let name = key.strip_prefix('-').unwrap_or(key);
-            if !name.eq_ignore_ascii_case("exit") && name != "退出码" {
+            let exclude = key.starts_with('-');
+            if name.eq_ignore_ascii_case("exit") || name == "退出码" {
+                FilterKey::Exit { exclude }
+            } else if name.eq_ignore_ascii_case("cmd") || name == "命令" {
+                FilterKey::Field {
+                    field: HistoryField::Command,
+                    exclude,
+                }
+            } else if name.eq_ignore_ascii_case("cwd") || name == "目录" {
+                FilterKey::Field {
+                    field: HistoryField::Directory,
+                    exclude,
+                }
+            } else {
                 return None;
-            }
-            FilterKey::Exit {
-                exclude: key.starts_with('-'),
             }
         };
         Some((kind, value))
@@ -227,19 +291,43 @@ impl HistoryFilters {
     fn parse(query: &str) -> Result<(Self, &str), &'static str> {
         const BAD_EXIT: &str = "Invalid exit filter. Try exit:0 or exit:1,126-130";
         const BAD_AGE: &str = "Invalid age filter. Try within:30m, within:24h or older:7d";
+        const BAD_FIELD: &str = r#"Use cmd:git or cwd:"/work/My App" with paired quotes."#;
         let mut filters = Self::default();
+        let mut seen_fields = std::collections::HashSet::new();
         let mut rest = query;
         while let Some((key, values)) = Self::prefix(rest.trim_start()) {
-            let end = values.find(char::is_whitespace).unwrap_or(values.len());
-            let value = &values[..end];
+            let (value, tail) = if matches!(key, FilterKey::Field { .. }) {
+                FieldFilter::value(values).ok_or(BAD_FIELD)?
+            } else {
+                values.split_at(values.find(char::is_whitespace).unwrap_or(values.len()))
+            };
             match key {
+                FilterKey::Field { field, exclude } => {
+                    // Validate before deduplication. Repeated tokens, including
+                    // aliases and quoted forms, must not repeatedly scan each
+                    // full command in the history window.
+                    if seen_fields.insert((field, exclude, value)) {
+                        filters.fields.push(FieldFilter {
+                            field,
+                            exclude,
+                            literal: value.to_owned(),
+                        });
+                    }
+                }
                 FilterKey::Exit { exclude } => {
-                    let codes = value
+                    let mut codes = value
                         .split([',', '，', '、'])
                         .map(ExitFilter::range)
                         .collect::<Option<Vec<_>>>()
                         .ok_or(BAD_EXIT)?;
-                    filters.exits.push(ExitFilter { exclude, codes });
+                    // Comma-separated alternatives are unordered, but each
+                    // separate exit token must still enforce its own group.
+                    codes.sort_unstable_by_key(|range| (*range.start(), *range.end()));
+                    codes.dedup();
+                    let filter = ExitFilter { exclude, codes };
+                    if !filters.exits.contains(&filter) {
+                        filters.exits.push(filter);
+                    }
                 }
                 FilterKey::Within => {
                     let ms = duration_ms(value).ok_or(BAD_AGE)?;
@@ -250,12 +338,12 @@ impl HistoryFilters {
                     filters.older_ms = Some(filters.older_ms.unwrap_or(ms).max(ms));
                 }
             }
-            rest = values[end..].trim_start();
+            rest = tail.trim_start();
         }
         Ok((filters, rest))
     }
 
-    fn matches(&self, record: &CommandHistoryRecord, opened_at_ms: Option<u64>) -> bool {
+    fn matches_metadata(&self, record: &CommandHistoryRecord, opened_at_ms: Option<u64>) -> bool {
         if self.within_ms.is_some() || self.older_ms.is_some() {
             let Some(age) = age_ms(opened_at_ms, record) else {
                 return false;
@@ -316,6 +404,9 @@ pub struct HistoryPickerState {
     // Indexed in source order, independent of query, rank and page.
     newest: Vec<bool>,
     in_directory: Vec<bool>,
+    // Literal scans over long commands are independent of rank, age and
+    // status. Cache only candidates actually examined for these fields.
+    field_hits: Vec<Option<bool>>,
     ranked: Vec<(i64, usize)>,
     page_start: usize,
     results: Vec<usize>,
@@ -362,6 +453,7 @@ impl HistoryPickerState {
             directory_only: false,
             newest: Vec::new(),
             in_directory: Vec::new(),
+            field_hits: Vec::new(),
             ranked: Vec::new(),
             page_start: 0,
             results: Vec::new(),
@@ -495,6 +587,7 @@ impl HistoryPickerState {
         self.intent = None;
         self.newest.clear();
         self.in_directory.clear();
+        self.field_hits.clear();
         self.entries = snapshot.value.records.clone();
         sanitize_entries(&mut self.entries);
         self.rebuild_results(false);
@@ -584,6 +677,9 @@ impl HistoryPickerState {
             }
         };
         if self.filters.as_ref().ok() != Some(&filters) {
+            if self.filters.as_ref().map(|old| &old.fields).ok() != Some(&filters.fields) {
+                self.field_hits.clear();
+            }
             self.filters = Ok(filters);
             self.newest.clear();
         }
@@ -657,10 +753,17 @@ impl HistoryPickerState {
             self.show_page(0);
             return;
         };
-        let eligible = |i: usize| {
+        if !filters.fields.is_empty() {
+            self.field_hits.resize(self.entries.len(), None);
+        }
+        let mut eligible = |i: usize| {
             let record = &self.entries[i];
             (!self.failed_only || record.exit_code != 0)
-                && filters.matches(record, self.opened_at_ms)
+                && filters.matches_metadata(record, self.opened_at_ms)
+                && (filters.fields.is_empty()
+                    || *self.field_hits[i].get_or_insert_with(|| {
+                        filters.fields.iter().all(|field| field.matches(record))
+                    }))
         };
         if self.unique_only && self.newest.is_empty() {
             let mut seen = std::collections::HashSet::with_capacity(self.entries.len());
@@ -1567,9 +1670,176 @@ mod tests {
     }
 
     #[test]
+    fn literal_filters_distinguish_command_directory_and_free_search_words() {
+        let mut picker = HistoryPickerState::new(vec![
+            record("git log --stat", Some("/work/My App"), 0),
+            record("git  log", Some("/work/My App 2"), 1),
+            record("Git log", None, 2),
+            record("ls", Some("/work/git log"), 3),
+            record(r#"printf "日志 文件""#, Some(r"C:\My App\"), 4),
+            record("printf cmd:literal cwd:home", Some("/work"), 5),
+        ]);
+        for (query, expected) in [
+            ("CMD:git", vec![0, 1]),
+            ("cmd:Git", vec![2]),
+            ("cmd:git cmd:log -cmd:--stat", vec![1]),
+            ("cmd:g*t", vec![]),
+            ("cwd:git", vec![3]),
+            ("-cwd:/work", vec![2, 4]),
+            ("命令：「git log」", vec![0]),
+            ("命令：『git  log』 -目录：git", vec![1]),
+            (r#"cwd:"/work/My App" -命令：--stat"#, vec![1]),
+            ("  目录：“My App” exit:1,4", vec![1, 4]),
+            (r#"CWD:"C:\My App\" cmd:「"日志 文件"」"#, vec![4]),
+            ("printf cmd:literal cwd:home", vec![5]),
+            ("cmd:printf printf cmd:literal", vec![5]),
+        ] {
+            picker.set_query(query);
+            assert_eq!(picker.filter_error(), None, "{query}");
+            assert_eq!(picker.results, expected, "{query}");
+        }
+    }
+
+    #[test]
+    fn repeated_field_and_exit_tokens_collapse_after_validation() {
+        let query = concat!(
+            r#"cmd:git 命令：「git」 CMD:"git" cwd:git -cmd:git cmd:Git "#,
+            "exit:2,1,2,1-1 退出码：01、02 EXIT:1,2 -exit:1,2 ",
+            "within:24h 近：1天 older:1h 早于：60分钟 git git"
+        );
+        let (filters, suffix) = HistoryFilters::parse(query).unwrap();
+        assert_eq!(filters.fields.len(), 4);
+        assert_eq!(filters.exits.len(), 2);
+        assert_eq!(filters.exits[0].codes, [1..=1, 2..=2]);
+        assert_eq!(filters.within_ms, Some(DAY_MS));
+        assert_eq!(filters.older_ms, Some(HOUR_MS));
+        assert_eq!(suffix, "git git");
+
+        let mut picker = HistoryPickerState::new(vec![record("git", Some("git"), 1)]);
+        picker.set_query(query);
+        assert_eq!(picker.match_count(), 0);
+        let repeated = "-cmd:z ".repeat(MAX_HISTORY_QUERY_BYTES / "-cmd:z ".len());
+        picker.set_query(repeated);
+        assert_eq!(picker.filters.as_ref().unwrap().fields.len(), 1);
+        assert_eq!(picker.match_count(), 1);
+        for invalid in [
+            "cmd:git 命令：「git」x",
+            "cwd:git cwd:\"git",
+            "exit:1,2 exit:2,1,",
+        ] {
+            picker.request_copy();
+            picker.set_query(invalid);
+            assert!(picker.filter_error().is_some());
+            assert!(!picker.take_copy_request());
+            assert_eq!(picker.match_count(), 0);
+        }
+    }
+
+    #[test]
+    fn literal_filters_cache_only_eligible_rows_and_expire_on_edits_and_refresh() {
+        let mut picker = HistoryPickerState::new(vec![
+            timed_record(0, "/work", 0),
+            timed_record(HOUR_MS, "/work", 1),
+            timed_record(DAY_MS, "/work", 2),
+            timed_record(HOUR_MS, "/other", 1),
+        ])
+        .with_current_directory(Some("/work".into()));
+        picker.opened_at_ms = Some(OPENED_MS);
+        picker.set_query("make");
+        let scores = picker.rebuild_count;
+        picker.set_query("exit:2 cmd:mak cwd:work make");
+        assert_eq!(picker.results, [2]);
+        assert_eq!(picker.field_hits, [None, None, Some(true), None]);
+        picker.set_query("within:1h cmd:mak cwd:work make");
+        assert_eq!(picker.results, [0, 1]);
+        assert_eq!(
+            picker.field_hits,
+            [Some(true), Some(true), Some(true), Some(false)]
+        );
+        picker.toggle_failed();
+        picker.toggle_unique();
+        picker.toggle_directory();
+        assert_eq!(picker.results, [1]);
+        picker.set_query("older:1h cmd:mak cwd:work make");
+        assert_eq!(picker.results, [2]);
+        picker.set_query("cwd:other make");
+        assert_eq!(picker.match_count(), 0);
+        picker.toggle_directory();
+        assert_eq!(picker.results, [3]);
+        picker.set_query("cmd:missing make");
+        assert_eq!(picker.match_count(), 0);
+        picker.set_query("cmd: make");
+        assert!(picker.filter_error().is_some());
+        picker.set_query("cwd:work make");
+        assert_eq!(picker.results, [1]);
+        assert_eq!(picker.rebuild_count, scores);
+
+        picker.request_copy();
+        assert!(
+            picker.apply_library_snapshot(&jterm_core::workflows::RefreshSnapshot {
+                value: Arc::new(HistoryLibrary {
+                    records: vec![
+                        timed_record(HOUR_MS, "/other", 1),
+                        timed_record(DAY_MS, "/other", 2),
+                        timed_record(HOUR_MS, "/work", 1),
+                    ],
+                    ..Default::default()
+                }),
+                revision: 1,
+                loading: false,
+                error: None,
+            })
+        );
+        assert!(!picker.take_copy_request());
+        assert_eq!(picker.results, [2]);
+    }
+
+    #[test]
+    fn field_filters_apply_to_whole_records_before_paging_or_copying() {
+        let long = format!(
+            "echo {} --final",
+            "中".repeat(MAX_SHARED_HISTORY_COMMAND_BYTES / 4)
+        );
+        let mut rows = vec![record(&long, Some("/deep"), 1)];
+        rows.extend((0..MAX_RESULTS * 2).map(|i| {
+            let path = if i % 2 == 0 { "/deep" } else { "/other" };
+            record(&format!("echo {i}"), Some(path), 0)
+        }));
+        let mut picker = HistoryPickerState::new(rows);
+        picker.set_query("cmd:echo cwd:deep");
+        assert_eq!(picker.match_count(), MAX_RESULTS + 1);
+        picker.change_page(true);
+        assert_eq!(picker.selected_command().as_deref(), Some("echo 28"));
+        picker.request_copy();
+        *picker.query_buffer_mut() = "cmd:--final cwd:deep".into();
+        picker.sync_query();
+        assert!(picker.take_copy_request());
+        assert_eq!(picker.visible_range(), 0..1);
+        assert_eq!(picker.selected_command().as_deref(), Some(long.as_str()));
+        picker.set_query("-cmd:--final");
+        assert_eq!(picker.results[0], 1);
+    }
+
+    #[test]
     fn invalid_history_filters_never_reveal_or_confirm_rows() {
         let mut picker = HistoryPickerState::new(vec![record("ok", None, 0)]);
         for query in [
+            "cmd:",
+            "-cmd: ok",
+            "-目录：",
+            "cmd:\"\"",
+            "cwd:「  」",
+            "命令：『ok」",
+            "cmd:\"ok\"suffix",
+            "-cwd:foo\"",
+            "exit:0 cmd:\"ok",
+            "-cmd:\u{fffd}",
+            "-cwd:bad\u{202e}path",
+            "cm\td:ok",
+            "cwd:dir\nname",
+            "cmd:ok -cwd:x\ny",
+            &format!("-cmd:{}", "x".repeat(MAX_HISTORY_QUERY_BYTES)),
+            &format!("{}-cwd:abc", " ".repeat(MAX_HISTORY_QUERY_BYTES)),
             "exit:",
             "-exit:1,",
             "exit:1,,2",
