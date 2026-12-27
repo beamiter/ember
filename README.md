@@ -1348,6 +1348,19 @@ keys and plain `PageUp` and `PageDown` navigate within the current page.
 Changing the search starts on the first page. Press `Enter` after the new
 page appears to select a workflow.
 
+Use `tag:git args:yes` to find the bundled Git templates with parameters.
+Try `tag:git,net` for either tag or `tag:git tag:branch` for both. Add
+search words before or after the filters. For example, `tag:git rebase`
+ranks the interactive rebase template first among the bundled Git results.
+Chinese filters work too, as in `标签：git、net 参数：有`.
+
+`args:no` matches templates without parameters. An argument with a default
+still counts as a parameter. `shell:bash,zsh` or `解释器：bash，zsh` matches
+only templates that explicitly declare one of those shells. The filter
+doesn't change which shell receives the command. Tags and shells use
+whole values and ignore ASCII case. An invalid filter keeps the picker
+open so you can correct it.
+
 The picker fits narrow windows and preserves your reading position when you
 scroll. Parameter forms keep their actions visible while long templates and
 up to 64 fields scroll. Tab and Shift+Tab stay within the workflow dialog.

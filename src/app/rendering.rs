@@ -708,12 +708,16 @@ fn draw_workflow_picker(
         .fixed_rect(rect)
         .frame(workflow_frame(current_theme))
         .show(ctx, |ui| {
-            let response = ui.add_sized(
-                [ui.available_width(), ui.spacing().interact_size.y],
-                egui::TextEdit::singleline(state.query_buffer_mut())
-                    .return_key(None)
-                    .hint_text("Search workflows…"),
-            );
+            let response = ui
+                .add_sized(
+                    [ui.available_width(), ui.spacing().interact_size.y],
+                    egui::TextEdit::singleline(state.query_buffer_mut())
+                        .return_key(None)
+                        .hint_text("Search workflows or try tag:git"),
+                )
+                .on_hover_text(
+                    "Try tag:git args:yes or filter by a declared shell with shell:bash",
+                );
             if response.changed() {
                 state.sync_query();
             }
@@ -840,7 +844,9 @@ fn draw_workflow_picker(
                         }
                     });
                     if results.is_empty() && !loading && state.load_error().is_none() {
-                        let hint = if state.query().is_empty() {
+                        let hint = if let Some(error) = state.filter_error() {
+                            error.to_owned()
+                        } else if state.query().is_empty() {
                             let directory = crate::workflows::user_workflow_dir()
                                 .map(|path| path.display().to_string())
                                 .unwrap_or_else(|| "~/.config/ember/workflows/".into());
@@ -861,7 +867,9 @@ fn draw_workflow_picker(
                 });
             ui.separator();
             let wide = ui.available_width() >= 480.0;
-            let hint = if multiple_pages && wide {
+            let hint = if state.filter_error().is_some() {
+                "Edit the filter · Esc Cancel".into()
+            } else if multiple_pages && wide {
                 "Enter Select · Esc Cancel · Alt+PgUp/PgDn Page · Alt+Home/End First/Last".into()
             } else if multiple_pages || loading {
                 "Enter Select · Esc Cancel".into()
@@ -901,7 +909,7 @@ fn draw_workflow_picker(
     } else if let Some(index) = hovered.filter(|_| !confirm) {
         state.select(index);
     }
-    if confirm && (!tab || matches!(focused, Some((_, true)))) {
+    if confirm && state.filter_error().is_none() && (!tab || matches!(focused, Some((_, true)))) {
         return Some(
             state
                 .selected_workflow()
@@ -7526,6 +7534,43 @@ mod tests {
                     action,
                     Some(WorkflowPickerAction::Accept(workflow)) if workflow.command == "printf first"
                 ));
+            }
+        }
+    }
+
+    #[test]
+    fn workflow_picker_applies_metadata_before_enter_and_keeps_invalid_edits_open() {
+        for (query, valid) in [("标签：qa args:yes", true), ("tag:qa args:", false)] {
+            let ctx = egui::Context::default();
+            let mut first = workflow_ui_fixture(0);
+            first.name = "Alpha".into();
+            let mut second = workflow_ui_fixture(1);
+            second.name = "Beta".into();
+            let mut state = crate::workflow_picker::WorkflowPickerState::new(vec![first, second]);
+            let input = |events| egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            for _ in 0..3 {
+                run_frame(&ctx, input(vec![]), |_ui| {
+                    assert!(
+                        draw_workflow_picker(&ctx, &mut state, &theme::Theme::default()).is_none()
+                    );
+                });
+            }
+            state.request_confirm();
+            let mut action = None;
+            run_frame(&ctx, input(vec![egui::Event::Paste(query.into())]), |_ui| {
+                action = draw_workflow_picker(&ctx, &mut state, &theme::Theme::default());
+            });
+            if valid {
+                assert!(
+                    matches!(action, Some(WorkflowPickerAction::Accept(wf)) if wf.name == "Beta")
+                );
+            } else {
+                assert!(state.filter_error().is_some());
+                assert!(action.is_none());
+                assert!(!state.take_confirm_request());
             }
         }
     }

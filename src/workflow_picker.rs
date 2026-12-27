@@ -4,9 +4,9 @@
 //! [`crate::workflows`]）；这里只剩 egui 真正需要的两样东西：浮层的
 //! 查询/高亮/聚焦，以及参数对话框里 `TextEdit` 必须拿到的可变缓冲区。
 //!
-//! 查询/过滤/高亮状态机同样使用核心的 [`WorkflowPicker`]。egui 的
-//! `text_edit_singleline` 必须拿到 `&mut String`，所以薄壳只保留一份编辑缓冲；
-//! 每帧写回核心的 `set_query`，由它统一做单行过滤、UTF-8 安全截断和高亮复位。
+//! [`WorkflowPicker`] 负责普通搜索词的模糊排名。界面层保留完整单行查询，
+//! 在共享排名上按标签、解释器和参数筛选。分页、高亮、导航与确认共用
+//! 这一份筛选后的索引，不会在标签改变时选到被隐藏的工作流。
 //!
 //! 参数模型换成核心的 [`ArgsForm`]：它把“文件没声明默认值、用户也没填”与
 //! “用户主动填了空串”分开保存。旧实现把每个已声明参数都用空串预填，
@@ -21,6 +21,7 @@
 //! 把 64 个参数名串起来，单行 egui label 不该拿到这种长度。加上错误串是这
 //! 个面上唯一没经过加载期校验的字符串，这一层保留。
 
+use crate::review_text::{bounded_picker_filter, contains_spoofing_or_replacement};
 use crate::workflows::{ArgsForm, Workflow, WorkflowArg};
 use jterm_core::workflows::{PickerPolicy, WorkflowPicker, MAX_WORKFLOW_COMMAND_BYTES};
 use std::cell::OnceCell;
@@ -46,6 +47,88 @@ pub fn display_command_preview(command: &str) -> String {
     crate::review_text::visible_bounded(command, MAX_PREVIEW_BYTES)
 }
 
+// Each token must match. Values in one tag or shell token are alternatives.
+// Keep the original spelling of free text for the core's smart-case matcher.
+#[derive(Default)]
+struct WorkflowFilter<'a> {
+    tags: Vec<Vec<&'a str>>,
+    shells: Vec<Vec<&'a str>>,
+    args: Option<bool>,
+}
+
+impl<'a> WorkflowFilter<'a> {
+    fn parse(query: &'a str) -> Result<(Self, String), &'static str> {
+        if contains_spoofing_or_replacement(query) {
+            return Err("Edit the shortened or invalid query before selecting a workflow.");
+        }
+        let mut filter = Self::default();
+        if !query.contains([':', '：']) {
+            return Ok((filter, query.to_owned()));
+        }
+        let mut words = Vec::new();
+        for word in query.split_whitespace() {
+            let (key, value) = word.split_once([':', '：']).unwrap_or_default();
+            if key.eq_ignore_ascii_case("args") || key == "参数" {
+                let expected = if value.eq_ignore_ascii_case("yes") || value == "有" {
+                    true
+                } else if value.eq_ignore_ascii_case("no") || value == "无" {
+                    false
+                } else {
+                    return Err("Use args:yes or args:no.");
+                };
+                if filter
+                    .args
+                    .replace(expected)
+                    .is_some_and(|old| old != expected)
+                {
+                    return Err("Choose either args:yes or args:no.");
+                }
+            } else if key.eq_ignore_ascii_case("tag") || key == "标签" {
+                filter
+                    .tags
+                    .push(Self::values(value).ok_or("Supply a tag, e.g. tag:git,net.")?);
+            } else if key.eq_ignore_ascii_case("shell") || key == "解释器" {
+                filter
+                    .shells
+                    .push(Self::values(value).ok_or("Supply a shell, e.g. shell:bash.")?);
+            } else {
+                words.push(word);
+            }
+        }
+        // Plain fuzzy searches retain their original whitespace.
+        let fuzzy = if filter.tags.is_empty() && filter.shells.is_empty() && filter.args.is_none() {
+            query.to_owned()
+        } else {
+            words.join(" ")
+        };
+        Ok((filter, fuzzy))
+    }
+
+    fn values(value: &'a str) -> Option<Vec<&'a str>> {
+        let values = value.split([',', '，', '、']).collect::<Vec<_>>();
+        values.iter().all(|v| !v.is_empty()).then_some(values)
+    }
+
+    fn matches(&self, workflow: &Workflow) -> bool {
+        self.args
+            .is_none_or(|expected| expected != workflow.args.is_empty())
+            && self.shells.iter().all(|group| {
+                workflow.shell.as_deref().is_some_and(|shell| {
+                    group
+                        .iter()
+                        .any(|candidate| shell.eq_ignore_ascii_case(candidate))
+                })
+            })
+            && self.tags.iter().all(|group| {
+                workflow.tags.iter().any(|tag| {
+                    group
+                        .iter()
+                        .any(|candidate| tag.eq_ignore_ascii_case(candidate))
+                })
+            })
+    }
+}
+
 /// 工作流选择器状态。打开后异步接收一次库快照；重开和失败后的 Retry
 /// 会重新扫描，加载期间保留查询但不允许确认旧结果。
 pub struct WorkflowPickerState {
@@ -55,10 +138,14 @@ pub struct WorkflowPickerState {
     pub needs_focus: bool,
     confirm_requested: bool,
     picker: WorkflowPicker,
-    match_count: usize,
+    // Positions in the core ranking, reused across edits. The highlighted
+    // index is absolute within these rows, including pages off screen.
+    rows: Vec<usize>,
+    selected: usize,
+    filter_error: Option<&'static str>,
     scroll_to_selected: bool,
-    /// egui 的 `TextEdit` 所需可变缓冲。核心仍是查询的唯一真相；
-    /// [`Self::sync_query`] 在编辑后立即规范化并写回。
+    query: String,
+    /// egui 的 `TextEdit` 所需可变缓冲，由 [`Self::sync_query`] 规范化并写回。
     query_buffer: String,
     library_revision: u64,
     loading: bool,
@@ -76,7 +163,10 @@ impl WorkflowPickerState {
             target_session_id: None,
             needs_focus: true,
             confirm_requested: false,
-            match_count: entries.len().min(PICKER_POLICY.max_results()),
+            rows: (0..entries.len().min(PICKER_POLICY.max_results())).collect(),
+            selected: 0,
+            filter_error: None,
+            query: String::new(),
             picker: WorkflowPicker::new(entries, PICKER_POLICY),
             scroll_to_selected: true,
             query_buffer: String::new(),
@@ -102,7 +192,7 @@ impl WorkflowPickerState {
     }
 
     pub fn request_confirm(&mut self) {
-        self.confirm_requested = !self.loading;
+        self.confirm_requested = !self.loading && self.filter_error.is_none();
     }
 
     pub fn take_confirm_request(&mut self) -> bool {
@@ -160,13 +250,12 @@ impl WorkflowPickerState {
         // A workflow can be edited in place. Restoring its highlight by
         // source path must not transfer a queued Enter to the new command.
         self.confirm_requested = false;
-        let query = self.picker.query().to_owned();
-        let selected = self.picker.selected_workflow().cloned();
+        let selected = self.selected_workflow().cloned();
         self.picker = WorkflowPicker::new(snapshot.value.workflows.clone(), PICKER_POLICY);
-        self.set_query(query);
+        self.rebuild_rows();
         if let Some(selected) = selected {
             // Edits can move the same source to another page in the ranking.
-            let index = (0..self.match_count).find(|&index| {
+            let index = self.rows.iter().position(|&index| {
                 self.picker
                     .workflow_at_filtered(index)
                     .is_some_and(|candidate| {
@@ -177,7 +266,7 @@ impl WorkflowPickerState {
                     })
             });
             if let Some(index) = index {
-                self.picker.select(index);
+                self.selected = index;
             }
         }
         self.scroll_to_selected = true;
@@ -185,7 +274,11 @@ impl WorkflowPickerState {
     }
 
     pub fn query(&self) -> &str {
-        self.picker.query()
+        &self.query
+    }
+
+    pub fn filter_error(&self) -> Option<&'static str> {
+        self.filter_error
     }
 
     /// 给 egui 一帧的编辑权限；调用方随后必须调用 [`Self::sync_query`]。
@@ -193,67 +286,77 @@ impl WorkflowPickerState {
         &mut self.query_buffer
     }
 
-    /// 把 egui 缓冲写回共享状态机，并把核心的规范化结果同步回输入框。
     pub fn sync_query(&mut self) {
-        if self.query_buffer == self.picker.query() {
+        if self.query_buffer == self.query {
             return;
         }
-        let query = std::mem::take(&mut self.query_buffer);
-        self.set_query(query);
+        let query = bounded_picker_filter(&self.query_buffer);
+        // Drop any excess allocation from a large paste.
+        self.query_buffer = query.clone();
+        self.query = query;
+        self.rebuild_rows();
         self.scroll_to_selected = true;
-        self.query_buffer.push_str(self.picker.query());
     }
 
-    fn set_query(&mut self, query: String) {
-        self.picker.set_query(query);
-        // Core exposes indexed lookups but filtered() allocates a Vec. Find
-        // the first missing index once, without copying the entire ranking.
-        let mut end = self.picker.entries().len().min(PICKER_POLICY.max_results());
-        if !self.picker.query().is_empty() {
-            let mut start = 0;
-            while start < end {
-                let mid = (start + end) / 2;
-                if self.picker.workflow_at_filtered(mid).is_some() {
-                    start = mid + 1;
-                } else {
-                    end = mid;
-                }
+    fn rebuild_rows(&mut self) {
+        self.rows.clear();
+        self.selected = 0;
+        let (filter, fuzzy) = match WorkflowFilter::parse(&self.query) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                self.filter_error = Some(error);
+                self.confirm_requested = false;
+                return;
+            }
+        };
+        self.filter_error = None;
+        // The core reuses its score cache when only metadata changes.
+        self.picker.set_query(fuzzy);
+        for index in 0..PICKER_POLICY.max_results() {
+            let Some(workflow) = self.picker.workflow_at_filtered(index) else {
+                break;
+            };
+            if filter.matches(workflow) {
+                self.rows.push(index);
             }
         }
-        self.match_count = end;
     }
 
     pub fn match_count(&self) -> usize {
-        self.match_count
+        self.rows.len()
     }
 
-    /// The core selection is absolute. Deriving the page from it also
-    /// restores the right page on refresh and resets it on a query edit.
     pub fn visible_range(&self) -> std::ops::Range<usize> {
-        let start = self.picker.selected() / MAX_RESULTS * MAX_RESULTS;
-        start..(start + MAX_RESULTS).min(self.match_count)
+        let start = self.selected / MAX_RESULTS * MAX_RESULTS;
+        start..(start + MAX_RESULTS).min(self.match_count())
     }
 
     pub fn selected(&self) -> usize {
-        self.picker.selected() % MAX_RESULTS
+        self.selected % MAX_RESULTS
     }
 
     pub fn select(&mut self, index: usize) -> bool {
         let range = self.visible_range();
-        !self.loading && index < range.len() && self.picker.select(range.start + index)
+        if self.loading || index >= range.len() {
+            return false;
+        }
+        self.selected = range.start + index;
+        true
     }
 
     /// Borrow the current page without allocating a Vec per frame.
     pub fn filtered(&self) -> smallvec::SmallVec<[&Workflow; MAX_RESULTS]> {
-        self.visible_range()
-            .map_while(|i| self.picker.workflow_at_filtered(i))
+        self.rows[self.visible_range()]
+            .iter()
+            .map_while(|&i| self.picker.workflow_at_filtered(i))
             .collect()
     }
 
     fn navigate_to(&mut self, position: usize) {
-        if self.loading || !self.picker.select(position) {
+        if self.loading || position >= self.match_count() {
             return;
         }
+        self.selected = position;
         // Enter then Arrow in one batch cannot accept the replacement row.
         self.confirm_requested = false;
         self.needs_focus = true;
@@ -271,7 +374,7 @@ impl WorkflowPickerState {
 
     pub fn jump_to_boundary(&mut self, last: bool) {
         self.navigate_to(if last {
-            self.match_count.saturating_sub(1)
+            self.match_count().saturating_sub(1)
         } else {
             0
         });
@@ -279,7 +382,7 @@ impl WorkflowPickerState {
 
     pub fn select_next(&mut self) {
         let range = self.visible_range();
-        let next = self.picker.selected() + 1;
+        let next = self.selected + 1;
         self.navigate_to(if next < range.end { next } else { range.start });
     }
 
@@ -287,7 +390,7 @@ impl WorkflowPickerState {
         if self.selected() == 0 {
             self.select_last();
         } else {
-            self.navigate_to(self.picker.selected() - 1);
+            self.navigate_to(self.selected - 1);
         }
     }
 
@@ -315,7 +418,8 @@ impl WorkflowPickerState {
 
     /// 当前高亮的工作流（按过滤结果中的位置）。
     pub fn selected_workflow(&self) -> Option<&Workflow> {
-        self.picker.selected_workflow()
+        self.picker
+            .workflow_at_filtered(*self.rows.get(self.selected)?)
     }
 }
 
@@ -867,6 +971,193 @@ mod tests {
         state.sync_query();
         let names: Vec<&str> = state.filtered().iter().map(|w| w.name.as_str()).collect();
         assert_eq!(names, vec!["rebase"]);
+    }
+
+    fn search<'a>(state: &'a mut WorkflowPickerState, query: &str) -> Vec<&'a str> {
+        *state.query_buffer_mut() = query.to_owned();
+        state.sync_query();
+        state
+            .filtered()
+            .into_iter()
+            .map(|wf| wf.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn workflow_filters_combine_exact_lists_declared_arguments_and_fuzzy_text() {
+        let mut deploy = workflow("publish", "ship the service", &["Ops", "上线"]);
+        deploy.shell = Some("Bash".into());
+        deploy.args = vec![arg("tag", Some("latest"))];
+        let mut debug = workflow("inspect", "ship logs", &["ops"]);
+        debug.shell = Some("zsh".into());
+        let mut state = WorkflowPickerState::new(vec![
+            deploy,
+            debug,
+            workflow("cleanup", "", &["devops"]),
+            workflow("update", "", &["git"]),
+        ]);
+        assert_eq!(
+            search(&mut state, "TAG:ops,git"),
+            ["publish", "inspect", "update"]
+        );
+        assert_eq!(search(&mut state, "标签：git、上线"), ["publish", "update"]);
+        assert_eq!(
+            search(
+                &mut state,
+                "ship tag:ops TAG:上线 解释器：bash，zsh 参数：有"
+            ),
+            ["publish"]
+        );
+        assert_eq!(state.picker.query(), "ship");
+        assert_eq!(
+            state.query(),
+            "ship tag:ops TAG:上线 解释器：bash，zsh 参数：有"
+        );
+        assert_eq!(
+            search(&mut state, "args:NO shell:BASH,zsh tag:ops"),
+            ["inspect"]
+        );
+        assert_eq!(search(&mut state, "shell:zsh 参数：无 logs"), ["inspect"]);
+        assert_eq!(search(&mut state, "args:yes"), ["publish"]);
+        for query in [
+            "shell:sh",
+            "tag:op",
+            "tag:ship",
+            "shell:fish",
+            "tag:ops echo ok",
+        ] {
+            assert!(search(&mut state, query).is_empty(), "{query}");
+            assert_eq!(state.filter_error(), None);
+            assert!(state.selected_workflow().is_none());
+        }
+        search(&mut state, "  topic:git  name ");
+        assert_eq!(state.picker.query(), "  topic:git  name ");
+    }
+
+    #[test]
+    fn invalid_workflow_filters_cannot_confirm_stale_or_truncated_matches() {
+        let mut state = WorkflowPickerState::new(vec![workflow("push", "", &["git"])]);
+        for query in [
+            "tag:",
+            "标签：",
+            "tag:,git",
+            "tag:git,",
+            "tag:git、、ops",
+            "shell:",
+            "解释器：bash、",
+            "args:",
+            "args:1",
+            "args:yes 参数：无",
+            "参数：任意",
+            "tag:gi\nt",
+            "tag:g\u{202e}it",
+            "tag:git \u{fffd}",
+            &format!(
+                "tag:git {}args:yes",
+                " ".repeat(jterm_core::workflows::MAX_PICKER_QUERY_BYTES)
+            ),
+        ] {
+            assert_eq!(search(&mut state, "tag:git"), ["push"]);
+            state.request_confirm();
+            assert!(search(&mut state, query).is_empty(), "{query:?}");
+            assert!(state.filter_error().is_some(), "{query:?}");
+            assert!(!state.take_confirm_request());
+            state.request_confirm();
+            assert!(!state.take_confirm_request());
+            state.jump_to_boundary(true);
+            assert!(!state.select(0));
+            assert_eq!(state.selected_workflow(), None);
+        }
+        let mut snapshot = library_snapshot("", 1, false, None);
+        std::sync::Arc::make_mut(&mut snapshot.value).workflows =
+            vec![workflow("new", "", &["git"])];
+        assert!(state.apply_library_snapshot(&snapshot));
+        assert_eq!(state.match_count(), 0);
+        assert!(state.filter_error().is_some());
+        assert_eq!(search(&mut state, "tag:git"), ["new"]);
+        assert_eq!(state.filter_error(), None);
+        state.request_confirm();
+        assert!(state.take_confirm_request());
+    }
+
+    #[test]
+    fn workflow_metadata_edits_preserve_fuzzy_ranking_and_filter_before_paging() {
+        let workflows = (0..120)
+            .map(|i| {
+                let tag = if i % 3 == 0 { "git" } else { "ops" };
+                let name = if i % 2 == 0 {
+                    format!("go-{i}")
+                } else {
+                    format!("g-{i}-o")
+                };
+                workflow(&name, "", &[tag])
+            })
+            .collect();
+        let mut state = WorkflowPickerState::new(workflows);
+        search(&mut state, "go");
+        let expected = state
+            .picker
+            .filtered()
+            .into_iter()
+            .filter(|wf| wf.tags[0] == "git")
+            .map(|wf| wf.name.clone())
+            .collect::<Vec<_>>();
+        search(&mut state, "go tag:git");
+        assert_eq!(state.match_count(), 40);
+        let mut seen = Vec::new();
+        for page in 0..3 {
+            assert_eq!(state.visible_range().start, page * MAX_RESULTS);
+            assert_eq!(state.filtered().first().copied(), state.selected_workflow());
+            seen.extend(state.filtered().into_iter().map(|wf| wf.name.clone()));
+            state.change_page(true);
+        }
+        assert_eq!(seen, expected);
+        state.jump_to_boundary(true);
+        assert_eq!(state.selected_workflow().unwrap().name, expected[39]);
+        search(&mut state, "go tag:ops");
+        assert_eq!(state.match_count(), 80);
+        assert_eq!(state.visible_range(), 0..MAX_RESULTS);
+        assert_eq!(state.selected_workflow().unwrap().tags[0], "ops");
+        assert_eq!(state.picker.query(), "go");
+    }
+
+    #[test]
+    fn workflow_filter_refresh_preserves_only_visible_sources_and_retires_enter() {
+        let mut workflows: Vec<_> = (0..64)
+            .map(|i| {
+                let mut wf = workflow(
+                    &format!("wf-{i}"),
+                    "",
+                    &[if i % 2 == 0 { "git" } else { "ops" }],
+                );
+                wf.source_path = Some(format!("{i}.toml").into());
+                wf
+            })
+            .collect();
+        let mut state = WorkflowPickerState::new(workflows.clone());
+        search(&mut state, "tag:git");
+        state.change_page(true);
+        assert!(state.select(1));
+        assert_eq!(state.selected_workflow().unwrap().name, "wf-32");
+        workflows.swap(32, 62);
+        state.request_confirm();
+        let mut snapshot = library_snapshot("", 1, false, None);
+        std::sync::Arc::make_mut(&mut snapshot.value).workflows = workflows;
+        assert!(state.apply_library_snapshot(&snapshot));
+        assert_eq!(state.visible_range(), 30..32);
+        assert_eq!(state.selected(), 1);
+        assert_eq!(state.selected_workflow().unwrap().name, "wf-32");
+        assert!(!state.take_confirm_request());
+        std::sync::Arc::make_mut(&mut snapshot.value).workflows[62]
+            .tags
+            .clear();
+        snapshot.revision += 1;
+        state.request_confirm();
+        assert!(state.apply_library_snapshot(&snapshot));
+        assert_eq!(state.query(), "tag:git");
+        assert_eq!(state.match_count(), 31);
+        assert_eq!(state.selected_workflow().unwrap().name, "wf-0");
+        assert!(!state.take_confirm_request());
     }
 
     #[test]
