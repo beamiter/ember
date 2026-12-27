@@ -664,6 +664,34 @@ fn quick_select_results(
     (hovered, copy)
 }
 
+const FIND_TOP: f32 = 48.0;
+const FIND_BOTTOM: f32 = 12.0;
+
+// Called only for the focused pane with a current search source. Match
+// placement follows the same projection, canvas translation and pane
+// header as the painted highlight. Never scroll or resize a PTY for Find.
+fn position_find_panel(
+    search: &mut crate::search::SearchState,
+    renderer: &crate::ui::TerminalRenderer,
+    terminal: &crate::terminal::TerminalState,
+    viewport: &crate::terminal::ProjectedViewport,
+    area: egui::Rect,
+    window: egui::Rect,
+) {
+    let Some((row, _, _)) = search
+        .current_match()
+        .and_then(|hit| hit.projected_span(terminal, viewport))
+    else {
+        return;
+    };
+    let center = renderer.projected_row_top(area, row) + renderer.line_height * 0.5;
+    search.panel_below = jterm_core::pane_layout::find_panel_below(
+        search.panel_below,
+        center - window.top() - FIND_TOP,
+        window.height() - FIND_TOP - FIND_BOTTOM,
+    );
+}
+
 // Find owns Enter/Shift+Enter for match navigation, not text submission.
 fn find_query_edit(ui: &mut egui::Ui, query: &mut String, refocus: bool) -> egui::Response {
     let id = ui.make_persistent_id("terminal-find-query");
@@ -4892,6 +4920,14 @@ impl TerminalApp {
                             &session.metadata.session_id,
                             projection_key.grid_version,
                         ) {
+                        position_find_panel(
+                            &mut self.search_state,
+                            renderer,
+                            &terminal_guard,
+                            &viewport,
+                            content_rect,
+                            ctx.viewport_rect(),
+                        );
                         &self.search_state
                     } else {
                         &inactive_search
@@ -5241,6 +5277,14 @@ impl TerminalApp {
                     &session_id,
                     projection_key.grid_version,
                 ) {
+                    position_find_panel(
+                        &mut self.search_state,
+                        &self.renderer,
+                        &terminal_guard,
+                        &viewport,
+                        single_presentation_rect,
+                        ctx.viewport_rect(),
+                    );
                     &self.search_state
                 } else {
                     &inactive_search
@@ -5557,16 +5601,21 @@ impl TerminalApp {
             ctx.request_repaint_after(delay);
         }
 
-        // 搜索面板 UI（浮动窗口，右上角）
+        // Keep the floating search controls away from the active result.
         if self.search_state.is_open {
             let screen_rect = ctx.viewport_rect();
             let search_width = (screen_rect.width() - 24.0).clamp(1.0, 520.0);
             let mut reveal_hidden_match = false;
             let shortcuts = super::input::FindShortcuts::unbound(&self.keybindings);
+            let (anchor, y) = if self.search_state.panel_below {
+                (egui::Align2::RIGHT_BOTTOM, -FIND_BOTTOM)
+            } else {
+                (egui::Align2::RIGHT_TOP, FIND_TOP)
+            };
             egui::Window::new("Search")
                 .title_bar(false)
                 .resizable(false)
-                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 48.0))
+                .anchor(anchor, egui::vec2(-12.0, y))
                 .default_width(search_width)
                 .max_width(search_width)
                 .frame(crate::theme::workspace_frame(6))

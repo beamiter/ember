@@ -69,6 +69,8 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 | `Ctrl+Shift+H` | 搜索最近的命令记录。`F2` 筛选失败记录，`F3` 按命令和目录去重，`F4` 限定当前目录，`F5` 重新读取，`F6` 按运行次数排序，`F7` 查找在同一目录中既成功过又失败过的命令。 |
 | `Ctrl+Shift+Space` | 快速提取路径、网址、地址、哈希或 UUID。用 ↑↓ 移动，按 `Alt+M` 切换单项，按 `Alt+Shift+M` 批量勾选或取消勾选，按 `Alt+Enter` 复制当前筛选中的勾选项。 |
 
+查找终端输出时，当前匹配靠近窗口上沿，查找栏会移到下方。匹配靠近下沿时，查找栏回到上方。在中间几行连续查找，按钮会留在原位。分屏时以当前窗格里高亮文字在整个窗口中的位置为准。
+
 例如，从日志里勾选几条文件路径和网址后，输入 `类型：网址`。此时清空筛选，原先勾选的路径会重新出现。保留筛选并点击 **Marked JSON** 则只复制勾选的网址，复制成功后面板关闭。复制失败时保留筛选和勾选，方便重试。
 
 要连续选择第 2 到第 5 项，在第 2 项按 `Alt+M` 勾选，再移到第 5 项按 `Alt+Shift+M`。也可以先点起点的勾选框，再按住 Shift 点终点的勾选框。起点取消勾选时，整段也会取消勾选。向上选择同样有效，点击文字会直接复制单项。
@@ -1598,6 +1600,10 @@ matches. When several hits share a row, the row counter shows your position
 among them. A **+** on the overall count means the scan hit a limit.
 Custom bindings take precedence over the Alt shortcuts. The corresponding
 buttons are still available.
+
+The Find bar moves below a hit near the top of the window and above a
+hit near the bottom. It stays put while you move between matches in the
+middle. In a split workspace, only the focused pane controls its position.
 
 With two or more results, press `Alt+G` in the query field or click
 **Go to…**. Enter a match number and press `Enter` or click **Go**.

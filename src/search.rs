@@ -130,6 +130,9 @@ impl SearchMatch {
 pub struct SearchState {
     /// 搜索面板是否打开
     pub is_open: bool,
+    /// Keep a floating Find bar clear of its own active line. Hidden or
+    /// transiently invalidated results leave the previous edge unchanged.
+    pub(crate) panel_below: bool,
 
     /// 搜索输入框中的文本
     pub query: String,
@@ -557,6 +560,7 @@ impl SearchState {
     pub fn new() -> Self {
         Self {
             is_open: false,
+            panel_below: false,
             query: String::new(),
             use_regex: false,
             case_sensitive: false,
@@ -625,6 +629,7 @@ impl SearchState {
     /// 关闭搜索面板
     pub fn close(&mut self) {
         self.is_open = false;
+        self.panel_below = false;
         self.search_focused = false;
         self.number_draft = None;
         self.save_to_history();
@@ -1545,6 +1550,15 @@ impl SearchEngine {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn closing_find_restores_the_default_overlay_position() {
+        let mut state = super::SearchState::new();
+        state.is_open = true;
+        state.panel_below = true;
+        state.close();
+        assert!(!state.panel_below);
+    }
+
     #[test]
     fn dense_overlaps_reuse_the_suffix_and_resume_after_a_gap() {
         for (unit, repeats) in [("界", 1), ("ab", 1), ("界", 64), ("ab", 64), ("🙂x", 64)] {
