@@ -1148,3 +1148,16 @@ query answers, control handling and resize.
      skipped lines. Hover over the notice or use a screen reader for
      instructions. After the program redraws its output, press F5 to
      update the list.
+
+216. **In-place terminal redraws** — a flag or emoji can replace a
+     two-cell glyph without leaving part of an old line number on screen.
+     The terminal preserves the original text across split reads and keeps
+     adjacent wide glyphs intact.
+
+217. **Quick Select paths** — local filenames and directory names keep
+     meaningful emoji presentation selectors in the grid, command history
+     and JSON copies. URL and artifact checks stay unchanged.
+
+218. **Quick Select input** — pasting or committing `name:✈️.rs` with an
+     input method preserves the filter. Misplaced selectors, invisible
+     controls and truncated exclusions still block copying.

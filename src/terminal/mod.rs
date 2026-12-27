@@ -1,6 +1,7 @@
 mod completed_history;
 #[cfg(test)]
 mod composition_oracles;
+mod grapheme_repaint;
 mod native_alternate;
 #[cfg(test)]
 mod native_grapheme_oracles;

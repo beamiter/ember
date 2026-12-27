@@ -263,6 +263,42 @@ mod tests {
     }
 
     #[test]
+    fn native_wide_redraw_keeps_the_cluster_and_exact_source_location() {
+        for glyph in ["🇨🇳", "✈️"] {
+            let path = format!("./{glyph}.rs:86:9");
+            let redraw = format!("\r{path}");
+            for packet_size in [redraw.len(), 1] {
+                let mut terminal = TerminalState::new_native_session(40, 4);
+                assert!(terminal.enable_native_grapheme_model());
+                terminal.process_batch("./界.rs:58:7".as_bytes());
+                let before = terminal
+                    .projected_viewport(crate::terminal::HistoryProjection::identity(), false);
+
+                // Overwrite in place without erasing. A one-cell rendering
+                // leaves the old final 7 behind and turns column 9 into 97.
+                for packet in redraw.as_bytes().chunks(packet_size) {
+                    terminal.process_batch(packet);
+                }
+                let mut picker = capture(&mut terminal);
+                assert_eq!(picker.copy_all().as_deref(), Some(path.as_str()));
+                picker.filter("line:86 col:9");
+                assert_eq!(picker.copy_json(), Some(format!(r#"["{path}"]"#)));
+                let previous = QuickSelect::from_frame(&before, &terminal);
+                assert_eq!(previous.copy_all().as_deref(), Some("./界.rs:58:7"));
+            }
+        }
+    }
+
+    #[test]
+    fn native_non_emoji_variation_selector_excludes_the_whole_path() {
+        let mut terminal = TerminalState::new_native_session(40, 4);
+        assert!(terminal.enable_native_grapheme_model());
+        terminal.process_batch("./a\u{fe0f}.rs:86:9 ./ok.rs".as_bytes());
+        let picker = capture(&mut terminal);
+        assert_eq!(picker.copy_all().as_deref(), Some("./ok.rs"));
+    }
+
+    #[test]
     fn command_archive_only_restores_locations_captured_before_the_resize() {
         for completed_first in [false, true] {
             let mut terminal = TerminalState::new(60, 4);

@@ -707,7 +707,14 @@ impl QuickSelect {
                 let Some(kind) = kind.or_else(|| classify(value)) else {
                     continue;
                 };
-                if self.seen.contains(value) || has_invisible_text(value) {
+                if self.seen.contains(value) {
+                    continue;
+                }
+                let invalid = match kind {
+                    "Path" => unsafe_path_text(value),
+                    _ => has_invisible_text(value),
+                };
+                if invalid {
                     continue;
                 }
                 // Allocate the complete key once for ASCII paths and URLs.
@@ -822,7 +829,7 @@ impl QuickSelect {
                 // The input field replaces forbidden formatting marks with
                 // U+FFFD. Such an exclusion can never match a valid value.
                 if pattern.is_empty()
-                    || has_invisible_text(pattern)
+                    || unsafe_path_text(pattern)
                     || pattern.contains(['/', '\\', '?', '"', '“', '”', '「', '」', '『', '』'])
                 {
                     self.error = Some(error);
@@ -1488,11 +1495,45 @@ fn unquote(token: &str) -> &str {
 }
 
 fn has_invisible_text(text: &str) -> bool {
-    text.chars().any(|ch| {
-        ch.is_control()
-            || ch == '\u{fffd}'
-            || jterm_core::review_input::is_terminal_visual_spoofing_character(ch)
-    })
+    text.chars().any(crate::artifact_uri::unsafe_character)
+}
+
+/// Preserve a meaningful emoji selector while editing a Quick Select query.
+/// Keep the shared invalid marker for truncated or otherwise unsafe input.
+pub(crate) fn bounded_query(query: String) -> String {
+    if query.len() <= jterm_core::workflows::MAX_PICKER_QUERY_BYTES
+        && query.contains('\u{fe0f}')
+        && !unsafe_path_text(&query)
+    {
+        query
+    } else {
+        crate::review_text::bounded_picker_filter(&query)
+    }
+}
+
+// A selector in a filename is meaningful only when it changes a visible
+// pictograph from one column to two, as in ✈️. Keep isolated, repeated and
+// redundant selectors out of copied paths. Never strip bytes to make a match.
+fn unsafe_path_text(text: &str) -> bool {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    let mut previous = None;
+    for (at, ch) in text.char_indices() {
+        if ch == '\u{fe0f}' {
+            let Some((start, head)) = previous else {
+                return true;
+            };
+            if UnicodeWidthChar::width(head) != Some(1)
+                || text[start..at + ch.len_utf8()].width() != 2
+                || !jterm_engine::native_graphemes::prefers_emoji_font(head, None, true)
+            {
+                return true;
+            }
+        } else if crate::artifact_uri::unsafe_character(ch) {
+            return true;
+        }
+        previous = Some((at, ch));
+    }
+    false
 }
 
 fn diagnostic_file(name: &str) -> bool {
@@ -1544,7 +1585,7 @@ fn grep_location(token: &str) -> Option<&str> {
         || path.contains(['=', '#', '?'])
         || !diagnostic_file(path.rsplit_once(['/', '\\'])?.1)
         // Do not turn either side of an inadmissible token into a match.
-        || has_invisible_text(token)
+        || unsafe_path_text(token)
     {
         return None;
     }
@@ -2608,6 +2649,40 @@ mod tests {
                 expected.lines().next(),
                 "{row}"
             );
+        }
+    }
+
+    #[test]
+    fn emoji_presentation_is_preserved_in_local_paths_and_filters() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./✈️.rs:9:4:message ./other.rs");
+        picker.scan_archive("src/❤️/lib.rs:12", std::iter::empty());
+        picker.filter("type:path name:✈️.rs line:9 col:4");
+        assert_eq!(picker.copy_json().as_deref(), Some(r#"["./✈️.rs:9:4"]"#));
+        picker.filter("source:history dir:❤️");
+        assert_eq!(picker.copy_all().as_deref(), Some("src/❤️/lib.rs:12"));
+        picker.filter("-name:✈️.rs -dir:❤️");
+        assert_eq!(picker.copy_all().as_deref(), Some("./other.rs"));
+    }
+
+    #[test]
+    fn stray_selectors_and_non_path_formats_never_become_copyable() {
+        for value in [
+            "./\u{fe0f}file.rs",
+            "./a\u{fe0f}.rs",
+            "./1\u{fe0f}.rs",
+            "./✈️\u{fe0f}.rs",
+            "./中\u{fe0f}.rs",
+            "./✈\u{fe0e}.rs",
+            "./✈️\u{200b}.rs",
+            "./👩\u{200d}💻.rs",
+            "./✈️\u{202e}.rs:7:2:text",
+            "https://example.test/✈️.rs",
+            "sandbox:/mnt/data/✈️.rs",
+        ] {
+            let mut picker = QuickSelect::new();
+            picker.scan(value);
+            assert_eq!(picker.copy_all(), None, "{value:?}");
         }
     }
 

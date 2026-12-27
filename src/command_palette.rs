@@ -1927,7 +1927,7 @@ impl CommandPalette {
         let query = query.into();
         self.ask_ai_input_too_large = false;
         self.search_query = if self.quick_select.is_some() {
-            crate::review_text::bounded_picker_filter(&query)
+            crate::quick_select::bounded_query(query)
         } else if let Some(request) = query.trim_start().strip_prefix('?') {
             let request = request.trim();
             // Keep the editor's cursor and IME range aligned. Inserting a space
@@ -2267,6 +2267,32 @@ mod tests {
     }
 
     #[test]
+    fn quick_select_keeps_emoji_filenames_on_paste_and_ime_commit() {
+        use egui::{Event, ImeEvent};
+
+        let query = "type:path name:✈️.rs";
+        for event in [
+            Event::Paste(query.into()),
+            Event::Ime(ImeEvent::Commit(query.into())),
+        ] {
+            let ctx = egui::Context::default();
+            let mut palette = CommandPalette::new();
+            palette.open();
+            let mut picker = crate::quick_select::QuickSelect::new();
+            picker.scan("./✈️.rs:86:9 ./other.rs");
+            palette.set_quick_select(1, picker);
+            query_frame(&ctx, &mut palette, vec![]);
+            assert_eq!(query_frame(&ctx, &mut palette, vec![event]), None);
+            assert_eq!(palette.search_query, query);
+            palette.request_copy_matches();
+            assert_eq!(
+                palette.take_confirm_action(),
+                Some(PaletteAction::QuickCopy("./✈️.rs:86:9".into()))
+            );
+        }
+    }
+
+    #[test]
     fn quick_select_never_copies_a_shortened_or_joined_exclusion() {
         let mut palette = CommandPalette::new();
         palette.open();
@@ -2280,6 +2306,7 @@ mod tests {
             format!("{}-col:2,3", " ".repeat(MAX_PALETTE_QUERY_BYTES - 6)),
             "-col:2\n3".into(),
             "-col:2\u{202e}3".into(),
+            "-name:a\u{fe0f}.rs".into(),
         ] {
             palette.request_copy_matches();
             palette.set_query(query);

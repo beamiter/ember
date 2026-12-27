@@ -271,13 +271,7 @@ impl super::TerminalState {
         }
         let stream_start = self.shell_marker_clock.begin_feed(input.len());
         if let Some(mut rich) = self.native_rich.take() {
-            let report = jterm_engine::native_terminal::NativeTerminal::feed_ember_graphemes(
-                self,
-                input,
-                stream_start,
-                &mut rich.input,
-                &mut rich.scope,
-            );
+            let report = self.feed_rich_text(input, stream_start, &mut rich);
             rich.unsupported = rich.unsupported.saturating_add(report.unsupported);
             rich.needs_placement = rich.needs_placement.saturating_add(report.needs_placement);
             if !report.scope_exhausted {
