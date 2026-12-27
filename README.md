@@ -1596,6 +1596,11 @@ matches. Choose **Preview** to see the replacement count and compare
 to 256 Unicode characters. Ellipses outside the quotes mark omitted text.
 Tabs and line endings appear as escapes. An unchanged result appears once.
 
+The preview reports the first actual change by line and column, starting
+at 1. A line feed starts a new line. Each Unicode scalar counts as one
+column, even for wide characters. The byte counts show the UTF-8 sizes of
+the entire selection and result, including text outside the samples.
+
 With **Regex** on, enable **Line anchors** to match `^` and `$` on each
 line. For example, use `^INFO ` to replace a prefix on multiple lines.
 This leaves the meaning of `.` unchanged. By default `$1` inserts the first

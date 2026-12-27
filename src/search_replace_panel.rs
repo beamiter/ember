@@ -90,22 +90,46 @@ pub enum SearchReplaceAction {
 const PREVIEW_CHARS: usize = 256;
 const PREVIEW_CONTEXT: usize = 24;
 
-/// Match the final texts, since an early capture can replace itself. Both
-/// strings have the same byte offsets throughout their common prefix.
-fn preview_start(before: &str, after: &str) -> usize {
-    if before.chars().nth(PREVIEW_CHARS).is_none() && after.chars().nth(PREVIEW_CHARS).is_none() {
-        return 0;
+struct PreviewChange {
+    start: usize,
+    line: usize,
+    column: usize,
+}
+
+/// Compare the final texts since an early capture can replace itself. Count
+/// Unicode scalars on each LF-delimited line while locating their shared
+/// UTF-8 prefix. The end of either string is also a valid edit location.
+fn preview_change(before: &str, after: &str) -> PreviewChange {
+    let (mut line, mut column) = (1, 1);
+    let mut difference = 0;
+    for (a, b) in before.chars().zip(after.chars()) {
+        if a != b {
+            break;
+        }
+        difference += a.len_utf8();
+        if a == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
     }
-    let difference = before
-        .char_indices()
-        .zip(after.chars())
-        .find_map(|((index, a), b)| (a != b).then_some(index))
-        .unwrap_or(before.len().min(after.len()));
-    before[..difference]
-        .char_indices()
-        .rev()
-        .nth(PREVIEW_CONTEXT - 1)
-        .map_or(0, |(index, _)| index)
+    let start = if before.chars().nth(PREVIEW_CHARS).is_none()
+        && after.chars().nth(PREVIEW_CHARS).is_none()
+    {
+        0
+    } else {
+        before[..difference]
+            .char_indices()
+            .rev()
+            .nth(PREVIEW_CONTEXT - 1)
+            .map_or(0, |(index, _)| index)
+    };
+    PreviewChange {
+        start,
+        line,
+        column,
+    }
 }
 
 /// A regex can remove controls that were present in the selection. Escape
@@ -138,6 +162,7 @@ enum Preview {
     Idle,
     Ready {
         source: [u8; 32],
+        details: String,
         before: Option<String>,
         sample: String,
     },
@@ -414,7 +439,14 @@ impl SearchReplacePanel {
             ui.add(egui::Label::new(egui::RichText::new(&self.status).color(status_color)).wrap());
         }
 
-        if let Preview::Ready { before, sample, .. } = &self.preview {
+        if let Preview::Ready {
+            details,
+            before,
+            sample,
+            ..
+        } = &self.preview
+        {
+            ui.add(egui::Label::new(egui::RichText::new(details).color(dim_color)).wrap());
             if let Some(original) = before {
                 ui.label(egui::RichText::new("Before").color(dim_color));
                 ui.add(
@@ -469,10 +501,22 @@ impl SearchReplacePanel {
             return;
         };
         let changed = text != result;
-        let start = if changed {
-            preview_start(text, &result)
+        let (start, details) = if changed {
+            let PreviewChange {
+                start,
+                line,
+                column,
+            } = preview_change(text, &result);
+            (
+                start,
+                format!(
+                    "First change at line {line}, column {column} · {} → {} bytes",
+                    text.len(),
+                    result.len()
+                ),
+            )
         } else {
-            0
+            (0, format!("{} bytes", text.len()))
         };
         let (sample, mut truncated) = preview_sample(&result, start);
         let before = changed.then(|| {
@@ -492,6 +536,7 @@ impl SearchReplacePanel {
         self.status = format!("{label} · {}", self.status);
         self.preview = Preview::Ready {
             source: Sha256::digest(text).into(),
+            details,
             before,
             sample,
         };
@@ -847,6 +892,8 @@ mod tests {
         else {
             panic!("expected both sides")
         };
+        assert!(matches!(&panel.preview, Preview::Ready { details, .. }
+            if details == "First change at line 1, column 802 · 3209 → 3206 bytes"));
         let context = "🌱".repeat(PREVIEW_CONTEXT);
         assert_eq!(before, &format!("…\"{context}狗尾\""));
         assert_eq!(sample, &format!("…\"{context}尾\""));
@@ -860,7 +907,7 @@ mod tests {
         let prefix = "中".repeat(600);
         let added = format!("{prefix}猫");
         for (a, b) in [(&prefix, &added), (&added, &prefix)] {
-            let start = preview_start(a, b);
+            let start = preview_change(a, b).start;
             assert_eq!(start, prefix.len() - PREVIEW_CONTEXT * '中'.len_utf8());
             assert_eq!(
                 preview_sample(&prefix, start).0,
@@ -870,12 +917,67 @@ mod tests {
         }
         let original = format!("{prefix}猫{prefix}");
         let modified = format!("{prefix}狗{prefix}");
-        let start = preview_start(&original, &modified);
+        let start = preview_change(&original, &modified).start;
         for (text, changed) in [(original, '猫'), (modified, '狗')] {
             let (quoted, clipped) = preview_sample(&text, start);
             assert!(clipped && quoted.starts_with("…\"") && quoted.ends_with("\"…"));
             assert_eq!(quoted.chars().nth(PREVIEW_CONTEXT + 2), Some(changed));
             assert_eq!(quoted.chars().count(), PREVIEW_CHARS + 4);
+        }
+    }
+
+    #[test]
+    fn preview_reports_scalar_coordinates_and_full_utf8_sizes() {
+        for (pattern, replacement, text, expected) in [
+            (
+                "狗",
+                "cat",
+                "猫\r\n🌱e\u{301}狗",
+                "First change at line 2, column 4 · 15 → 15 bytes",
+            ),
+            (
+                "狗",
+                "",
+                "犬\n狗",
+                "First change at line 2, column 1 · 7 → 4 bytes",
+            ),
+            (
+                r"\z",
+                "雪",
+                "犬\n",
+                "First change at line 2, column 1 · 4 → 7 bytes",
+            ),
+            (
+                "(猫)|狗",
+                "$1",
+                "猫\n猫狗",
+                "First change at line 2, column 2 · 10 → 7 bytes",
+            ),
+            (
+                "犬",
+                "",
+                "犬",
+                "First change at line 1, column 1 · 3 → 0 bytes",
+            ),
+            (
+                "猫",
+                "猫尾",
+                "猫",
+                "First change at line 1, column 2 · 3 → 6 bytes",
+            ),
+            ("猫", "猫", "猫", "3 bytes"),
+            ("雪", "犬", "猫", "3 bytes"),
+        ] {
+            let mut panel = SearchReplacePanel::new();
+            panel.config.use_regex = true;
+            panel.options.replace_all = true;
+            panel.search_input = pattern.into();
+            panel.replace_input = replacement.into();
+            panel.preview(text);
+            let Preview::Ready { details, .. } = &panel.preview else {
+                panic!("expected details for {pattern}, got {}", panel.status);
+            };
+            assert_eq!(details, expected, "{pattern} in {text:?}");
         }
     }
 
