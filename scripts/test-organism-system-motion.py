@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Hosted-only motion preference integration on a disposable owned session bus."""
 import argparse
+from contextlib import closing
 import os
 from pathlib import Path
 import secrets
@@ -44,17 +45,30 @@ def verify_completion(marker, token):
 def run_session(scenario, token):
     # Imports deliberately require the distro Python (python3-dbus/python3-gi).
     import dbus
-    import dbus.service
+    import dbus.bus
     from dbus.mainloop.glib import DBusGMainLoop
-    from gi.repository import GLib
 
     address = os.environ.get('DBUS_SESSION_BUS_ADDRESS', '')
     if not address or address == os.environ.get('EMBER_MOTION_PARENT_BUS_ADDRESS'):
         raise RuntimeError('Private session bus address was not established')
     DBusGMainLoop(set_as_default=True)
-    bus = dbus.SessionBus()
-    name = dbus.service.BusName('org.freedesktop.portal.Desktop', bus,
-                                do_not_queue=True)
+    # Bind the name to this private connection explicitly. A BusName finalizer
+    # can otherwise attempt to release it after the connection has closed.
+    with closing(dbus.SessionBus()) as bus:
+        name = 'org.freedesktop.portal.Desktop'
+        owner = bus.request_name(name, dbus.bus.NAME_FLAG_DO_NOT_QUEUE)
+        if owner != dbus.bus.REQUEST_NAME_REPLY_PRIMARY_OWNER:
+            raise RuntimeError('Could not own the test portal name')
+        try:
+            return run_portal(bus, address, scenario, token)
+        finally:
+            bus.release_name(name)
+
+
+def run_portal(bus, address, scenario, token):
+    import dbus.service
+    from gi.repository import GLib
+
     settings = 'org.freedesktop.portal.Settings'
     control = 'io.github.beamiter.Ember.MotionFixture'
     appearance = 'org.freedesktop.appearance'
@@ -62,7 +76,7 @@ def run_session(scenario, token):
 
     class Portal(dbus.service.Object):
         def __init__(self):
-            super().__init__(name, '/org/freedesktop/portal/desktop')
+            super().__init__(bus, '/org/freedesktop/portal/desktop')
             self.reads = 0
             self.reduced = True
 
@@ -120,7 +134,6 @@ def run_session(scenario, token):
             child.terminate()
             child.wait(timeout=10)
         portal.remove_from_connection()
-        bus.close()
     if child.returncode == 0:
         verify_completion(Path(env['EMBER_MOTION_COMPLETION_MARKER']), token)
     return child.returncode
