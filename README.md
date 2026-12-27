@@ -115,6 +115,12 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 
 ## Agent Workspace
 
+在托管的 CLI 会话中按 `Ctrl+]` 可分离当前视图，让进程继续运行。在同一台机器、同一用户
+和同一 Workspace 状态目录下，运行 `ember --jterm-live-sessions --table` 查看会话，
+或运行 `ember --jterm-reattach --pick` 按编号接回已分离的终端。输入编号再按回车，
+按 `Esc` 或 `q` 可取消。Anvil、Forge、Ember、Frost 和 Aether 都支持这两个选项。
+如果原进程已经重启或被其他视图接回，请重新打开列表选择。
+
 展开左侧 **Agent Workspace**，点带终端图标的 **Codex CLI**，即可只看 Codex CLI 会话。
 也可按 `Ctrl+Shift+P`，输入 `codex cli`，选择 **Show Codex CLI conversations**，直接定位到侧栏搜索框。
 项目、搜索词、置顶和活动筛选会保留。再点一次 **Codex CLI**，恢复之前的会话类型和提供方。
@@ -652,7 +658,7 @@ offers an explicit continuation through the ordinary terminal CLI fallback.
 ## Build and run
 
 Cargo resolves the engine, protocol, media and session core from
-`jterm_core` revision `8c5ae2ab654ff72df348a1b8ff71dcdf72f7e02f`.
+`jterm_core` revision `6a157a40c24f9c3052334b75f84e0ea0cf29ad85`.
 The Python sender and test commands above assume a checkout of that revision
 in `../jterm_core`. Ember uses the shared session
 actor for terminal input and PTY output. Its native PTY adapter handles launch,
@@ -1848,6 +1854,13 @@ an ordinary function call. Drive paths such as `C:/src/Main.cpp(42)` and
 UNC paths such as `\\server\share\Main.cpp` also work. At the start of a
 diagnostic line, `C:\My Project\Main.cpp(42): error` can contain spaces.
 Elsewhere, quote the entire path when it contains spaces.
+
+Quick Select keeps spaces in stack traces. For `File "/work/my app/main.py", line 14`,
+use `ext:py line:14` to copy `/work/my app/main.py:14`. For
+`at parse (/work/a b.ts:14:2)`, use `line:14 col:2` to copy `/work/a b.ts:14:2`.
+It also recognizes Rust source arrows, Java frames, .NET source lines,
+Go trace locations and quoted compiler paths. A keycap such as `*️⃣`
+in a filename is literal. Only a plain `*` acts as a wildcard.
 
 For a search result such as `src/lib.rs:8:2:let value = 1;`, Quick Select
 offers `src/lib.rs:8:2` and scans the rest of the line separately. This
