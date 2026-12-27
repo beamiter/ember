@@ -2329,6 +2329,7 @@ impl TerminalApp {
                 self.search_state.history_next();
                 self.refresh_search_matches();
             }
+            keybindings::Command::UiHistoryReload => self.reload_ui_history(),
             keybindings::Command::SearchReplaceToggle => self.search_replace_panel.toggle(),
             keybindings::Command::HistoryPickerToggle => self.history_picker_toggle(),
             keybindings::Command::WorkflowPickerToggle => self.workflow_picker_toggle(),
@@ -2679,6 +2680,13 @@ impl TerminalApp {
         ctx: &egui::Context,
         command: keybindings::Command,
     ) -> bool {
+        // Reload must be read-only even in a healthy window. The normal
+        // palette path saves recents before dispatching the chosen command.
+        if command == keybindings::Command::UiHistoryReload {
+            self.command_palette.close();
+            self.restore_palette_focus(ctx);
+            return self.dispatch_command(ctx, command);
+        }
         self.command_palette.execute_command(command.clone());
         if command == keybindings::Command::CommandPaletteToggle {
             let close_requested = self.dispatch_command(ctx, command);

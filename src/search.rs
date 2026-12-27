@@ -446,10 +446,13 @@ impl SearchState {
         }
     }
 
-    /// Load persisted find history. Each query is run through the same bound
-    /// as the overlay field so a hostile `ui_history.json` cannot put controls
-    /// back into the search box.
+    /// Replace persisted Find history without changing the visible query.
+    /// Detach navigation from the old list so the first Up starts at the new
+    /// front and Down returns to the current query with its original modes.
     pub fn restore_history(&mut self, entries: impl IntoIterator<Item = SearchHistoryEntry>) {
+        self.history.clear();
+        self.history_nav_index = None;
+        self.history_draft = None;
         for mut entry in entries.into_iter().take(50) {
             entry.query = bound_input_line(&entry.query, MAX_SEARCH_QUERY_BYTES);
             if !entry.query.is_empty() {

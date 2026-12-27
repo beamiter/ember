@@ -1228,8 +1228,15 @@ state is stored beside the config:
 Ember checks `ui_history.json` against the version loaded or last saved by
 this window. If a second window changes the file, a conflicting save preserves
 the disk copy and pauses palette and Find history saves in the stale window.
-Restart that window to load the saved history. This does not affect the shared
-shell command history used by `Ctrl+Shift+H`.
+To resume saving without a restart, open the command palette with
+`Ctrl+Shift+P` and choose **Reload UI History** (重载界面历史). You can also
+bind `history:reload_ui` in `keybindings.toml`.
+
+Reload replaces this window's unsaved palette and Find history with the lists
+on disk. It keeps the current Find query and leaves shell command history
+(`Ctrl+Shift+H`) alone. A missing file loads empty lists. If Ember cannot read
+or validate the file, it keeps both lists in memory and leaves saving paused.
+Repair or move the file before reloading again.
 
 Only the first running ember instance owns and updates the shared session
 snapshot, preventing a secondary window from overwriting the primary state.

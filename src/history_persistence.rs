@@ -41,7 +41,7 @@ impl Default for HistorySnapshot {
 }
 
 /// Per-window persistence state. A failed load/save pauses later writes until
-/// restart, retaining a recovery notice for the existing status UI.
+/// an explicit reload or restart. The status UI keeps showing the recovery notice.
 pub(crate) enum UiHistoryPersistence {
     Ready {
         path: std::path::PathBuf,
@@ -65,7 +65,7 @@ impl UiHistoryPersistence {
             Err(error) => (
                 HistorySnapshot::default(),
                 Self::Paused(crate::review_text::bound_toast_text(format!(
-                    "UI history saving is paused. Check the config directory, then restart Ember. Cannot locate the history file: {error}"
+                    "UI history saving is paused. Check the config directory, then run Reload UI History or restart Ember. Cannot locate the history file: {error}"
                 ))),
             ),
         }
@@ -73,9 +73,27 @@ impl UiHistoryPersistence {
 
     fn recovery_notice(path: &std::path::Path, error: &dyn std::fmt::Display) -> String {
         crate::review_text::bound_toast_text(format!(
-            "UI history saving is paused; the existing file is preserved. Repair or move {}, then restart Ember. {error}",
+            "UI history saving is paused; the existing file is preserved. Repair or move {}, then run Reload UI History or restart Ember. {error}",
             path.display()
         ))
+    }
+
+    /// Explicit user action only. Never flush the stale state before reading.
+    /// A bad file pauses writes but leaves both in-memory lists intact.
+    pub(crate) fn reload(
+        &mut self,
+        path: Result<std::path::PathBuf, Box<dyn std::error::Error>>,
+        palette: &mut crate::command_palette::CommandPalette,
+        search: &mut crate::search::SearchState,
+    ) -> Result<(), String> {
+        let (history, next) = Self::restore(path);
+        *self = next;
+        if let Some(notice) = self.notice() {
+            return Err(notice.to_owned());
+        }
+        palette.restore_recent_commands(history.recent_commands);
+        search.restore_history(history.search_history);
+        Ok(())
     }
 
     pub(crate) fn is_paused(&self) -> bool {
@@ -102,11 +120,11 @@ impl UiHistoryPersistence {
         // sync. Only promise preservation on a pre-publication conflict.
         let message = if error.kind() == std::io::ErrorKind::AlreadyExists {
             format!(
-                "UI history saving is paused in this window. Restart Ember to reload the saved history. {error}"
+                "UI history saving is paused in this window. Run Reload UI History in the command palette to use the saved lists. {error}"
             )
         } else {
             format!(
-                "UI history saving is paused after a save error. Inspect and repair {}, then restart Ember. {error}",
+                "UI history saving is paused after a save error. Inspect and repair {}, then run Reload UI History or restart Ember. {error}",
                 path.display()
             )
         };
@@ -343,6 +361,94 @@ mod tests {
     }
 
     #[test]
+    fn explicit_reload_replaces_both_lists_and_rearms_the_write_guard() {
+        let root = TestDir::new("reload");
+        let path = root.0.join("ui_history.json");
+        let (_, mut window) = UiHistoryPersistence::restore(Ok(path.clone()));
+        let mut palette = crate::command_palette::CommandPalette::new();
+        palette.execute_command(Command::EditPaste);
+        let mut search = crate::search::SearchState::new();
+        search.set_query("local");
+        search.close();
+        search.open();
+        search.set_query("draft");
+        search.history_prev();
+        assert_eq!(search.history_nav_index, Some(0));
+
+        let saved = br#"{"recent_commands":["EditCopy"],"search_history":[{"query":"remote","is_regex":true,"case_sensitive":true,"timestamp":"1"}]}"#;
+        write_private(&path, saved).unwrap();
+        assert!(window
+            .save(&HistorySnapshot::default())
+            .unwrap()
+            .contains("Reload UI History"));
+
+        window
+            .reload(Ok(path.clone()), &mut palette, &mut search)
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        assert!(window.notice().is_none());
+        assert_eq!(palette.recent_commands_snapshot(), [Command::EditCopy]);
+        assert_eq!(search.history.len(), 1);
+        assert_eq!(search.history_nav_index, None);
+        assert!(search.is_open);
+        assert_eq!(search.query, "local");
+        search.history_prev();
+        assert_eq!(search.query, "remote");
+        assert!(search.use_regex && search.case_sensitive);
+        search.history_next();
+        assert_eq!(search.query, "local");
+        assert!(!search.use_regex && !search.case_sensitive);
+
+        palette.execute_command(Command::SearchOpen);
+        let mut current = HistorySnapshot {
+            recent_commands: palette.recent_commands_snapshot(),
+            search_history: search.history.into_iter().collect(),
+            ..Default::default()
+        };
+        assert!(window.save(&current).is_none());
+        assert_eq!(
+            HistorySnapshot::load(&path).recent_commands,
+            current.recent_commands
+        );
+        write_private(&path, b"{}").unwrap();
+        current.recent_commands.clear();
+        assert!(window.save(&current).is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+    }
+
+    #[test]
+    fn failed_reload_preserves_local_history_and_never_writes_the_file() {
+        let root = TestDir::new("reload-invalid");
+        let path = root.0.join("ui_history.json");
+        let (_, mut window) = UiHistoryPersistence::restore(Ok(path.clone()));
+        let mut palette = crate::command_palette::CommandPalette::new();
+        palette.execute_command(Command::EditCopy);
+        let mut search = crate::search::SearchState::new();
+        search.set_query("still here");
+        search.close();
+        write_private(&path, b"broken").unwrap();
+        assert!(window
+            .reload(Ok(path.clone()), &mut palette, &mut search)
+            .is_err());
+        assert!(window.is_paused());
+        assert_eq!(search.history[0].query, "still here");
+        assert_eq!(palette.recent_commands_snapshot(), [Command::EditCopy]);
+        assert!(window.save(&HistorySnapshot::default()).is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), b"broken");
+
+        // Explicitly reload after removing a broken file. Missing means empty
+        // and the reload itself must not create any history.
+        std::fs::remove_file(&path).unwrap();
+        window
+            .reload(Ok(path.clone()), &mut palette, &mut search)
+            .unwrap();
+        assert!(!window.is_paused());
+        assert!(search.history.is_empty());
+        assert!(palette.recent_commands_snapshot().is_empty());
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn a_stale_save_cannot_recreate_deleted_history() {
         let root = TestDir::new("window-deleted");
         let path = root.0.join("ui_history.json");
@@ -434,7 +540,7 @@ mod tests {
         assert!(persistence.is_paused());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "broken input");
         // Simulate the owner repairing the file. Further events in the old
-        // window must still perform no writes; a restart is the recovery step.
+        // window must still perform no writes until explicit recovery.
         write_private(&path, "{}").unwrap();
         for _ in 0..3 {
             assert!(persistence.save(&snapshot).is_none());

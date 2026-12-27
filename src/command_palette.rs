@@ -162,6 +162,7 @@ fn chinese_terminal_action(query: &str) -> Option<crate::keybindings::Command> {
         "命令历史" | "历史命令" | "搜索命令历史" | "查找历史命令" => {
             Some(Command::HistoryPickerToggle)
         }
+        "重载界面历史" | "重新加载界面历史" => Some(Command::UiHistoryReload),
         "新建标签" | "新建标签页" | "新标签页" => Some(Command::SessionNew),
         "上一个标签" | "上一个标签页" | "上一标签页" => Some(Command::SessionPrev),
         "下一个标签" | "下一个标签页" | "下一标签页" => Some(Command::SessionNext),
@@ -473,6 +474,12 @@ impl CommandPalette {
                 CommandCategory::Search,
                 "Load the next search query",
                 crate::keybindings::Command::SearchHistoryNext,
+            ),
+            CommandInfo::new(
+                "Reload UI History",
+                CommandCategory::Search,
+                "Replace this window's unsaved palette and Find history with the saved lists",
+                crate::keybindings::Command::UiHistoryReload,
             ),
             CommandInfo::new(
                 "Find and Replace",
@@ -1609,10 +1616,10 @@ impl CommandPalette {
             .map(|(cmd_info, _)| cmd_info.command.clone())
     }
 
-    // Keep CLI actions discoverable without making Enter on an empty
-    // palette start a process. Apply the same policy to older saved history.
+    // Keep CLI launches and history replacement out of the default Enter
+    // action, including when reading recents from an older window.
     fn eligible_for_recents(command: &crate::keybindings::Command) -> bool {
-        !Self::launches_cli(command)
+        !Self::launches_cli(command) && *command != crate::keybindings::Command::UiHistoryReload
     }
 
     fn launches_cli(command: &crate::keybindings::Command) -> bool {
@@ -2623,6 +2630,22 @@ mod tests {
     }
 
     #[test]
+    fn reloading_ui_history_requires_an_explicit_palette_choice() {
+        use crate::keybindings::Command;
+        let mut palette = CommandPalette::new();
+        palette.restore_recent_commands(vec![Command::UiHistoryReload, Command::EditCopy]);
+        palette.execute_command(Command::UiHistoryReload);
+        palette.open();
+        assert_eq!(palette.get_selected_command(), Some(Command::EditCopy));
+        assert_eq!(palette.recent_commands_snapshot(), [Command::EditCopy]);
+        palette.set_query("Reload UI History");
+        assert_eq!(
+            palette.get_selected_command(),
+            Some(Command::UiHistoryReload)
+        );
+    }
+
+    #[test]
     fn cli_tabs_never_become_the_default_on_reopen_or_history_restore() {
         use crate::keybindings::Command;
         let launches = [
@@ -2843,6 +2866,7 @@ mod tests {
             Command::SearchPrev,
             Command::SearchHistoryPrev,
             Command::SearchHistoryNext,
+            Command::UiHistoryReload,
             Command::SearchReplaceToggle,
             Command::HistoryPickerToggle,
             Command::WorkflowPickerToggle,
@@ -2985,6 +3009,7 @@ mod tests {
             ("查找文本", Command::SearchOpen),
             ("跨块 搜索", Command::BlockSearchToggle),
             ("命令历史", Command::HistoryPickerToggle),
+            ("重载界面历史", Command::UiHistoryReload),
             ("新建标签页", Command::SessionNew),
             ("上一个标签页", Command::SessionPrev),
             ("下一个标签", Command::SessionNext),

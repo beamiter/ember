@@ -64,6 +64,8 @@ pub enum Command {
     SearchPrev,
     SearchHistoryPrev,
     SearchHistoryNext,
+    /// Explicitly replace this window's palette and Find history from disk.
+    UiHistoryReload,
     SearchReplaceToggle,
     /// 历史命令选择器（Ctrl+Shift+H）：模糊搜索持久化命令并回填提示符。
     HistoryPickerToggle,
@@ -256,6 +258,7 @@ impl std::fmt::Display for Command {
             Command::SearchHistoryPrev => write!(f, "search:history:prev"),
             Command::SearchHistoryNext => write!(f, "search:history:next"),
             Command::SearchReplaceToggle => write!(f, "search:replace:toggle"),
+            Command::UiHistoryReload => write!(f, "history:reload_ui"),
             Command::HistoryPickerToggle => write!(f, "history:picker"),
             Command::WorkflowPickerToggle => write!(f, "workflow:picker"),
             Command::TerminalSendSigint => write!(f, "terminal:send_sigint"),
@@ -393,6 +396,7 @@ impl std::str::FromStr for Command {
             "search:history:prev" => Ok(Command::SearchHistoryPrev),
             "search:history:next" => Ok(Command::SearchHistoryNext),
             "search:replace:toggle" => Ok(Command::SearchReplaceToggle),
+            "history:reload_ui" => Ok(Command::UiHistoryReload),
             "history:picker" => Ok(Command::HistoryPickerToggle),
             "workflow:picker" => Ok(Command::WorkflowPickerToggle),
             "terminal:send_sigint" => Ok(Command::TerminalSendSigint),
@@ -1288,6 +1292,7 @@ mod tests {
             Command::BlockExportSessionJson,
             Command::PaneSwap,
             Command::HistoryPickerToggle,
+            Command::UiHistoryReload,
             Command::WorkflowPickerToggle,
             Command::AiChatToggle,
             Command::TaskToggle,

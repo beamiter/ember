@@ -594,6 +594,18 @@ impl TerminalApp {
         sessions_snapshot_for_persistence(&self.session_manager, &self.tabs)
     }
 
+    pub(super) fn reload_ui_history(&mut self) {
+        let result = self.ui_history_persistence.reload(
+            config::Config::ui_history_path(),
+            &mut self.command_palette,
+            &mut self.search_state,
+        );
+        match result {
+            Ok(()) => self.set_status("Reloaded palette and Find history from disk"),
+            Err(notice) => self.set_status_for(notice, std::time::Duration::from_secs(12)),
+        }
+    }
+
     /// Save palette/search history until the first I/O or recovery failure.
     /// Paused windows keep the original file and a visible recovery notice.
     pub fn save_ui_history(&mut self) {
