@@ -5,6 +5,7 @@
 //! 时可通过 `#[serde(default)]` 平滑兼容。
 
 use crate::keybindings::Command;
+use crate::persistence_file::FileRevision;
 use crate::search::SearchHistoryEntry;
 use serde::{Deserialize, Serialize};
 
@@ -41,9 +42,12 @@ impl Default for HistorySnapshot {
 
 /// Per-window persistence state. A failed load/save pauses later writes until
 /// restart, retaining a recovery notice for the existing status UI.
-pub(crate) struct UiHistoryPersistence {
-    path: Option<std::path::PathBuf>,
-    notice: Option<String>,
+pub(crate) enum UiHistoryPersistence {
+    Ready {
+        path: std::path::PathBuf,
+        revision: FileRevision,
+    },
+    Paused(String),
 }
 
 impl UiHistoryPersistence {
@@ -51,24 +55,18 @@ impl UiHistoryPersistence {
         path: Result<std::path::PathBuf, Box<dyn std::error::Error>>,
     ) -> (HistorySnapshot, Self) {
         match path {
-            Ok(path) => {
-                let (snapshot, notice) = match HistorySnapshot::try_load(&path) {
-                    Ok(snapshot) => (snapshot, None),
-                    Err(error) => (
-                        HistorySnapshot::default(),
-                        Some(Self::recovery_notice(&path, &error)),
-                    ),
-                };
-                (snapshot, Self { path: Some(path), notice })
-            }
+            Ok(path) => match HistorySnapshot::try_load(&path) {
+                Ok((snapshot, revision)) => (snapshot, Self::Ready { path, revision }),
+                Err(error) => (
+                    HistorySnapshot::default(),
+                    Self::Paused(Self::recovery_notice(&path, &error)),
+                ),
+            },
             Err(error) => (
                 HistorySnapshot::default(),
-                Self {
-                    path: None,
-                    notice: Some(crate::review_text::bound_toast_text(format!(
-                        "UI history saving is paused. Check the config directory, then restart Ember. Cannot locate the history file: {error}"
-                    ))),
-                },
+                Self::Paused(crate::review_text::bound_toast_text(format!(
+                    "UI history saving is paused. Check the config directory, then restart Ember. Cannot locate the history file: {error}"
+                ))),
             ),
         }
     }
@@ -81,39 +79,49 @@ impl UiHistoryPersistence {
     }
 
     pub(crate) fn is_paused(&self) -> bool {
-        self.notice.is_some()
+        matches!(self, Self::Paused(_))
     }
 
     pub(crate) fn notice(&self) -> Option<&str> {
-        self.notice.as_deref()
+        match self {
+            Self::Ready { .. } => None,
+            Self::Paused(notice) => Some(notice),
+        }
     }
 
     /// Return a notice only for the first failure. Subsequent events do no I/O
     /// and leave both the recovery notice and the original file unchanged.
     pub(crate) fn save(&mut self, snapshot: &HistorySnapshot) -> Option<&str> {
-        if self.is_paused() {
+        let Self::Ready { path, revision } = self else {
             return None;
-        }
-        let path = self.path.as_ref()?;
-        match snapshot.save(path) {
-            Ok(()) => None,
-            Err(error) => {
-                // An I/O error can occur after atomic rename but before the
-                // directory durability sync. Do not promise that every kind
-                // of save failure left the previous generation untouched.
-                self.notice = Some(crate::review_text::bound_toast_text(format!(
-                    "UI history saving is paused after a save error. Inspect and repair {}, then restart Ember. {error}",
-                    path.display()
-                )));
-                self.notice()
-            }
-        }
+        };
+        let Err(error) = snapshot.save(path, revision) else {
+            return None;
+        };
+        // An I/O error can occur after atomic rename but before directory
+        // sync. Only promise preservation on a pre-publication conflict.
+        let message = if error.kind() == std::io::ErrorKind::AlreadyExists {
+            format!(
+                "UI history saving is paused in this window. Restart Ember to reload the saved history. {error}"
+            )
+        } else {
+            format!(
+                "UI history saving is paused after a save error. Inspect and repair {}, then restart Ember. {error}",
+                path.display()
+            )
+        };
+        *self = Self::Paused(crate::review_text::bound_toast_text(message));
+        self.notice()
     }
 }
 
 impl HistorySnapshot {
     fn decode_current(bytes: &[u8]) -> std::io::Result<Self> {
-        let snapshot: Self = serde_json::from_slice(bytes)
+        // Validate the entire document, including unknown fields that serde
+        // can skip without interpreting their contents as UTF-8.
+        let content = std::str::from_utf8(bytes)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let snapshot: Self = serde_json::from_str(content)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         if snapshot.version != default_version() {
             return Err(std::io::Error::new(
@@ -124,12 +132,13 @@ impl HistorySnapshot {
         Ok(snapshot)
     }
 
-    fn try_load(path: &std::path::Path) -> std::io::Result<Self> {
-        match crate::persistence_file::read_bounded(path, MAX_HISTORY_SNAPSHOT_BYTES) {
-            Ok(content) => Self::decode_current(content.as_bytes()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error),
-        }
+    fn try_load(path: &std::path::Path) -> std::io::Result<(Self, FileRevision)> {
+        let revision = crate::persistence_file::read_revision(path, MAX_HISTORY_SNAPSHOT_BYTES)?;
+        let snapshot = match revision.bytes() {
+            Some(bytes) => Self::decode_current(bytes)?,
+            None => Self::default(),
+        };
+        Ok((snapshot, revision))
     }
 
     /// Compatibility view for callers that do not own persistence state.
@@ -137,19 +146,20 @@ impl HistorySnapshot {
     /// load is visible and cannot cause repeated failed saves.
     #[cfg(test)]
     pub fn load(path: &std::path::Path) -> Self {
-        Self::try_load(path).unwrap_or_default()
+        Self::try_load(path)
+            .map(|(snapshot, _)| snapshot)
+            .unwrap_or_default()
     }
 
     /// 原子写入(临时文件 + fsync + rename),失败返回 Err 由调用方决定如何提示。
-    pub fn save(&self, path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    fn save(&self, path: &std::path::Path, revision: &mut FileRevision) -> std::io::Result<()> {
         if self.version != default_version() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("unsupported UI history version {}", self.version),
-            )
-            .into());
+            ));
         }
-        let json = serde_json::to_string_pretty(self)?;
+        let json = serde_json::to_vec_pretty(self)?;
         if json.len() as u64 > MAX_HISTORY_SNAPSHOT_BYTES {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::FileTooLarge,
@@ -157,30 +167,19 @@ impl HistorySnapshot {
                     "serialized UI history is {} bytes; limit is {MAX_HISTORY_SNAPSHOT_BYTES}",
                     json.len()
                 ),
-            )
-            .into());
+            ));
         }
-        // Startup falls back to empty UI state after a failed load. A later
-        // search/palette edit must not overwrite the only recoverable bytes,
-        // including a snapshot produced by a newer application version.
-        let revision = crate::persistence_file::read_revision(path, MAX_HISTORY_SNAPSHOT_BYTES)?;
-        if let Some(bytes) = revision.bytes() {
-            Self::decode_current(bytes).map_err(|error| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "refusing to overwrite unreadable UI history {}: {error}",
-                        path.display()
-                    ),
-                )
-            })?;
+        // Closing an empty search or repeating a command often changes
+        // nothing. A no-op does not adopt any intervening external edits.
+        if revision.bytes() == Some(json.as_slice()) {
+            return Ok(());
         }
-        // Validate and replace the same generation under the directory lock;
-        // a concurrent edit between the read and publication is a conflict.
-        crate::persistence_file::write_atomic_if_unchanged(
+        // Compare under the directory lock against this window's last
+        // successful load/save, never against a freshly observed generation.
+        *revision = crate::persistence_file::write_atomic_if_unchanged(
             path,
-            json.as_bytes(),
-            &revision,
+            &json,
+            revision,
             MAX_HISTORY_SNAPSHOT_BYTES,
         )?;
         Ok(())
@@ -257,15 +256,17 @@ mod tests {
         };
 
         let write = |path: &std::path::Path, query_len: usize| {
-            snapshot(query_len).save(path).unwrap();
+            snapshot(query_len)
+                .save(path, &mut FileRevision::Missing)
+                .unwrap();
             std::fs::metadata(path).unwrap().len()
         };
 
         let over = root.0.join("over.json");
         write_private(&over, b"last-good").unwrap();
         assert!(snapshot(MAX_HISTORY_SNAPSHOT_BYTES as usize + 1)
-            .save(&over)
-            .is_err());
+            .save(&over, &mut FileRevision::Missing)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::FileTooLarge));
         assert_eq!(std::fs::read(&over).unwrap(), b"last-good");
 
         // A hostile externally-created valid document over the limit is also
@@ -289,7 +290,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_or_future_load_cannot_be_overwritten_by_the_next_history_save() {
+    fn malformed_or_future_files_created_after_startup_are_preserved() {
         let root = TestDir::new("preserve-rejected");
         for (name, bytes) in [
             ("malformed.json", "{\"version\":1,\"search_history\":["),
@@ -299,12 +300,92 @@ mod tests {
             ),
         ] {
             let path = root.0.join(name);
+            let (snapshot, mut window) = UiHistoryPersistence::restore(Ok(path.clone()));
             write_private(&path, bytes).unwrap();
-            let _ = HistorySnapshot::load(&path);
-            let error = HistorySnapshot::default().save(&path);
-            assert!(error.is_err(), "must refuse to replace {name}");
+            assert!(
+                window.save(&snapshot).is_some(),
+                "must refuse to replace {name}"
+            );
             assert_eq!(std::fs::read(&path).unwrap(), bytes.as_bytes());
         }
+    }
+
+    #[test]
+    fn stale_window_cannot_erase_another_windows_history() {
+        let root = TestDir::new("window-conflict");
+        for existing in [false, true] {
+            let path = root.0.join(format!("history-{existing}.json"));
+            if existing {
+                write_private(&path, b"{}").unwrap();
+            }
+            let (mut first, mut primary) = UiHistoryPersistence::restore(Ok(path.clone()));
+            let (mut second, mut stale) = UiHistoryPersistence::restore(Ok(path.clone()));
+
+            // Each successful save must advance the primary's baseline.
+            first.recent_commands.push(Command::EditCopy);
+            assert!(primary.save(&first).is_none());
+            first.recent_commands.insert(0, Command::EditPaste);
+            assert!(primary.save(&first).is_none());
+            let latest = std::fs::read(&path).unwrap();
+            assert_eq!(latest, serde_json::to_vec_pretty(&first).unwrap());
+
+            second.recent_commands.push(Command::SearchOpen);
+            let notice = stale.save(&second).unwrap();
+            assert!(notice.contains("changed outside this window"));
+            assert!(stale.is_paused());
+            assert!(stale.save(&second).is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), latest);
+
+            let (loaded, restarted) = UiHistoryPersistence::restore(Ok(path));
+            assert!(!restarted.is_paused());
+            assert_eq!(loaded.recent_commands, first.recent_commands);
+        }
+    }
+
+    #[test]
+    fn a_stale_save_cannot_recreate_deleted_history() {
+        let root = TestDir::new("window-deleted");
+        let path = root.0.join("ui_history.json");
+        write_private(&path, br#"{"recent_commands":["EditCopy"]}"#).unwrap();
+        let (mut snapshot, mut window) = UiHistoryPersistence::restore(Ok(path.clone()));
+        std::fs::remove_file(&path).unwrap();
+        snapshot.recent_commands.insert(0, Command::EditPaste);
+        assert!(window.save(&snapshot).is_some());
+        assert!(window.is_paused());
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identical_history_skips_atomic_replacement() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = TestDir::new("window-noop");
+        let path = root.0.join("ui_history.json");
+        let (mut snapshot, mut window) = UiHistoryPersistence::restore(Ok(path.clone()));
+        snapshot.recent_commands.push(Command::EditCopy);
+        assert!(window.save(&snapshot).is_none());
+        let original = std::fs::File::open(&path).unwrap();
+        let inode = original.metadata().unwrap().ino();
+        assert!(window.save(&snapshot).is_none());
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+
+        // A later real edit still uses atomic replacement.
+        snapshot.recent_commands.insert(0, Command::EditPaste);
+        assert!(window.save(&snapshot).is_none());
+        assert_ne!(std::fs::metadata(&path).unwrap().ino(), inode);
+    }
+
+    #[test]
+    fn unknown_fields_still_require_valid_utf8() {
+        let root = TestDir::new("unknown-utf8");
+        let path = root.0.join("ui_history.json");
+        let original = b"{\"unknown\":\"\xff\"}";
+        write_private(&path, original).unwrap();
+        let (snapshot, mut window) = UiHistoryPersistence::restore(Ok(path.clone()));
+        assert!(window.is_paused());
+        assert!(window.save(&snapshot).is_none());
+        assert_eq!(std::fs::read(path).unwrap(), original);
     }
 
     #[test]
@@ -427,7 +508,7 @@ mod tests {
                 timestamp: "1970-01-01".to_string(),
             }],
         };
-        snapshot.save(&path).unwrap();
+        snapshot.save(&path, &mut FileRevision::Missing).unwrap();
 
         let loaded = HistorySnapshot::load(&path);
         assert_eq!(loaded.search_history.len(), 1);

@@ -113,8 +113,8 @@ fn validate_unix_identity(link_count: u64, owner: u32, effective_user: u32) -> i
     Ok(())
 }
 
-/// Read one owned regular UTF-8 file without ever consuming more than the
-/// caller's limit plus the single byte needed to detect growth.
+/// Capture the exact bytes of one owned regular file, including non-UTF-8
+/// data. Read at most one byte beyond the limit to detect concurrent growth.
 pub(crate) fn read_revision(path: &Path, max_bytes: u64) -> io::Result<FileRevision> {
     let file = match open_owned_regular(path) {
         Ok(file) => file,
@@ -135,20 +135,19 @@ pub(crate) fn read_revision(path: &Path, max_bytes: u64) -> io::Result<FileRevis
         return Err(oversize_error(path, bytes.len() as u64, max_bytes));
     }
 
-    Ok(FileRevision::from_bytes(&bytes))
+    Ok(FileRevision::Present(bytes.into_boxed_slice()))
 }
 
 /// Read one owned regular UTF-8 file without ever consuming more than the
 /// caller's limit plus the single byte needed to detect growth.
 pub(crate) fn read_bounded(path: &Path, max_bytes: u64) -> io::Result<String> {
-    let revision = read_revision(path, max_bytes)?;
-    let bytes = revision.bytes().ok_or_else(|| {
-        io::Error::new(
+    let FileRevision::Present(bytes) = read_revision(path, max_bytes)? else {
+        return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("persistence file {} does not exist", path.display()),
-        )
-    })?;
-    String::from_utf8(bytes.to_vec()).map_err(|_| {
+        ));
+    };
+    String::from_utf8(bytes.into_vec()).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("persistence file {} is not valid UTF-8", path.display()),
