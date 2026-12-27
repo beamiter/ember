@@ -8625,6 +8625,30 @@ printf genuine
         assert_eq!(std::fs::read(&src).unwrap(), b"short");
     }
 
+    fn pack_with_tar_shim(src: &Path, shim: &Path, archive: &Path) -> io::Result<()> {
+        // A parallel test can fork while the shim is being written. Its child
+        // briefly holds the writable descriptor, so exec fails before the
+        // shim can mutate the fixture. Never retry a script that ran.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match pack_upload_directory_with(
+                src,
+                shim,
+                std::fs::File::create(archive)?,
+                MAX_TRANSFER_BYTES,
+                TransferControl::default(),
+            ) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::ExecutableFileBusy
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                result => return result,
+            }
+        }
+    }
+
     #[test]
     fn directory_pack_keeps_the_opened_root_and_literal_top_level_name() {
         use std::os::unix::fs::PermissionsExt;
@@ -8649,16 +8673,7 @@ printf genuine
         .unwrap();
         std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
         let archive = dir.join("archive.tar");
-        let file = std::fs::File::create(&archive).unwrap();
-
-        pack_upload_directory_with(
-            &src,
-            &shim,
-            file,
-            MAX_TRANSFER_BYTES,
-            TransferControl::default(),
-        )
-        .unwrap();
+        pack_with_tar_shim(&src, &shim, &archive).unwrap();
 
         let extracted = dir.join("extracted");
         std::fs::create_dir(&extracted).unwrap();
@@ -8704,18 +8719,12 @@ printf genuine
         let archive = dir.join("archive.tar");
         let spawned = AtomicBool::new(false);
 
-        let error = pack_upload_directory_with(
-            &src,
-            &shim,
-            std::fs::File::create(&archive).unwrap(),
-            MAX_TRANSFER_BYTES,
-            TransferControl::default(),
-        )
-        .and_then(|()| {
-            spawned.store(true, Ordering::Relaxed);
-            Err::<(), _>(io::Error::other("remote untar must not start"))
-        })
-        .expect_err("a changing local tree must not become an upload archive");
+        let error = pack_with_tar_shim(&src, &shim, &archive)
+            .and_then(|()| {
+                spawned.store(true, Ordering::Relaxed);
+                Err::<(), _>(io::Error::other("remote untar must not start"))
+            })
+            .expect_err("a changing local tree must not become an upload archive");
 
         assert!(
             error.to_string().contains("changed while being archived"),
