@@ -3,6 +3,7 @@
 use crate::{
     codex_preview::{
         foreground_codex, open_system, Action, Feedback, Poll, Preview, Queue, Resume, Target,
+        ZoomProfile,
     },
     session::Session,
     session_manager::{ProtocolResponseSender, SessionInputBarriers},
@@ -674,7 +675,7 @@ impl TerminalApp {
                     );
                 }
                 Some(Target::System(path)) => {
-                    if let Err(error) = open_system(&path) {
+                    if let Err(error) = open_system(&path, ZoomProfile::Percent) {
                         self.set_status(format!("Could not open Codex preview: {error}"));
                     }
                     return;

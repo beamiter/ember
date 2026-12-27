@@ -16,7 +16,7 @@ use jterm_core::codex_conversation;
 mod codex_gui;
 #[cfg(unix)]
 mod codex_ide_panel;
-mod codex_preview;
+use jterm_core::codex_preview;
 mod codex_scroll;
 mod color;
 mod command_correction;

@@ -12,9 +12,7 @@ mod agent_cli;
 pub mod block_mode;
 pub mod bottom_bar;
 pub mod clipboard;
-// The library stores a session's collection. The native binary handles gestures.
-#[allow(dead_code)]
-mod codex_preview;
+use jterm_core::codex_preview;
 mod codex_scroll;
 pub mod color;
 pub mod command_palette;
