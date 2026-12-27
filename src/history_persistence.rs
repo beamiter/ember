@@ -265,6 +265,7 @@ mod tests {
             query,
             is_regex: false,
             case_sensitive: false,
+            whole_word: false,
             timestamp: "1970-01-01".to_string(),
         };
         let snapshot = |query_len: usize| HistorySnapshot {
@@ -395,6 +396,10 @@ mod tests {
         search.history_prev();
         assert_eq!(search.query, "remote");
         assert!(search.use_regex && search.case_sensitive);
+        assert!(
+            !search.whole_word,
+            "legacy history keeps substring matching"
+        );
         search.history_next();
         assert_eq!(search.query, "local");
         assert!(!search.use_regex && !search.case_sensitive);
@@ -611,6 +616,7 @@ mod tests {
                 query: "needle".to_string(),
                 is_regex: false,
                 case_sensitive: false,
+                whole_word: true,
                 timestamp: "1970-01-01".to_string(),
             }],
         };
@@ -619,6 +625,7 @@ mod tests {
         let loaded = HistorySnapshot::load(&path);
         assert_eq!(loaded.search_history.len(), 1);
         assert_eq!(loaded.search_history[0].query, "needle");
+        assert!(loaded.search_history[0].whole_word);
     }
 
     #[cfg(unix)]
@@ -636,6 +643,7 @@ mod tests {
                 query: "must-not-load".to_string(),
                 is_regex: false,
                 case_sensitive: false,
+                whole_word: false,
                 timestamp: "1970-01-01".to_string(),
             }],
         };

@@ -239,21 +239,12 @@ impl SearchAndReplaceEngine {
         options: &ReplaceOptions,
         limit: usize,
     ) -> Result<(String, usize), String> {
-        use regex::RegexBuilder;
-
-        let effective = if config.whole_word {
-            // Test only the text outside the match, as is_whole_word does.
-            // A standalone --help or C++ can begin or end with punctuation.
-            format!(r"\b{{start-half}}(?:{pattern})\b{{end-half}}")
-        } else {
-            pattern.to_string()
-        };
-
-        let regex = RegexBuilder::new(&effective)
-            .case_insensitive(!config.case_sensitive)
-            .multi_line(config.multi_line)
-            .build()
-            .map_err(crate::search::safe_regex_error)?;
+        let regex = compile_regex(
+            pattern,
+            config.case_sensitive,
+            config.whole_word,
+            config.multi_line,
+        )?;
 
         let mut result = String::with_capacity(text.len().min(limit));
         let mut count = 0;
@@ -294,7 +285,44 @@ impl SearchAndReplaceEngine {
     }
 }
 
-fn is_word_char(c: char) -> bool {
+/// Find and Replace share the same boundaries. Test the text outside the
+/// match so terms such as --help or C++ can start or end with punctuation.
+pub(crate) fn compile_regex(
+    pattern: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+    multi_line: bool,
+) -> Result<regex::Regex, String> {
+    let bounded;
+    let effective = if whole_word {
+        // Check the original grouping first. Wrapping an invalid expression
+        // such as "a)|(?:z" would otherwise accidentally make it valid.
+        let parsed = regex_syntax::ast::parse::Parser::new()
+            .parse_with_comments(pattern)
+            .map_err(crate::search::safe_regex_error)?;
+        // A trailing comment under (?x) must end before the closing group.
+        let separator = if parsed
+            .comments
+            .last()
+            .is_some_and(|c| c.span.end.offset == pattern.len())
+        {
+            "\n"
+        } else {
+            ""
+        };
+        bounded = format!(r"\b{{start-half}}(?:{pattern}{separator})\b{{end-half}}");
+        &bounded
+    } else {
+        pattern
+    };
+    regex::RegexBuilder::new(effective)
+        .case_insensitive(!case_sensitive)
+        .multi_line(multi_line)
+        .build()
+        .map_err(crate::search::safe_regex_error)
+}
+
+pub(crate) fn is_word_char(c: char) -> bool {
     if c.is_ascii() {
         return c.is_ascii_alphanumeric() || c == '_';
     }
@@ -307,7 +335,7 @@ fn is_word_char(c: char) -> bool {
 
 /// True when `text[start..end]` is bounded by non-word characters (or the ends
 /// of the string), i.e. it forms a whole word.
-fn is_whole_word(text: &str, start: usize, end: usize) -> bool {
+pub(crate) fn is_whole_word(text: &str, start: usize, end: usize) -> bool {
     let before_ok = text[..start]
         .chars()
         .next_back()
@@ -729,6 +757,21 @@ mod tests {
 
         assert_eq!(count, 2);
         assert_eq!(result, "hi world hi");
+    }
+
+    #[test]
+    fn word_regex_respects_grouping_comments_and_capture_numbers() {
+        assert!(compile_regex("a)|(?:z", true, true, false).is_err());
+        let re =
+            compile_regex(r"(?x)(C\+\+|--help) # language or flag", true, true, false).unwrap();
+        let text = "C++17 --help-me NotC++ C++ --help2";
+        assert_eq!(
+            re.replace_all(text, "<$1>"),
+            "C++17 <--help>-me NotC++ <C++> --help2"
+        );
+        let hash = compile_regex(r"C#", true, true, false).unwrap();
+        assert!(hash.is_match("C#"));
+        assert!(!hash.is_match("C#code"));
     }
 
     #[test]

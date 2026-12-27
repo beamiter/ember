@@ -1469,9 +1469,18 @@ Defaults include:
 | Help | `Ctrl+Shift+/` |
 | Debug overlay | `F12` |
 
-In Find (`Ctrl+Shift+F`), the selected result follows its row when nearby
-lines move. If the row is deleted or the terminal switches screens, use
-Next or Previous to pick a fresh result. With native grapheme handling on,
+In Find (`Ctrl+Shift+F`), turn on **Word** to match a standalone term.
+For example, `port` matches `port=8080` and skips `airport` and `port_id`.
+The filter checks the characters outside the match, so it also works with
+punctuation in terms like `C++` and `--help`. Combine it with **Aa** for
+case sensitivity or `.*` for regular expressions. Use Up and Down in the
+query field to recall a query with its options or return to your draft.
+
+Find matches within a single terminal row. **Word** checks the neighboring
+characters across soft wraps, so wrapping `port_id` after `port` still
+excludes it. The selected result follows its row when nearby lines move.
+If the row is deleted or the terminal switches screens, use Next or Previous
+to pick a fresh result. With native grapheme handling on,
 Find searches the original text in live rows and scrollback. Matching part of a
 combined character highlights the whole cell, including both columns of a wide
 glyph. Command output capture, Block Search and saved screen snapshots also

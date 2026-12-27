@@ -187,18 +187,29 @@ fn refocus_find_query(ctx: &egui::Context, id: egui::Id) {
     ctx.memory_mut(|memory| memory.request_focus(id));
 }
 
-fn find_option_control(
+/// Keep mode changes in the query editor's focus and selection scope.
+fn find_mode_controls(
     ui: &mut egui::Ui,
-    selected: bool,
-    label: &str,
-    tooltip: &str,
     query: &egui::Response,
-) -> egui::Response {
-    let response = ui.selectable_label(selected, label).on_hover_text(tooltip);
-    if response.clicked() {
-        refocus_find_query(&query.ctx, query.id);
-    }
-    response
+    state: &mut crate::search::SearchState,
+) -> [egui::Response; 3] {
+    [
+        (&mut state.case_sensitive, "Aa", "Match case"),
+        (&mut state.use_regex, ".*", "Regular expression"),
+        (
+            &mut state.whole_word,
+            "Word",
+            "Match whole words, including terms like C++ and --help",
+        ),
+    ]
+    .map(|(enabled, label, tooltip)| {
+        let response = ui.selectable_label(*enabled, label).on_hover_text(tooltip);
+        if response.clicked() {
+            *enabled = !*enabled;
+            refocus_find_query(&query.ctx, query.id);
+        }
+        response
+    })
 }
 
 fn history_picker_rect(screen: egui::Rect) -> egui::Rect {
@@ -4389,30 +4400,10 @@ impl TerminalApp {
                             find_query_edit(ui, &mut self.search_state.query, refocus);
                         self.find_query_focus_id = Some(search_response.id);
 
-                        // Aa / .* 切换按钮:用 selectable_label 表达 on/off 状态。
-                        // 切换后需要立刻按新选项重新搜索,否则用户看不到效果。
-                        let case_btn = find_option_control(
-                            ui,
-                            self.search_state.case_sensitive,
-                            "Aa",
-                            "Match case",
-                            &search_response,
-                        );
-                        if case_btn.clicked() {
-                            self.search_state.case_sensitive = !self.search_state.case_sensitive;
-                        }
-                        let regex_btn = find_option_control(
-                            ui,
-                            self.search_state.use_regex,
-                            ".*",
-                            "Regular expression",
-                            &search_response,
-                        );
-                        if regex_btn.clicked() {
-                            self.search_state.use_regex = !self.search_state.use_regex;
-                        }
-
-                        if search_response.changed() || case_btn.clicked() || regex_btn.clicked() {
+                        let controls =
+                            find_mode_controls(ui, &search_response, &mut self.search_state);
+                        if search_response.changed() || controls.iter().any(egui::Response::clicked)
+                        {
                             if search_response.changed() {
                                 let query = std::mem::take(&mut self.search_state.query);
                                 self.search_state.set_query(query);
@@ -6861,7 +6852,7 @@ mod tests {
         ctx: &egui::Context,
         query: &mut String,
         events: Vec<egui::Event>,
-    ) -> (egui::Id, [egui::Rect; 3], [bool; 2]) {
+    ) -> (egui::Id, [egui::Rect; 4], [bool; 3]) {
         let mut result = None;
         run_frame(
             ctx,
@@ -6872,13 +6863,13 @@ mod tests {
             |ui| {
                 ui.horizontal(|ui| {
                     let input = find_query_edit(ui, query, false);
-                    let case = find_option_control(ui, false, "Aa", "Match case", &input);
-                    let regex = find_option_control(ui, false, ".*", "Regular expression", &input);
+                    let mut state = crate::search::SearchState::new();
+                    let [case, regex, word] = find_mode_controls(ui, &input, &mut state);
                     let outside = ui.button("Other control");
                     result = Some((
                         input.id,
-                        [case.rect, regex.rect, outside.rect],
-                        [case.clicked(), regex.clicked()],
+                        [case.rect, regex.rect, word.rect, outside.rect],
+                        [state.case_sensitive, state.use_regex, state.whole_word],
                     ));
                 });
             },
@@ -7019,7 +7010,7 @@ mod tests {
 
     #[test]
     fn find_options_restore_native_focus_and_directed_unicode_selection() {
-        for control in 0..2 {
+        for control in 0..3 {
             for (start, end) in [(2, 2), (1, 3), (3, 1)] {
                 let ctx = egui::Context::default();
                 let mut query = "a界🙂z".to_owned();
@@ -7042,7 +7033,7 @@ mod tests {
                         ],
                     );
                     if !pressed {
-                        assert!(clicked[control]);
+                        assert_eq!(clicked, std::array::from_fn(|i| i == control));
                     } else {
                         find_focus_frame(&ctx, &mut query, vec![]);
                         find_focus_frame(&ctx, &mut query, vec![]);
@@ -7092,7 +7083,7 @@ mod tests {
 
     #[test]
     fn find_options_allow_keyboard_activation_then_resume_query_editing() {
-        for control in 0..2 {
+        for control in 0..3 {
             let ctx = egui::Context::default();
             let mut query = "a界🙂z".to_owned();
             let (id, _, _) = find_focus_frame(&ctx, &mut query, vec![]);
@@ -7111,7 +7102,7 @@ mod tests {
                 &mut query,
                 vec![find_focus_key(egui::Key::Space, false)],
             );
-            assert!(clicked[control]);
+            assert_eq!(clicked, std::array::from_fn(|i| i == control));
             assert!(ctx.memory(|m| m.has_focus(id)));
             assert_eq!(
                 egui::TextEdit::load_state(&ctx, id)
@@ -7177,7 +7168,7 @@ mod tests {
         assert!(!ctx.memory(|m| m.has_focus(id)));
         seed_find_cursor(&ctx, id, 2, 2);
         for pressed in [true, false] {
-            let pos = rects[2].center();
+            let pos = rects[3].center();
             find_focus_frame(
                 &ctx,
                 &mut query,
