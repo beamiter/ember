@@ -293,6 +293,8 @@ impl HistoryPickerState {
             .results
             .get(self.selected)
             .map(|&i| self.entries[i].clone());
+        // A refresh may remove the command an earlier Enter targeted.
+        self.confirm_requested = false;
         self.entries = snapshot.value.records.clone();
         sanitize_entries(&mut self.entries);
         self.rebuild_results(false);
@@ -469,8 +471,20 @@ impl HistoryPickerState {
             return;
         }
         self.show_page(start);
-        self.needs_focus = true;
-        self.confirm_requested = false;
+        self.select_first();
+    }
+
+    /// Jump over all intermediate pages, including a partial last page.
+    pub fn jump_to_boundary(&mut self, last: bool) {
+        if self.loading || self.ranked.is_empty() {
+            return;
+        }
+        let position = if last { self.ranked.len() - 1 } else { 0 };
+        let start = position / MAX_RESULTS * MAX_RESULTS;
+        if start != self.page_start {
+            self.show_page(start);
+        }
+        self.select_by_keyboard(position - start);
     }
 
     /// The input prepass records intent; the renderer confirms only after
@@ -494,59 +508,45 @@ impl HistoryPickerState {
         }
     }
 
-    pub fn select_next(&mut self) {
-        let len = self.results.len();
-        self.selected = if len == 0 {
-            0
-        } else {
-            (self.selected + 1) % len
-        };
-        self.scroll_to_selected = len > 0;
-        self.needs_focus = true;
-    }
-
-    pub fn select_prev(&mut self) {
-        let len = self.results.len();
-        self.selected = if len == 0 {
-            0
-        } else if self.selected == 0 {
-            len - 1
-        } else {
-            self.selected - 1
-        };
-        self.scroll_to_selected = len > 0;
-        self.needs_focus = true;
-    }
-
-    pub fn select_page(&mut self, delta: isize) {
-        let len = self.results.len();
-        if len == 0 {
-            self.selected = 0;
+    fn select_by_keyboard(&mut self, index: usize) {
+        if self.loading || self.results.is_empty() {
             return;
         }
-        self.selected = if delta >= 0 {
-            self.selected.saturating_add(delta as usize).min(len - 1)
-        } else {
-            self.selected.saturating_sub(delta.unsigned_abs())
-        };
+        // A navigation key after Enter in one batch cannot confirm the
+        // replacement row. A subsequent Enter can confirm it normally.
+        self.confirm_requested = false;
+        self.selected = index;
         self.scroll_to_selected = true;
         self.needs_focus = true;
     }
 
+    pub fn select_next(&mut self) {
+        let next = self.selected + 1;
+        self.select_by_keyboard(if next < self.results.len() { next } else { 0 });
+    }
+
+    pub fn select_prev(&mut self) {
+        self.select_by_keyboard(if self.selected == 0 {
+            self.results.len().saturating_sub(1)
+        } else {
+            self.selected - 1
+        });
+    }
+
+    pub fn select_page(&mut self, delta: isize) {
+        self.select_by_keyboard(
+            self.selected
+                .saturating_add_signed(delta)
+                .min(self.results.len().saturating_sub(1)),
+        );
+    }
+
     pub fn select_first(&mut self) {
-        if !self.results.is_empty() {
-            self.selected = 0;
-            self.scroll_to_selected = true;
-            self.needs_focus = true;
-        }
+        self.select_by_keyboard(0);
     }
 
     pub fn select_last(&mut self) {
-        if !self.results.is_empty() {
-            self.selected = self.results.len() - 1;
-            self.scroll_to_selected = true;
-            self.needs_focus = true;
-        }
+        self.select_by_keyboard(self.results.len().saturating_sub(1));
     }
 
     pub fn selected_command(&self) -> Option<String> {
@@ -664,7 +664,9 @@ mod tests {
         });
         snapshot.revision = 6;
         snapshot.error = None;
+        picker.request_confirm();
         assert!(picker.apply_library_snapshot(&snapshot));
+        assert!(!picker.take_confirm_request());
         assert_eq!(picker.selected, 0);
         assert_eq!(picker.selected_command().as_deref(), Some("second"));
         assert!(!picker.tail_truncated());
@@ -1128,6 +1130,18 @@ mod tests {
                 expected.sort_by_key(|&(score, _)| std::cmp::Reverse(score));
                 assert_eq!(picker.match_count(), expected.len());
                 assert_eq!(picker.visible_range().start, 0);
+                picker.jump_to_boundary(true);
+                assert_eq!(picker.visible_range().end, expected.len());
+                assert_eq!(
+                    picker.results.get(picker.selected),
+                    expected.last().map(|(_, i)| i)
+                );
+                picker.jump_to_boundary(false);
+                assert_eq!(picker.visible_range().start, 0);
+                assert_eq!(
+                    picker.results.get(picker.selected),
+                    expected.first().map(|(_, i)| i)
+                );
                 picker.change_page(false);
                 for (page, rows) in expected.chunks(MAX_RESULTS).enumerate() {
                     assert_eq!(picker.visible_range().start, page * MAX_RESULTS);
@@ -1170,7 +1184,11 @@ mod tests {
         let path = PathBuf::from("/history.jsonl");
         picker.begin_loading(path.clone(), 0);
         picker.change_page(true);
+        picker.jump_to_boundary(true);
+        picker.select_next();
+        picker.select_first();
         assert_eq!(picker.visible_range().start, 0);
+        assert_eq!(picker.filtered()[picker.selected], &selected);
         let mut records = history;
         records.insert(0, record("cargo test", Some("/work/new"), 1));
         let snapshot = jterm_core::workflows::RefreshSnapshot {

@@ -446,7 +446,8 @@ fn draw_history_picker(
                                     range.end
                                 ))
                                 .truncate(),
-                            );
+                            )
+                            .on_hover_text("First or last match (Alt+Home / Alt+End)");
                         } else {
                             ui.label(if count == 1 {
                                 "1 match".to_owned()
@@ -556,7 +557,11 @@ fn draw_history_picker(
 
                 // 底部提示：Enter 只回填，不执行
                 ui.separator();
-                let hint = if ui.available_width() >= 500.0 {
+                let hint = if ui.available_width() >= 620.0
+                    && state.match_count() > crate::history_picker::MAX_RESULTS
+                {
+                    "Enter Fill at Prompt · F2 Failed · Alt+PgUp/PgDn Page · Alt+Home/End First/Last · Esc Cancel"
+                } else if ui.available_width() >= 500.0 {
                     "Enter Fill at Prompt · F2 Failed · Alt+PgUp/PgDn Page · Esc Cancel"
                 } else {
                     "Enter Fill at Prompt · Esc Cancel"
@@ -572,21 +577,22 @@ fn draw_history_picker(
             });
     }
 
-    if let Some(index) = hovered_history_index {
-        state.select_hovered(index);
-    }
     if retry_requested {
         return Some(HistoryPickerAction::Retry);
     }
+    // Text edits above may change the matches. Hovering a different row in
+    // this same frame must not retarget the keyboard's confirmation.
     if state.take_confirm_request() {
-        Some(
+        return Some(
             state
                 .selected_command()
                 .map_or(HistoryPickerAction::Close, HistoryPickerAction::Fill),
-        )
-    } else {
-        accepted_history_command.map(HistoryPickerAction::Fill)
+        );
     }
+    if let Some(index) = hovered_history_index {
+        state.select_hovered(index);
+    }
+    accepted_history_command.map(HistoryPickerAction::Fill)
 }
 
 fn workflow_frame(_current_theme: &theme::Theme) -> egui::Frame {
@@ -8681,6 +8687,26 @@ mod tests {
         );
         frame(&mut state, vec![]);
         assert_eq!(state.selected, 1);
+
+        state.request_confirm();
+        let mut action = None;
+        run_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 640.0),
+                )),
+                events: vec![egui::Event::PointerMoved(pointer + egui::vec2(1.0, 0.0))],
+                ..Default::default()
+            },
+            |_ui| action = draw_history_picker(&ctx, &mut state, &theme),
+        );
+        assert_eq!(
+            action,
+            Some(HistoryPickerAction::Fill("second".into())),
+            "incidental pointer motion cannot retarget a keyboard confirmation"
+        );
     }
 
     #[test]

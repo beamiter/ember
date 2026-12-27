@@ -7554,7 +7554,7 @@ impl eframe::App for TerminalApp {
             let history_picker_owned_input = !agent_sessions_owned_input
                 && !palette_owned_input
                 && !block_search_owned_input
-                && self.handle_history_picker_input();
+                && self.handle_history_picker_input(ctx);
             // 工作流选择器与参数对话框同理。
             let workflow_picker_owned_input = !agent_sessions_owned_input
                 && !palette_owned_input

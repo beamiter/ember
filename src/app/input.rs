@@ -202,11 +202,19 @@ pub(super) fn route_history_picker_events(
                     if let Some(state) = picker.as_mut() {
                         state.select_prev();
                     }
+                    return false;
                 }
                 egui::Key::ArrowDown => {
                     if let Some(state) = picker.as_mut() {
                         state.select_next();
                     }
+                    return false;
+                }
+                egui::Key::Home | egui::Key::End if *modifiers == egui::Modifiers::ALT => {
+                    if let Some(state) = picker.as_mut() {
+                        state.jump_to_boundary(*key == egui::Key::End);
+                    }
+                    return false;
                 }
                 egui::Key::F2 if modifiers.is_none() => {
                     if !repeat {
@@ -3494,13 +3502,20 @@ impl TerminalApp {
     /// command at the prompt and closes — it never executes; Escape closes.
     /// Returns whether the picker owned this frame's input; it never requests
     /// a viewport close.
-    pub fn handle_history_picker_input(&mut self) -> bool {
+    pub fn handle_history_picker_input(&mut self, ctx: &egui::Context) -> bool {
+        let before = self.frame_events.len();
         let owned = route_history_picker_events(
             &mut self.history_picker,
             &mut self.prompt_fill_enter_latch,
             &mut self.frame_events,
         );
         if owned {
+            // TextEdit has its own copy of the events. Keep picker navigation
+            // from moving the query caret or a loading Enter from blurring it.
+            // Focused buttons still receive their native activation keys.
+            if self.frame_events.len() != before && ctx.text_edit_focused() {
+                ctx.input_mut(|input| input.events.clone_from(&self.frame_events));
+            }
             // Native identities may still be held even if an aliased logical
             // release ended this frame with an idle egui latch.
             self.native_enter_ownership.claim_pressed();
@@ -5329,6 +5344,8 @@ mod tests {
             (egui::Key::F2, "cmd-1"),
             (egui::Key::PageDown, "cmd-31"),
             (egui::Key::PageUp, "cmd-1"),
+            (egui::Key::End, "cmd-45"),
+            (egui::Key::Home, "cmd-1"),
         ] {
             picker.as_mut().unwrap().request_confirm();
             let mut events = vec![press(key, false)];
@@ -5348,6 +5365,47 @@ mod tests {
     }
 
     #[test]
+    fn history_arrows_after_enter_cannot_retarget_the_pending_fill() {
+        let mut picker = Some(crate::history_picker::HistoryPickerState::new(
+            ["first", "second"]
+                .into_iter()
+                .map(
+                    |command| jterm_core::command_history::CommandHistoryRecord {
+                        command: command.into(),
+                        cwd: None,
+                        exit_code: 0,
+                        end_time_ms: None,
+                    },
+                )
+                .collect(),
+        ));
+        let press = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (before, after, expected, confirmed) in [
+            (egui::Key::Enter, egui::Key::ArrowDown, "second", false),
+            (egui::Key::ArrowUp, egui::Key::Enter, "first", true),
+        ] {
+            let mut events = vec![press(before), press(after)];
+            let mut latch = PromptFillEnterLatch::Idle;
+            assert!(route_history_picker_events(
+                &mut picker,
+                &mut latch,
+                &mut events
+            ));
+            assert_eq!(latch, PromptFillEnterLatch::Held);
+            assert!(events.is_empty());
+            let state = picker.as_mut().unwrap();
+            assert_eq!(state.selected_command().as_deref(), Some(expected));
+            assert_eq!(state.take_confirm_request(), confirmed);
+        }
+    }
+
+    #[test]
     fn closed_history_picker_preserves_terminal_navigation_and_held_enter() {
         let press = |key, modifiers| egui::Event::Key {
             key,
@@ -5360,6 +5418,8 @@ mod tests {
             press(egui::Key::F2, egui::Modifiers::NONE),
             press(egui::Key::PageUp, egui::Modifiers::ALT),
             press(egui::Key::PageDown, egui::Modifiers::ALT),
+            press(egui::Key::Home, egui::Modifiers::ALT),
+            press(egui::Key::End, egui::Modifiers::ALT),
             press(egui::Key::N, egui::Modifiers::CTRL),
             press(egui::Key::P, egui::Modifiers::CTRL),
             press(egui::Key::PageUp, egui::Modifiers::NONE),

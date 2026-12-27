@@ -1483,7 +1483,8 @@ with `F2` to see only commands with a nonzero exit status. The range shows your
 position among all matching records in the loaded history.
 
 - Use **Prev** and **Next** or `Alt+PageUp` and `Alt+PageDown` to move between
-  pages of 15 results. Changing the query or filter returns to the first page.
+  pages of 15 results. Jump to the first or last match with `Alt+Home` or
+  `Alt+End`. Changing the query or filter returns to the first page.
 - Within a page, use the arrow keys or `PageUp` and `PageDown` to select a row.
   Click a row or press `Enter` to fill the prompt for review. The command
   stays unexecuted until you submit it in the shell. Press `Esc` to cancel.
