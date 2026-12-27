@@ -62,6 +62,7 @@ impl GridLine {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FilterError {
     Unavailable,
+    Query,
     Type,
     Source,
     Scheme,
@@ -72,6 +73,7 @@ enum FilterError {
     Filename,
     Directory,
     Line,
+    Column,
 }
 
 #[derive(PartialEq)]
@@ -234,12 +236,12 @@ fn position(value: &str) -> Option<u32> {
 }
 
 #[derive(Clone, Copy)]
-struct LineRange {
+struct PositionRange {
     first: u32,
     last: u32,
 }
 
-impl LineRange {
+impl PositionRange {
     fn single(line: u32) -> Self {
         Self {
             first: line,
@@ -247,8 +249,8 @@ impl LineRange {
         }
     }
 
-    fn parse(text: &str, separator: &str) -> Option<Self> {
-        let Some((first, last)) = text.split_once(separator) else {
+    fn parse(text: &str) -> Option<Self> {
+        let Some((first, last)) = text.split_once('-') else {
             return position(text).map(Self::single);
         };
         let (first, last) = (position(first)?, position(last)?);
@@ -260,23 +262,86 @@ impl LineRange {
     }
 }
 
-struct LineGroup {
+struct PositionGroup {
     exclude: bool,
-    ranges: Vec<LineRange>,
+    ranges: Vec<PositionRange>,
 }
 
-impl LineGroup {
+impl PositionGroup {
     fn parse(list: &str, exclude: bool) -> Option<Self> {
         let ranges = list
             .split([',', '，', '、'])
-            .map(|part| LineRange::parse(part, "-"))
+            .map(PositionRange::parse)
             .collect::<Option<_>>()?;
         Some(Self { exclude, ranges })
     }
 
-    fn matches(&self, lines: Option<LineRange>) -> bool {
-        lines.is_some_and(|span| self.ranges.iter().any(|range| range.overlaps(span)))
-            != self.exclude
+    fn overlaps(&self, span: PositionRange) -> bool {
+        self.ranges.iter().any(|range| range.overlaps(span))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SourceSpan {
+    lines: PositionRange,
+    // Explicit endpoint columns in source order. The final column may
+    // precede the first column when the span crosses a line boundary.
+    columns: Option<(u32, u32)>,
+}
+
+impl SourceSpan {
+    fn point(line: u32, column: Option<u32>) -> Self {
+        Self {
+            lines: PositionRange::single(line),
+            columns: column.map(|c| (c, c)),
+        }
+    }
+
+    // Accept #L7, #L7-L9, #L7C3 and #L7C3-L9C5. A half-specified
+    // column range must never turn into a valid line-only location.
+    fn anchor(text: &str) -> Option<Self> {
+        fn endpoint(value: &str) -> Option<(u32, Option<u32>)> {
+            let value = value.strip_prefix(['l', 'L'])?;
+            match value.split_once(['c', 'C']) {
+                Some((line, column)) => Some((position(line)?, Some(position(column)?))),
+                None => Some((position(value)?, None)),
+            }
+        }
+        let Some((start, end)) = text.split_once('-') else {
+            let (line, column) = endpoint(text)?;
+            return Some(Self::point(line, column));
+        };
+        let (first, start) = endpoint(start)?;
+        let (last, end) = endpoint(end)?;
+        if start.is_some() != end.is_some() || (first, start) > (last, end) {
+            return None;
+        }
+        Some(Self {
+            lines: PositionRange { first, last },
+            columns: start.zip(end),
+        })
+    }
+
+    // For a multi-line span, every interior line covers all columns.
+    // At most two boundary lines need checking, even for a huge range.
+    fn lines_at_columns(self, group: &PositionGroup) -> Option<PositionRange> {
+        let (start, end) = self.columns?;
+        let mut lines = self.lines;
+        if lines.first == lines.last {
+            return group
+                .overlaps(PositionRange {
+                    first: start,
+                    last: end,
+                })
+                .then_some(lines);
+        }
+        if !group.ranges.iter().any(|range| range.last >= start) {
+            lines.first += 1;
+        }
+        if !group.ranges.iter().any(|range| range.first <= end) {
+            lines.last -= 1;
+        }
+        (lines.first <= lines.last).then_some(lines)
     }
 }
 
@@ -284,10 +349,41 @@ impl LineGroup {
 #[derive(Default)]
 struct FileParts {
     name: std::ops::Range<usize>,
-    lines: Option<LineRange>,
+    location: Option<SourceSpan>,
     // Only for shell-escaped spaces. The cached offsets address this key
     // when present, never the original clipboard value.
     unescaped: Option<Box<str>>,
+}
+
+impl FileParts {
+    fn matches_location(&self, lines: &[PositionGroup], columns: &[PositionGroup]) -> bool {
+        let matches_lines = |span: PositionRange| {
+            lines
+                .iter()
+                .all(|group| group.overlaps(span) != group.exclude)
+        };
+        let Some(location) = self.location else {
+            return lines.iter().chain(columns).all(|group| group.exclude);
+        };
+        // Each column predicate must match on the requested lines. In
+        // particular a column on the final line cannot satisfy a query
+        // restricted to the first line, or exclude that line's results.
+        if !matches_lines(location.lines) {
+            return false;
+        }
+        // A column group can only remove the first or last line (or both).
+        // Check each possible subspan once, keeping many filters linear.
+        let mut trimmed = [[None; 2]; 2];
+        trimmed[0][0] = Some(true);
+        columns.iter().all(|group| {
+            let hit = location.lines_at_columns(group).is_some_and(|span| {
+                let first = usize::from(span.first != location.lines.first);
+                let last = usize::from(span.last != location.lines.last);
+                *trimmed[first][last].get_or_insert_with(|| matches_lines(span))
+            });
+            hit != group.exclude
+        })
+    }
 }
 
 fn file_parts(kind: &str, value: &str) -> FileParts {
@@ -308,13 +404,10 @@ fn file_parts(kind: &str, value: &str) -> FileParts {
             path
         };
         let start = path.rfind('/').map_or(0, |slash| slash + 1);
-        let lines = fragment
-            .strip_prefix('l')
-            .filter(|_| start < path.len())
-            .and_then(|range| LineRange::parse(range, "-l"));
+        let location = SourceSpan::anchor(fragment).filter(|_| start < path.len());
         return FileParts {
             name: start..path.len(),
-            lines,
+            location,
             unescaped: None,
         };
     }
@@ -328,30 +421,31 @@ fn file_parts(kind: &str, value: &str) -> FileParts {
     let value = unescaped.as_deref().unwrap_or(value);
     let leaf = value.rsplit(['/', '\\']).next().unwrap_or_default();
     let start = value.len() - leaf.len();
-    let (name, lines) = local_file_parts(leaf);
+    let (name, location) = local_file_parts(leaf);
     FileParts {
         name: start..start + name.len(),
-        lines,
+        location,
         unescaped,
     }
 }
 
-fn local_file_parts(mut leaf: &str) -> (&str, Option<LineRange>) {
-    if let Some((name, fragment)) = leaf.rsplit_once("#l") {
-        if let Some(lines) = LineRange::parse(fragment, "-l") {
+fn local_file_parts(mut leaf: &str) -> (&str, Option<SourceSpan>) {
+    if let Some((name, fragment)) = leaf.rsplit_once('#') {
+        if let Some(span) = SourceSpan::anchor(fragment) {
             return (
                 name,
-                (!name.is_empty() && !name.contains('#')).then_some(lines),
+                (!name.is_empty() && !name.contains('#')).then_some(span),
             );
         }
     }
-    if let Some((name, line)) = diagnostic_location(leaf) {
-        return (name, Some(LineRange::single(line)));
+    if let Some((name, span)) = diagnostic_location(leaf) {
+        return (name, Some(span));
     }
     // Preserve the filename filter's treatment of numeric suffixes, even
     // for tools that report zero. Only complete, positive coordinates supply
     // a line. Never reinterpret a malformed column as the line number.
     let mut line = None;
+    let mut column = None;
     let mut valid = true;
     for _ in 0..2 {
         let Some((name, number)) = leaf.rsplit_once(':') else {
@@ -360,14 +454,19 @@ fn local_file_parts(mut leaf: &str) -> (&str, Option<LineRange>) {
         if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
             break;
         }
+        column = line;
         line = position(number);
         valid &= line.is_some();
         leaf = name;
     }
-    if !valid || leaf.is_empty() || leaf.contains([':', '#', '?']) {
+    if !valid
+        || leaf.is_empty()
+        || leaf.contains([':', '#', '?'])
+        || (column.is_some() && leaf.parse::<IpAddr>().is_ok())
+    {
         line = None;
     }
-    (leaf, line.map(LineRange::single))
+    (leaf, line.map(|line| SourceSpan::point(line, column)))
 }
 
 // The cached leaf offset already excludes URL queries and fragments.
@@ -624,6 +723,10 @@ impl QuickSelect {
             return;
         }
         self.error = None;
+        if query.starts_with('\u{fffd}') {
+            self.error = Some(FilterError::Query);
+            return;
+        }
         if query.trim().is_empty() {
             self.visible.extend(0..self.items.len());
             return;
@@ -646,6 +749,7 @@ impl QuickSelect {
         let mut names = Vec::new();
         let mut directories = Vec::new();
         let mut lines = Vec::new();
+        let mut columns = Vec::new();
         let mut hosts = Vec::new();
         let mut ports = Vec::new();
         let mut rest = query.trim_start();
@@ -733,12 +837,21 @@ impl QuickSelect {
                 ports.push(group);
                 continue;
             }
-            if matches!(field, "line" | "行号") {
-                let Some(group) = LineGroup::parse(list, exclude) else {
-                    self.error = Some(FilterError::Line);
+            let column = matches!(field, "col" | "column" | "列" | "列号");
+            if column || matches!(field, "line" | "行号") {
+                let Some(group) = PositionGroup::parse(list, exclude) else {
+                    self.error = Some(if column {
+                        FilterError::Column
+                    } else {
+                        FilterError::Line
+                    });
                     return;
                 };
-                lines.push(group);
+                if column {
+                    columns.push(group);
+                } else {
+                    lines.push(group);
+                }
                 continue;
             }
             if matches!(field, "ext" | "后缀" | "扩展名") {
@@ -821,6 +934,7 @@ impl QuickSelect {
                 if !extensions.is_empty()
                     || !names.is_empty()
                     || !lines.is_empty()
+                    || !columns.is_empty()
                     || !directories.is_empty()
                 {
                     let file = item
@@ -828,7 +942,7 @@ impl QuickSelect {
                         .get_or_insert_with(|| file_parts(item.kind, value));
                     let value = file.unescaped.as_deref().unwrap_or(value);
                     let leaf = &value[file.name.clone()];
-                    if !lines.iter().all(|group| group.matches(file.lines))
+                    if !file.matches_location(&lines, &columns)
                         || !extensions.iter().all(|group| group.matches(leaf))
                         || directories.iter().any(|&(pattern, exclude)| {
                             directory_matches(item.kind, &value[..file.name.start], pattern)
@@ -858,7 +972,9 @@ impl QuickSelect {
     pub fn filter_error(&self) -> Option<&'static str> {
         match self.error? {
             FilterError::Unavailable => Some("Snapshot unavailable"),
+            FilterError::Query => Some("Invalid filter"),
             FilterError::Line => Some("Invalid line"),
+            FilterError::Column => Some("Invalid column"),
             FilterError::Filename => Some("Invalid filename"),
             FilterError::Directory => Some("Invalid directory"),
             FilterError::Scheme => Some("Invalid scheme"),
@@ -876,7 +992,9 @@ impl QuickSelect {
             FilterError::Unavailable => {
                 Some("Cannot read the displayed terminal. Press F5 to retry.")
             }
+            FilterError::Query => Some("Edit the shortened or invalid filter before copying."),
             FilterError::Line => Some("Try line:7,12-20 or -行号：8-10"),
+            FilterError::Column => Some("Try col:3,5-8 or -列号：9"),
             FilterError::Directory => {
                 Some("Try dir:src or -目录：test* · One directory name per filter")
             }
@@ -1302,14 +1420,16 @@ fn grep_location(token: &str) -> Option<&str> {
 
 // MSVC, Roslyn and tsc print file.ext(line[,column]). Reject malformed
 // positions as a whole so filename filters never strip a partial suffix.
-fn diagnostic_location(leaf: &str) -> Option<(&str, u32)> {
+fn diagnostic_location(leaf: &str) -> Option<(&str, SourceSpan)> {
     let (name, location) = leaf.strip_suffix(')')?.rsplit_once('(')?;
     if !diagnostic_file(name) {
         return None;
     }
-    let (line, column) = location.split_once(',').unwrap_or((location, "1"));
-    position(column)?;
-    Some((name, position(line)?))
+    let (line, column) = match location.split_once(',') {
+        Some((line, column)) => (line, Some(position(column)?)),
+        None => (location, None),
+    };
+    Some((name, SourceSpan::point(position(line)?, column)))
 }
 
 fn windows_path(value: &str) -> bool {
@@ -1406,13 +1526,13 @@ fn classify(value: &str) -> Option<&'static str> {
     }
     // Markdown source links often omit the directory for sibling files.
     // Keep the complete line anchor, without treating a bare #L42 as a path.
-    if let Some((name, range)) = value.split_once("#L") {
+    if let Some((name, range)) = value.split_once('#') {
         if std::path::Path::new(name)
             .extension()
             .is_some_and(|ext| !ext.is_empty())
             && !name.contains([':', '=', '#'])
             && name.parse::<IpAddr>().is_err()
-            && LineRange::parse(range, "-L").is_some()
+            && SourceSpan::anchor(range).is_some()
         {
             return Some("Path");
         }
@@ -1868,6 +1988,139 @@ mod tests {
                 "{query}"
             );
         }
+    }
+
+    #[test]
+    fn column_filters_use_explicit_positions_and_preserve_the_clipboard() {
+        let values = [
+            "src/İtem.RS:12:004",
+            "Program.cs(8,3)",
+            r"C:\My Files\主程序.cs(21)",
+            "README.md#L7C2",
+            "https://host:4/src/Main.rs?x=3#L7C2-L7C5",
+            "sandbox:/mnt/data/table.csv#L5C4",
+            "./src/main.rs:7",
+            "./last.rs:1:4294967295",
+            "./col:word",
+        ];
+        let mut picker = QuickSelect::new();
+        picker.scan(r#"src/İtem.RS:12:004 Program.cs(8,3): error "C:\My Files\主程序.cs(21)" README.md#L7C2 https://host:4/src/Main.rs?x=3#L7C2-L7C5 sandbox:/mnt/data/table.csv#L5C4 ./src/main.rs:7 ./last.rs:1:4294967295 ./col:word"#);
+        assert_eq!(picker.copy_all(), Some(values.join("\n")));
+        for (query, indices) in [
+            ("CoL:04", &[0, 4, 5][..]),
+            ("列号：3、5，7-10", &[1, 4]),
+            ("column:1-3,4 -列：3", &[0, 3, 5]),
+            ("col:3 col:5", &[4]),
+            ("ext:rs col:4 name:i\u{307}tem.rs", &[0]),
+            ("dir:src line:7 col:2", &[4]),
+            ("行号：8 列：3", &[1]),
+            ("-col:1-4294967295", &[2, 6, 8]),
+            ("col:4294967295", &[7]),
+            ("col:1", &[]),
+            ("col:7", &[]),
+            ("「col:word」", &[8]),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), None, "{query}");
+            let hits: Vec<_> = indices.iter().map(|&i| values[i]).collect();
+            assert_eq!(
+                picker.copy_all(),
+                (!hits.is_empty()).then(|| hits.join("\n")),
+                "{query}"
+            );
+            assert_eq!(
+                picker.copy_json(),
+                (!hits.is_empty()).then(|| serde_json::to_string(&hits).unwrap()),
+                "{query}"
+            );
+        }
+        picker.scan("src/next.rs:9:5:let x = 1;");
+        picker.filter("line:9 col:5");
+        assert_eq!(picker.copy_at(0).as_deref(), Some("src/next.rs:9:5"));
+    }
+
+    #[test]
+    fn column_and_line_intersections_respect_multiline_span_edges() {
+        let mut picker = QuickSelect::new();
+        picker.scan("a.rs#L7C8-L9C3 b.rs#L7C8-L8C3 c.rs#L7-L9 ./d.rs#L4294967294C5-L4294967295C1");
+        for (query, expected) in [
+            ("line:7 col:7", None),
+            ("line:7 col:8", Some("a.rs#L7C8-L9C3\nb.rs#L7C8-L8C3")),
+            (
+                "line:7 -col:1-7",
+                Some("a.rs#L7C8-L9C3\nb.rs#L7C8-L8C3\nc.rs#L7-L9"),
+            ),
+            ("line:8 col:4-7", Some("a.rs#L7C8-L9C3")),
+            ("line:8 col:4294967295", Some("a.rs#L7C8-L9C3")),
+            ("line:9 col:3", Some("a.rs#L7C8-L9C3")),
+            ("line:9 col:4", None),
+            ("line:7,9 col:4-7", None),
+            (
+                "line:7 col:8 -col:3 -col:6",
+                Some("a.rs#L7C8-L9C3\nb.rs#L7C8-L8C3"),
+            ),
+            ("line:9 col:3 -col:8 -col:6", Some("a.rs#L7C8-L9C3")),
+            ("line:7-9 col:4-7", Some("a.rs#L7C8-L9C3")),
+            ("line:4294967294 col:1-4", None),
+            (
+                "line:4294967295 col:1",
+                Some("./d.rs#L4294967294C5-L4294967295C1"),
+            ),
+            ("line:4294967295 col:2", None),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.copy_all().as_deref(), expected, "{query}");
+        }
+    }
+
+    #[test]
+    fn columns_never_come_from_ports_missing_or_malformed_coordinates() {
+        let mut picker = QuickSelect::new();
+        picker.scan(concat!(
+            "127.0.0.1:7 127.0.0.1:2:7 [::1]:7 example.test:7 ./file.rs:7 File.cs(7): ",
+            "https://host:7 https://host#L2C7 https://host/?col=7#L2C7 https://host/file:2:7 ",
+            "https://host/file?col=7 https://host/file#L2-L7 ./bad.rs#L2C7-L2C6 ",
+            "./bad.rs#L2C0 ./bad.rs#L2C7-L1C9 ./bad.rs#L2C7-L3 ./bad.rs#L2-L3C7 ",
+            "./bad.rs#L2C4294967296 ./bad.rs#L0C7 ./bad.rs#L2C7#L3C7 ",
+            "./x.rs:0:7 ./x.rs:1:0 ./x.rs:1:7:3 ./x.rs:1:+7 ./x.rs:1:4294967296 ",
+            "./x.cs(1,2,7) ./x.cs(1,) ./x.cs(,7) ./x.cs(1,0) ./x.cs(0,7) ./ok.rs:1:7"
+        ));
+        picker.filter("col:1-4294967295");
+        assert_eq!(picker.copy_all().as_deref(), Some("./ok.rs:1:7"));
+    }
+
+    #[test]
+    fn invalid_column_filters_block_all_copy_routes_and_recover() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./first.rs:1:2 ./last.rs:2:3");
+        for bad in [
+            "col:",
+            "-列：",
+            "column:0",
+            "col:+2",
+            "col:1-0",
+            "-col:3-1",
+            "col:1-2-3",
+            "col:1-",
+            "col:-1",
+            "-列号：1、、3",
+            "col:1:2",
+            "col:３",
+            "col:4294967296",
+            "type:url type:path -col:2,",
+        ] {
+            picker.filter(bad);
+            assert_eq!(picker.filter_error(), Some("Invalid column"), "{bad}");
+            assert!(picker.filter_hint().unwrap().contains("col:"));
+            assert_eq!(picker.copy_row(0), None);
+            assert_eq!(picker.copy_at(0), None);
+            assert_eq!(picker.copy_json(), None);
+            assert_eq!(picker.copy_all(), None);
+        }
+        picker.filter("col:3");
+        assert_eq!(picker.filter_error(), None);
+        assert_eq!(picker.copy_row(0), None);
+        assert_eq!(picker.copy_at(0).as_deref(), Some("./last.rs:2:3"));
     }
 
     #[test]

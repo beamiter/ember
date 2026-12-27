@@ -8,9 +8,7 @@ use crate::command_palette::{CommandCategory, CommandPalette};
 use crate::keybindings::{Command, KeyBindings};
 use crate::theme::Theme;
 
-use crate::review_text::{bound_input_line, contains_spoofing_or_replacement};
-
-const MAX_FILTER_BYTES: usize = jterm_core::workflows::MAX_PICKER_QUERY_BYTES;
+use crate::review_text::{bounded_picker_filter, contains_spoofing_or_replacement};
 
 #[derive(Debug, Clone)]
 struct Shortcut {
@@ -131,15 +129,6 @@ impl<'a> ShortcutFilter<'a> {
         let search = format!("{keys}\n{description}").to_ascii_lowercase();
         self.words.iter().all(|word| search.contains(word))
     }
-}
-
-fn bounded_filter(query: &str) -> String {
-    let mut bounded = bound_input_line(query, MAX_FILTER_BYTES);
-    if bounded != query {
-        // A truncated or rewritten filter must not broaden the results.
-        bounded = bound_input_line(&format!("\u{fffd}{bounded}"), MAX_FILTER_BYTES);
-    }
-    bounded
 }
 
 /// 帮助面板状态
@@ -350,7 +339,7 @@ impl HelpPanel {
                 };
                 let changed = filter_resp.changed() || self.needs_focus;
                 if changed {
-                    self.query = bounded_filter(&self.query);
+                    self.query = bounded_picker_filter(&self.query);
                 }
                 if self.needs_focus {
                     filter_resp.request_focus();
@@ -529,7 +518,7 @@ mod tests {
     use super::*;
 
     fn matching_ids<'a>(index: &'a ShortcutIndex, query: &str) -> Vec<&'a str> {
-        let query = bounded_filter(query).to_ascii_lowercase();
+        let query = bounded_picker_filter(query).to_ascii_lowercase();
         let filter = ShortcutFilter::parse(&query).unwrap();
         index
             .rows
@@ -582,7 +571,10 @@ mod tests {
 
     #[test]
     fn invalid_and_truncated_filters_never_show_an_unfiltered_catalog() {
-        let long = format!("bound:no {}未知", " ".repeat(MAX_FILTER_BYTES));
+        let long = format!(
+            "bound:no {}未知",
+            " ".repeat(jterm_core::workflows::MAX_PICKER_QUERY_BYTES)
+        );
         for query in [
             "id:",
             "标识：",
@@ -594,8 +586,8 @@ mod tests {
             "\u{202e}id:block",
             &long,
         ] {
-            let bounded = bounded_filter(query);
-            assert!(bounded.len() <= MAX_FILTER_BYTES);
+            let bounded = bounded_picker_filter(query);
+            assert!(bounded.len() <= jterm_core::workflows::MAX_PICKER_QUERY_BYTES);
             assert!(ShortcutFilter::parse(&bounded).is_none(), "{query:?}");
         }
     }

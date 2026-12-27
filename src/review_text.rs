@@ -84,6 +84,19 @@ pub(crate) fn bound_input_line(text: &str, max_bytes: usize) -> String {
     bounded
 }
 
+/// Truncating a structured filter or joining lines can silently change an
+/// exclusion into a different, valid filter. Keep the invalid marker in the
+/// editable text so a refresh cannot re-enable the rewritten query.
+pub(crate) fn bounded_picker_filter(text: &str) -> String {
+    use jterm_core::workflows::MAX_PICKER_QUERY_BYTES;
+    let bounded = bound_input_line(text, MAX_PICKER_QUERY_BYTES);
+    if bounded == text {
+        bounded
+    } else {
+        bound_input_line(&format!("\u{fffd}{bounded}"), MAX_PICKER_QUERY_BYTES)
+    }
+}
+
 /// A replacement glyph may have come from sanitizing an invisible character.
 pub(crate) fn contains_spoofing_or_replacement(text: &str) -> bool {
     text.contains('\u{fffd}') || contains_visual_spoofing(text)

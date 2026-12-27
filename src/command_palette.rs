@@ -1512,7 +1512,7 @@ impl CommandPalette {
             egui::TextEdit::singleline(&mut self.search_query)
                 .id(id)
                 .hint_text(if self.quick_select.is_some() {
-                    "Filter, e.g. dir:src ext:rs line:7-20…"
+                    "Filter, e.g. ext:rs line:7-20 col:3…"
                 } else {
                     "Search commands, id:… or ? for AI"
                 })
@@ -1538,7 +1538,7 @@ impl CommandPalette {
         let query = query.into();
         self.ask_ai_input_too_large = false;
         self.search_query = if self.quick_select.is_some() {
-            bound_input_line(&query, MAX_PALETTE_QUERY_BYTES)
+            crate::review_text::bounded_picker_filter(&query)
         } else if let Some(request) = query.trim_start().strip_prefix('?') {
             let request = request.trim();
             self.ask_ai_input_too_large = request.len() > MAX_AI_QUERY_BYTES;
@@ -1837,6 +1837,44 @@ mod tests {
         assert!(palette.can_refresh_quick_select());
         palette.close();
         assert!(!palette.can_refresh_quick_select());
+    }
+
+    #[test]
+    fn quick_select_never_copies_a_shortened_or_joined_exclusion() {
+        let mut palette = CommandPalette::new();
+        palette.open();
+        let snapshot = || {
+            let mut picker = crate::quick_select::QuickSelect::new();
+            picker.scan("src/one.rs:7:2 src/two.rs:7:3");
+            picker
+        };
+        palette.set_quick_select(1, snapshot());
+        for query in [
+            format!("{}-col:2,3", " ".repeat(MAX_PALETTE_QUERY_BYTES - 6)),
+            "-col:2\n3".into(),
+            "-col:2\u{202e}3".into(),
+        ] {
+            palette.request_copy_matches();
+            palette.set_query(query);
+            assert!(palette.search_query.len() <= MAX_PALETTE_QUERY_BYTES);
+            assert_eq!(palette.take_confirm_action(), None);
+            palette.set_quick_select(1, snapshot());
+            let picker = &palette.quick_select.as_ref().unwrap().1;
+            assert_eq!(picker.filter_error(), Some("Invalid filter"));
+            assert!(picker.copy_row(0).is_none());
+            palette.request_copy_json();
+            assert_eq!(palette.take_confirm_action(), None);
+            palette.request_quick_slot(0);
+            assert_eq!(palette.take_confirm_action(), None);
+            palette.request_confirm();
+            assert_eq!(palette.take_confirm_action(), None);
+        }
+        palette.set_query("-col:2");
+        palette.request_copy_matches();
+        assert_eq!(
+            palette.take_confirm_action(),
+            Some(PaletteAction::QuickCopy("src/two.rs:7:3".into()))
+        );
     }
 
     #[test]

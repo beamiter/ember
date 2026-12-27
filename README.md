@@ -1645,6 +1645,16 @@ or lines 12 through 20 and exclude any span that covers line 15.
 Only positive line numbers count. Columns, ports and URL query values
 are ignored. Incomplete or reversed ranges disable copying.
 
+Pair `line:8 col:3` to find `Program.cs(8,3)` or `src/lib.rs:8:3`.
+`column:2,5-9` and `列号：2、5-9` are equivalent. Use `-列：3` to exclude
+column 3. A location with only a line number never matches a positive
+column filter. Column numbers start at 1.
+
+For a link ending in `#L7C8-L9C3`, the span starts at column 8 on line 7,
+covers line 8 and ends at column 3 on line 9. A search for `line:9 col:4`
+therefore skips it. Copying preserves the original link. If a paste is
+shortened or contains unsafe formatting, edit the filter before copying.
+
 Press `Shift+Enter` or choose **Copy JSON** to copy all filtered values
 as a JSON array of strings in display order. Even a single match keeps
 its brackets, for example `["./src/main.rs:7:2"]`. Empty results and
