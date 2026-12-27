@@ -293,9 +293,9 @@ fn history_picker_row(
     };
     let inner = rect.shrink2(egui::vec2(10.0, 4.0));
     let badge_text = if record.exit_code == 0 {
-        "✓ 0".to_owned()
+        "OK".to_owned()
     } else {
-        format!("✗ {}", record.exit_code)
+        format!("Exit {}", record.exit_code)
     };
     let badge_font =
         egui::FontId::monospace((crate::theme::workspace_font_size(ui) - 1.0).max(9.0));
@@ -389,8 +389,6 @@ fn draw_history_picker(
     let pointer_moved = ctx.input(|input| input.pointer.delta() != egui::Vec2::ZERO);
     {
         let picker_rect = history_picker_rect(ctx.content_rect());
-        let picker_height = picker_rect.height();
-
         egui::Window::new("Command History")
             .id(egui::Id::new(("Command History", state.opening_id())))
             .title_bar(false)
@@ -400,22 +398,75 @@ fn draw_history_picker(
             .frame(crate::theme::workspace_frame(8))
             .show(ctx, |ui| {
                 // 搜索输入框：编辑即重置高亮（与 frost 的 on_input 一致）。
+                let query = ui
+                    .horizontal(|ui| {
+                        ui.label("↺");
+                        let search_response = ui.add_sized(
+                            [ui.available_width(), ui.spacing().interact_size.y],
+                            egui::TextEdit::singleline(state.query_buffer_mut())
+                                .hint_text("Recall a command…"),
+                        );
+                        if search_response.changed() {
+                            state.sync_query();
+                        }
+                        search_response
+                    })
+                    .inner;
+
                 ui.horizontal(|ui| {
-                    ui.label("↺");
-                    let search_response = ui.add_sized(
-                        [ui.available_width(), ui.spacing().interact_size.y],
-                        egui::TextEdit::singleline(state.query_buffer_mut())
-                            .hint_text("Recall a command…"),
-                    );
-                    if search_response.changed() {
-                        state.sync_query();
+                    let mut failed = state.failed_only();
+                    if ui
+                        .checkbox(&mut failed, "Failed")
+                        .on_hover_text("Only commands with a nonzero exit code (F2)")
+                        .changed()
+                    {
+                        state.toggle_failed();
                     }
-                    if state.needs_focus {
-                        search_response.request_focus();
-                        state.needs_focus = false;
+                    if !state.is_loading() {
+                        let count = state.match_count();
+                        if count > crate::history_picker::MAX_RESULTS {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let range = state.visible_range();
+                            let prev = ui
+                                .add_enabled(range.start > 0, egui::Button::new("Prev"))
+                                .on_hover_text("Previous results (Alt+PgUp)")
+                                .clicked();
+                            let next = ui
+                                .add_enabled(range.end < count, egui::Button::new("Next"))
+                                .on_hover_text("Next results (Alt+PgDn)")
+                                .clicked();
+                            if prev || next {
+                                state.change_page(next);
+                            }
+                            let range = state.visible_range();
+                            ui.add(
+                                egui::Label::new(format!(
+                                    "{}–{} / {count}",
+                                    range.start + 1,
+                                    range.end
+                                ))
+                                .truncate(),
+                            );
+                        } else {
+                            ui.label(if count == 1 {
+                                "1 match".to_owned()
+                            } else {
+                                format!("{count} matches")
+                            });
+                        }
                     }
                 });
-
+                if state.needs_focus {
+                    // The picker has already handled vertical navigation.
+                    // Don't reset an active editor's IME or event filter.
+                    ctx.memory_mut(|memory| {
+                        memory.move_focus(egui::FocusDirection::None);
+                        if !memory.has_focus(query.id) {
+                            memory.request_focus(query.id);
+                        }
+                    });
+                    state.needs_focus = false;
+                }
                 ui.separator();
                 if state.is_loading() {
                     ui.horizontal(|ui| {
@@ -446,8 +497,10 @@ fn draw_history_picker(
                 let results = state.filtered();
                 let selected_index = state.selected;
 
+                let footer = ui.spacing().interact_size.y + 3.0 * ui.spacing().item_spacing.y + 8.0;
                 egui::ScrollArea::vertical()
-                    .max_height((picker_height - 96.0).max(24.0))
+                    .min_scrolled_height(1.0)
+                    .max_height((ui.available_height() - footer).max(1.0))
                     .show(ui, |ui| {
                         ui.add_enabled_ui(!state.is_loading(), |ui| {
                             for (idx, record) in results.iter().enumerate() {
@@ -459,7 +512,8 @@ fn draw_history_picker(
                                         "history-row",
                                         state.library_revision(),
                                         state.query(),
-                                        idx,
+                                        state.failed_only(),
+                                        state.visible_range().start + idx,
                                     )),
                                     record,
                                     is_selected,
@@ -484,7 +538,9 @@ fn draw_history_picker(
                         });
                         if results.is_empty() && !state.is_loading() && state.load_error().is_none()
                         {
-                            let hint = if state.query().is_empty() {
+                            let hint = if state.failed_only() {
+                                "No failed commands match"
+                            } else if state.query().is_empty() {
                                 "No persisted commands yet (recorded via OSC 133 shell integration)"
                             } else {
                                 "No commands match"
@@ -500,31 +556,19 @@ fn draw_history_picker(
 
                 // 底部提示：Enter 只回填，不执行
                 ui.separator();
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(
-                                "↑↓ Navigate · PgUp/PgDn Jump · Enter Fill at Prompt · Esc Cancel",
-                            )
+                let hint = if ui.available_width() >= 500.0 {
+                    "Enter Fill at Prompt · F2 Failed · Alt+PgUp/PgDn Page · Esc Cancel"
+                } else {
+                    "Enter Fill at Prompt · Esc Cancel"
+                };
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(hint)
                             .size(crate::theme::workspace_font_size(ui))
                             .color(ui.visuals().weak_text_color()),
-                        )
-                        .truncate(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let count = results.len();
-                        let label = if count == 1 {
-                            "1 match".to_owned()
-                        } else {
-                            format!("{count} matches")
-                        };
-                        ui.label(
-                            egui::RichText::new(label)
-                                .size((crate::theme::workspace_font_size(ui) - 0.5).max(9.0))
-                                .color(ui.visuals().weak_text_color()),
-                        );
-                    });
-                });
+                    )
+                    .truncate(),
+                );
             });
     }
 
@@ -8195,6 +8239,14 @@ mod tests {
                         end_time_ms: None,
                     },
                 )
+                .chain(
+                    (3..32).map(|i| jterm_core::command_history::CommandHistoryRecord {
+                        command: format!("build {i}"),
+                        cwd: None,
+                        exit_code: 1,
+                        end_time_ms: None,
+                    }),
+                )
                 .collect(),
         );
         let theme = theme::Theme::default();
@@ -8255,6 +8307,21 @@ mod tests {
             Some("git status"),
             "old row focus cannot undo keyboard navigation"
         );
+        state.change_page(true);
+        assert!(
+            frame(&mut state, vec![action(egui::accesskit::Action::Click)])
+                .1
+                .is_none()
+        );
+        assert_eq!(state.selected_command().as_deref(), Some("build 15"));
+        state.toggle_failed();
+        assert!(
+            frame(&mut state, vec![action(egui::accesskit::Action::Click)])
+                .1
+                .is_none()
+        );
+        assert_eq!(state.selected_command().as_deref(), Some("build 3"));
+        state.toggle_failed();
         state.set_query("git");
         assert!(
             frame(&mut state, vec![action(egui::accesskit::Action::Click)])
@@ -8427,7 +8494,7 @@ mod tests {
             let theme = theme::Theme::default();
             crate::apply_theme_visuals(&ctx, &theme);
             let mut state = crate::history_picker::HistoryPickerState::new(
-                (0..15)
+                (0..crate::history_picker::PICKER_MAX_ENTRIES)
                     .map(|index| jterm_core::command_history::CommandHistoryRecord {
                         command: format!(
                             "cargo test {} {index}",
@@ -8506,7 +8573,7 @@ mod tests {
                 .collect(),
         );
         let theme = theme::Theme::default();
-        let frame = |state: &mut crate::history_picker::HistoryPickerState| {
+        let frame = |state: &mut crate::history_picker::HistoryPickerState, events| {
             run_frame(
                 &ctx,
                 egui::RawInput {
@@ -8514,6 +8581,7 @@ mod tests {
                         egui::Pos2::ZERO,
                         egui::vec2(800.0, 640.0),
                     )),
+                    events,
                     ..Default::default()
                 },
                 |_ui| {
@@ -8521,17 +8589,31 @@ mod tests {
                 },
             );
         };
-        frame(&mut state);
+        frame(&mut state, vec![]);
+        let focus = ctx.memory(|memory| memory.focused()).unwrap();
         state.select_next();
         assert_eq!(state.selected, 1);
-        frame(&mut state);
+        frame(
+            &mut state,
+            vec![egui::Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(focus));
         assert_eq!(
             state.selected, 1,
             "render must not undo ArrowDown navigation"
         );
         assert_eq!(state.selected_command().as_deref(), Some("second"));
-        frame(&mut state);
+        frame(&mut state, vec![]);
         assert_eq!(state.selected, 1, "idle frames preserve keyboard selection");
+        frame(&mut state, vec![egui::Event::Text("th".into())]);
+        assert_eq!(state.query(), "th");
+        assert_eq!(state.selected_command().as_deref(), Some("third"));
     }
 
     #[test]

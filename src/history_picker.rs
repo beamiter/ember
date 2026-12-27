@@ -33,8 +33,7 @@ fn use_linear_history_match(haystack: &str, query: &str) -> bool {
     haystack.len().saturating_mul(query.len()) > MAX_HISTORY_FUZZY_WORK
 }
 
-/// 一次渲染/导航的最大结果数。键盘选择与绘制共用 `filtered()`，因此上限
-/// 同时约束两者——更早的命令通过输入查询来召回。
+/// 每页最多展示的条数。键盘选择、鼠标点击和回填使用同一页的索引。
 pub const MAX_RESULTS: usize = 15;
 /// 与共享历史文件的写入方保持一致：`jterm_core::command_history` 的
 /// `MAX_CWD_BYTES`（jterm_core/src/command_history.rs:31）是 16 KiB，forge 的
@@ -161,11 +160,19 @@ pub struct HistoryPickerState {
     // Keep every matching index, including rows outside the visible top 15.
     // A longer query can promote any of them without reviving a non-match.
     candidates: Vec<(i64, usize)>,
+    // Filter/page changes reuse scores, even for very long commands.
+    failed_only: bool,
+    ranked: Vec<(i64, usize)>,
+    page_start: usize,
     results: Vec<usize>,
     scroll_to_selected: bool,
     confirm_requested: bool,
     #[cfg(test)]
     rebuild_count: usize,
+}
+
+fn rank((score, index): (i64, usize)) -> (std::cmp::Reverse<i64>, usize) {
+    (std::cmp::Reverse(score), index)
 }
 
 impl HistoryPickerState {
@@ -188,6 +195,9 @@ impl HistoryPickerState {
             matcher: SkimMatcherV2::default(),
             linear_matcher: SkimMatcherV2::default().element_limit(1),
             candidates: Vec::new(),
+            failed_only: false,
+            ranked: Vec::new(),
+            page_start: 0,
             results: Vec::new(),
             scroll_to_selected: true,
             confirm_requested: false,
@@ -279,25 +289,38 @@ impl HistoryPickerState {
         if unchanged {
             return true;
         }
-        let selected = self.selected_command();
+        let selected = self
+            .results
+            .get(self.selected)
+            .map(|&i| self.entries[i].clone());
         self.entries = snapshot.value.records.clone();
         sanitize_entries(&mut self.entries);
         self.rebuild_results(false);
-        self.selected = selected
-            .and_then(|selected| {
-                self.results
-                    .iter()
-                    .position(|index| self.entries[*index].command == selected)
-            })
-            .unwrap_or(0);
-        self.scroll_to_selected = true;
+        // A refresh can push the selected record across a page boundary.
+        // Identical commands in different directories are distinct records.
+        if let Some(hit) = selected.and_then(|record| {
+            self.ranked
+                .iter()
+                .copied()
+                .find(|&(_, i)| self.entries[i] == record)
+        }) {
+            let position = self
+                .ranked
+                .iter()
+                .filter(|&&other| rank(other) < rank(hit))
+                .count();
+            if position >= MAX_RESULTS {
+                self.show_page(position / MAX_RESULTS * MAX_RESULTS);
+            }
+            self.selected = position % MAX_RESULTS;
+        }
         true
     }
 
     /// 当前过滤结果（最多 [`MAX_RESULTS`] 条）。空查询保持最新在前；否则按
     /// 模糊匹配分数降序，同分保持新旧顺序（稳定排序），命令与 cwd 一起参与
     /// 匹配，便于按项目目录召回。
-    pub fn filtered(&self) -> Vec<&CommandHistoryRecord> {
+    pub fn filtered(&self) -> smallvec::SmallVec<[&CommandHistoryRecord; MAX_RESULTS]> {
         self.results
             .iter()
             .map(|index| &self.entries[*index])
@@ -334,8 +357,6 @@ impl HistoryPickerState {
         // narrow that set, including when an uppercase letter enables smart case.
         let extending = !self.query.is_empty() && query.starts_with(&self.query);
         self.query = query;
-        self.selected = 0;
-        self.scroll_to_selected = true;
         self.rebuild_results(extending);
     }
 
@@ -346,10 +367,7 @@ impl HistoryPickerState {
         }
         if self.query.is_empty() || contains_spoofing_or_replacement(&self.query) {
             self.candidates.clear();
-            self.results.clear();
-            if self.query.is_empty() {
-                self.results.extend(0..self.entries.len().min(MAX_RESULTS));
-            }
+            self.apply_filter();
             return;
         }
         if !extending {
@@ -384,17 +402,75 @@ impl HistoryPickerState {
             *score = value;
             true
         });
-        // Recompute every score. Explicit index ties preserve newest-first
-        // order even after the previous query partitioned the candidates.
-        let rank = |&(score, index): &(i64, usize)| (std::cmp::Reverse(score), index);
-        let visible = self.candidates.len().min(MAX_RESULTS);
-        if self.candidates.len() > visible {
-            self.candidates.select_nth_unstable_by_key(visible, rank);
+        self.apply_filter();
+    }
+
+    fn apply_filter(&mut self) {
+        self.ranked.clear();
+        let include = |&(_, i): &(i64, usize)| !self.failed_only || self.entries[i].exit_code != 0;
+        if self.query.is_empty() {
+            self.ranked
+                .extend((0..self.entries.len()).map(|i| (0, i)).filter(include));
+        } else {
+            self.ranked
+                .extend(self.candidates.iter().copied().filter(include));
         }
-        self.candidates[..visible].sort_unstable_by_key(rank);
+        self.show_page(0);
+    }
+
+    fn show_page(&mut self, start: usize) {
+        self.page_start = start;
+        let end = (start + MAX_RESULTS).min(self.ranked.len());
+        // Only order the displayed slice. Explicit recency ties make its
+        // contents independent of partitions made for previous pages.
+        if !self.query.is_empty() {
+            let by_rank = |&item: &(i64, usize)| rank(item);
+            if end < self.ranked.len() {
+                self.ranked.select_nth_unstable_by_key(end, by_rank);
+            }
+            if start > 0 {
+                self.ranked[..end].select_nth_unstable_by_key(start, by_rank);
+            }
+            self.ranked[start..end].sort_unstable_by_key(by_rank);
+        }
         self.results.clear();
         self.results
-            .extend(self.candidates[..visible].iter().map(|&(_, index)| index));
+            .extend(self.ranked[start..end].iter().map(|&(_, i)| i));
+        self.selected = 0;
+        self.scroll_to_selected = true;
+    }
+
+    pub fn failed_only(&self) -> bool {
+        self.failed_only
+    }
+
+    pub fn toggle_failed(&mut self) {
+        self.failed_only = !self.failed_only;
+        self.apply_filter();
+        self.needs_focus = true;
+        self.confirm_requested = false;
+    }
+
+    pub fn visible_range(&self) -> std::ops::Range<usize> {
+        self.page_start..self.page_start + self.results.len()
+    }
+
+    pub fn match_count(&self) -> usize {
+        self.ranked.len()
+    }
+
+    pub fn change_page(&mut self, forward: bool) {
+        let start = if forward {
+            self.page_start + MAX_RESULTS
+        } else {
+            self.page_start.saturating_sub(MAX_RESULTS)
+        };
+        if self.loading || start == self.page_start || start >= self.ranked.len() {
+            return;
+        }
+        self.show_page(start);
+        self.needs_focus = true;
+        self.confirm_requested = false;
     }
 
     /// The input prepass records intent; the renderer confirms only after
@@ -1014,6 +1090,110 @@ mod tests {
         state.set_query(format!("{}z", "x".repeat(MAX_HISTORY_QUERY_BYTES)));
         assert_eq!(state.query.len(), MAX_HISTORY_QUERY_BYTES);
         assert!(!state.query.contains('z'));
+    }
+
+    #[test]
+    fn paging_and_failure_filter_reuse_scores_and_match_a_full_sort() {
+        let entries = (0..PICKER_MAX_ENTRIES)
+            .map(|i| {
+                record(
+                    &format!("{}cargo test {i}", "x".repeat(i % 7)),
+                    None,
+                    if i % 3 == 0 { -1 } else { 0 },
+                )
+            })
+            .collect();
+        let mut picker = HistoryPickerState::new(entries);
+        for query in ["", "ct", "ct2", "no such command"] {
+            picker.set_query(query);
+            let rebuilds = picker.rebuild_count;
+            for failed in [true, false] {
+                picker.toggle_failed();
+                let mut expected: Vec<_> = picker
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| !failed || entry.exit_code != 0)
+                    .filter_map(|(i, entry)| {
+                        if query.is_empty() {
+                            Some((0, i))
+                        } else {
+                            picker
+                                .matcher
+                                .fuzzy_match(&entry.command, query)
+                                .map(|score| (score, i))
+                        }
+                    })
+                    .collect();
+                expected.sort_by_key(|&(score, _)| std::cmp::Reverse(score));
+                assert_eq!(picker.match_count(), expected.len());
+                assert_eq!(picker.visible_range().start, 0);
+                picker.change_page(false);
+                for (page, rows) in expected.chunks(MAX_RESULTS).enumerate() {
+                    assert_eq!(picker.visible_range().start, page * MAX_RESULTS);
+                    assert_eq!(
+                        picker.results,
+                        rows.iter().map(|&(_, i)| i).collect::<Vec<_>>()
+                    );
+                    picker.select_last();
+                    assert_eq!(
+                        picker.selected_command().unwrap(),
+                        picker.entries[rows.last().unwrap().1].command
+                    );
+                    picker.change_page(true);
+                }
+                if expected.is_empty() {
+                    assert!(picker.selected_command().is_none());
+                } else {
+                    assert_eq!(picker.visible_range().end, expected.len());
+                    while picker.visible_range().start > 0 {
+                        let previous = picker.visible_range().start - MAX_RESULTS;
+                        picker.change_page(false);
+                        assert_eq!(picker.results[0], expected[previous].1);
+                    }
+                }
+                assert_eq!(picker.rebuild_count, rebuilds);
+            }
+        }
+    }
+
+    #[test]
+    fn refresh_tracks_the_exact_record_across_pages_and_resets_on_query_edit() {
+        let history = (0..MAX_RESULTS * 2)
+            .map(|i| record("cargo test", Some(&format!("/work/{i}")), 1))
+            .collect::<Vec<_>>();
+        let mut picker = HistoryPickerState::new(history.clone());
+        picker.set_query("cargo");
+        picker.toggle_failed();
+        picker.select_last();
+        let selected = picker.filtered()[picker.selected].clone();
+        let path = PathBuf::from("/history.jsonl");
+        picker.begin_loading(path.clone(), 0);
+        picker.change_page(true);
+        assert_eq!(picker.visible_range().start, 0);
+        let mut records = history;
+        records.insert(0, record("cargo test", Some("/work/new"), 1));
+        let snapshot = jterm_core::workflows::RefreshSnapshot {
+            value: Arc::new(HistoryLibrary {
+                path: Some(path),
+                records,
+                ..Default::default()
+            }),
+            revision: 1,
+            loading: false,
+            error: None,
+        };
+        assert!(picker.apply_library_snapshot(&snapshot));
+        assert!(picker.failed_only());
+        assert_eq!(picker.visible_range().start, MAX_RESULTS);
+        assert_eq!(picker.filtered()[picker.selected], &selected);
+        picker.set_query("cargo test");
+        assert_eq!(picker.visible_range().start, 0);
+        assert_eq!(picker.filtered()[0].cwd.as_deref(), Some("/work/new"));
+        picker.set_query("cargo\u{202e}");
+        picker.toggle_failed();
+        assert_eq!(picker.match_count(), 0);
+        assert_eq!(picker.selected_command(), None);
     }
 
     #[test]

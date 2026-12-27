@@ -191,6 +191,7 @@ pub(super) fn route_history_picker_events(
             key,
             modifiers,
             pressed: true,
+            repeat,
             ..
         } = event
         {
@@ -206,6 +207,20 @@ pub(super) fn route_history_picker_events(
                     if let Some(state) = picker.as_mut() {
                         state.select_next();
                     }
+                }
+                egui::Key::F2 if modifiers.is_none() => {
+                    if !repeat {
+                        if let Some(state) = picker.as_mut() {
+                            state.toggle_failed();
+                        }
+                    }
+                    return false;
+                }
+                egui::Key::PageUp | egui::Key::PageDown if *modifiers == egui::Modifiers::ALT => {
+                    if let Some(state) = picker.as_mut() {
+                        state.change_page(*key == egui::Key::PageDown);
+                    }
+                    return false;
                 }
                 egui::Key::PageUp => {
                     if let Some(state) = picker.as_mut() {
@@ -5278,6 +5293,53 @@ mod tests {
     }
 
     #[test]
+    fn history_page_keys_and_failure_filter_cannot_retarget_pending_enter() {
+        let mut picker = Some(crate::history_picker::HistoryPickerState::new(
+            (0..46)
+                .map(|i| jterm_core::command_history::CommandHistoryRecord {
+                    command: format!("cmd-{i}"),
+                    cwd: None,
+                    exit_code: i % 2,
+                    end_time_ms: None,
+                })
+                .collect(),
+        ));
+        let press = |key, repeat| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: if key == egui::Key::F2 {
+                egui::Modifiers::NONE
+            } else {
+                egui::Modifiers::ALT
+            },
+        };
+        let mut held = PromptFillEnterLatch::Idle;
+        for (key, command) in [
+            (egui::Key::PageDown, "cmd-15"),
+            (egui::Key::F2, "cmd-1"),
+            (egui::Key::PageDown, "cmd-31"),
+            (egui::Key::PageUp, "cmd-1"),
+        ] {
+            picker.as_mut().unwrap().request_confirm();
+            let mut events = vec![press(key, false)];
+            if key == egui::Key::F2 {
+                events.push(press(key, true));
+            }
+            assert!(route_history_picker_events(
+                &mut picker,
+                &mut held,
+                &mut events
+            ));
+            assert!(events.is_empty());
+            let state = picker.as_mut().unwrap();
+            assert_eq!(state.selected_command().as_deref(), Some(command));
+            assert!(!state.take_confirm_request());
+        }
+    }
+
+    #[test]
     fn closed_history_picker_preserves_terminal_navigation_and_held_enter() {
         let press = |key, modifiers| egui::Event::Key {
             key,
@@ -5287,6 +5349,9 @@ mod tests {
             modifiers,
         };
         let navigation = vec![
+            press(egui::Key::F2, egui::Modifiers::NONE),
+            press(egui::Key::PageUp, egui::Modifiers::ALT),
+            press(egui::Key::PageDown, egui::Modifiers::ALT),
             press(egui::Key::N, egui::Modifiers::CTRL),
             press(egui::Key::P, egui::Modifiers::CTRL),
             press(egui::Key::PageUp, egui::Modifiers::NONE),
