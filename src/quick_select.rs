@@ -63,6 +63,7 @@ impl Item {
 enum FilterError {
     Unavailable,
     Query,
+    IncompleteKeycap,
     Type,
     Source,
     Scheme,
@@ -401,9 +402,26 @@ impl QuickSelect {
             query.clone_into(&mut self.filter_query);
         }
         self.error = None;
-        if query.starts_with('\u{fffd}') {
+        if query.starts_with('\u{fffd}')
+            || query.len() > jterm_core::workflows::MAX_PICKER_QUERY_BYTES
+        {
             self.error = Some(FilterError::Query);
             return;
+        }
+        // Check before parsing any term, including exclusions and free text.
+        // A partial keycap can otherwise match a prefix of a complete one.
+        if query.contains('\u{fe0f}') {
+            match path_text(query) {
+                PathText::Valid => {}
+                PathText::IncompleteKeycap => {
+                    self.error = Some(FilterError::IncompleteKeycap);
+                    return;
+                }
+                PathText::Unsafe => {
+                    self.error = Some(FilterError::Query);
+                    return;
+                }
+            }
         }
         if query.trim().is_empty() {
             self.visible.extend(0..self.items.len());
@@ -726,10 +744,15 @@ impl QuickSelect {
         self.marked_ids().count()
     }
 
+    pub(crate) fn keycap_in_progress(&self) -> bool {
+        self.error == Some(FilterError::IncompleteKeycap)
+    }
+
     pub fn filter_error(&self) -> Option<&'static str> {
         match self.error? {
             FilterError::Unavailable => Some("Snapshot unavailable"),
             FilterError::Query => Some("Invalid filter"),
+            FilterError::IncompleteKeycap => Some("Incomplete keycap"),
             FilterError::Line => Some("Invalid line"),
             FilterError::Column => Some("Invalid column"),
             FilterError::Filename => Some("Invalid filename"),
@@ -755,6 +778,9 @@ impl QuickSelect {
                 Some("Cannot read the displayed terminal. Press F5 to retry.")
             }
             FilterError::Query => Some("Edit the shortened or invalid filter before copying."),
+            FilterError::IncompleteKeycap => {
+                Some("Finish the keycap or remove its emoji selector.")
+            }
             FilterError::Line => Some("Try line:7,12-20 or -行号：8-10"),
             FilterError::Column => Some("Try col:3,5-8 or -列号：9"),
             FilterError::Directory => {
@@ -889,16 +915,51 @@ fn kind_bit(label: &str) -> Option<u16> {
     }
 }
 
-/// Preserve a meaningful emoji selector while editing a Quick Select query.
-/// Keep the shared invalid marker for truncated or otherwise unsafe input.
+/// Keep one pending selector so the editor can accept a keycap in pieces.
+/// The picker withholds every match until the sequence is complete.
 pub(crate) fn bounded_query(query: String) -> String {
     if query.len() <= jterm_core::workflows::MAX_PICKER_QUERY_BYTES
         && query.contains('\u{fe0f}')
-        && !unsafe_path_text(&query)
+        && path_text(&query) != PathText::Unsafe
     {
         query
     } else {
         crate::review_text::bounded_picker_filter(&query)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathText {
+    Valid,
+    IncompleteKeycap,
+    Unsafe,
+}
+
+fn path_text(text: &str) -> PathText {
+    // All complete clusters use the shared scanner's validation. For a
+    // pending keycap, validate the rest too, even after the insertion point.
+    let mut pending = text.match_indices('\u{fe0f}').filter_map(|(i, selector)| {
+        let after = i + selector.len();
+        (matches!(text.as_bytes()[..i].last(), Some(b'#' | b'*' | b'0'..=b'9'))
+            && !text[after..].starts_with('\u{20e3}'))
+        .then_some(after)
+    });
+    if let Some(after) = pending.next() {
+        if pending.next().is_some() {
+            return PathText::Unsafe;
+        }
+        let mut complete = text.to_owned();
+        complete.insert(after, '\u{20e3}');
+        return if unsafe_path_text(&complete) {
+            PathText::Unsafe
+        } else {
+            PathText::IncompleteKeycap
+        };
+    }
+    if unsafe_path_text(text) {
+        PathText::Unsafe
+    } else {
+        PathText::Valid
     }
 }
 
@@ -1886,6 +1947,35 @@ mod tests {
         assert_eq!(picker.copy_all().as_deref(), Some("./*\u{20e3}.rs:49"));
         picker.filter("name:#\u{20e3}.rs line:50");
         assert_eq!(picker.copy_all().as_deref(), Some("./#\u{20e3}.rs:50"));
+    }
+
+    #[test]
+    fn incomplete_keycaps_hide_even_free_text_prefixes_and_exclusions() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./*️⃣.rs ./#️⃣.rs ./demo.rs");
+        picker.filter("");
+        picker.mark_visible();
+        for query in [
+            "*\u{fe0f}",
+            "“#\u{fe0f}”",
+            "-name:*\u{fe0f}.rs",
+            "-目录：1\u{fe0f}",
+        ] {
+            assert_eq!(bounded_query(query.into()), query);
+            picker.filter(query);
+            assert!(picker.keycap_in_progress());
+            assert_eq!(picker.len(), 0);
+            assert_eq!(picker.copy_row(0), None);
+            assert_eq!(picker.copy_marked(), None);
+            assert_eq!(picker.copy_marked_json(), None);
+            assert_eq!(picker.copy_all(), None);
+            assert_eq!(picker.copy_json(), None);
+            assert!(!picker.toggle_mark(0));
+            assert!(!picker.mark_range(0));
+            assert_eq!(picker.marked_count(), 3);
+        }
+        picker.filter("-name:*️⃣.rs");
+        assert_eq!(picker.copy_marked().as_deref(), Some("./#️⃣.rs\n./demo.rs"));
     }
 
     #[test]

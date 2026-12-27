@@ -1432,8 +1432,16 @@ impl CommandPalette {
         ctx.request_repaint();
     }
 
+    fn query_in_progress(&self) -> bool {
+        self.query_preedit
+            || self
+                .quick_select
+                .as_ref()
+                .is_some_and(|(_, picker)| picker.keycap_in_progress())
+    }
+
     pub fn can_refresh_quick_select(&self) -> bool {
-        self.is_open && self.quick_select.is_some() && !self.query_preedit
+        self.is_open && self.quick_select.is_some() && !self.query_in_progress()
     }
 
     pub fn request_quick_slot(&mut self, position: usize) {
@@ -1699,7 +1707,7 @@ impl CommandPalette {
 
     pub fn take_confirm_action(&mut self) -> Option<PaletteAction> {
         let confirmation = self.confirm_requested.take()?;
-        if !self.is_open || self.awaiting_paste_edit || self.query_preedit {
+        if !self.is_open || self.awaiting_paste_edit || self.query_in_progress() {
             return None;
         }
         if let Some((_, picker)) = &mut self.quick_select {
@@ -1758,7 +1766,7 @@ impl CommandPalette {
     /// Pointer actions and keyboard confirmation share the same admission
     /// check after this frame's TextEdit has resolved the query.
     pub(crate) fn query_ready(&self, ctx: &egui::Context) -> bool {
-        !self.query_preedit && crate::edit_guard::window_focused(ctx)
+        !self.query_in_progress() && crate::edit_guard::window_focused(ctx)
     }
 
     /// Keep keyboard confirmation and pointer rows on the same normalized query.
@@ -1966,6 +1974,11 @@ impl CommandPalette {
         self.search_results.clear();
         self.selected_index = 0;
         if let Some((_, picker)) = &mut self.quick_select {
+            // A shortcut pressed during a partial keycap must not activate
+            // the first match when the next edit finishes that keycap.
+            if picker.keycap_in_progress() {
+                self.confirm_requested = None;
+            }
             picker.filter(&self.search_query);
             return;
         }
@@ -2293,6 +2306,79 @@ mod tests {
     }
 
     #[test]
+    fn quick_select_waits_for_the_entire_keycap_across_input_frames() {
+        use egui::{Event, ImeEvent};
+        for (key, selector, finish) in [
+            (
+                "*",
+                Event::Text("\u{fe0f}".into()),
+                Event::Paste("\u{20e3}".into()),
+            ),
+            (
+                "#",
+                Event::Paste("\u{fe0f}".into()),
+                Event::Ime(ImeEvent::Commit("\u{20e3}".into())),
+            ),
+            (
+                "1",
+                Event::Ime(ImeEvent::Commit("\u{fe0f}".into())),
+                Event::Text("\u{20e3}".into()),
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            let mut palette = CommandPalette::new();
+            palette.open();
+            let mut picker = crate::quick_select::QuickSelect::new();
+            picker.scan("./*️⃣.rs ./#️⃣.rs ./1️⃣.rs ./demo.rs");
+            palette.set_quick_select(1, picker);
+            query_frame(&ctx, &mut palette, vec![]);
+            let prefix = format!("name:{key}");
+            query_frame(&ctx, &mut palette, vec![Event::Text(prefix.clone())]);
+            palette.request_copy_matches();
+            assert_eq!(query_frame(&ctx, &mut palette, vec![selector]), None);
+            assert_eq!(palette.search_query, format!("{prefix}\u{fe0f}"));
+            assert!(!palette.can_refresh_quick_select());
+            assert!(!palette.query_ready(&ctx));
+            palette.request_quick_slot(0);
+            assert_eq!(query_frame(&ctx, &mut palette, vec![finish]), None);
+            assert!(palette.can_refresh_quick_select());
+            query_frame(&ctx, &mut palette, vec![Event::Text(".rs".into())]);
+            assert_eq!(palette.search_query, format!("{prefix}️⃣.rs"));
+            palette.request_confirm();
+            assert_eq!(
+                palette.take_confirm_action(),
+                Some(PaletteAction::QuickCopy(format!("./{key}️⃣.rs")))
+            );
+        }
+    }
+
+    #[test]
+    fn quick_select_backspace_retires_an_unfinished_keycap() {
+        let ctx = egui::Context::default();
+        let mut palette = CommandPalette::new();
+        palette.open();
+        let mut picker = crate::quick_select::QuickSelect::new();
+        picker.scan("./one.rs ./two.md");
+        palette.set_quick_select(1, picker);
+        query_frame(&ctx, &mut palette, vec![]);
+        query_frame(
+            &ctx,
+            &mut palette,
+            vec![egui::Event::Paste("name:*\u{fe0f}".into())],
+        );
+        palette.request_copy_json();
+        let undo = opening_key(egui::Key::Backspace, egui::Modifiers::NONE);
+        assert_eq!(query_frame(&ctx, &mut palette, vec![undo]), None);
+        assert_eq!(palette.search_query, "name:*");
+        query_frame(&ctx, &mut palette, vec![egui::Event::Text(".rs".into())]);
+        palette.request_copy_json();
+        assert_eq!(
+            palette.take_confirm_action(),
+            Some(PaletteAction::QuickCopy(r#"["./one.rs"]"#.into()))
+        );
+    }
+
+    #[test]
     fn quick_select_never_copies_a_shortened_or_joined_exclusion() {
         let mut palette = CommandPalette::new();
         palette.open();
@@ -2307,6 +2393,10 @@ mod tests {
             "-col:2\n3".into(),
             "-col:2\u{202e}3".into(),
             "-name:a\u{fe0f}.rs".into(),
+            "-name:*\u{fe0f}\u{fe0f}.rs".into(),
+            "-name:*\u{fe0f}.rs -dir:#\u{fe0f}".into(),
+            "-name:#\u{fe0f}\u{200b}.rs".into(),
+            format!("-name:*\u{fe0f}{}", "a".repeat(MAX_PALETTE_QUERY_BYTES)),
         ] {
             palette.request_copy_matches();
             palette.set_query(query);

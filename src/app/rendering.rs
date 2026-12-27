@@ -459,6 +459,9 @@ fn quick_select_results(
             if picker.len() == 0 {
                 ui.add_space((list_height * 0.2).min(24.0));
                 ui.vertical_centered(|ui| {
+                    if short && picker.keycap_in_progress() {
+                        ui.strong(picker.status());
+                    }
                     ui.weak(
                         picker
                             .filter_hint()
@@ -566,7 +569,7 @@ fn quick_select_results(
         ui.separator();
         ui.push_id(filter, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if !ui.is_enabled() {
+                if !ui.is_enabled() && !picker.keycap_in_progress() {
                     ui.weak("Finish or edit the search");
                 } else if palette.quick_copy_failed && picker.filter_error().is_none() {
                     ui.colored_label(ui.visuals().error_fg_color, "Copy failed · Retry")
@@ -5725,7 +5728,10 @@ impl TerminalApp {
                             if ui.available_width() >= 26.0 * crate::theme::workspace_font_size(ui) {
                                 ui.strong("Quick Select");
                             }
-                            quick_refresh = ui.small_button("Refresh")
+                            quick_refresh = ui.add_enabled(
+                                self.command_palette.can_refresh_quick_select(),
+                                egui::Button::new("Refresh").small(),
+                            )
                                 .on_hover_text("Refresh terminal snapshot (F5)")
                                 .clicked();
                         } else {
@@ -8159,6 +8165,32 @@ mod tests {
             .nodes
             .iter()
             .any(|(_, node)| node.description() == Some("2 marked here · 1 hidden")));
+    }
+
+    #[test]
+    fn quick_select_explains_an_unfinished_keycap_in_both_layouts() {
+        for size in [egui::vec2(640.0, 360.0), egui::vec2(240.0, 140.0)] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut palette = command_palette::CommandPalette::new();
+            palette.open();
+            let mut picker = crate::quick_select::QuickSelect::new();
+            picker.scan("./*️⃣.rs ./demo.rs");
+            palette.set_quick_select(1, picker);
+            palette.set_query("name:*\u{fe0f}");
+            let (output, copied) = quick_select_frame_at(&ctx, &mut palette, vec![], size);
+            assert!(copied.is_none());
+            let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+            for message in [
+                "Incomplete keycap",
+                "Finish the keycap or remove its emoji selector.",
+            ] {
+                assert!(
+                    nodes.iter().any(|(_, node)| node.value() == Some(message)),
+                    "{size:?} missing {message}"
+                );
+            }
+        }
     }
 
     #[test]
