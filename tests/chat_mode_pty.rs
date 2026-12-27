@@ -30,6 +30,7 @@ fn flush(session: &mut Session) {
     session.pending_input.clear();
 }
 
+#[track_caller]
 fn poll_until(session: &mut Session, predicate: impl Fn(&TerminalState, &[u8]) -> bool) -> Vec<u8> {
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut output = Vec::new();
@@ -77,6 +78,7 @@ fn poll_until(session: &mut Session, predicate: impl Fn(&TerminalState, &[u8]) -
     }
 }
 
+#[track_caller]
 fn submit(session: &mut Session, command: &[u8]) -> u64 {
     assert!(session.queue_input(command));
     flush(session);
@@ -100,6 +102,7 @@ fn submit(session: &mut Session, command: &[u8]) -> u64 {
     sequence
 }
 
+#[track_caller]
 fn ready_after(session: &mut Session, sequence: u64) -> Vec<u8> {
     poll_until(session, |terminal, _| {
         terminal.shell_is_prompt_ready()
@@ -212,9 +215,18 @@ fn chat_mode_keeps_cwd_environment_completion_multiline_hidden_input_and_interru
         "hidden input must not be recorded as terminal output"
     );
 
-    let sequence = submit(&mut session, b"sleep 30");
-    poll_until(&mut session, |terminal, _| {
+    // Bash emits PS0 before the foreground child finishes starting. Interrupt
+    // only after that child signals readiness. Split the marker so an echo
+    // of the typed command cannot satisfy the check.
+    let sequence = submit(
+        &mut session,
+        br#"/bin/bash --noprofile --norc -c 'printf "SLEEP_%s\n" READY; exec sleep 30'"#,
+    );
+    poll_until(&mut session, |terminal, bytes| {
         terminal.chat_surface() == jterm_core::chat_mode::ChatSurface::Running
+            && bytes
+                .windows(b"SLEEP_READY".len())
+                .any(|w| w == b"SLEEP_READY")
     });
     // Optional controls reject enhanced native encodings rather than sending
     // a raw ETX fallback or retaining bytes for a later foreground process.
