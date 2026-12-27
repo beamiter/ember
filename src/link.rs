@@ -1,5 +1,7 @@
 /// 链接检测和交互模块
-use jterm_core::link::SourceLocation;
+use jterm_core::link::{
+    retain_uncovered_links, visit_link_lines, LinkColumns, LinkSpan, SourceLocation,
+};
 use jterm_engine::WrapMargin;
 use regex::Regex;
 use std::borrow::Cow;
@@ -24,6 +26,13 @@ fn crosses_reference_boundary(
     boundaries
         .get(first)
         .is_some_and(|boundary| *boundary < end)
+}
+
+/// Each URL-shaped match is disjoint and arrives in byte order. Include
+/// refused targets so a later pass cannot activate an address inside one.
+fn contained_in_url(spans: &[(usize, usize)], start: usize, end: usize) -> bool {
+    let after = spans.partition_point(|&(from, _)| from <= start);
+    after > 0 && end <= spans[after - 1].1
 }
 
 /// Preserve balanced URL parentheses while dropping only excess trailing closers.
@@ -103,22 +112,11 @@ impl Link {
 
 /// Spans share a reference even when only one of its fragments was covered.
 pub(crate) fn keep_uncovered(candidates: &mut Vec<Link>, authoritative: &[Link]) {
-    if authoritative.is_empty() {
-        return;
-    }
-    let mut covered = std::collections::HashSet::new();
-    candidates.retain(|link| {
-        let overlaps = authoritative.iter().any(|other| {
-            other.line == link.line
-                && other.col_start < link.col_end
-                && link.col_start < other.col_end
-        });
-        if overlaps {
-            covered.extend(link.group);
-        }
-        !overlaps
+    retain_uncovered_links(candidates, authoritative, |link| LinkSpan {
+        line: link.line,
+        columns: link.col_start..link.col_end,
+        group: link.group,
     });
-    candidates.retain(|link| link.group.is_none_or(|group| !covered.contains(&group)));
 }
 
 /// 链接检测配置
@@ -178,11 +176,6 @@ impl LinkDetector {
         }
     }
 
-    /// 将字节偏移转换为字符（列）偏移
-    fn byte_offset_to_char_offset(line: &str, byte_offset: usize) -> usize {
-        line[..byte_offset].chars().count()
-    }
-
     /// 在单行文本中检测所有链接
     pub fn detect_links_in_line(&self, line: &str, line_idx: usize) -> Vec<Link> {
         let mut links = Vec::new();
@@ -190,29 +183,39 @@ impl LinkDetector {
 
         // 无论 URL 激活是否开启，都先圈出全部 URL 形状的区段：被拒 scheme
         // 里的 IP/路径子串绝不允许回落成别的链接类型。
-        for mat in self.url_regex.find_iter(line) {
-            let url = trim_unbalanced_url_parentheses(mat.as_str());
-            let col_start = Self::byte_offset_to_char_offset(line, mat.start());
-            let col_end = Self::byte_offset_to_char_offset(line, mat.start() + url.len());
-            // 即使策略拒绝这个 URL，也保留整个区段：否则
-            // https://user@192.0.2.1 的内层 IP 会被单独激活。
-            url_spans.push((col_start, col_end));
-            if self.config.detect_urls && crate::terminal::is_supported_hyperlink_uri(url) {
-                links.push(Link {
-                    group: None,
-                    location: None,
-                    line: line_idx,
-                    col_start,
-                    col_end,
-                    link_type: LinkType::Url,
-                    text: url.to_string(),
-                });
+        let mut offsets = LinkColumns::new(line);
+        if line.contains("://") {
+            for mat in self.url_regex.find_iter(line) {
+                let url = trim_unbalanced_url_parentheses(mat.as_str());
+                let Some(col_start) = offsets.advance(mat.start()) else {
+                    continue;
+                };
+                let Some(col_end) = offsets.advance(mat.start() + url.len()) else {
+                    continue;
+                };
+                // 即使策略拒绝这个 URL，也保留整个区段：否则
+                // https://user@192.0.2.1 的内层 IP 会被单独激活。
+                url_spans.push((col_start, col_end));
+                if self.config.detect_urls && crate::terminal::is_supported_hyperlink_uri(url) {
+                    links.push(Link {
+                        group: None,
+                        location: None,
+                        line: line_idx,
+                        col_start,
+                        col_end,
+                        link_type: LinkType::Url,
+                        text: url.to_string(),
+                    });
+                }
             }
         }
-
+        // Matches within each regex pass are disjoint. File matches also
+        // require a slash or alphabetic suffix, so none can be contained
+        // in a numeric IP. Only the URL spans need a containment check.
         // 检测 IP 地址
-        if self.config.detect_ip_addresses {
+        if self.config.detect_ip_addresses && line.match_indices('.').nth(2).is_some() {
             let bytes = line.as_bytes();
+            let mut offsets = LinkColumns::new(line);
             for mat in self.ip_regex.find_iter(line) {
                 // 排除更长数字序列的子串(如版本号 1.2.3.4.5、x.1.2.3.4):
                 // 若紧邻的前一个字符是 '.',或后一个字符是 '.' 且其后仍为数字,则跳过
@@ -225,16 +228,14 @@ impl LinkDetector {
                     continue;
                 }
 
-                let col_start = Self::byte_offset_to_char_offset(line, mat.start());
-                let col_end = Self::byte_offset_to_char_offset(line, mat.end());
+                let Some(col_start) = offsets.advance(mat.start()) else {
+                    continue;
+                };
+                let Some(col_end) = offsets.advance(mat.end()) else {
+                    continue;
+                };
                 // 避免与 URL 重复（含被策略拒绝、未成为链接的 URL 区段）
-                if !url_spans
-                    .iter()
-                    .any(|&(start, end)| start <= col_start && col_end <= end)
-                    && !links
-                        .iter()
-                        .any(|l| l.col_start <= col_start && col_end <= l.col_end)
-                {
+                if !contained_in_url(&url_spans, col_start, col_end) {
                     links.push(Link {
                         group: None,
                         location: None,
@@ -250,6 +251,7 @@ impl LinkDetector {
 
         // 检测文件路径
         if self.config.detect_file_paths {
+            let mut offsets = LinkColumns::new(line);
             for caps in self.file_path_regex.captures_iter(line) {
                 let Some(m) = caps.get(1) else { continue };
                 let start_b = m.start();
@@ -271,16 +273,15 @@ impl LinkDetector {
                 let end_b = m.end();
                 let matched_text = m.as_str();
 
-                let col_start = Self::byte_offset_to_char_offset(line, start_b);
-                let col_end = Self::byte_offset_to_char_offset(line, end_b);
+                let Some(col_start) = offsets.advance(start_b) else {
+                    continue;
+                };
+                let Some(col_end) = offsets.advance(end_b) else {
+                    continue;
+                };
 
                 // 避免与 URL 重复（含被策略拒绝、未成为链接的 URL 区段）
-                if !url_spans
-                    .iter()
-                    .any(|&(start, end)| start <= col_start && col_end <= end)
-                    && !links
-                        .iter()
-                        .any(|l| l.col_start <= col_start && col_end <= l.col_end)
+                if !contained_in_url(&url_spans, col_start, col_end)
                     && Self::is_valid_file_path(matched_text)
                 {
                     links.push(Link {
@@ -370,101 +371,37 @@ impl LinkDetector {
                 row_wrapped.to_mut()[row] = true;
             }
         }
-        let mut text = String::new();
-        // One entry per logical character, not per terminal cell. Its physical
-        // extent includes any following wide-character continuation cells.
-        let mut columns: Vec<(usize, usize)> = Vec::new();
-        let mut rows: Vec<(usize, usize, usize)> = Vec::new();
-        let mut resized_seams: Vec<std::ops::Range<usize>> = Vec::new();
-
-        let mut logical_line_start = 0;
-        for (row, _) in visible_cells.iter().enumerate() {
-            // Missing or malformed metadata means separate physical lines.
-            // Only certified synthetic padding is omitted from the link text.
-            if wraps_valid && row_wrapped[row] && row + 1 < visible_cells.len() {
-                continue;
-            }
-            let first_row = logical_line_start;
-            let logical_line = &visible_cells[first_row..=row];
-            logical_line_start = row + 1;
-            // Every URL, IP and file-path pattern requires a slash or a dot.
-            // Check the whole wrapped line before building its text and columns.
-            if !logical_line
-                .iter()
-                .flatten()
-                .any(|cell| matches!(cell.character, '/' | '.'))
-            {
-                continue;
-            }
-            for (index, cells) in logical_line.iter().enumerate() {
-                let start = columns.len();
-                let cells =
-                    cells_without_margin_gap(cells, wrap_margins.get(first_row + index).copied());
-                for (col, cell) in cells.iter().enumerate() {
-                    if cell.flags.wide_continuation() {
-                        if columns.len() > start {
-                            columns.last_mut().unwrap().1 = col + 1;
-                        }
-                        continue;
-                    }
-                    text.push(cell.character);
-                    columns.push((col, col + 1));
-                }
-                if wrap_margins.get(first_row + index) == Some(&WrapMargin::Resized) {
-                    let (trailing, leading) = jterm_core::link::resized_file_token_lengths(
-                        cells,
-                        logical_line.get(index + 1).map_or(&[], Vec::as_slice),
-                    );
-                    let end = columns.len();
-                    resized_seams.push(end - trailing..end + leading);
-                }
-                rows.push((first_row + index, start, columns.len()));
-            }
-            for link in self.detect_links_in_line(&text, 0) {
-                if link.link_type == LinkType::FilePath
-                    && resized_seams
-                        .iter()
-                        .any(|seam| link.col_start < seam.end && seam.start < link.col_end)
-                {
-                    continue;
-                }
-                // Start at the first overlapping row instead of rescanning the
-                // entire wrapped paragraph for every detected link.
-                let first = rows.partition_point(|&(_, _, end)| end <= link.col_start);
-                let (line, _, end) = rows[first];
-                let display_start = (line, columns[link.col_start].0);
-                if link.link_type == LinkType::FilePath && !reference_boundaries.is_empty() {
-                    let last = rows.partition_point(|&(_, _, end)| end < link.col_end);
-                    let display_end = (rows[last].0, columns[link.col_end - 1].1);
-                    if crosses_reference_boundary(reference_boundaries, display_start, display_end)
+        let has_marker = visit_link_lines(
+            visible_cells.len(),
+            |row| &visible_cells[row],
+            &row_wrapped,
+            wrap_margins,
+            |line| {
+                for mut link in self.detect_links_in_line(line.text(), 0) {
+                    let columns = link.col_start..link.col_end;
+                    if link.link_type == LinkType::FilePath
+                        && !line.allows_file(&columns, reference_boundaries)
                     {
                         continue;
                     }
-                }
-                let group = (link.col_end > end).then_some(display_start);
-                for &(line, start, end) in &rows[first..] {
-                    if start >= link.col_end {
-                        break;
-                    }
-                    let from = start.max(link.col_start);
-                    let to = end.min(link.col_end);
-                    if from < to {
-                        all_links.push(Link {
-                            group,
-                            location: link.location,
-                            line,
-                            col_start: columns[from].0,
-                            col_end: columns[to - 1].1,
-                            link_type: link.link_type,
-                            text: link.text.clone(),
-                        });
+                    // Transfer the target directly for single-row links.
+                    let mut spans = line.fragments(columns).peekable();
+                    while let Some(span) = spans.next() {
+                        link.line = span.line;
+                        link.col_start = span.columns.start;
+                        link.col_end = span.columns.end;
+                        link.group = span.group;
+                        if spans.peek().is_none() {
+                            all_links.push(link);
+                            break;
+                        }
+                        all_links.push(link.clone());
                     }
                 }
-            }
-            text.clear();
-            columns.clear();
-            rows.clear();
-            resized_seams.clear();
+            },
+        );
+        if !has_marker {
+            return all_links;
         }
         let (delimited, blocked) = Self::detect_delimited_links(
             visible_cells,
@@ -847,6 +784,80 @@ mod tests {
         let viewport =
             terminal.projected_viewport(crate::terminal::HistoryProjection::identity(), true);
         (viewport.cells().to_vec(), viewport.row_wrapped().to_vec())
+    }
+
+    #[test]
+    fn overlay_in_any_fragment_hides_the_entire_wrapped_reference() {
+        let detector = LinkDetector::new(LinkDetectionConfig::default());
+        let mut rows = Vec::new();
+        let mut wraps = Vec::new();
+        for _ in 0..96 {
+            for (text, wrapped) in [("src", true), ("/main.rs   ", false)] {
+                rows.push(
+                    text.chars()
+                        .map(|character| crate::terminal::TerminalCell {
+                            character,
+                            ..Default::default()
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                wraps.push(wrapped);
+            }
+        }
+        let mut links = detector.detect_links_in_visible_cells_with_wrapping(&rows, &wraps);
+        assert_eq!(links.len(), 192);
+        let overlays: Vec<_> = (0..96)
+            .rev()
+            .step_by(2)
+            .map(|row| Link {
+                line: row * 2 + 1,
+                col_start: 7,
+                col_end: 8,
+                group: None,
+                link_type: LinkType::Url,
+                location: None,
+                text: "https://e.test/".into(),
+            })
+            .collect();
+        keep_uncovered(&mut links, &overlays);
+        assert_eq!(links.len(), 96);
+        for (index, pair) in links.chunks_exact(2).enumerate() {
+            let first = index * 4;
+            assert_eq!(
+                (pair[0].line, pair[0].col_start, pair[0].col_end),
+                (first, 0, 3)
+            );
+            assert_eq!(
+                (pair[1].line, pair[1].col_start, pair[1].col_end),
+                (first + 1, 0, 8)
+            );
+            assert_eq!(pair[0].text, "src/main.rs");
+            assert!(pair[0].same_reference(&pair[1]));
+        }
+    }
+
+    #[test]
+    fn dense_mixed_matches_preserve_each_scalar_position_and_refused_urls() {
+        let detector = LinkDetector::new(LinkDetectionConfig::default());
+        let chunk = "界 ftp://192.0.2.1 http://example.org 192.0.2.2 ./demo.rs ";
+        let text = chunk.repeat(1024);
+        let hits = detector.detect_links_in_line(&text, 42);
+        assert_eq!(hits.len(), 3 * 1024);
+        for (group, value) in ["http://example.org", "192.0.2.2", "./demo.rs"]
+            .iter()
+            .enumerate()
+        {
+            let prefix = chunk[..chunk.find(value).unwrap()].chars().count();
+            for index in 0..1024 {
+                let hit = &hits[group * 1024 + index];
+                assert_eq!(hit.text, *value);
+                let column = prefix + chunk.chars().count() * index;
+                assert_eq!(
+                    (hit.line, hit.col_start, hit.col_end),
+                    (42, column, column + value.len())
+                );
+            }
+        }
     }
 
     #[test]

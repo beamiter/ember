@@ -281,9 +281,11 @@ moving its text or covering Vim's separator/status rows.
 - Kitty graphics plus user-initiated MIME-aware paste events (OSC 5522)
 - Bracketed paste sanitization, multiline paste confirmation and guarded
   clipboard-read protocols
-- End-to-end OSC 8 hyperlinks plus detected URLs, IP addresses and local paths;
-  hyperlink metadata survives scrollback, selection and reflow while unsafe or
-  oversized targets remain inert
+- OSC 8 hyperlinks survive scrollback, selection and reflow. Unsafe or oversized
+  targets stay inactive. Detected URLs, IP addresses and file paths follow soft
+  wraps and wide characters. If an explicit hyperlink overlaps a detected target,
+  the rest of that target stays inactive. Plain log lines skip unnecessary
+  scans, and OSC 8 labels can still be plain text.
 - A bounded-worker, lazy file sidebar whose scans and pagination never block
   the UI thread; stale slow-directory results are discarded after navigation.
   It browses SSH hosts and Docker containers natively (no sshfs), with

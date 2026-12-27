@@ -153,6 +153,28 @@ fn bench_link_detection(c: &mut Criterion) {
         );
     }
 
+    // Build the real grid and wrap flags once. Time the viewport refresh,
+    // including hit testing's scalar-to-cell mapping on soft-wrapped output.
+    let detector = ember::link::LinkDetector::new(Default::default());
+    for (name, text, rows, expected) in [
+        ("padded_log", "running worker 42\r\n".repeat(47), 48, 0),
+        ("wrapped_ip", "192.0.2.1 ".repeat(4096), 256, 4096),
+        ("wrapped_refused", "ftp://192.0.2.1 ".repeat(4096), 410, 0),
+    ] {
+        let mut terminal = TerminalState::new(160, rows);
+        terminal.process_batch(text.as_bytes());
+        let cells = terminal.get_visible_cells();
+        let wraps = terminal.get_visible_row_wrapped();
+        let detect = || {
+            detector.detect_links_in_visible_cells_with_wrapping(
+                black_box(cells.as_slice()),
+                black_box(&wraps),
+            )
+        };
+        assert_eq!(detect().len(), expected);
+        group.bench_function(name, |b| b.iter(&detect));
+    }
+
     group.finish();
 }
 
