@@ -796,14 +796,17 @@ fn main() -> Result<(), eframe::Error> {
     if let Some(code) = jterm_core::agent_workspace::run_embedded_if_requested() {
         std::process::exit(code);
     }
-    if let Some(result) =
-        jterm_core::vim9::forward_shell_vim(&std::env::args_os().skip(1).collect::<Vec<_>>())
-    {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if let Some(result) = jterm_core::vim9::forward_shell_vim(&args) {
         let status = result.unwrap_or_else(|error| {
             eprintln!("ember: {error}");
             1
         });
         std::process::exit(status);
+    }
+    if let Some(message) = terminal_launch::standalone_info(&args) {
+        println!("{message}");
+        return Ok(());
     }
     // Keep operational failures observable by default while allowing
     // `RUST_LOG=ember=debug` (or any normal env_logger filter) to opt into

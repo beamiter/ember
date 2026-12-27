@@ -3,6 +3,42 @@
 use crate::config::TerminalMode;
 use std::{ffi::OsString, path::Path, sync::LazyLock};
 
+/// Match the entire invocation. A path or a Vim argument that happens to
+/// look like a help flag must still reach its original consumer.
+pub(crate) fn standalone_info(args: &[OsString]) -> Option<&'static str> {
+    let [flag] = args else {
+        return None;
+    };
+    match flag.to_str()? {
+        "--version" | "-V" => Some(concat!(
+            env!("CARGO_PKG_NAME"),
+            " ",
+            env!("CARGO_PKG_VERSION")
+        )),
+        "--help" | "-h" => Some(concat!(
+            env!("CARGO_PKG_DESCRIPTION"),
+            r#"
+
+Usage
+  ember [--mode MODE] [--no-restore]
+  ember --terminal [DIRECTORY]
+  ember --ide [PATH]
+  ember --help | --version
+
+Options
+  --mode MODE      Set the initial tab to shell, block, unified or chat
+  --no-restore     Start a fresh window and leave the saved session intact
+  --terminal       Start a fresh shell in DIRECTORY or the current directory
+  --ide            Open a file or project in the Vim9 IDE
+  -h, --help       Print this help and exit
+  -V, --version    Print the version and exit
+
+For a path beginning with '-', use --terminal -- DIRECTORY or --ide -- PATH."#
+        )),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Launch {
     pub mode: Option<TerminalMode>,
@@ -98,6 +134,23 @@ impl Launch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn information_flags_do_not_consume_paths_or_child_arguments() {
+        for argv in [
+            vec![],
+            vec!["--terminal", "--", "--version"],
+            vec!["--ide", "--", "-h"],
+            vec!["--vim-shell", "/usr/bin/vim", "--", "--help"],
+            vec!["--mode", "--version"],
+            vec!["--help", "file.rs"],
+            vec!["--version", "--no-restore"],
+            vec!["-v"],
+        ] {
+            let args = argv.iter().map(OsString::from).collect::<Vec<_>>();
+            assert_eq!(standalone_info(&args), None, "{argv:?}");
+        }
+    }
 
     #[test]
     fn terminal_is_a_fresh_shell_without_automatic_vim_entry() {
