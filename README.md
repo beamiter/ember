@@ -1359,6 +1359,7 @@ current field ready for correction. Typing reveals an offscreen focused field.
 The live preview keeps missing parameters visible as placeholders. It shows
 up to 4 KiB of escaped text and marks a shortened preview with an ellipsis.
 Expansion is limited to 64 KiB, even while you are filling in the form.
+An argument over 64 KiB stays in its field for correction and blocks insertion.
 **Insert command** validates the full command using the original field values.
 
 Workflow files are TOML or YAML (`.toml`, `.yaml`, `.yml`) and are read, in

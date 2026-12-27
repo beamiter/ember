@@ -469,9 +469,7 @@ impl WorkflowArgsState {
         let index = self.oversized.iter().position(|&blocked| blocked)?;
         let name = &self.form.args()[index].name;
         let kib = MAX_WORKFLOW_COMMAND_BYTES / 1024;
-        Some(format!(
-            "Workflow argument exceeds {kib} KiB ({MAX_WORKFLOW_COMMAND_BYTES} bytes): {name}"
-        ))
+        Some(format!("Argument exceeds {kib} KiB · {name}"))
     }
 
     fn invalidate_preview(&mut self) {
@@ -1313,7 +1311,7 @@ mod tests {
         assert!(state.preview_text().len() <= MAX_PREVIEW_BYTES);
         state.row_mut(0).unwrap().1.push('x');
         state.sync();
-        assert!(state.preview_text().contains("argument exceeds"));
+        assert!(state.preview_text().contains("Argument exceeds 64 KiB"));
         state.reset_arg(0);
         assert!(state.preview_text().starts_with("{missing} {x}"));
 
@@ -1371,7 +1369,7 @@ mod tests {
         assert_eq!(state.missing_summary(), None);
         state.reset_arg(0);
         assert_eq!(state.buffers[0], "default");
-        assert!(state.error.as_deref().unwrap().ends_with(": b"));
+        assert_eq!(state.error.as_deref(), Some("Argument exceeds 64 KiB · b"));
         assert!(!state.submit_with(|_, _| panic!("oversized whitespace admitted")));
         state.reset_arg(1);
         assert!(state.error.is_none());
