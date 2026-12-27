@@ -1511,12 +1511,16 @@ is disabled. All three filters work together and leave saved history unchanged.
 Select text and press `Ctrl+Alt+R` to replace text in a copy of the selection.
 Turn on **Word** to match a whole term such as `--help` or `C++` without
 matching it inside a longer word. Leave the replacement empty to delete
-matches. Choose **Preview** to see the replacement count and the first 512
-Unicode characters without writing to the clipboard or terminal. The quoted
-sample shows tabs and line endings as escapes and flags truncated or empty
-results. If the selected text changes before you copy or type, preview it
-again. Copy and Type accept a result of up to 256 KiB. If it is larger,
-the panel keeps the selection and both fields so you can refine the query.
+matches. Choose **Preview** to see the replacement count and compare
+**Before** and **After** at the first actual change. Each sample shows up
+to 256 Unicode characters. Ellipses outside the quotes mark omitted text.
+Tabs and line endings appear as escapes. An unchanged result appears once.
+
+Preview leaves the clipboard and terminal untouched. If the selected text
+changes, preview it again before copying or typing, including after a failed
+copy or canceled paste. Copy and Type accept a result of up to 256 KiB. If
+it is larger, the panel keeps the selection and both fields so you can
+refine the query.
 
 Open the command palette with `Ctrl+Shift+P` and type `查找文本` (Find),
 `查找替换` (Find and Replace), `跨块搜索` (cross-block search), `命令历史`

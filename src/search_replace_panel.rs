@@ -86,11 +86,61 @@ pub enum SearchReplaceAction {
     TypeIntoTerminal,
 }
 
-const PREVIEW_CHARS: usize = 512;
+// Keep the two sides within the original 512-scalar preview budget.
+const PREVIEW_CHARS: usize = 256;
+const PREVIEW_CONTEXT: usize = 24;
+
+/// Match the final texts, since an early capture can replace itself. Both
+/// strings have the same byte offsets throughout their common prefix.
+fn preview_start(before: &str, after: &str) -> usize {
+    if before.chars().nth(PREVIEW_CHARS).is_none() && after.chars().nth(PREVIEW_CHARS).is_none() {
+        return 0;
+    }
+    let difference = before
+        .char_indices()
+        .zip(after.chars())
+        .find_map(|((index, a), b)| (a != b).then_some(index))
+        .unwrap_or(before.len().min(after.len()));
+    before[..difference]
+        .char_indices()
+        .rev()
+        .nth(PREVIEW_CONTEXT - 1)
+        .map_or(0, |(index, _)| index)
+}
+
+/// A regex can remove controls that were present in the selection. Escape
+/// those in Before even when After passed output validation. Ellipses outside
+/// the quotes cannot be confused with literal text.
+fn preview_sample(text: &str, start: usize) -> (String, bool) {
+    let mut sample = String::from(if start == 0 { "\"" } else { "…\"" });
+    let mut chars = text[start..].chars();
+    for ch in chars.by_ref().take(PREVIEW_CHARS) {
+        match ch {
+            '\r' | '\n' | '\t' | '\\' | '"' => sample.extend(ch.escape_debug()),
+            '\u{fffd}' | '\u{2028}' | '\u{2029}' => sample.extend(ch.escape_unicode()),
+            ch if ch.is_control()
+                || jterm_core::review_input::is_terminal_visual_spoofing_character(ch) =>
+            {
+                sample.extend(ch.escape_unicode());
+            }
+            _ => sample.push(ch),
+        }
+    }
+    sample.push('"');
+    let more = chars.next().is_some();
+    if more {
+        sample.push('…');
+    }
+    (sample, start != 0 || more)
+}
 
 enum Preview {
     Idle,
-    Ready { source: [u8; 32], sample: String },
+    Ready {
+        source: [u8; 32],
+        before: Option<String>,
+        sample: String,
+    },
     // A repeated click must not bypass a changed-selection warning.
     Stale,
 }
@@ -336,7 +386,16 @@ impl SearchReplacePanel {
             ui.add(egui::Label::new(egui::RichText::new(&self.status).color(status_color)).wrap());
         }
 
-        if let Preview::Ready { sample, .. } = &self.preview {
+        if let Preview::Ready { before, sample, .. } = &self.preview {
+            if let Some(original) = before {
+                ui.label(egui::RichText::new("Before").color(dim_color));
+                ui.add(
+                    egui::Label::new(egui::RichText::new(original).monospace())
+                        .selectable(false)
+                        .wrap(),
+                );
+                ui.label(egui::RichText::new("After").color(dim_color));
+            }
             ui.add(
                 egui::Label::new(egui::RichText::new(sample).monospace())
                     .selectable(false)
@@ -371,7 +430,7 @@ impl SearchReplacePanel {
     }
 
     /// Run the same validation and size checks as Copy and Type. Keep only
-    /// a bounded, quoted prefix so tabs, line endings and spaces are visible.
+    /// bounded, quoted samples around the first actual difference.
     pub fn preview(&mut self, text: &str) {
         let was_bound = !matches!(self.preview, Preview::Idle);
         self.clear_preview();
@@ -381,14 +440,23 @@ impl SearchReplacePanel {
             }
             return;
         };
-        let end = result
-            .char_indices()
-            .nth(PREVIEW_CHARS)
-            .map(|(index, _)| index);
-        let prefix = &result[..end.unwrap_or(result.len())];
+        let changed = text != result;
+        let start = if changed {
+            preview_start(text, &result)
+        } else {
+            0
+        };
+        let (sample, mut truncated) = preview_sample(&result, start);
+        let before = changed.then(|| {
+            let (original, clipped) = preview_sample(text, start);
+            truncated |= clipped;
+            original
+        });
         let label = if result.is_empty() {
             "Preview (empty)"
-        } else if end.is_some() {
+        } else if !changed {
+            "Preview (unchanged)"
+        } else if truncated {
             "Preview (truncated)"
         } else {
             "Preview"
@@ -396,7 +464,8 @@ impl SearchReplacePanel {
         self.status = format!("{label} · {}", self.status);
         self.preview = Preview::Ready {
             source: Sha256::digest(text).into(),
-            sample: serde_json::to_string(prefix).expect("strings always serialize"),
+            before,
+            sample,
         };
     }
 
@@ -412,7 +481,9 @@ impl SearchReplacePanel {
             self.status = "Selection changed. Preview again.".into();
             return None;
         }
-        self.clear_preview();
+        // Application only computes the result. A subsequent clipboard
+        // failure or canceled paste must not authorize a different selection.
+        self.status.clear();
         if replacement_output_is_unsafe(&self.search_input)
             || replacement_output_is_unsafe(&self.replace_input)
         {
@@ -596,19 +667,127 @@ mod tests {
         let Preview::Ready { sample, .. } = &panel.preview else {
             panic!("missing preview")
         };
-        assert_eq!(sample, &format!("\"{}\"", "界".repeat(PREVIEW_CHARS)));
-        assert_eq!(panel.status, "Preview (truncated) · 513 replacement(s)");
+        assert_eq!(sample, &format!("\"{}\"…", "界".repeat(PREVIEW_CHARS)));
+        assert_eq!(panel.status, "Preview (truncated) · 257 replacement(s)");
         assert_eq!(
             panel.apply(&selection),
             Some("界".repeat(PREVIEW_CHARS + 1))
         );
-        assert!(matches!(panel.preview, Preview::Idle));
+        assert!(matches!(panel.preview, Preview::Ready { .. }));
         panel.preview("a\r\n\t\\n");
         assert!(
             matches!(&panel.preview, Preview::Ready { sample, .. } if sample == r#""界\r\n\t\\n""#)
         );
         assert!(click_label(&mut panel, size, "Word", false).is_none());
         assert!(panel.status.is_empty() && matches!(panel.preview, Preview::Idle));
+    }
+
+    #[test]
+    fn preview_follows_the_first_real_change_past_identical_captures() {
+        let mut panel = SearchReplacePanel::new();
+        panel.toggle();
+        panel.config.use_regex = true;
+        panel.options.replace_all = true;
+        panel.search_input = "(猫)|狗".into();
+        panel.replace_input = "$1".into();
+        let prefix = "🌱".repeat(800);
+        let selection = format!("猫{prefix}狗尾");
+        panel.preview(&selection);
+        let Preview::Ready {
+            before: Some(before),
+            sample,
+            ..
+        } = &panel.preview
+        else {
+            panic!("expected both sides")
+        };
+        let context = "🌱".repeat(PREVIEW_CONTEXT);
+        assert_eq!(before, &format!("…\"{context}狗尾\""));
+        assert_eq!(sample, &format!("…\"{context}尾\""));
+        assert_eq!(panel.status, "Preview (truncated) · 2 replacement(s)");
+        // The full source fingerprint still covers text outside the excerpt.
+        assert!(panel.apply(&format!("狗{prefix}狗尾")).is_none());
+    }
+
+    #[test]
+    fn preview_handles_tail_edits_and_clips_both_ends_even_with_multibyte_text() {
+        let prefix = "中".repeat(600);
+        let added = format!("{prefix}猫");
+        for (a, b) in [(&prefix, &added), (&added, &prefix)] {
+            let start = preview_start(a, b);
+            assert_eq!(start, prefix.len() - PREVIEW_CONTEXT * '中'.len_utf8());
+            assert_eq!(
+                preview_sample(&prefix, start).0,
+                format!("…\"{}\"", "中".repeat(PREVIEW_CONTEXT))
+            );
+            assert!(preview_sample(&added, start).0.ends_with("猫\""));
+        }
+        let original = format!("{prefix}猫{prefix}");
+        let modified = format!("{prefix}狗{prefix}");
+        let start = preview_start(&original, &modified);
+        for (text, changed) in [(original, '猫'), (modified, '狗')] {
+            let (quoted, clipped) = preview_sample(&text, start);
+            assert!(clipped && quoted.starts_with("…\"") && quoted.ends_with("\"…"));
+            assert_eq!(quoted.chars().nth(PREVIEW_CONTEXT + 2), Some(changed));
+            assert_eq!(quoted.chars().count(), PREVIEW_CHARS + 4);
+        }
+    }
+
+    #[test]
+    fn unchanged_preview_shows_one_sample_and_preserves_match_count() {
+        let mut panel = SearchReplacePanel::new();
+        panel.search_input = "word".into();
+        panel.replace_input = "word".into();
+        for (text, count) in [("word", 1), ("other", 0)] {
+            panel.preview(text);
+            let Preview::Ready { before, sample, .. } = &panel.preview else {
+                panic!("expected unchanged sample")
+            };
+            assert!(before.is_none());
+            assert_eq!(sample, &format!("\"{text}\""));
+            assert_eq!(
+                panel.status,
+                format!("Preview (unchanged) · {count} replacement(s)")
+            );
+        }
+    }
+
+    #[test]
+    fn controls_removed_by_regex_are_visible_only_as_escapes_in_before() {
+        let mut panel = SearchReplacePanel::new();
+        panel.config.use_regex = true;
+        panel.search_input = "(?s).+".into();
+        panel.preview("\n\t\"\u{1b}\u{85}\u{202e}\u{2028}");
+        let Preview::Ready {
+            before: Some(before),
+            sample,
+            ..
+        } = &panel.preview
+        else {
+            panic!("expected empty result and escaped source")
+        };
+        assert_eq!(before, r#""\n\t\"\u{1b}\u{85}\u{202e}\u{2028}""#);
+        assert_eq!(sample, "\"\"");
+        assert_eq!(panel.status, "Preview (empty) · 1 replacement(s)");
+    }
+
+    #[test]
+    fn preview_keeps_write_buttons_reachable_on_narrow_screens() {
+        let mut panel = SearchReplacePanel::new();
+        panel.toggle();
+        panel.search_input = "a".into();
+        panel.replace_input = "界".into();
+        panel.options.replace_all = true;
+        panel.preview(&"a".repeat(1024));
+        let size = egui::vec2(220.0, 360.0);
+        assert!(matches!(
+            click_label(&mut panel, size, "Replace → Clipboard", false),
+            Some(SearchReplaceAction::ReplaceToClipboard)
+        ));
+        assert!(matches!(
+            click_label(&mut panel, size, "Type into terminal", false),
+            Some(SearchReplaceAction::TypeIntoTerminal)
+        ));
     }
 
     #[test]
@@ -658,6 +837,22 @@ mod tests {
         panel.preview("x");
         assert_eq!(panel.status, "Preview (empty) · 1 replacement(s)");
         assert_eq!(panel.apply("x").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn failed_copy_and_canceled_paste_retries_still_require_the_previewed_source() {
+        for outcome in ["Clipboard is unavailable", "Paste canceled"] {
+            let mut panel = SearchReplacePanel::new();
+            panel.search_input = "cat".into();
+            panel.replace_input = "dog".into();
+            panel.preview("cat");
+            assert_eq!(panel.apply("cat").as_deref(), Some("dog"));
+            panel.status = outcome.into();
+            assert_eq!(panel.apply("other cat"), None);
+            assert_eq!(panel.apply("other cat"), None);
+            panel.preview("other cat");
+            assert_eq!(panel.apply("other cat").as_deref(), Some("other dog"));
+        }
     }
 
     #[test]
