@@ -1493,7 +1493,13 @@ Type part of a command or working directory to narrow the list. Toggle **Failed*
 with `F2` to see only commands with a nonzero exit status. Toggle **Unique**
 with `F3` to keep the latest matching run of each command per working
 directory. Turn on both to find the last failure even if a later run
-succeeded. These filters leave the saved history unchanged.
+succeeded.
+
+Toggle **Folder** with `F4` to show only commands recorded in the directory
+the shell reported when you opened the picker. Paths must match exactly,
+so commands from subdirectories stay hidden. Hover over **Folder** to see
+the path. If the shell hasn't reported a usable directory, the control
+is disabled. All three filters work together and leave saved history unchanged.
 
 - Use **Prev** and **Next** or `Alt+PageUp` and `Alt+PageDown` to move between
   pages of 15 results. Jump to the first or last match with `Alt+Home` or

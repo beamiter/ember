@@ -2909,17 +2909,22 @@ impl TerminalApp {
             self.set_status("Command history is disabled (command_history_enabled = false)");
             return;
         };
-        let Some(target) = self
+        let Some(session) = self
             .session_manager
             .sessions()
             .get(self.session_manager.active_index())
-            .map(|session| session.metadata.session_id.clone())
         else {
             self.set_status("No terminal is available for history insertion");
             return;
         };
-        self.history_picker =
-            Some(crate::history_picker::HistoryPickerState::new(Vec::new()).with_target(target));
+        // Use the same shell-reported directory as the recorded commands.
+        // It is a display filter only and must never determine where to run.
+        let directory = session.terminal.lock().current_working_dir.clone();
+        self.history_picker = Some(
+            crate::history_picker::HistoryPickerState::new(Vec::new())
+                .with_target(session.metadata.session_id.clone())
+                .with_current_directory(directory),
+        );
         self.refresh_history_library(path);
     }
 

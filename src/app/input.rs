@@ -158,25 +158,54 @@ fn claim_prompt_fill_enter(down: bool, latch: &mut PromptFillEnterLatch) {
     }
 }
 
+fn history_focus_changes(events: &[egui::Event]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            egui::Event::Key {
+                key: egui::Key::Tab,
+                pressed: true,
+                ..
+            } | egui::Event::Key {
+                key: egui::Key::F2 | egui::Key::F3 | egui::Key::F4,
+                modifiers: egui::Modifiers::NONE,
+                pressed: true,
+                ..
+            }
+        )
+    })
+}
+
+fn route_history_picker_frame(
+    ctx: &egui::Context,
+    picker: &mut Option<crate::history_picker::HistoryPickerState>,
+    enter_held: &mut PromptFillEnterLatch,
+    events: &mut Vec<egui::Event>,
+) -> bool {
+    let before = events.len();
+    let owned = route_history_picker_events(picker, enter_held, events);
+    if owned && events.len() != before {
+        let editing = ctx.text_edit_focused();
+        ctx.input_mut(|input| {
+            // A standalone Enter still activates a focused control. During
+            // a filter or Tab transition it could toggle that control twice.
+            if editing || history_focus_changes(&input.events) {
+                input.events.clone_from(events);
+            }
+        });
+    }
+    owned
+}
+
 pub(super) fn route_history_picker_events(
     picker: &mut Option<crate::history_picker::HistoryPickerState>,
     enter_held: &mut PromptFillEnterLatch,
     events: &mut Vec<egui::Event>,
 ) -> bool {
     let owned_frame = picker.is_some();
-    // A Tab may move focus to a filter or page button during drawing. Never
-    // use Enter from that same batch to fill the previously highlighted row.
-    let changing_focus = owned_frame
-        && events.iter().any(|event| {
-            matches!(
-                event,
-                egui::Event::Key {
-                    key: egui::Key::Tab,
-                    pressed: true,
-                    ..
-                }
-            )
-        });
+    // Tab and filter changes can move focus or change which row is first.
+    // Don't fill a command before the user has seen the new selection.
+    let changing_focus = owned_frame && history_focus_changes(events);
     // winit X11 emits synthetic releases before Focused(false), and egui
     // drops their synthetic flag. That whole frame is ambiguous: do not
     // release the confirming key into the PTY when the window regains focus.
@@ -229,13 +258,13 @@ pub(super) fn route_history_picker_events(
                     }
                     return false;
                 }
-                egui::Key::F2 | egui::Key::F3 if modifiers.is_none() => {
+                egui::Key::F2 | egui::Key::F3 | egui::Key::F4 if modifiers.is_none() => {
                     if !repeat {
                         if let Some(state) = picker.as_mut() {
-                            if *key == egui::Key::F2 {
-                                state.toggle_failed();
-                            } else {
-                                state.toggle_unique();
+                            match key {
+                                egui::Key::F2 => state.toggle_failed(),
+                                egui::Key::F3 => state.toggle_unique(),
+                                _ => state.toggle_directory(),
                             }
                         }
                     }
@@ -3511,19 +3540,13 @@ impl TerminalApp {
     /// Returns whether the picker owned this frame's input; it never requests
     /// a viewport close.
     pub fn handle_history_picker_input(&mut self, ctx: &egui::Context) -> bool {
-        let before = self.frame_events.len();
-        let owned = route_history_picker_events(
+        let owned = route_history_picker_frame(
+            ctx,
             &mut self.history_picker,
             &mut self.prompt_fill_enter_latch,
             &mut self.frame_events,
         );
         if owned {
-            // TextEdit has its own copy of the events. Keep picker navigation
-            // from moving the query caret or a loading Enter from blurring it.
-            // Focused buttons still receive their native activation keys.
-            if self.frame_events.len() != before && ctx.text_edit_focused() {
-                ctx.input_mut(|input| input.events.clone_from(&self.frame_events));
-            }
             // Native identities may still be held even if an aliased logical
             // release ended this frame with an idle egui latch.
             self.native_enter_ownership.claim_pressed();
@@ -5473,6 +5496,98 @@ mod tests {
     }
 
     #[test]
+    fn history_folder_shortcut_owns_repeats_and_prevents_same_batch_fills() {
+        let key = |key, repeat| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for directory in [None, Some("/work")] {
+            let records = ["/other", "/work"]
+                .into_iter()
+                .map(|cwd| jterm_core::command_history::CommandHistoryRecord {
+                    command: format!("ls {cwd}"),
+                    cwd: Some(cwd.into()),
+                    exit_code: 0,
+                    end_time_ms: None,
+                })
+                .collect();
+            let mut picker = Some(
+                crate::history_picker::HistoryPickerState::new(records)
+                    .with_current_directory(directory.map(str::to_owned)),
+            );
+            let mut latch = PromptFillEnterLatch::Idle;
+            let mut events = vec![
+                key(egui::Key::F4, false),
+                key(egui::Key::F4, true),
+                key(egui::Key::Enter, false),
+            ];
+            assert!(route_history_picker_events(
+                &mut picker,
+                &mut latch,
+                &mut events
+            ));
+            assert!(events.is_empty());
+            assert_eq!(latch, PromptFillEnterLatch::Held);
+            let state = picker.as_mut().unwrap();
+            assert_eq!(state.directory_only(), directory.is_some());
+            let expected = if directory.is_some() {
+                "ls /work"
+            } else {
+                "ls /other"
+            };
+            assert_eq!(state.selected_command().as_deref(), Some(expected));
+            assert!(!state.take_confirm_request());
+        }
+    }
+
+    #[test]
+    fn history_filter_batch_does_not_activate_a_focused_checkbox_twice() {
+        let ctx = egui::Context::default();
+        let mut picker = Some(
+            crate::history_picker::HistoryPickerState::new(Vec::new())
+                .with_current_directory(Some("/work".into())),
+        );
+        let mut latch = PromptFillEnterLatch::Idle;
+        let press = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut frame = |events: Vec<egui::Event>| {
+            let mut changed = false;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut batch = ctx.input(|input| input.events.clone());
+                    assert!(route_history_picker_frame(
+                        &ctx,
+                        &mut picker,
+                        &mut latch,
+                        &mut batch
+                    ));
+                    let mut checked = picker.as_ref().unwrap().directory_only();
+                    let response = ui.checkbox(&mut checked, "Folder");
+                    response.request_focus();
+                    changed |= response.changed();
+                },
+            );
+            output.textures_delta.clear();
+            changed
+        };
+        assert!(!frame(vec![]));
+        assert!(!frame(vec![press(egui::Key::F4), press(egui::Key::Enter)]));
+        assert!(picker.unwrap().directory_only());
+    }
+
+    #[test]
     fn history_arrows_after_enter_cannot_retarget_the_pending_fill() {
         let mut picker = Some(crate::history_picker::HistoryPickerState::new(
             ["first", "second"]
@@ -5531,6 +5646,7 @@ mod tests {
         let navigation = vec![
             press(egui::Key::F2, egui::Modifiers::NONE),
             press(egui::Key::F3, egui::Modifiers::NONE),
+            press(egui::Key::F4, egui::Modifiers::NONE),
             press(egui::Key::PageUp, egui::Modifiers::ALT),
             press(egui::Key::PageDown, egui::Modifiers::ALT),
             press(egui::Key::Home, egui::Modifiers::ALT),

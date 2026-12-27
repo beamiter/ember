@@ -442,6 +442,23 @@ fn draw_history_picker(
                     {
                         state.toggle_unique();
                     }
+                    let mut folder = state.directory_only();
+                    if ui
+                        .add_enabled(
+                            state.current_directory().is_some(),
+                            egui::Checkbox::new(&mut folder, "Folder"),
+                        )
+                        .on_hover_ui(|ui| {
+                            ui.label("Only commands from the current working directory (F4)");
+                            if let Some(path) = state.current_directory() {
+                                ui.monospace(crate::review_text::visible_bounded_chars(path, 1024, 200));
+                            }
+                        })
+                        .on_disabled_hover_text("The shell has not reported a usable directory")
+                        .changed()
+                    {
+                        state.toggle_directory();
+                    }
                     if !state.is_loading() {
                         let count = state.match_count();
                         if count > crate::history_picker::MAX_RESULTS {
@@ -538,6 +555,7 @@ fn draw_history_picker(
                                         state.query(),
                                         state.failed_only(),
                                         state.unique_only(),
+                                        state.directory_only(),
                                         state.visible_range().start + idx,
                                     )),
                                     record,
@@ -564,7 +582,11 @@ fn draw_history_picker(
                         });
                         if results.is_empty() && !state.is_loading() && state.load_error().is_none()
                         {
-                            let hint = if state.failed_only() {
+                            let hint = if state.directory_only() && state.failed_only() {
+                                "No failed commands match in this folder"
+                            } else if state.directory_only() {
+                                "No commands match in this folder"
+                            } else if state.failed_only() {
                                 "No failed commands match"
                             } else if state.query().is_empty() {
                                 "No persisted commands yet (recorded via OSC 133 shell integration)"
@@ -585,9 +607,9 @@ fn draw_history_picker(
                 let hint = if ui.available_width() >= 620.0
                     && state.match_count() > crate::history_picker::MAX_RESULTS
                 {
-                    "Enter Fill · F2 Failed · F3 Unique · Alt+PgUp/PgDn Page · Alt+Home/End First/Last · Esc Cancel"
+                    "Enter Fill · F2 Failed · F3 Unique · F4 Folder · Alt+PgUp/PgDn Page · Alt+Home/End First/Last · Esc Cancel"
                 } else if ui.available_width() >= 500.0 {
-                    "Enter Fill · F2 Failed · F3 Unique · Alt+PgUp/PgDn Page · Esc Cancel"
+                    "Enter Fill · F2 Failed · F3 Unique · F4 Folder · Alt+PgUp/PgDn Page · Esc Cancel"
                 } else {
                     "Enter Fill at Prompt · Esc Cancel"
                 };
@@ -8425,7 +8447,7 @@ mod tests {
                 .map(
                     |command| jterm_core::command_history::CommandHistoryRecord {
                         command: command.into(),
-                        cwd: None,
+                        cwd: (command == "git status").then(|| "/work".into()),
                         exit_code: 0,
                         end_time_ms: None,
                     },
@@ -8439,7 +8461,8 @@ mod tests {
                     }),
                 )
                 .collect(),
-        );
+        )
+        .with_current_directory(Some("/work".into()));
         let theme = theme::Theme::default();
         let frame = |state: &mut crate::history_picker::HistoryPickerState, events| {
             let mut accepted = None;
@@ -8482,6 +8505,7 @@ mod tests {
         let old_node = find(egui::accesskit::Role::Button, "Recall cargo test");
         let second = find(egui::accesskit::Role::Button, "Recall git status");
         let unique = find(egui::accesskit::Role::CheckBox, "Unique");
+        let folder = find(egui::accesskit::Role::CheckBox, "Folder");
         let activate = |target_node, kind| {
             egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
                 action: kind,
@@ -8540,6 +8564,24 @@ mod tests {
                 .is_none(),
             "an action from the unfiltered view cannot activate a Unique row"
         );
+        state.toggle_unique();
+        state.request_confirm();
+        assert!(frame(
+            &mut state,
+            vec![activate(folder, egui::accesskit::Action::Click)]
+        )
+        .1
+        .is_none());
+        assert!(state.directory_only());
+        assert_eq!(state.match_count(), 1);
+        assert_eq!(state.selected_command().as_deref(), Some("git status"));
+        assert!(
+            frame(&mut state, vec![action(egui::accesskit::Action::Click)])
+                .1
+                .is_none(),
+            "a click from the full history must not fill the new first row"
+        );
+        state.toggle_directory();
         state.set_query("git");
         assert!(
             frame(&mut state, vec![action(egui::accesskit::Action::Click)])
@@ -8723,7 +8765,8 @@ mod tests {
                         end_time_ms: None,
                     })
                     .collect(),
-            );
+            )
+            .with_current_directory(Some(format!("/work/{}", "deep-directory/".repeat(40))));
             let mut capture = super::super::visual_test_support::OffscreenCapture::default();
             for pass in 0..3 {
                 let mut output = ctx.run_ui(

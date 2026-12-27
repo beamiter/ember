@@ -163,8 +163,11 @@ pub struct HistoryPickerState {
     // Filter/page changes reuse scores, even for very long commands.
     failed_only: bool,
     unique_only: bool,
+    current_directory: Option<String>,
+    directory_only: bool,
     // Indexed in source order, independent of query, rank and page.
     newest: Vec<bool>,
+    in_directory: Vec<bool>,
     ranked: Vec<(i64, usize)>,
     page_start: usize,
     results: Vec<usize>,
@@ -200,7 +203,10 @@ impl HistoryPickerState {
             candidates: Vec::new(),
             failed_only: false,
             unique_only: false,
+            current_directory: None,
+            directory_only: false,
             newest: Vec::new(),
+            in_directory: Vec::new(),
             ranked: Vec::new(),
             page_start: 0,
             results: Vec::new(),
@@ -227,6 +233,25 @@ impl HistoryPickerState {
 
     pub fn target_session_id(&self) -> Option<&str> {
         self.target_session_id.as_deref()
+    }
+
+    /// Capture the opening pane's directory. Keep the original spelling,
+    /// including significant spaces, without consulting the filesystem.
+    pub fn with_current_directory(mut self, cwd: Option<String>) -> Self {
+        let cwd = cwd.filter(|s| sanitized_cwd(s).is_some() && !s.trim().is_empty());
+        if self.current_directory != cwd {
+            self.current_directory = cwd;
+            self.in_directory.clear();
+            if self.directory_only {
+                self.directory_only = self.current_directory.is_some();
+                self.filter_changed();
+            }
+        }
+        self
+    }
+
+    pub fn current_directory(&self) -> Option<&str> {
+        self.current_directory.as_deref()
     }
 
     pub fn begin_loading(&mut self, path: PathBuf, revision: u64) {
@@ -301,6 +326,7 @@ impl HistoryPickerState {
         // A refresh may remove the command an earlier Enter targeted.
         self.confirm_requested = false;
         self.newest.clear();
+        self.in_directory.clear();
         self.entries = snapshot.value.records.clone();
         sanitize_entries(&mut self.entries);
         self.rebuild_results(false);
@@ -430,7 +456,19 @@ impl HistoryPickerState {
                     eligible(i) && seen.insert((entry.command.as_str(), entry.cwd.as_deref()))
                 }));
         }
+        // Unique already groups by directory. Compare potentially deep paths
+        // just once per source, regardless of query edits or the exit filter.
+        if self.directory_only && self.in_directory.is_empty() {
+            self.in_directory.extend(
+                self.entries
+                    .iter()
+                    .map(|entry| entry.cwd == self.current_directory),
+            );
+        }
         let include = |&(_, i): &(i64, usize)| {
+            if self.directory_only && !self.in_directory[i] {
+                return false;
+            }
             if self.unique_only {
                 self.newest[i]
             } else {
@@ -485,6 +523,19 @@ impl HistoryPickerState {
 
     pub fn toggle_unique(&mut self) {
         self.unique_only = !self.unique_only;
+        self.filter_changed();
+    }
+
+    pub fn directory_only(&self) -> bool {
+        self.directory_only
+    }
+
+    pub fn toggle_directory(&mut self) {
+        if self.current_directory.is_none() {
+            self.confirm_requested = false;
+            return;
+        }
+        self.directory_only = !self.directory_only;
         self.filter_changed();
     }
 
@@ -1210,6 +1261,116 @@ mod tests {
                 assert_eq!(picker.rebuild_count, rebuilds);
             }
         }
+    }
+
+    #[test]
+    fn directory_filter_is_exact_and_reuses_scores_and_unique_groups() {
+        let cwd = "/work/项目 ";
+        let mut picker = HistoryPickerState::new(vec![
+            record("git status", Some("/work/项目"), 1),
+            record("git status", Some(cwd), 0),
+            record("git status", Some("/work/项目 /sub"), 1),
+            record("git status", Some(cwd), 1),
+            record("git status", Some(cwd), 2),
+            record("git status", Some("/WORK/项目 "), 1),
+            record("git status", None, 1),
+            record("pwd", Some(cwd), 0),
+        ])
+        .with_current_directory(Some(cwd.into()));
+        assert_eq!(picker.current_directory(), Some(cwd));
+        assert!(!picker.directory_only());
+        picker.set_query("git");
+        let rebuilds = picker.rebuild_count;
+        picker.toggle_unique();
+        picker.select_last();
+        picker.needs_focus = false;
+        picker.request_confirm();
+        picker.toggle_directory();
+        assert!(picker.directory_only() && picker.needs_focus);
+        assert!(!picker.take_confirm_request());
+        assert_eq!(picker.results, [1]);
+        picker.toggle_failed();
+        assert_eq!(picker.results, [3]);
+        picker.toggle_directory();
+        assert_eq!(picker.match_count(), 5);
+        picker.toggle_directory();
+        picker.toggle_unique();
+        assert_eq!(picker.results, [3, 4]);
+        assert_eq!(picker.rebuild_count, rebuilds);
+        picker.toggle_failed();
+        picker.set_query("");
+        assert_eq!(picker.results, [1, 3, 4, 7]);
+    }
+
+    #[test]
+    fn unavailable_directory_does_not_match_unknown_rows_or_confirm_them() {
+        for cwd in [
+            None,
+            Some(String::new()),
+            Some("   ".into()),
+            Some("/bad\npath".into()),
+            Some("/bad\u{202e}".into()),
+            Some("/bad\u{fffd}".into()),
+            Some("x".repeat(MAX_HISTORY_CWD_BYTES + 1)),
+        ] {
+            let mut picker = HistoryPickerState::new(vec![
+                record("pwd", Some("/ok"), 0),
+                record("make", None, 1),
+            ])
+            .with_current_directory(cwd);
+            assert_eq!(picker.current_directory(), None);
+            picker.select_last();
+            picker.request_confirm();
+            picker.toggle_directory();
+            assert!(!picker.take_confirm_request());
+            assert!(!picker.directory_only());
+            assert_eq!(picker.results, [0, 1]);
+            assert_eq!(picker.selected, 1);
+        }
+    }
+
+    #[test]
+    fn directory_filter_follows_refreshes_and_resets_paging() {
+        let path = PathBuf::from("/history.jsonl");
+        let snapshot = |revision, records| jterm_core::workflows::RefreshSnapshot {
+            value: Arc::new(HistoryLibrary {
+                path: Some(path.clone()),
+                records,
+                ..Default::default()
+            }),
+            revision,
+            loading: false,
+            error: None,
+        };
+        let mut picker =
+            HistoryPickerState::new(Vec::new()).with_current_directory(Some("/work".into()));
+        picker.begin_loading(path.clone(), 0);
+        picker.toggle_directory();
+        let entries = (0..=MAX_RESULTS)
+            .map(|i| record(&format!("test {i}"), Some("/work"), 0))
+            .collect();
+        assert!(picker.apply_library_snapshot(&snapshot(1, entries)));
+        picker.change_page(true);
+        assert_eq!(picker.visible_range().start, MAX_RESULTS);
+        picker.toggle_directory();
+        assert_eq!(picker.visible_range().start, 0);
+        picker.toggle_directory();
+        picker.request_confirm();
+        let entries = vec![
+            record("make", Some("/other"), 0),
+            record("pwd", Some("/work"), 0),
+        ];
+        assert!(picker.apply_library_snapshot(&snapshot(2, entries)));
+        assert!(!picker.take_confirm_request());
+        assert_eq!(picker.results, [1]);
+        assert!(picker.apply_library_snapshot(&snapshot(3, vec![])));
+        assert!(picker.directory_only());
+        assert_eq!(picker.selected_command(), None);
+        let entries = vec![record("make", Some("/other"), 0)];
+        assert!(picker.apply_library_snapshot(&snapshot(4, entries)));
+        assert_eq!(picker.match_count(), 0);
+        picker.toggle_directory();
+        assert_eq!(picker.selected_command().as_deref(), Some("make"));
     }
 
     #[test]
