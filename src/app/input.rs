@@ -2688,13 +2688,6 @@ impl TerminalApp {
         ctx: &egui::Context,
         command: keybindings::Command,
     ) -> bool {
-        // Reload must be read-only even in a healthy window. The normal
-        // palette path saves recents before dispatching the chosen command.
-        if command == keybindings::Command::UiHistoryReload {
-            self.command_palette.close();
-            self.restore_palette_focus(ctx);
-            return self.dispatch_command(ctx, command);
-        }
         self.command_palette.execute_command(command.clone());
         if command == keybindings::Command::CommandPaletteToggle {
             let close_requested = self.dispatch_command(ctx, command);
@@ -2704,6 +2697,12 @@ impl TerminalApp {
         let hello_target = self.command_palette.organism_target.clone();
         let query_id = self.command_palette.query_widget_id;
         self.command_palette.close();
+        // Reload is excluded from recents. Do not flush the current lists
+        // before reading, even when this window has not detected a conflict.
+        if command == keybindings::Command::UiHistoryReload {
+            self.restore_palette_focus(ctx);
+            return self.dispatch_command(ctx, command);
+        }
         self.save_ui_history();
         if matches!(
             command,
