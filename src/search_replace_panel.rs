@@ -356,16 +356,29 @@ impl SearchReplacePanel {
         action
     }
 
-    pub fn clear_preview(&mut self) {
+    fn clear_preview(&mut self) {
         self.preview = Preview::Idle;
         self.status.clear();
+    }
+
+    /// Discard the sample and require a fresh preview if one was active.
+    pub fn selection_missing(&mut self) {
+        // Losing the selection must not silently authorize a different one.
+        if !matches!(self.preview, Preview::Idle) {
+            self.preview = Preview::Stale;
+        }
+        self.status = "No selection".into();
     }
 
     /// Run the same validation and size checks as Copy and Type. Keep only
     /// a bounded, quoted prefix so tabs, line endings and spaces are visible.
     pub fn preview(&mut self, text: &str) {
+        let was_bound = !matches!(self.preview, Preview::Idle);
         self.clear_preview();
         let Some(result) = self.apply(text) else {
+            if was_bound {
+                self.preview = Preview::Stale;
+            }
             return;
         };
         let end = result
@@ -657,8 +670,9 @@ mod tests {
         panel.preview("cat");
         assert!(matches!(&panel.preview, Preview::Ready { sample, .. } if sample == r#""cat!""#));
         panel.preview("cat\u{202e}");
-        assert!(matches!(panel.preview, Preview::Idle));
+        assert!(matches!(panel.preview, Preview::Stale));
         assert!(panel.status.contains("visual-spoofing"));
+        assert!(panel.apply("other cat").is_none());
         panel.search_input = "[".into();
         panel.preview("cat");
         assert!(panel.status.starts_with("Invalid regex"));

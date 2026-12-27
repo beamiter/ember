@@ -2314,8 +2314,7 @@ fn route_replacement(
 ) -> Option<String> {
     use search_replace_panel::SearchReplaceAction;
     let Some(text) = selection else {
-        panel.clear_preview();
-        panel.status = "No selection".into();
+        panel.selection_missing();
         return None;
     };
     match action {
@@ -2336,6 +2335,16 @@ fn route_replacement(
     None
 }
 
+// A retryable write always retains the pending payload, both on initial
+// delivery and when a confirmation is retried.
+fn replacement_write_error_status(error: &crate::PasteWriteError) -> String {
+    if error.is_retryable() {
+        "Awaiting paste confirmation".into()
+    } else {
+        format!("Terminal paste failed: {error}")
+    }
+}
+
 fn report_replacement_paste(
     panel: &mut search_replace_panel::SearchReplacePanel,
     origin: crate::PasteOrigin,
@@ -2348,8 +2357,7 @@ fn report_replacement_paste(
         None => "Paste canceled".into(),
         Some(Ok(true)) => "Typed into terminal".into(),
         Some(Ok(false)) => "Nothing to type".into(),
-        Some(Err(error)) if error.is_retryable() => "Awaiting paste confirmation".into(),
-        Some(Err(error)) => format!("Terminal paste failed: {error}"),
+        Some(Err(error)) => replacement_write_error_status(error),
     };
 }
 
@@ -5937,6 +5945,9 @@ impl TerminalApp {
                         "Typed into terminal".into()
                     }
                     Ok(false) => "Nothing to type".into(),
+                    Err(crate::PasteRequestError::Write(error)) => {
+                        replacement_write_error_status(&error)
+                    }
                     Err(error) => format!("Terminal paste failed: {error}"),
                 };
             }
@@ -9844,6 +9855,11 @@ mod tests {
         assert!(route_replacement(&mut panel, Preview, Some("cat"), no_copy).is_none());
         assert!(route_replacement(&mut panel, TypeIntoTerminal, None, no_copy).is_none());
         assert_eq!(panel.status, "No selection");
+        assert!(route_replacement(&mut panel, TypeIntoTerminal, Some("cat!"), no_copy).is_none());
+        assert!(panel.status.contains("Selection changed"));
+        assert!(route_replacement(&mut panel, Preview, None, no_copy).is_none());
+        assert!(route_replacement(&mut panel, ReplaceToClipboard, Some("cat!"), no_copy).is_none());
+        assert!(route_replacement(&mut panel, Preview, Some("cat!"), no_copy).is_none());
         assert_eq!(
             route_replacement(&mut panel, TypeIntoTerminal, Some("cat!"), no_copy).as_deref(),
             Some("猫!")
@@ -9876,6 +9892,26 @@ mod tests {
         );
         assert!(panel.status.starts_with("Copy failed"));
         assert!(!panel.status.contains("private"));
+    }
+
+    #[test]
+    fn replacement_write_status_separates_pending_retries_from_closed_terminals() {
+        use crate::{shell::ShellWriteError, PasteWriteError};
+        let full = ShellWriteError::Full {
+            requested_bytes: 1,
+            queued_bytes: 10,
+            byte_capacity: 10,
+            queued_messages: 1,
+            message_capacity: 1,
+        };
+        for error in [PasteWriteError::Busy, PasteWriteError::Write(full)] {
+            assert_eq!(
+                replacement_write_error_status(&error),
+                "Awaiting paste confirmation"
+            );
+        }
+        let closed = PasteWriteError::Write(ShellWriteError::Closed);
+        assert!(replacement_write_error_status(&closed).starts_with("Terminal paste failed"));
     }
 
     #[test]
