@@ -379,6 +379,8 @@ pub struct TerminalApp {
     pub keybindings: keybindings::KeyBindings,
     /// Keep a dispatched recent-tab chord owned when its modifiers lift first.
     pub(crate) held_recent_tab_key: Option<egui::Key>,
+    /// Own the switcher's physical key through modifier release and repeat.
+    pub(crate) held_tab_switcher_key: Option<egui::Key>,
 
     // Command palette
     pub command_palette: command_palette::CommandPalette,

@@ -257,6 +257,123 @@ fn quick_file_buttons(
     }
 }
 
+fn tab_switch_results(
+    ui: &mut egui::Ui,
+    palette: &mut crate::command_palette::CommandPalette,
+    pointer_moved: bool,
+) -> (
+    Option<usize>,
+    Option<(crate::tab_picker::TabTarget, String)>,
+) {
+    let window = palette.window_id();
+    let selected = palette.selected_index;
+    let scroll = palette.take_scroll_to_selected();
+    let mut page = std::mem::take(&mut palette.viewport);
+    let query = palette.search_query.clone();
+    let Some(picker) = palette.tab_picker.as_ref() else {
+        return (None, None);
+    };
+    let count = picker.len();
+    let line = ui.text_style_height(&egui::TextStyle::Body);
+    let height = (ui.available_height() - line - 2. * ui.spacing().item_spacing.y - 2.).max(1.);
+    page.reset(height);
+    let mut hovered = None;
+    let mut accepted = None;
+    egui::ScrollArea::vertical()
+        .id_salt(window.with("tab-list"))
+        .min_scrolled_height(1.)
+        .max_height(height)
+        .show(ui, |ui| {
+            for (position, row) in picker.rows().enumerate() {
+                let response = egui::Frame::NONE
+                    .fill(if position == selected {
+                        ui.visuals().selection.bg_fill
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    })
+                    .corner_radius(6.)
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&row.title).strong())
+                                .truncate()
+                                .selectable(false),
+                        );
+                        let mut flags = format!(
+                            "Tab {} · {} pane{}",
+                            row.index + 1,
+                            row.target.members.len(),
+                            if row.target.members.len() == 1 {
+                                ""
+                            } else {
+                                "s"
+                            }
+                        );
+                        if row.active {
+                            flags.push_str(" · Current");
+                        }
+                        if row.pinned {
+                            flags.push_str(" · Pinned");
+                        }
+                        if row.marked {
+                            flags.push_str(" · Marked");
+                        }
+                        if row.target.private {
+                            flags.push_str(" · Private");
+                        }
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(flags).small().weak())
+                                .truncate()
+                                .selectable(false),
+                        );
+                    })
+                    .response;
+                page.record(response.rect.top(), response.rect.bottom());
+                if position == selected && scroll {
+                    response.scroll_to_me(Some(egui::Align::Center));
+                }
+                let click = ui
+                    .interact(
+                        response.rect,
+                        window.with(("tab-choice", &row.target)),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(&row.title);
+                click.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        ui.is_enabled(),
+                        format!("Switch to tab {} {}", row.index + 1, row.title),
+                    )
+                });
+                if click.has_focus() || (pointer_moved && click.hovered()) {
+                    hovered = Some(position);
+                }
+                if click.clicked() {
+                    accepted = Some((row.target.clone(), query.clone()));
+                }
+            }
+            if count == 0 {
+                ui.add_space(16.);
+                ui.label(picker.error.unwrap_or("No matching tabs"));
+                ui.weak("Try is:pinned, is:private or panes:2+ before the title.");
+            }
+        });
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        ui.weak(if count > 0 {
+            format!("{} / {count} tabs", selected + 1)
+        } else {
+            "0 tabs".into()
+        });
+        ui.weak("↑↓ Navigate · PgUp/PgDn Page · Enter Switch · Esc Cancel");
+    });
+    palette.viewport = page;
+    (hovered, accepted)
+}
+
 /// A popup has its own UI and does not inherit the editor's disabled state.
 /// Retire the whole popup on blur or preedit, including pending releases.
 fn quick_menu(
@@ -5940,6 +6057,11 @@ impl TerminalApp {
         let mut quick_refresh = false;
         let mut hovered_palette_index = None;
         let mut accepted_ask_ai = None;
+        let mut accepted_tab = None;
+        if self.command_palette.tab_picker.is_some() {
+            let choices = self.tab_switch_choices();
+            self.command_palette.refresh_tab_choices(choices);
+        }
         let palette_pointer_moved = ctx.input(|input| input.pointer.delta() != egui::Vec2::ZERO);
         if self.command_palette.is_open {
             let screen_rect = ctx.viewport_rect();
@@ -5974,6 +6096,8 @@ impl TerminalApp {
                             )
                                 .on_hover_text("Refresh terminal snapshot (F5)")
                                 .clicked();
+                        } else if self.command_palette.tab_picker.is_some() {
+                            ui.strong("Switch Tab");
                         } else {
                             ui.label(if ask_ai_mode { "✨" } else { "🔍" });
                         }
@@ -5993,6 +6117,7 @@ impl TerminalApp {
                     let compact_palette = ui.available_width() < (26.0 * font_size).max(480.0)
                         || palette_height < 12.0 * font_size;
                     if self.command_palette.quick_select.is_none()
+                        && self.command_palette.tab_picker.is_none()
                         && !self.command_palette.ask_ai_mode()
                         && palette_height >= 14.0 * font_size
                         && ui.available_width() >= 16.0 * font_size
@@ -6009,6 +6134,10 @@ impl TerminalApp {
                             compact_palette,
                             palette_pointer_moved,
                         );
+                        return;
+                    }
+                    if self.command_palette.tab_picker.is_some() {
+                        (hovered_palette_index, accepted_tab)=tab_switch_results(ui,&mut self.command_palette,palette_pointer_moved);
                         return;
                     }
                     let ask_ai_mode = self.command_palette.ask_ai_mode();
@@ -6348,6 +6477,11 @@ impl TerminalApp {
                     accepted_ask_ai = Some(request);
                     clicked_palette_command = None;
                 }
+                command_palette::PaletteAction::SwitchTab(target, query) => {
+                    accepted_tab = Some((target, query));
+                    clicked_palette_command = None;
+                    accepted_ask_ai = None;
+                }
             }
         }
         if let Some(index) = hovered_palette_index {
@@ -6361,6 +6495,9 @@ impl TerminalApp {
         if let Some(request) = accepted_ask_ai {
             self.command_palette.close();
             self.start_ai_command_suggestion(request);
+        }
+        if let Some((target, query)) = accepted_tab {
+            self.finish_tab_switcher(ctx, target, query);
         }
         if let Some(command) = clicked_palette_command {
             self.dispatch_palette_command(ctx, command);

@@ -214,6 +214,7 @@ pub struct CommandPalette {
     awaiting_paste_edit: bool,
     /// Frozen results and the exact active-session generation that owns them.
     pub(crate) quick_select: Option<(u64, crate::quick_select::QuickSelect)>,
+    pub(crate) tab_picker: Option<crate::tab_picker::TabPicker>,
     quick_generation: u64,
     pub(crate) viewport: viewport::Viewport,
     /// Keep mark shortcut repeats out of TextEdit even when modifiers lift first.
@@ -229,6 +230,7 @@ pub enum PaletteAction {
     AskAi(String),
     /// Copy a command ID or a Quick Select value without dispatching it.
     QuickCopy(String),
+    SwitchTab(crate::tab_picker::TabTarget, String),
 }
 
 enum Confirmation {
@@ -286,6 +288,10 @@ const CHINESE_COMMANDS: &[(crate::keybindings::Command, &[&str])] = {
         (SessionPrev, &["上一个标签页", "上一个标签", "上一标签页"]),
         (SessionNext, &["下一个标签页", "下一个标签", "下一标签页"]),
         (SessionRecent, &["最近标签页", "最近标签", "切回标签页"]),
+        (
+            SessionSwitcher,
+            &["切换标签", "切换标签页", "搜索标签页", "查找标签页"],
+        ),
         (SessionLast, &["最后一个标签页"]),
         (TerminalSplitVertical, &["左右分屏", "左右拆分", "左右分栏"]),
         (
@@ -507,6 +513,7 @@ impl CommandPalette {
             confirm_requested: None,
             awaiting_paste_edit: false,
             quick_select: None,
+            tab_picker: None,
             quick_generation: 0,
             viewport: Default::default(),
             quick_mark_held: false,
@@ -641,6 +648,12 @@ impl CommandPalette {
                 CommandCategory::Session,
                 "Switch to the last tab",
                 crate::keybindings::Command::SessionLast,
+            ),
+            CommandInfo::new(
+                "Switch Tab",
+                CommandCategory::Session,
+                "Search open tabs by their visible titles and state",
+                crate::keybindings::Command::SessionSwitcher,
             ),
             CommandInfo::new(
                 "Switch to last used tab",
@@ -1346,6 +1359,7 @@ impl CommandPalette {
         self.confirm_requested = None;
         self.awaiting_paste_edit = false;
         self.quick_select = None;
+        self.tab_picker = None;
         self.quick_mark_held = false;
         self.quick_copy_failed = false;
         self.query_preedit = false;
@@ -1367,7 +1381,7 @@ impl CommandPalette {
     /// backspace) in front of the prefix must not silently drop the user back
     /// into ordinary command matching.
     pub fn ask_ai_request(&self) -> Option<String> {
-        if self.quick_select.is_some() || self.ask_ai_input_too_large {
+        if self.quick_select.is_some() || self.tab_picker.is_some() || self.ask_ai_input_too_large {
             return None;
         }
         let rest = self.search_query.trim_start().strip_prefix('?')?;
@@ -1385,14 +1399,16 @@ impl CommandPalette {
     /// True as soon as the query starts with `?`, even before the request is
     /// non-empty, so the overlay can switch to the Ask-AI affordance.
     pub fn ask_ai_mode(&self) -> bool {
-        self.quick_select.is_none() && self.search_query.trim_start().starts_with('?')
+        self.quick_select.is_none()
+            && self.tab_picker.is_none()
+            && self.search_query.trim_start().starts_with('?')
     }
 
     /// An Ask-AI request past the request budget. The affordance fails closed
     /// (no row to accept) and the overlay says why, rather than sending a
     /// request whose middle core would elide — forge's behaviour.
     pub fn ask_ai_request_too_large(&self) -> bool {
-        if self.quick_select.is_some() {
+        if self.quick_select.is_some() || self.tab_picker.is_some() {
             return false;
         }
         self.ask_ai_input_too_large
@@ -1409,9 +1425,51 @@ impl CommandPalette {
         self.confirm_requested = None;
         self.quick_mark_held = false;
         self.quick_copy_failed = false;
-        if self.quick_select.take().is_some() {
+        let dynamic = self.quick_select.take().is_some() | self.tab_picker.take().is_some();
+        if dynamic {
             self.search_query.clear();
         }
+    }
+
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "The native binary supplies live tab choices")
+    )]
+    pub(crate) fn set_tab_choices(&mut self, entries: Vec<crate::tab_picker::TabChoice>) {
+        self.quick_select = None;
+        self.tab_picker = Some(crate::tab_picker::TabPicker::new(entries));
+        self.confirm_requested = None;
+        self.query_preedit = false;
+        self.needs_focus = true;
+        self.search_query.clear();
+        self.update_search_results();
+        self.selected_index = self
+            .tab_picker
+            .as_ref()
+            .map_or(0, |p| p.initial_selection());
+    }
+
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "The native binary supplies live tab choices")
+    )]
+    pub(crate) fn refresh_tab_choices(&mut self, entries: Vec<crate::tab_picker::TabChoice>) {
+        let Some(picker) = self.tab_picker.as_mut() else {
+            return;
+        };
+        if picker.same_entries(&entries) {
+            return;
+        }
+        let target = picker
+            .selected(self.selected_index)
+            .map(|row| row.target.clone());
+        picker.replace_entries(entries, &self.search_query);
+        self.selected_index = target
+            .and_then(|target| picker.rows().position(|row| row.target == target))
+            .unwrap_or(0);
+        self.confirm_requested = None;
+        self.scroll_to_selected = true;
+        self.viewport.reset(0.);
     }
 
     pub fn request_confirm(&mut self) {
@@ -1428,11 +1486,13 @@ impl CommandPalette {
     pub fn request_ctrl_enter(&mut self) {
         // Pin the gesture to the mode visible on key press. A paste can
         // switch modes before TextEdit resolves this batch.
-        self.confirm_requested =
-            (self.is_open && self.quick_select.is_none()).then_some(Confirmation::CtrlEnter {
-                ask_ai: self.ask_ai_mode(),
-                composing: self.query_preedit,
-            });
+        self.confirm_requested = (self.is_open
+            && self.quick_select.is_none()
+            && self.tab_picker.is_none())
+        .then_some(Confirmation::CtrlEnter {
+            ask_ai: self.ask_ai_mode(),
+            composing: self.query_preedit,
+        });
     }
 
     /// Keep the query widget, cursor and focus history intact. Only the
@@ -1447,6 +1507,7 @@ impl CommandPalette {
         picker: crate::quick_select::QuickSelect,
     ) {
         self.quick_generation = self.quick_generation.wrapping_add(1);
+        self.tab_picker = None;
         self.quick_select = Some((epoch, picker));
         self.quick_copy_failed = false;
         self.confirm_requested = None;
@@ -1768,7 +1829,11 @@ impl CommandPalette {
                 .iter()
                 .any(|e| matches!(e, Event::Text(t) if !t.is_ascii()))
         {
-            self.confirm_requested = Some(Confirmation::OpeningAgent);
+            self.confirm_requested = Some(if self.tab_picker.is_some() {
+                Confirmation::Selected
+            } else {
+                Confirmation::OpeningAgent
+            });
         }
     }
 
@@ -1776,6 +1841,14 @@ impl CommandPalette {
         let confirmation = self.confirm_requested.take()?;
         if !self.is_open || self.awaiting_paste_edit || self.query_in_progress() {
             return None;
+        }
+        if let Some(picker) = &self.tab_picker {
+            return matches!(confirmation, Confirmation::Selected)
+                .then(|| picker.selected(self.selected_index))
+                .flatten()
+                .map(|row| {
+                    PaletteAction::SwitchTab(row.target.clone(), self.search_query.clone())
+                });
         }
         if let Some((_, picker)) = &mut self.quick_select {
             let text = match confirmation {
@@ -1847,7 +1920,9 @@ impl CommandPalette {
             ui.add(
                 egui::TextEdit::singleline(&mut self.search_query)
                     .id(id)
-                    .hint_text(if self.quick_select.is_some() {
+                    .hint_text(if self.tab_picker.is_some() {
+                        "Filter tabs, e.g. is:pinned panes:2+ title:project"
+                    } else if self.quick_select.is_some() {
                         "Filter, e.g. tree:src ext:rs line:7…"
                     } else {
                         "Search commands, cat:terminal, id:… or ? for AI"
@@ -1920,6 +1995,7 @@ impl CommandPalette {
     fn switch_category(&mut self, ctx: &egui::Context, category: Option<CommandCategory>) {
         self.confirm_requested = None;
         if self.quick_select.is_some()
+            || self.tab_picker.is_some()
             || self.ask_ai_mode()
             || !self.query_ready(ctx)
             || contains_spoofing_or_replacement(&self.search_query)
@@ -2012,7 +2088,9 @@ impl CommandPalette {
     pub fn set_query(&mut self, query: impl Into<String>) {
         let query = query.into();
         self.ask_ai_input_too_large = false;
-        self.search_query = if self.quick_select.is_some() {
+        self.search_query = if self.tab_picker.is_some() {
+            crate::review_text::bounded_picker_filter(&query)
+        } else if self.quick_select.is_some() {
             crate::quick_select::bounded_query(query)
         } else if let Some(request) = query.trim_start().strip_prefix('?') {
             let request = request.trim();
@@ -2052,6 +2130,10 @@ impl CommandPalette {
         self.owned_results.take();
         self.search_results.clear();
         self.selected_index = 0;
+        if let Some(picker) = &mut self.tab_picker {
+            picker.filter(&self.search_query);
+            return;
+        }
         if let Some((_, picker)) = &mut self.quick_select {
             // A shortcut pressed during a partial keycap must not activate
             // the first match when the next edit finishes that keycap.
@@ -2170,9 +2252,14 @@ impl CommandPalette {
     }
 
     fn result_count(&self) -> usize {
-        self.quick_select
-            .as_ref()
-            .map_or(self.search_results.len(), |(_, picker)| picker.len())
+        self.tab_picker.as_ref().map_or_else(
+            || {
+                self.quick_select
+                    .as_ref()
+                    .map_or(self.search_results.len(), |(_, picker)| picker.len())
+            },
+            |picker| picker.len(),
+        )
     }
 
     /// 选择下一个命令
@@ -2457,6 +2544,142 @@ mod tests {
             palette.take_confirm_action(),
             Some(PaletteAction::QuickCopy("'./new.rs'".into()))
         );
+    }
+
+    fn tab_choice(
+        index: usize,
+        id: &str,
+        title: &str,
+        private: bool,
+    ) -> crate::tab_picker::TabChoice {
+        crate::tab_picker::TabChoice::new(
+            index,
+            vec![id.into()],
+            title,
+            private,
+            false,
+            false,
+            index == 0,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn tabs_are_separate_from_commands_ai_and_copy_id_confirmation() {
+        let mut palette = CommandPalette::new();
+        palette.open();
+        let choices = vec![
+            tab_choice(0, "one", "alpha", false),
+            tab_choice(1, "two", "beta", false),
+            tab_choice(2, "hidden", "hidden-secret-title", true),
+        ];
+        let beta = choices[1].target.clone();
+        palette.set_tab_choices(choices);
+        assert_eq!(palette.get_selected_command(), None);
+        assert_eq!(palette.ranked_commands().len(), 0);
+        palette.set_query("beta");
+        palette.request_ctrl_enter();
+        assert_eq!(palette.take_confirm_action(), None);
+        palette.request_confirm();
+        assert_eq!(
+            palette.take_confirm_action(),
+            Some(PaletteAction::SwitchTab(beta.clone(), "beta".into()))
+        );
+        palette.set_query("? beta");
+        assert!(!palette.ask_ai_mode());
+        assert_eq!(palette.ask_ai_request(), None);
+        palette.request_confirm();
+        assert_eq!(palette.take_confirm_action(), None);
+        palette.set_query("hidden-secret-title");
+        palette.request_confirm();
+        assert_eq!(palette.take_confirm_action(), None);
+        palette.set_query("is:private title:Private");
+        assert_eq!(palette.tab_picker.as_ref().unwrap().len(), 1);
+        palette.close();
+        assert!(palette.tab_picker.is_none());
+        palette.open();
+        assert!(palette.ranked_commands().len() > 0);
+    }
+
+    #[test]
+    fn tab_metadata_refresh_retires_pending_confirmation_and_keeps_membership_selection() {
+        let mut palette = CommandPalette::new();
+        palette.open();
+        let alpha = tab_choice(0, "one", "alpha", false);
+        let beta = tab_choice(1, "two", "beta", false);
+        palette.set_tab_choices(vec![alpha.clone(), beta.clone()]);
+        palette.set_query("beta");
+        palette.request_confirm();
+        let mut beta_now = beta.clone();
+        beta_now.index = 0;
+        let mut alpha_now = alpha;
+        alpha_now.index = 1;
+        palette.refresh_tab_choices(vec![beta_now.clone(), alpha_now]);
+        assert_eq!(palette.take_confirm_action(), None);
+        assert_eq!(
+            palette
+                .tab_picker
+                .as_ref()
+                .unwrap()
+                .selected(palette.selected_index)
+                .unwrap()
+                .target,
+            beta.target
+        );
+        palette.request_confirm();
+        assert!(
+            matches!(palette.take_confirm_action(),Some(PaletteAction::SwitchTab(target,_)) if target==beta.target)
+        );
+        palette.request_confirm();
+        beta_now.target.private = true;
+        beta_now.title = "Private".into();
+        palette.refresh_tab_choices(vec![beta_now]);
+        assert_eq!(palette.take_confirm_action(), None);
+        assert_eq!(palette.tab_picker.as_ref().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn tab_queries_reject_shortened_prefixes_preedit_and_window_blur() {
+        use egui::{Event, ImeEvent};
+        let mut palette = CommandPalette::new();
+        palette.open();
+        palette.set_tab_choices(vec![tab_choice(0, "one", "alpha", false)]);
+        palette.set_query(format!(
+            "is:active {} -is:active",
+            " ".repeat(MAX_PALETTE_QUERY_BYTES)
+        ));
+        palette.request_confirm();
+        assert_eq!(palette.take_confirm_action(), None);
+        palette.set_query("");
+        let ctx = egui::Context::default();
+        query_frame(&ctx, &mut palette, vec![]);
+        palette.request_confirm();
+        assert_eq!(
+            query_frame(
+                &ctx,
+                &mut palette,
+                vec![Event::Ime(ImeEvent::Preedit {
+                    text: "a".into(),
+                    active_range_chars: None
+                })]
+            ),
+            None
+        );
+        assert!(!palette.query_ready(&ctx));
+        assert_eq!(
+            query_frame(
+                &ctx,
+                &mut palette,
+                vec![Event::Ime(ImeEvent::Commit("alpha".into()))]
+            ),
+            None
+        );
+        palette.request_confirm();
+        assert_eq!(
+            query_frame(&ctx, &mut palette, vec![Event::WindowFocused(false)]),
+            None
+        );
+        assert_eq!(palette.take_confirm_action(), None);
     }
 
     #[test]
@@ -4920,6 +5143,8 @@ mod tests {
             ("上一个标签页", Command::SessionPrev),
             ("下一个标签", Command::SessionNext),
             ("最近标签", Command::SessionRecent),
+            ("Switch Tab", Command::SessionSwitcher),
+            ("切换标签", Command::SessionSwitcher),
             ("左右分屏", Command::TerminalSplitVertical),
             ("上下　分屏", Command::TerminalSplitHorizontal),
             ("缩放窗格", Command::PaneZoomToggle),

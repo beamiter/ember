@@ -2500,6 +2500,27 @@ fn recent_tab_owns_repeat(held: &mut Option<egui::Key>, event: &egui::Event) -> 
     false
 }
 
+fn tab_switcher_owns_repeat(held: &mut Option<egui::Key>, event: &egui::Event) -> bool {
+    if let egui::Event::Key {
+        key,
+        physical_key,
+        pressed,
+        repeat,
+        ..
+    } = event
+    {
+        if *held == Some(physical_key.unwrap_or(*key)) {
+            if *pressed && *repeat {
+                return true;
+            }
+            *held = None;
+        }
+    } else if matches!(event, egui::Event::WindowFocused(false)) {
+        *held = None;
+    }
+    false
+}
+
 fn recent_tab_key_blocked(
     ctx: &egui::Context,
     event: &egui::Event,
@@ -3171,6 +3192,7 @@ impl TerminalApp {
                     self.activate_tab(last_tab);
                 }
             }
+            keybindings::Command::SessionSwitcher => self.open_tab_switcher(ctx),
             keybindings::Command::SessionRecent => {
                 self.clear_workspace_drag();
                 if let Some(tab_idx) = self.tabs.recent_tab_index() {
@@ -3650,6 +3672,15 @@ impl TerminalApp {
                 return false;
             }
         }
+        if command == keybindings::Command::SessionSwitcher {
+            self.restore_palette_focus(ctx);
+            if self.palette_source_is_current() {
+                self.open_tab_switcher(ctx);
+            } else {
+                self.set_status("The source pane changed. Reopen Switch Tab.");
+            }
+            return false;
+        }
         if command == keybindings::Command::QuickSelect {
             self.restore_palette_focus(ctx);
             if self.palette_source_is_current() {
@@ -3846,6 +3877,39 @@ impl TerminalApp {
         }
         self.command_palette.close();
         self.restore_palette_focus(ctx);
+    }
+
+    pub(crate) fn open_tab_switcher(&mut self, ctx: &egui::Context) {
+        if self.command_palette.is_open && self.command_palette.tab_picker.is_some() {
+            self.command_palette.close();
+            self.restore_palette_focus(ctx);
+            return;
+        }
+        let choices = self.tab_switch_choices();
+        self.open_command_palette(ctx);
+        self.command_palette.set_tab_choices(choices);
+    }
+
+    pub(crate) fn finish_tab_switcher(
+        &mut self,
+        ctx: &egui::Context,
+        target: crate::tab_picker::TabTarget,
+        query: String,
+    ) {
+        let source_current = self.palette_source_is_current();
+        let choices = self.tab_switch_choices();
+        let index = source_current
+            .then(|| crate::tab_picker::resolve_target(&target, &query, &choices))
+            .flatten();
+        self.command_palette.close();
+        self.restore_palette_focus(ctx);
+        if let Some(index) = index {
+            if self.activate_tab(index) {
+                self.return_focus_to_terminal(ctx);
+                return;
+            }
+        }
+        self.set_status("The tab or source pane changed. Reopen Switch Tab.");
     }
 
     pub(crate) fn open_command_palette(&mut self, ctx: &egui::Context) {
@@ -4814,7 +4878,9 @@ impl TerminalApp {
             keybindings::Command::ConfigClose | keybindings::Command::ConfigToggle => {
                 self.config_panel.is_open
             }
-            keybindings::Command::CommandPaletteToggle => self.command_palette.is_open,
+            keybindings::Command::CommandPaletteToggle | keybindings::Command::SessionSwitcher => {
+                self.command_palette.is_open
+            }
             keybindings::Command::HelpToggle => self.help_panel.is_open,
             keybindings::Command::AgentSessions => self.agent_sessions.is_open,
             keybindings::Command::BlockSearchToggle => self.block_search.is_open,
@@ -5086,7 +5152,9 @@ impl TerminalApp {
             // A held binding can become Ctrl+P or printable 'p' once Alt or
             // Ctrl lifts. Discard those repeats before resolving any new
             // command, including their paired text in a focused Find field.
-            if recent_tab_owns_repeat(&mut self.held_recent_tab_key, &press.event) {
+            if tab_switcher_owns_repeat(&mut self.held_tab_switcher_key, &press.event)
+                || recent_tab_owns_repeat(&mut self.held_recent_tab_key, &press.event)
+            {
                 ctx.input_mut(|input| {
                     consume_widget_press(&mut input.events, &self.frame_events, press)
                 });
@@ -5118,15 +5186,17 @@ impl TerminalApp {
                     build_keybinding_string(press.key, press.modifiers).unwrap_or_default(),
                     command
                 );
-                if command == keybindings::Command::SessionRecent
-                    && (!focused
-                        || recent_tab_key_blocked(
-                            ctx,
-                            &press.event,
-                            &self.terminal_ime,
-                            self.find_query_focus_id
-                                .filter(|_| workspace_navigation_from_find),
-                        ))
+                if matches!(
+                    command,
+                    keybindings::Command::SessionRecent | keybindings::Command::SessionSwitcher
+                ) && (!focused
+                    || recent_tab_key_blocked(
+                        ctx,
+                        &press.event,
+                        &self.terminal_ime,
+                        self.find_query_focus_id
+                            .filter(|_| workspace_navigation_from_find),
+                    ))
                 {
                     return OrderedPressOutcome::Consumed;
                 }
@@ -5238,6 +5308,14 @@ impl TerminalApp {
                 if command == keybindings::Command::SessionRecent {
                     self.held_recent_tab_key = Some(press.key);
                 }
+                if command == keybindings::Command::SessionSwitcher {
+                    self.held_tab_switcher_key = match &press.event {
+                        egui::Event::Key { physical_key, .. } => {
+                            Some(physical_key.unwrap_or(press.key))
+                        }
+                        _ => Some(press.key),
+                    };
+                }
                 if terminal_paste {
                     // Successful leading pastes leave later host shortcuts
                     // available. A rejected paste owns the remaining input.
@@ -5269,8 +5347,11 @@ impl TerminalApp {
                         return OrderedPressOutcome::CloseViewport;
                     }
                 }
-                if command == keybindings::Command::CommandPaletteToggle
-                    && self.command_palette.is_open
+                if matches!(
+                    command,
+                    keybindings::Command::CommandPaletteToggle
+                        | keybindings::Command::SessionSwitcher
+                ) && self.command_palette.is_open
                 {
                     let first = paired_bound_text(&self.frame_events, press.event_index)
                         .unwrap_or(press.event_index)
@@ -5363,6 +5444,23 @@ impl TerminalApp {
         self.held_recent_tab_key = self
             .held_recent_tab_key
             .filter(|key| ctx.input(|input| input.key_down(*key)));
+        self.held_tab_switcher_key = self.held_tab_switcher_key.filter(|held| {
+            ctx.input(|input| input.focused)
+                && self
+                    .frame_events
+                    .iter()
+                    .rev()
+                    .find_map(|event| match event {
+                        egui::Event::Key {
+                            key,
+                            physical_key,
+                            pressed,
+                            ..
+                        } if physical_key.unwrap_or(*key) == *held => Some(*pressed),
+                        _ => None,
+                    })
+                    .unwrap_or(true)
+        });
         if !terminal_input_blocked && !dispatch.claimed_rest && !dispatch.close_requested {
             for commit in &batch.trailing_ime_commits {
                 if !ime_commit_can_queue_now(terminal_input_seen, commit) {
@@ -5862,6 +5960,81 @@ mod tests {
                 Event::Text("p".into()),
             ]
         );
+    }
+
+    #[test]
+    fn tab_switcher_hold_keeps_modifier_release_repeats_out_of_picker_and_pty() {
+        use egui::{Event, Key, Modifiers};
+        let mut held = Some(Key::P);
+        let mut events = vec![
+            key_repeat(Key::P, Modifiers::CTRL),
+            key_repeat(Key::P, Modifiers::NONE),
+            Event::Text("p".into()),
+            key_press(Key::X, Modifiers::NONE),
+            Event::Text("x".into()),
+            key_press(Key::P, Modifiers::NONE),
+            Event::Text("p".into()),
+        ];
+        let batch = ordered_key_presses(&events, &keybindings::KeyBindings::default());
+        let mut widget = events.clone();
+        let result = dispatch_ordered_key_presses(&batch.presses, |press, _| {
+            if tab_switcher_owns_repeat(&mut held, &press.event) {
+                consume_widget_press(&mut widget, &events, press);
+                OrderedPressOutcome::Consumed
+            } else {
+                OrderedPressOutcome::Ignored
+            }
+        });
+        remove_handled_frame_events(&mut events, result.consumed, Vec::new());
+        assert_eq!(widget, events);
+        assert_eq!(held, None);
+        assert_eq!(
+            events,
+            [
+                key_press(Key::X, Modifiers::NONE),
+                Event::Text("x".into()),
+                key_press(Key::P, Modifiers::NONE),
+                Event::Text("p".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn tab_switcher_hold_uses_the_physical_key_and_retires_on_release_or_blur() {
+        use egui::{Event, Key, Modifiers};
+        let event = |key, pressed, repeat| Event::Key {
+            key,
+            physical_key: Some(Key::Slash),
+            pressed,
+            repeat,
+            modifiers: Modifiers::NONE,
+        };
+        let mut held = Some(Key::Slash);
+        assert!(tab_switcher_owns_repeat(
+            &mut held,
+            &event(Key::Questionmark, true, true)
+        ));
+        assert!(tab_switcher_owns_repeat(
+            &mut held,
+            &event(Key::Slash, true, true)
+        ));
+        assert!(!tab_switcher_owns_repeat(
+            &mut held,
+            &event(Key::Slash, false, false)
+        ));
+        assert_eq!(held, None);
+        held = Some(Key::Slash);
+        assert!(!tab_switcher_owns_repeat(
+            &mut held,
+            &Event::WindowFocused(false)
+        ));
+        assert_eq!(held, None);
+        held = Some(Key::Slash);
+        assert!(!tab_switcher_owns_repeat(
+            &mut held,
+            &event(Key::Slash, true, false)
+        ));
+        assert_eq!(held, None);
     }
 
     #[test]

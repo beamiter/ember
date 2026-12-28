@@ -517,6 +517,25 @@ impl TerminalApp {
         self.tabs.focused_session_of(tab_idx)
     }
 
+    pub(crate) fn tab_switch_choices(&self) -> Vec<crate::tab_picker::TabChoice> {
+        self.tab_menu_snapshot()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, (members, _))| {
+                let flags = self.tabs.flags(index);
+                crate::tab_picker::TabChoice::new(
+                    index,
+                    members?,
+                    &self.tab_title(index),
+                    flags.private_title,
+                    flags.pinned,
+                    flags.marked,
+                    index == self.tabs.active_index(),
+                )
+            })
+            .collect()
+    }
+
     pub fn tab_title(&self, tab_idx: usize) -> String {
         if self.tabs.flags(tab_idx).private_title {
             return "Private".to_string();

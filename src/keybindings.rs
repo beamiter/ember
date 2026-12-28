@@ -49,8 +49,9 @@ pub enum Command {
     SessionPrev,
     SessionJump(usize), // 跳转到第 N 个会话 (0-8)
     SessionLast,        // 浏览器语义：Ctrl+9 跳到最后一个会话
-    SessionRecent,      // 最近访问的另一个标签页，保留该标签内的窗格焦点
-    SessionPrevActive,  // 在最近两个会话间快速来回(类似 Vim Ctrl+^)
+    SessionSwitcher,
+    SessionRecent,     // 最近访问的另一个标签页，保留该标签内的窗格焦点
+    SessionPrevActive, // 在最近两个会话间快速来回(类似 Vim Ctrl+^)
 
     // === 编辑操作 ===
     EditCopy,
@@ -253,6 +254,7 @@ impl std::fmt::Display for Command {
             Command::SessionJump(n) => write!(f, "session:jump:{}", n),
             Command::SessionLast => write!(f, "session:last"),
             Command::SessionRecent => write!(f, "session:recent"),
+            Command::SessionSwitcher => write!(f, "session:switcher"),
             Command::SessionPrevActive => write!(f, "session:prev_active"),
             Command::EditCopy => write!(f, "edit:copy"),
             Command::QuickSelect => write!(f, "edit:quick_select"),
@@ -397,6 +399,7 @@ impl std::str::FromStr for Command {
             "session:prev" => Ok(Command::SessionPrev),
             "session:last" => Ok(Command::SessionLast),
             "session:recent" => Ok(Command::SessionRecent),
+            "session:switcher" => Ok(Command::SessionSwitcher),
             "session:prev_active" => Ok(Command::SessionPrevActive),
             "edit:copy" => Ok(Command::EditCopy),
             "edit:quick_select" => Ok(Command::QuickSelect),
@@ -588,6 +591,10 @@ impl KeyBindings {
         bindings
             .bindings
             .insert("shift+insert".to_string(), "edit:paste".to_string());
+
+        bindings
+            .bindings
+            .insert("ctrl+shift+l".into(), "session:switcher".into());
 
         // 搜索操作
         bindings
@@ -1477,6 +1484,7 @@ mod tests {
             ("ctrl+shift+v", Command::EditPaste),
             ("ctrl+shift+f", Command::SearchOpen),
             ("ctrl+shift+p", Command::CommandPaletteToggle),
+            ("ctrl+shift+l", Command::SessionSwitcher),
             ("ctrl+tab", Command::SessionNext),
             ("ctrl+shift+tab", Command::SessionPrev),
             ("ctrl+pagedown", Command::SessionNext),
@@ -1701,6 +1709,32 @@ mod tests {
             })
             .is_empty());
         assert!(bindings.pretty_bindings_for("session:recent").is_empty());
+    }
+
+    #[test]
+    fn tab_switcher_has_a_configurable_family_shortcut() {
+        let mut bindings = KeyBindings::default_bindings();
+        assert_eq!(
+            bindings.get_command("ctrl+shift+l"),
+            Some(Command::SessionSwitcher)
+        );
+        assert_eq!(Command::SessionSwitcher.to_string(), "session:switcher");
+        assert_eq!(
+            "session:switcher".parse::<Command>().unwrap(),
+            Command::SessionSwitcher
+        );
+        let overrides = KeyBindings {
+            bindings: HashMap::from([
+                ("ctrl+shift+l".into(), "none".into()),
+                ("alt+l".into(), "session:switcher".into()),
+            ]),
+        };
+        assert!(bindings.merge_user_bindings(overrides).is_empty());
+        assert_eq!(bindings.get_command("ctrl+shift+l"), None);
+        assert_eq!(
+            bindings.get_command("alt+l"),
+            Some(Command::SessionSwitcher)
+        );
     }
 
     #[test]

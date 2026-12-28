@@ -76,7 +76,14 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 | `Ctrl+Shift+/` | 打开快捷键帮助。输入 `分类：搜索` 浏览查找操作，或用 `cat:terminal bound:no` 查看尚未绑定的终端命令。切换分类可保留其余条件，点击 **Clear** 清空筛选。 |
 | `Ctrl+Shift+F` | 查找终端输出。在查询框里用 `Alt+Home` 和 `Alt+End` 跳到已收集的首末项，用 `Alt+PageUp` 和 `Alt+PageDown` 跳到上一个或下一个有匹配的行。同一行内用 `Shift+Enter` 和 `Enter` 逐项移动。 |
 | `Ctrl+Shift+H` | 搜索最近的命令记录。`F2` 筛选失败记录，`F3` 按命令和目录去重，`F4` 限定当前目录，`F5` 重新读取，`F6` 按运行次数排序，`F7` 查找在同一目录中既成功过又失败过的命令。 |
+| `Ctrl+Shift+L` | 按显示标题和状态搜索已打开的标签，Enter 切换，Esc 取消。 |
 | `Ctrl+Shift+Space` | 快速提取路径、网址、地址、哈希或 UUID。用 ↑↓ 移动，按 `Alt+M` 切换单项，按 `Alt+Shift+M` 批量勾选或取消勾选，按 `Alt+Enter` 复制当前筛选中的勾选项。 |
+
+按 `Ctrl+Shift+L` 打开 **Switch Tab**，也可在命令面板搜索 `Switch Tab`、`切换标签` 或 `切换标签页`。输入已打开标签的显示标题进行模糊搜索，↑/↓ 或 Page Up/Down 选择，`Enter` 切换到目标标签原来聚焦的窗格，`Esc` 取消。此入口只列出标签，不启动命令或进入 AI 模式。默认绑定可在快捷键配置中通过 `session:switcher` 改绑或取消。
+
+可以在标题前加状态条件，例如 `is:pinned`、`is:marked`、`is:split`、`is:private` 或 `is:active`（也可用 `is:current`），前导 `-` 表示排除。`panes:2`、`panes:2+`、`panes:2-4` 匹配完整分屏窗格数量，包含缩放后暂时隐藏的窗格。中文可用 `状态：置顶`、`状态：标记`、`状态：分屏`、`状态：私密`、`状态：当前`、`窗格数：2+` 和 `标题：项目`。以 `title:` 或 `标题：` 开始后，剩余内容全部作为标题文字。
+
+例如，`is:split -is:active panes:2-4 项目` 查找其它有二至四个窗格的项目标签。私密标签仅显示和匹配 `Private`，真实标题与目录不会进入索引。无效、冲突或超长条件会停止切换。列表更新时保留标签成员身份并取消旧确认，真正切换前会再次检查源窗格和目标成员，关闭、重排、隐私或分屏变化不会误跳到同一位置的另一标签。
 
 例如，从日志里勾选几条文件路径和网址后，输入 `类型：网址`。此时清空筛选，原先勾选的路径会重新出现。保留筛选并点击 **Marked JSON** 则只复制勾选的网址，复制成功后面板关闭。复制失败时保留筛选和勾选，方便重试。
 
@@ -1577,6 +1584,7 @@ Defaults include:
 | Copy / paste | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
 | Search | `Ctrl+Shift+F` |
 | Recall a command from history | `Ctrl+Shift+H` |
+| Switch to an open tab by title, state or pane count | `Ctrl+Shift+L` |
 | Find and replace selection | `Ctrl+Alt+R` |
 | Command palette | `Ctrl+Shift+P` |
 | Quick Select to copy a path, URL, address, hash or UUID | `Ctrl+Shift+Space` |
@@ -1820,6 +1828,12 @@ In the command palette, Quick Select and Find & Replace, finish or edit
 any active input method composition before using a result. Changing
 focus alone can leave draft text in the field. The controls stay
 unavailable until the draft is committed, canceled or edited.
+
+Use `Ctrl+Shift+L` or **Switch Tab** to search open tabs by displayed title.
+For example, `panes:2+ -is:active` lists other tabs with at least two panes.
+Use `is:pinned`, `is:marked`, `is:split` and `is:private` to narrow the list.
+Use `title:is:split` to find those literal words. Press Enter to restore the
+target tab's focused pane, or Esc to cancel. The command ID is `session:switcher`.
 
 Press `Ctrl+Shift+Space` to open **Quick Select**. You can also press
 `Ctrl+Shift+P`, search for `Quick Select` and press `Enter`. The picker freezes

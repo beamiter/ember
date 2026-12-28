@@ -58,6 +58,8 @@ pub mod session_persistence;
 pub mod shell;
 pub mod sidebar;
 pub mod tab_manager;
+#[allow(dead_code, reason = "The native binary owns the live tab picker UI")]
+mod tab_picker;
 pub mod terminal;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]

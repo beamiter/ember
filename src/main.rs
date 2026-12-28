@@ -99,6 +99,7 @@ mod shell;
 mod sidebar;
 mod ssh_files_follow;
 mod tab_manager;
+mod tab_picker;
 mod terminal;
 mod terminal_ime;
 mod terminal_launch;
@@ -3958,6 +3959,7 @@ impl TerminalApp {
             cached_links_terminal_ptr: usize::MAX,
             keybindings,
             held_recent_tab_key: None,
+            held_tab_switcher_key: None,
             command_palette,
             palette_shortcuts: Default::default(),
             history_picker: None,
