@@ -1,3 +1,5 @@
+#[path = "../vendor/palette_viewport.rs"]
+pub(crate) mod viewport;
 use crate::review_text::{bound_input_line, contains_spoofing_or_replacement};
 use fuzzy_matcher::skim::SkimMatcherV2;
 /// 命令调色板模块
@@ -213,6 +215,7 @@ pub struct CommandPalette {
     /// Frozen results and the exact active-session generation that owns them.
     pub(crate) quick_select: Option<(u64, crate::quick_select::QuickSelect)>,
     quick_generation: u64,
+    pub(crate) viewport: viewport::Viewport,
     /// Keep mark shortcut repeats out of TextEdit even when modifiers lift first.
     pub(crate) quick_mark_held: bool,
     pub(crate) quick_copy_failed: bool,
@@ -238,6 +241,7 @@ enum Confirmation {
     JsonMatches,
     Paths,
     FileNames,
+    Directories,
     Mark { range: bool },
     MarkedMatches,
 }
@@ -502,6 +506,7 @@ impl CommandPalette {
             awaiting_paste_edit: false,
             quick_select: None,
             quick_generation: 0,
+            viewport: Default::default(),
             quick_mark_held: false,
             quick_copy_failed: false,
             query_preedit: false,
@@ -1504,6 +1509,12 @@ impl CommandPalette {
         }
     }
 
+    pub fn request_copy_directories(&mut self) {
+        if self.can_refresh_quick_select() {
+            self.confirm_requested = Some(Confirmation::Directories);
+        }
+    }
+
     pub fn request_toggle_mark(&mut self) {
         if self.can_refresh_quick_select() {
             self.confirm_requested = Some(Confirmation::Mark { range: false });
@@ -1763,6 +1774,7 @@ impl CommandPalette {
                 Confirmation::JsonMatches => picker.copy_json(),
                 Confirmation::Paths => picker.copy_paths(),
                 Confirmation::FileNames => picker.copy_file_names(),
+                Confirmation::Directories => picker.copy_directories(),
                 Confirmation::MarkedMatches => picker.copy_marked(),
                 Confirmation::Mark { range } => {
                     let (id, _) = picker.results().nth(self.selected_index)?;
@@ -1840,6 +1852,7 @@ impl CommandPalette {
                     | Confirmation::MarkedMatches
                     | Confirmation::Paths
                     | Confirmation::FileNames
+                    | Confirmation::Directories
             )
         );
         if !self.query_ready(ui.ctx())
@@ -2019,6 +2032,7 @@ impl CommandPalette {
 
     /// 更新搜索结果
     pub fn update_search_results(&mut self) {
+        self.viewport.reset(0.);
         self.owned_results.take();
         self.search_results.clear();
         self.selected_index = 0;
@@ -2167,6 +2181,13 @@ impl CommandPalette {
         }
     }
 
+    pub fn select_viewport_page(&mut self, forward: bool) {
+        let next = self
+            .viewport
+            .target(self.selected_index, self.result_count(), forward);
+        self.select_page(next as isize - self.selected_index as isize);
+    }
+
     pub fn select_page(&mut self, delta: isize) {
         let len = self.result_count();
         if len == 0 {
@@ -2300,6 +2321,27 @@ impl Default for CommandPalette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_navigation_follows_the_rendered_viewport_and_wrapped_rows() {
+        let mut palette = CommandPalette::new();
+        palette.open();
+        palette.viewport.reset(100.);
+        for (top, bottom) in [(0., 18.), (20., 77.), (80., 98.)] {
+            palette.viewport.record(top, bottom);
+        }
+        for i in 3..palette.result_count() {
+            let y = (i as f32) * 34.;
+            palette.viewport.record(y, y + 30.);
+        }
+        palette.select_viewport_page(true);
+        assert_eq!(palette.selected_index, 2);
+        palette.select_viewport_page(false);
+        assert_eq!(palette.selected_index, 0);
+        palette.set_query("wallpaper");
+        palette.select_viewport_page(true);
+        assert_eq!(palette.selected_index, 1);
+    }
 
     #[test]
     fn workspace_productivity_actions_are_searchable_in_both_languages() {

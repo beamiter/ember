@@ -229,9 +229,21 @@ fn quick_file_buttons(
             "Copy unique file names from filtered paths"
         })
         .clicked();
-    match (paths, names) {
-        (true, false) => picker.copy_paths(),
-        (false, true) => picker.copy_file_names(),
+    let directories = ui
+        .add_enabled(
+            picker.has_directories(),
+            egui::Button::new("Copy directories"),
+        )
+        .on_hover_text(if shortcuts.copy_directories {
+            "Copy distinct explicit parent directories from filtered paths (Alt+D)"
+        } else {
+            "Copy distinct explicit parent directories from filtered paths"
+        })
+        .clicked();
+    match (paths, names, directories) {
+        (true, false, false) => picker.copy_paths(),
+        (false, true, false) => picker.copy_file_names(),
+        (false, false, true) => picker.copy_directories(),
         _ => None,
     }
 }
@@ -487,6 +499,8 @@ fn quick_select_results(
             changed
         });
     let mut toggle = None;
+    let page = &mut palette.viewport;
+    page.reset(list_height);
     egui::ScrollArea::vertical()
         .id_salt(window)
         .min_scrolled_height(1.0)
@@ -560,6 +574,7 @@ fn quick_select_results(
                     let row = ui
                         .vertical(|ui| quick_select_row(ui, item, pos, active, compact))
                         .inner;
+                    page.record(row.rect.top(), row.rect.bottom());
                     let response = ui
                         .interact(row.rect, window.with(("quick", id)), egui::Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -6070,6 +6085,9 @@ impl TerminalApp {
                             data.insert_temp(id, size);
                             changed
                         });
+                        // Borrow command rows while reusing the geometry allocation.
+                        let mut page = std::mem::take(&mut self.command_palette.viewport);
+                        page.reset(list_height);
                         let results = self.command_palette.ranked_commands();
                         let localized = !self.command_palette.search_query.is_ascii();
                         let shortcuts = self.palette_shortcuts.labels(&self.keybindings);
@@ -6166,6 +6184,7 @@ impl TerminalApp {
                                         });
 
                                     let row_rect = item_response.response.rect;
+                                    page.record(row_rect.top(), row_rect.bottom());
                                     if is_selected {
                                         let bar = egui::Rect::from_min_max(
                                             row_rect.min + egui::vec2(1.0, 4.0),
@@ -6224,6 +6243,7 @@ impl TerminalApp {
                                     });
                                 }
                             });
+                        self.command_palette.viewport = page;
                     }
 
                     ui.separator();

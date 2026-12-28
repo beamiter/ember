@@ -1818,6 +1818,10 @@ to copy. `Alt+1` through `Alt+9` copy the corresponding filtered item.
 `Ctrl+Enter` copies all matches once each, one per line. `Shift+Enter` copies
 all matches as a JSON array. `Esc` cancels.
 
+Page Up and Page Down use the displayed result height, including wrapped rows.
+
+Press `Alt+D` or choose **Copy directories** in the Files menu to copy distinct explicit parent folders from the filtered paths. Roots, drive letters and original spelling are preserved. A sibling filename without a directory contributes no parent. Custom `Alt+D` bindings take precedence.
+
 Choose **Files** or, in a small window, **Copy** to export paths from the
 filtered list. `Ctrl+Shift+Enter` copies paths without line or column numbers.
 `Alt+N` copies just the file names. Both skip other types, preserve spelling
@@ -1904,6 +1908,10 @@ A displayed path such as `“./monthly report.pdf”` stays in one piece. Use
 Quoted phrases search only the value you would copy, ignoring case. Use
 double quotes, `“”`, `「」` or `『』` and separate terms with spaces. Empty or
 unfinished phrases display `Invalid phrase` and disable copying.
+
+命令面板和 Quick Select 会根据当前列表的可见高度和实际换行位置处理 `Page Up`、`Page Down`。窗口或字号变化后，下一次布局会重新计算翻页距离。
+
+在 Quick Select 中用 `has:line` 查找带有效行号的位置，`has:column` 进一步要求列号，`has:parent` 只保留有明确父目录的文件路径。可用 `tree:src has:line -has:column` 提取源码树中只有行号的记录，也可写成 `目录树：src 有：行号 -有：列号`。网址的端口不算行号，查询词本身可用双引号包住进行字面匹配。
 
 Quick Select 支持按完整目录筛选。用 `parent:src` 只看直接位于 `src` 的文件，用 `tree:src -tree:src/build ext:rs` 检索整棵子树并排除构建目录。也可输入 `目录树：“项目 甲” -父目录：“项目 甲”` 只看下级目录。匹配忽略大小写，保留 `src`、`./src`、`/src` 的区别，不访问磁盘，不改写复制内容。
 

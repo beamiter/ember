@@ -1960,6 +1960,7 @@ pub(super) struct PaletteKeys {
     pub(super) copy_marked: bool,
     pub(super) copy_paths: bool,
     pub(super) copy_file_names: bool,
+    pub(super) copy_directories: bool,
     mark_held: bool,
 }
 
@@ -1980,6 +1981,7 @@ impl PaletteKeys {
                 None | Some("pane:zoom_toggle")
             ),
             copy_file_names: !bindings.bindings.contains_key("alt+n"),
+            copy_directories: !bindings.bindings.contains_key("alt+d"),
             mark_held,
         }
     }
@@ -1998,7 +2000,7 @@ fn take_palette_batch(
     let claim_enter = prepare_palette_batch(&mut actions);
     let exclusive = keys.quick && actions.iter().any(|event| {
         matches!(event, Event::Key { key: Key::M, .. }
-            | Event::Key { key: Key::N | Key::Enter, modifiers: Modifiers::ALT, .. })
+            | Event::Key { key: Key::D | Key::N | Key::Enter, modifiers: Modifiers::ALT, .. })
             || matches!(event, Event::Key { key: Key::Enter, modifiers, .. } if quick_paths_chord(*modifiers))
     });
     let other_shortcut = |event: &Event| {
@@ -2050,6 +2052,7 @@ fn take_palette_input(
         copy_marked: quick,
         copy_paths: quick,
         copy_file_names: quick,
+        copy_directories: quick,
         ..keys
     };
     let (actions, mut claim_enter) = take_palette_batch(events, &mut keys);
@@ -2171,8 +2174,13 @@ fn take_palette_keys(
                 repeat,
                 ..
             } => {
-                if keys.quick && *key == Key::N && *modifiers == Modifiers::ALT {
-                    if !keys.copy_file_names {
+                if keys.quick && matches!(*key, Key::N | Key::D) && *modifiers == Modifiers::ALT {
+                    let allowed = if *key == Key::D {
+                        keys.copy_directories
+                    } else {
+                        keys.copy_file_names
+                    };
+                    if !allowed {
                         skipped_mark = true;
                         return true;
                     }
@@ -4287,12 +4295,16 @@ impl TerminalApp {
                 }
                 egui::Key::ArrowUp => self.command_palette.select_prev(),
                 egui::Key::ArrowDown => self.command_palette.select_next(),
-                egui::Key::PageUp => self.command_palette.select_page(-8),
-                egui::Key::PageDown => self.command_palette.select_page(8),
+                egui::Key::PageUp => self.command_palette.select_viewport_page(false),
+                egui::Key::PageDown => self.command_palette.select_viewport_page(true),
                 egui::Key::P if ctrl_only => self.command_palette.select_prev(),
                 egui::Key::N if ctrl_only => self.command_palette.select_next(),
                 egui::Key::Home if ctrl_only => self.command_palette.select_first(),
                 egui::Key::End if ctrl_only => self.command_palette.select_last(),
+                egui::Key::D if quick && *modifiers == egui::Modifiers::ALT && !repeat => {
+                    self.command_palette.request_copy_directories();
+                    break;
+                }
                 egui::Key::N if quick && *modifiers == egui::Modifiers::ALT && !repeat => {
                     self.command_palette.request_copy_file_names();
                     break;
@@ -5724,6 +5736,7 @@ mod tests {
             modifiers,
         };
         let names = key(Key::N, Modifiers::ALT, false);
+        let directories = key(Key::D, Modifiers::ALT, false);
         let paths = key(Key::Enter, Modifiers::CTRL | Modifiers::SHIFT, false);
         let defaults = keybindings::KeyBindings::default_bindings();
         let mut keys = PaletteKeys::quick(&defaults, false);
@@ -5741,10 +5754,21 @@ mod tests {
             std::slice::from_ref(&names)
         );
         assert_eq!(events, [ime]);
+        let mut folder_events = vec![directories.clone(), Event::Text("d".into())];
+        let mut folder_keys = PaletteKeys::quick(&bindings, false);
+        assert_eq!(
+            take_palette_batch(&mut folder_events, &mut folder_keys).0,
+            std::slice::from_ref(&directories)
+        );
+        assert!(folder_events.is_empty());
         let mut repeated = vec![key(Key::N, Modifiers::ALT, true), Event::Text("n".into())];
         assert!(take_palette_batch(&mut repeated, &mut keys).0.is_empty());
         assert!(repeated.is_empty());
-        for (binding, event) in [("alt+n", names), ("ctrl+shift+return", paths)] {
+        for (binding, event) in [
+            ("alt+n", names),
+            ("alt+d", directories),
+            ("ctrl+shift+return", paths),
+        ] {
             bindings
                 .bindings
                 .insert(binding.into(), "session:new".into());
