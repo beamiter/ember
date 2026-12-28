@@ -1581,6 +1581,7 @@ Defaults include:
 | Command palette | `Ctrl+Shift+P` |
 | Quick Select to copy a path, URL, address, hash or UUID | `Ctrl+Shift+Space` |
 | Copy filtered paths or file names in Quick Select | `Ctrl+Shift+Enter` or `Alt+N` |
+| Copy filtered paths as POSIX shell arguments | `Alt+A` |
 | Settings | `Ctrl+Shift+O` |
 | Toggle sidebar | `Ctrl+\` |
 | Left/right / top/bottom split | `Ctrl+Shift+E` / `Ctrl+Shift+D` |
@@ -1839,6 +1840,13 @@ and keep the first occurrence of each value, one per line. For example,
 `src/main.rs:8:2` and `tests/main.rs#L9` yield two paths and one file name,
 `main.rs`. Marks do not change these exports. Hidden results stay excluded.
 
+Press `Alt+A` or choose **Args** in the same menu to copy the filtered paths
+as space-separated POSIX shell arguments. This uses the same distinct paths
+as **Copy paths**, independent of marks. Each argument is quoted separately.
+Nothing is inserted or executed. For paths beginning with `-`, add `--` before
+the arguments if the target command supports it. The menu remains available
+if you have assigned `Alt+A` to another action.
+
 These shortcuts work with the filter focused. The default `Ctrl+Shift+Enter`
 still zooms a pane outside Quick Select. If you have assigned another action
 to either shortcut, use the menu. After copying, release the main key before
@@ -1920,6 +1928,8 @@ double quotes, `“”`, `「」` or `『』` and separate terms with spaces. Em
 unfinished phrases display `Invalid phrase` and disable copying.
 
 命令面板和 Quick Select 会根据当前列表的可见高度和实际换行位置处理 `Page Up`、`Page Down`。窗口或字号变化后，下一次布局会重新计算翻页距离。
+
+用 `has:space` 或 `有：空格` 找出含空格的路径，用 `has:absolute` 或 `有：绝对路径` 匹配以 `/` 开头的路径、带根目录的 Windows 盘符路径和 UNC 路径。它们只检查提取到的拼写，不展开 `~`，也不访问文件。条件可组合或用减号排除。例如 `has:absolute has:space ext:rs` 只看绝对路径中带空格的 Rust 文件。
 
 在 Quick Select 中用 `has:line` 查找带有效行号的位置，`has:column` 进一步要求列号，`has:parent` 只保留有明确父目录的文件路径。可用 `tree:src has:line -has:column` 提取源码树中只有行号的记录，也可写成 `目录树：src 有：行号 -有：列号`。网址的端口不算行号，查询词本身可用双引号包住进行字面匹配。
 

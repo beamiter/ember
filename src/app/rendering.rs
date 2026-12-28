@@ -240,10 +240,19 @@ fn quick_file_buttons(
             "Copy distinct explicit parent directories from filtered paths"
         })
         .clicked();
-    match (paths, names, directories) {
-        (true, false, false) => picker.copy_paths(),
-        (false, true, false) => picker.copy_file_names(),
-        (false, false, true) => picker.copy_directories(),
+    let args = ui
+        .add_enabled(picker.has_paths(), egui::Button::new("Args"))
+        .on_hover_text(if shortcuts.copy_args {
+            "Copy unique filtered paths as POSIX shell arguments (Alt+A). Marks do not change this scope. No -- is added."
+        } else {
+            "Copy unique filtered paths as POSIX shell arguments. Marks do not change this scope. No -- is added."
+        })
+        .clicked();
+    match (paths, names, directories, args) {
+        (true, false, false, false) => picker.copy_paths(),
+        (false, true, false, false) => picker.copy_file_names(),
+        (false, false, true, false) => picker.copy_directories(),
+        (false, false, false, true) => picker.copy_args(),
         _ => None,
     }
 }

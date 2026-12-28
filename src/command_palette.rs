@@ -240,6 +240,7 @@ enum Confirmation {
     AllMatches,
     JsonMatches,
     Paths,
+    Arguments,
     FileNames,
     Directories,
     Mark { range: bool },
@@ -1510,6 +1511,12 @@ impl CommandPalette {
         }
     }
 
+    pub fn request_copy_args(&mut self) {
+        if self.can_refresh_quick_select() {
+            self.confirm_requested = Some(Confirmation::Arguments);
+        }
+    }
+
     pub fn request_copy_file_names(&mut self) {
         if self.can_refresh_quick_select() {
             self.confirm_requested = Some(Confirmation::FileNames);
@@ -1780,6 +1787,7 @@ impl CommandPalette {
                 Confirmation::AllMatches => picker.copy_all(),
                 Confirmation::JsonMatches => picker.copy_json(),
                 Confirmation::Paths => picker.copy_paths(),
+                Confirmation::Arguments => picker.copy_args(),
                 Confirmation::FileNames => picker.copy_file_names(),
                 Confirmation::Directories => picker.copy_directories(),
                 Confirmation::MarkedMatches => picker.copy_marked(),
@@ -1858,6 +1866,7 @@ impl CommandPalette {
                 Confirmation::Mark { .. }
                     | Confirmation::MarkedMatches
                     | Confirmation::Paths
+                    | Confirmation::Arguments
                     | Confirmation::FileNames
                     | Confirmation::Directories
             )
@@ -2413,6 +2422,41 @@ mod tests {
         assert!(palette.can_refresh_quick_select());
         palette.close();
         assert!(!palette.can_refresh_quick_select());
+    }
+
+    #[test]
+    fn arguments_reject_shortened_filters_and_pending_requests_from_a_replaced_snapshot() {
+        let mut palette = CommandPalette::new();
+        palette.open();
+        let mut picker = crate::quick_select::QuickSelect::new();
+        picker.scan("./a.rs:1 ./b.rs:2");
+        palette.set_quick_select(7, picker);
+        palette.request_copy_args();
+        assert_eq!(
+            palette.take_confirm_action(),
+            Some(PaletteAction::QuickCopy("'./a.rs' './b.rs'".into()))
+        );
+        palette.set_query(format!(
+            "type:path {} -name:b.rs",
+            " ".repeat(MAX_PALETTE_QUERY_BYTES)
+        ));
+        palette.request_copy_args();
+        assert_eq!(palette.take_confirm_action(), None);
+        palette.set_query("");
+        palette.request_copy_args();
+        let mut fresh = crate::quick_select::QuickSelect::new();
+        fresh.scan("./new.rs:9");
+        palette.set_quick_select(8, fresh);
+        assert_eq!(palette.take_confirm_action(), None);
+        palette.query_preedit = true;
+        palette.request_copy_args();
+        assert_eq!(palette.take_confirm_action(), None);
+        palette.query_preedit = false;
+        palette.request_copy_args();
+        assert_eq!(
+            palette.take_confirm_action(),
+            Some(PaletteAction::QuickCopy("'./new.rs'".into()))
+        );
     }
 
     #[test]

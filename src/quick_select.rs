@@ -860,6 +860,22 @@ impl QuickSelect {
         unique_lines(self.paths())
     }
 
+    /// Use precisely the Copy paths scope and ordering. POSIX quoting is an
+    /// explicit clipboard export, with no command or option terminator added.
+    pub fn copy_args(&self) -> Option<String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut args = String::new();
+        for path in self.paths() {
+            if seen.insert(path) {
+                if !args.is_empty() {
+                    args.push(' ');
+                }
+                args.push_str(&jterm_core::process::shell_single_quote(path));
+            }
+        }
+        (!args.is_empty()).then_some(args)
+    }
+
     fn directories(&self) -> impl Iterator<Item = &str> {
         self.paths()
             .filter_map(path_components)
@@ -3012,6 +3028,42 @@ mod tests {
         }
         picker.filter("line:9");
         assert_eq!(picker.copy_file_names().as_deref(), Some("İtem.RS\none.rs"));
+    }
+
+    #[test]
+    fn shell_arguments_use_only_the_copy_paths_scope_and_preserve_literal_words() {
+        let mut picker = QuickSelect::new();
+        picker.scan(r#""./My Project/O'Brien.rs:7" "./My Project/O'Brien.rs:9:2" "./$HOME/$(value); *.rs#L4" -draft.rs:3"#);
+        picker.scan(r#"https://host/other.rs#L7 127.0.0.1 deadbeef "C:\My Project\入口.rs(42,2)" ./İ.rs:10 ./i.rs:4"#);
+        let before = picker.copy_all();
+        let expected = r#"'./My Project/O'"'"'Brien.rs' './$HOME/$(value); *.rs' '-draft.rs' 'C:\My Project\入口.rs' './İ.rs' './i.rs'"#;
+        assert_eq!(picker.copy_args().as_deref(), Some(expected));
+        assert_eq!(picker.copy_all(), before);
+        assert!(picker.toggle_mark(0));
+        assert_eq!(
+            picker.copy_args().as_deref(),
+            Some(expected),
+            "marks never change Copy paths scope in Ember"
+        );
+        picker.filter("type:url");
+        assert_eq!(picker.copy_args(), None);
+        picker.filter("line:7");
+        assert_eq!(
+            picker.copy_args().as_deref(),
+            Some(r#"'./My Project/O'"'"'Brien.rs'"#)
+        );
+        for query in [
+            "glob:***".into(),
+            format!(
+                "type:path {} -name:O",
+                " ".repeat(jterm_core::workflows::MAX_PICKER_QUERY_BYTES)
+            ),
+        ] {
+            picker.filter(&bounded_query(query));
+            assert_eq!(picker.copy_paths(), None);
+            assert_eq!(picker.copy_args(), None);
+        }
+        assert_eq!(QuickSelect::unavailable().copy_args(), None);
     }
 
     #[test]

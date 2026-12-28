@@ -2058,6 +2058,7 @@ pub(super) struct PaletteKeys {
     pub(super) copy_paths: bool,
     pub(super) copy_file_names: bool,
     pub(super) copy_directories: bool,
+    pub(super) copy_args: bool,
     mark_held: bool,
 }
 
@@ -2079,6 +2080,7 @@ impl PaletteKeys {
             ),
             copy_file_names: !bindings.bindings.contains_key("alt+n"),
             copy_directories: !bindings.bindings.contains_key("alt+d"),
+            copy_args: !bindings.bindings.contains_key("alt+a"),
             mark_held,
         }
     }
@@ -2097,7 +2099,7 @@ fn take_palette_batch(
     let claim_enter = prepare_palette_batch(&mut actions);
     let exclusive = keys.quick && actions.iter().any(|event| {
         matches!(event, Event::Key { key: Key::M, .. }
-            | Event::Key { key: Key::D | Key::N | Key::Enter, modifiers: Modifiers::ALT, .. })
+            | Event::Key { key: Key::A | Key::D | Key::N | Key::Enter, modifiers: Modifiers::ALT, .. })
             || matches!(event, Event::Key { key: Key::Enter, modifiers, .. } if quick_paths_chord(*modifiers))
     });
     let other_shortcut = |event: &Event| {
@@ -2150,6 +2152,7 @@ fn take_palette_input(
         copy_paths: quick,
         copy_file_names: quick,
         copy_directories: quick,
+        copy_args: quick,
         ..keys
     };
     let (actions, mut claim_enter) = take_palette_batch(events, &mut keys);
@@ -2242,6 +2245,100 @@ fn request_palette_enter(
     }
 }
 
+// X11 can deliver a shortcut's text before or after its key. Reserve text
+// for ordinary presses first, then remove one adjacent matching character per
+// owned file shortcut. IME commits and unrelated typed text remain intact.
+fn remove_quick_file_text(events: &mut Vec<egui::Event>, keys: &PaletteKeys) {
+    use egui::{Event, Key, Modifiers};
+    if !keys.quick {
+        return;
+    }
+    let slot = |key| match key {
+        Key::A => Some(0),
+        Key::D => Some(1),
+        Key::N => Some(2),
+        _ => None,
+    };
+    let enabled = [keys.copy_args, keys.copy_directories, keys.copy_file_names];
+    // Ordinary frames allocate nothing. Inspect text only when this batch
+    // contains a file shortcut that the palette actually owns.
+    if !events.iter().any(|event| {
+        matches!(event,
+        Event::Key {key,pressed:true,modifiers,..}
+        if *modifiers==Modifiers::ALT && slot(*key).is_some_and(|i|enabled[i]))
+    }) {
+        return;
+    }
+    let text_slot = |text: &str| match text.as_bytes() {
+        [b'a' | b'A'] => Some(0),
+        [b'd' | b'D'] => Some(1),
+        [b'n' | b'N'] => Some(2),
+        _ => None,
+    };
+    let mut text_first = [None; 3];
+    for event in events.iter() {
+        let seen = match event {
+            Event::Text(text) => text_slot(text).map(|i| (i, true)),
+            Event::Key {
+                key, pressed: true, ..
+            } => slot(*key).map(|i| (i, false)),
+            _ => None,
+        };
+        if let Some((i, first)) = seen {
+            text_first[i].get_or_insert(first);
+        }
+    }
+    let mut removed = Vec::new();
+    let mut claimed_key = None;
+    for (i, event) in events.iter().enumerate() {
+        let Event::Text(text) = event else { continue };
+        let Some(letter) = text_slot(text) else {
+            continue;
+        };
+        let before = i.checked_sub(1);
+        let after = (i + 1 < events.len()).then_some(i + 1);
+        let neighbors = if text_first[letter] == Some(true) {
+            [after, before]
+        } else {
+            [before, after]
+        };
+        for at in neighbors.into_iter().flatten() {
+            if claimed_key == Some(at) {
+                continue;
+            }
+            let Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = &events[at]
+            else {
+                continue;
+            };
+            if slot(*key) != Some(letter)
+                || !matches!(
+                    *modifiers,
+                    Modifiers::NONE | Modifiers::SHIFT | Modifiers::ALT
+                )
+            {
+                continue;
+            }
+            claimed_key = Some(at);
+            if *modifiers == Modifiers::ALT && enabled[letter] {
+                removed.push(i);
+            }
+            break;
+        }
+    }
+    let mut removed = removed.into_iter().peekable();
+    let mut index = 0;
+    events.retain(|_| {
+        let keep = removed.next_if_eq(&index).is_none();
+        index += 1;
+        keep
+    });
+}
+
 // Some window systems deliver Alt+digit or either mark shortcut as a key
 // and as text. Remove only its paired character. Report reserved or repeated
 // mark gestures so an adjacent Enter cannot fall through to a row copy.
@@ -2251,6 +2348,7 @@ fn take_palette_keys(
     mut take: impl FnMut(&egui::Event),
 ) -> bool {
     use egui::{Event, Key, Modifiers};
+    remove_quick_file_text(events, keys);
     let mut paired_digit = None;
     let mut paired_letter = false;
     let mut skipped_mark = false;
@@ -2271,17 +2369,19 @@ fn take_palette_keys(
                 repeat,
                 ..
             } => {
-                if keys.quick && matches!(*key, Key::N | Key::D) && *modifiers == Modifiers::ALT {
-                    let allowed = if *key == Key::D {
-                        keys.copy_directories
-                    } else {
-                        keys.copy_file_names
+                if keys.quick
+                    && matches!(*key, Key::A | Key::N | Key::D)
+                    && *modifiers == Modifiers::ALT
+                {
+                    let allowed = match key {
+                        Key::A => keys.copy_args,
+                        Key::D => keys.copy_directories,
+                        _ => keys.copy_file_names,
                     };
                     if !allowed {
                         skipped_mark = true;
                         return true;
                     }
-                    paired_letter = true;
                     if !repeat {
                         take(event);
                     }
@@ -4407,6 +4507,10 @@ impl TerminalApp {
                 egui::Key::N if ctrl_only => self.command_palette.select_next(),
                 egui::Key::Home if ctrl_only => self.command_palette.select_first(),
                 egui::Key::End if ctrl_only => self.command_palette.select_last(),
+                egui::Key::A if quick && *modifiers == egui::Modifiers::ALT && !repeat => {
+                    self.command_palette.request_copy_args();
+                    break;
+                }
                 egui::Key::D if quick && *modifiers == egui::Modifiers::ALT && !repeat => {
                     self.command_palette.request_copy_directories();
                     break;
@@ -5964,10 +6068,11 @@ mod tests {
         };
         let names = key(Key::N, Modifiers::ALT, false);
         let directories = key(Key::D, Modifiers::ALT, false);
+        let args = key(Key::A, Modifiers::ALT, false);
         let paths = key(Key::Enter, Modifiers::CTRL | Modifiers::SHIFT, false);
         let defaults = keybindings::KeyBindings::default_bindings();
         let mut keys = PaletteKeys::quick(&defaults, false);
-        assert!(keys.copy_paths && keys.copy_file_names);
+        assert!(keys.copy_paths && keys.copy_file_names && keys.copy_args);
         let mut enter = vec![paths.clone()];
         let (actions, owned) = take_palette_batch(&mut enter, &mut keys);
         assert_eq!(actions, std::slice::from_ref(&paths));
@@ -5994,6 +6099,7 @@ mod tests {
         for (binding, event) in [
             ("alt+n", names),
             ("alt+d", directories),
+            ("alt+a", args),
             ("ctrl+shift+return", paths),
         ] {
             bindings
@@ -6003,6 +6109,49 @@ mod tests {
             let mut events = vec![event.clone()];
             assert!(take_palette_batch(&mut events, &mut keys).0.is_empty());
             assert_eq!(events, [event]);
+        }
+    }
+
+    #[test]
+    fn quick_arguments_and_directories_remove_paired_text_in_either_order_without_swallowing_typing(
+    ) {
+        use egui::{Event, ImeEvent, Key, Modifiers};
+        for (key, letter) in [(Key::A, "a"), (Key::D, "d")] {
+            for text_first in [false, true] {
+                let press = |modifiers| Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                };
+                let pair = |modifiers| {
+                    let k = press(modifiers);
+                    let text = Event::Text(letter.into());
+                    if text_first {
+                        vec![text, k]
+                    } else {
+                        vec![k, text]
+                    }
+                };
+                let mut events = pair(Modifiers::NONE);
+                events.extend(pair(Modifiers::ALT));
+                let commit = Event::Ime(ImeEvent::Commit(letter.into()));
+                events.push(commit.clone());
+                let mut keys = PaletteKeys::quick(&keybindings::KeyBindings::new(), false);
+                let mut taken = Vec::new();
+                take_palette_keys(&mut events, &mut keys, |e| taken.push(e.clone()));
+                assert_eq!(taken, [press(Modifiers::ALT)]);
+                assert!(events.contains(&press(Modifiers::NONE)));
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| matches!(e, Event::Text(_)))
+                        .count(),
+                    1
+                );
+                assert!(events.contains(&commit));
+            }
         }
     }
 
