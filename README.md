@@ -69,8 +69,6 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 | `Ctrl+Shift+H` | 搜索最近的命令记录。`F2` 筛选失败记录，`F3` 按命令和目录去重，`F4` 限定当前目录，`F5` 重新读取，`F6` 按运行次数排序，`F7` 查找在同一目录中既成功过又失败过的命令。 |
 | `Ctrl+Shift+Space` | 快速提取路径、网址、地址、哈希或 UUID。用 ↑↓ 移动，按 `Alt+M` 切换单项，按 `Alt+Shift+M` 批量勾选或取消勾选，按 `Alt+Enter` 复制当前筛选中的勾选项。 |
 
-查找终端输出时，当前匹配靠近窗口上沿，查找栏会移到下方。匹配靠近下沿时，查找栏回到上方。在中间几行连续查找，按钮会留在原位。分屏时以当前窗格里高亮文字在整个窗口中的位置为准。
-
 例如，从日志里勾选几条文件路径和网址后，输入 `类型：网址`。此时清空筛选，原先勾选的路径会重新出现。保留筛选并点击 **Marked JSON** 则只复制勾选的网址，复制成功后面板关闭。复制失败时保留筛选和勾选，方便重试。
 
 要连续选择第 2 到第 5 项，在第 2 项按 `Alt+M` 勾选，再移到第 5 项按 `Alt+Shift+M`。也可以先点起点的勾选框，再按住 Shift 点终点的勾选框。起点取消勾选时，整段也会取消勾选。向上选择同样有效，点击文字会直接复制单项。
@@ -91,7 +89,24 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 
 键帽可以分次输入。看到 **Incomplete keycap** 时，输入框会保留已输入的内容，暂时隐藏结果并停用复制、勾选和刷新。补全键帽即可继续筛选。若要使用普通星号、井号或数字，在表情选择符后按一次退格键即可。
 
+查找终端输出时，当前匹配靠近窗口上沿，查找栏会移到下方。匹配靠近下沿时，查找栏回到上方。在中间几行连续查找，按钮会留在原位。分屏时以当前窗格里高亮文字在整个窗口中的位置为准。
+
 有多条查找结果时，在查找框按 `Alt+G` 或点击 **Go to…**，输入编号并按回车即可定位。编号从 1 开始，也支持全角数字。按 `Esc` 返回查找框。总数后有 **+** 时，编号仅涵盖已收集的结果。
+
+在终端查找框中，可以直接复制命中内容，保留终端选区和提示符草稿。
+
+| 快捷键 | 按钮 | 复制内容 |
+| --- | --- | --- |
+| `Ctrl+Y` | **Copy hit** | 当前匹配的原文，保留大小写和完整字素 |
+| `Ctrl+Shift+Y` | **Copy row** | 当前匹配所在的物理行，不拼接自动折行的相邻行 |
+| `Ctrl+Alt+Y` | **Copy all rows** | 所有命中行，每个物理行一次，内容相同的不同物理行都保留 |
+| `Ctrl+Alt+Shift+Y` | **Copy all hits** | 所有匹配原文，包括重复和重叠的字面匹配 |
+
+例如，忽略大小写查找 `warn`，一行中有 `Warn` 和 `WARN`。点击 **Copy all hits** 会得到两项，点击 **Copy all rows** 则得到一整行。批量复制按终端顺序用 LF 分隔，末尾不加换行。
+
+结果不完整、达到 20,000 处上限或复制内容超过 1 MiB 时，批量复制会保留原剪贴板。此时仍可单独复制安全的匹配或行。查询被截短或过滤时请先编辑查询，结果过期或待复制的内容含不安全字符时不会写入剪贴板。
+
+自定义快捷键优先。查询可重做时，`Ctrl+Y` 会先重做，可点 **Copy hit** 复制。输入法正在组词时，请先确认或取消候选。
 
 在命令历史里输入 `under:/work/ember -under:/work/ember/target cargo` 可查找项目及子目录中的 cargo 相关命令，同时排除构建目录。目录名含空格时可写成 `目录树：「/work/我的 项目」`。按 `Enter` 仅回填到提示符，按 `Ctrl+Enter` 复制。
 
@@ -1609,6 +1624,29 @@ With two or more results, press `Alt+G` in the query field or click
 **Go to…**. Enter a match number and press `Enter` or click **Go**.
 Numbers start at 1 and cover only the collected matches. ASCII and
 full-width digits work. Press `Esc` to return to the query without jumping.
+
+Copy directly from the Find field while keeping your terminal selection
+and prompt draft.
+
+| Shortcut | Button | Clipboard contents |
+| --- | --- | --- |
+| `Ctrl+Y` | **Copy hit** | The original match, with its case and complete graphemes |
+| `Ctrl+Shift+Y` | **Copy row** | The matching physical row, without joining wrapped neighbors |
+| `Ctrl+Alt+Y` | **Copy all rows** | Each matching physical row once, including rows with identical text |
+| `Ctrl+Alt+Shift+Y` | **Copy all hits** | Every match, including repeated and overlapping literal matches |
+
+A case-insensitive search for `warn` on a row containing `Warn` and `WARN`
+copies two entries with **Copy all hits** or one row with **Copy all rows**.
+Batches use terminal order and separate entries with LF, with no trailing LF.
+
+A partial scan, 20,000 hits or a batch over 1 MiB leaves the clipboard
+unchanged. You can still copy a safe hit or row individually. Edit a filtered
+or shortened query before copying. Stale results and unsafe text never
+replace the clipboard.
+
+Custom bindings take precedence. When a query edit can be redone, `Ctrl+Y`
+redoes it. Use **Copy hit** to copy in that case. Finish or cancel an IME
+composition first.
 
 Find matches within a single terminal row. **Word** checks the neighboring
 characters across soft wraps, so wrapping `port_id` after `port` still

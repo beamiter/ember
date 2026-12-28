@@ -10,7 +10,9 @@ use std::collections::VecDeque;
 
 /// Bound both renderer work and memory when a broad query (notably a single
 /// space) is run against a very large scrollback.
-pub const MAX_SEARCH_MATCHES: usize = 20_000;
+pub use jterm_core::terminal_find::MAX_SEARCH_MATCHES;
+#[path = "search/copy.rs"]
+mod copy;
 /// Stop walking the buffer after this many UTF-8 bytes of line text so a
 /// huge scrollback cannot stall the find overlay for one frame.
 pub const MAX_SEARCH_SCAN_BYTES: usize = 8 * 1024 * 1024;
@@ -165,7 +167,11 @@ pub struct SearchState {
     pub history_nav_index: Option<usize>,
 
     /// Draft and mode flags to restore after navigating back out of history.
-    history_draft: Option<(String, SearchMode)>,
+    history_draft: Option<(String, SearchMode, bool)>,
+
+    /// Never copy results of a silently filtered or truncated query.
+    pub copy_feedback: Option<(&'static str, std::time::Instant)>,
+    copy_needs_edit: bool,
 
     /// 搜索错误消息（正则表达式编译错误等）
     pub error_message: Option<String>,
@@ -407,6 +413,7 @@ impl SearchState {
             self.results_criteria = Some((self.query.clone(), self.mode()));
         }
         if criteria_changed || !same_session {
+            self.copy_feedback = None;
             self.history_cache.misses.clear();
             self.navigation_pending = false;
         }
@@ -572,6 +579,8 @@ impl SearchState {
             history: VecDeque::new(),
             history_nav_index: None,
             history_draft: None,
+            copy_feedback: None,
+            copy_needs_edit: false,
             error_message: None,
             projection_message: None,
             hidden_projection_zone: None,
@@ -628,6 +637,7 @@ impl SearchState {
 
     /// 关闭搜索面板
     pub fn close(&mut self) {
+        self.copy_feedback = None;
         self.is_open = false;
         self.panel_below = false;
         self.search_focused = false;
@@ -642,7 +652,9 @@ impl SearchState {
     /// budget is enforced on a char boundary so the overlay field and history
     /// restore share one contract.
     pub fn set_query(&mut self, query: impl Into<String>) {
-        let bounded = bound_input_line(&query.into(), MAX_SEARCH_QUERY_BYTES);
+        let raw = query.into();
+        let bounded = bound_input_line(&raw, MAX_SEARCH_QUERY_BYTES);
+        self.copy_needs_edit = bounded != raw;
         if bounded != self.query {
             self.query = bounded;
             self.history_nav_index = None;
@@ -652,6 +664,7 @@ impl SearchState {
     }
 
     fn reset_query_selection(&mut self) {
+        self.copy_feedback = None;
         self.number_draft = None;
         // History and its draft can have identical criteria. Treat recall as
         // a fresh search so index zero never inherits a different hit's row.
@@ -679,7 +692,7 @@ impl SearchState {
 
     /// 保存当前搜索词到历史
     fn save_to_history(&mut self) {
-        if self.query.is_empty() {
+        if self.query.is_empty() || self.copy_needs_edit {
             return;
         }
 
@@ -732,7 +745,8 @@ impl SearchState {
                 self.restore_history_entry(idx - 1);
             } else {
                 self.history_nav_index = None;
-                if let Some((query, mode)) = self.history_draft.take() {
+                if let Some((query, mode, copy_needs_edit)) = self.history_draft.take() {
+                    self.copy_needs_edit = copy_needs_edit;
                     self.query = query;
                     self.set_mode(mode);
                 } else {
@@ -748,9 +762,10 @@ impl SearchState {
             return;
         };
         if self.history_nav_index.is_none() {
-            self.history_draft = Some((self.query.clone(), self.mode()));
+            self.history_draft = Some((self.query.clone(), self.mode(), self.copy_needs_edit));
         }
         self.query = bound_input_line(&entry.query, MAX_SEARCH_QUERY_BYTES);
+        self.copy_needs_edit = self.query != entry.query;
         self.set_mode(entry.mode());
         self.history_nav_index = Some(idx);
         self.reset_query_selection();

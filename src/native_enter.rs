@@ -1,14 +1,27 @@
 //! Physical key ownership at the native window boundary. Enter uses physical
-//! identity and conservative focus snapshots. Quick Select also tracks held
-//! text keys so closing a picker does not redirect their repeats to the PTY.
-use std::collections::HashSet;
+//! identity and conservative focus snapshots. Quick Select and Find track
+//! text keys so closing the editor cannot redirect their repeats to the PTY.
+use std::collections::{HashMap, HashSet};
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FindShortcut {
+    Number,
+    Copy,
+}
+
+#[derive(PartialEq, Eq)]
+enum TextPress {
+    Typing,
+    Candidate(FindShortcut),
+    Claimed,
+}
 
 #[derive(Default)]
 pub(crate) struct NativeEnterOwnership {
     pressed: HashSet<PhysicalKey>,
     owned: HashSet<PhysicalKey>,
-    quick_text: HashSet<PhysicalKey>,
+    text: HashMap<PhysicalKey, TextPress>,
 }
 
 impl NativeEnterOwnership {
@@ -22,15 +35,18 @@ impl NativeEnterOwnership {
         &mut self,
         event: &winit::event::KeyEvent,
         synthetic: bool,
-        quick: bool,
+        picker: bool,
     ) -> bool {
         if !synthetic
-            && self.quick_repeat(
+            && self.text_repeat(
                 event.physical_key,
                 event.state.is_pressed(),
                 event.repeat,
-                quick,
-                matches!(event.logical_key, Key::Character(_)),
+                picker,
+                match &event.logical_key {
+                    Key::Character(letter) => Some(letter.as_str()),
+                    _ => None,
+                },
             )
         {
             return true;
@@ -48,26 +64,44 @@ impl NativeEnterOwnership {
         )
     }
 
-    // The logical key and modifiers may change after the shortcut. Allow
-    // normal filter typing while the picker is open. An actual release or a
-    // fresh press after a lost release returns this key to its usual owner.
-    fn quick_repeat(
+    /// Claim only accepted shortcuts, after checking key bindings, field
+    /// ownership and composition. Ordinary typing keeps native repeat.
+    pub fn claim_find_shortcut(&mut self, shortcut: FindShortcut) {
+        for hold in self.text.values_mut() {
+            if *hold == TextPress::Candidate(shortcut) {
+                *hold = TextPress::Claimed;
+            }
+        }
+    }
+
+    // Modifiers and logical letters can change before a physical release.
+    // Remember only whether a press could become one of the two commands.
+    fn text_repeat(
         &mut self,
         key: PhysicalKey,
         pressed: bool,
         repeat: bool,
-        quick: bool,
-        character: bool,
+        picker: bool,
+        character: Option<&str>,
     ) -> bool {
         if !pressed || !repeat {
-            if pressed && quick && character {
-                self.quick_text.insert(key);
+            if let Some(text) = character.filter(|_| pressed && picker) {
+                let hold = if text.eq_ignore_ascii_case("g") {
+                    TextPress::Candidate(FindShortcut::Number)
+                } else if text.eq_ignore_ascii_case("y") {
+                    TextPress::Candidate(FindShortcut::Copy)
+                } else {
+                    TextPress::Typing
+                };
+                self.text.insert(key, hold);
             } else {
-                self.quick_text.remove(&key);
+                self.text.remove(&key);
             }
             return false;
         }
-        !quick && self.quick_text.contains(&key)
+        self.text
+            .get(&key)
+            .is_some_and(|hold| !picker || *hold == TextPress::Claimed)
     }
 
     fn transition(
@@ -123,16 +157,38 @@ mod tests {
         let mut state = NativeEnterOwnership::default();
         for code in [KeyCode::Digit1, KeyCode::Numpad2, KeyCode::KeyN] {
             let key = PhysicalKey::Code(code);
-            assert!(!state.quick_repeat(key, true, false, true, true));
-            assert!(!state.quick_repeat(key, true, true, true, true));
-            assert!(state.quick_repeat(key, true, true, false, false));
-            assert!(!state.quick_repeat(MAIN, true, true, false, false));
-            assert!(!state.quick_repeat(key, false, false, false, false));
-            assert!(!state.quick_repeat(key, true, true, false, true));
+            assert!(!state.text_repeat(key, true, false, true, Some("1")));
+            assert!(!state.text_repeat(key, true, true, true, Some("1")));
+            assert!(state.text_repeat(key, true, true, false, None));
+            assert!(!state.text_repeat(MAIN, true, true, false, None));
+            assert!(!state.text_repeat(key, false, false, false, None));
+            assert!(!state.text_repeat(key, true, true, false, Some("1")));
             // Focus loss can hide the actual release.
-            assert!(!state.quick_repeat(key, true, false, true, true));
-            assert!(!state.quick_repeat(key, true, false, false, true));
-            assert!(!state.quick_repeat(key, true, true, false, true));
+            assert!(!state.text_repeat(key, true, false, true, Some("1")));
+            assert!(!state.text_repeat(key, true, false, false, Some("1")));
+            assert!(!state.text_repeat(key, true, true, false, Some("1")));
+        }
+    }
+
+    #[test]
+    fn find_shortcuts_keep_physical_ownership_after_modifier_and_focus_changes() {
+        let mut state = NativeEnterOwnership::default();
+        for (code, letter, action) in [
+            (KeyCode::KeyG, "g", FindShortcut::Number),
+            (KeyCode::KeyZ, "Y", FindShortcut::Copy),
+        ] {
+            let key = PhysicalKey::Code(code);
+            assert!(!state.text_repeat(key, true, false, true, Some(letter)));
+            assert!(!state.text_repeat(key, true, true, true, Some(letter)));
+            state.claim_find_shortcut(action);
+            assert!(state.text_repeat(key, true, true, true, Some("z")));
+            assert!(state.text_repeat(key, true, true, false, None));
+            assert!(!state.text_repeat(key, false, false, false, None));
+            assert!(!state.text_repeat(key, true, false, true, Some(letter)));
+            assert!(!state.text_repeat(key, true, true, true, Some(letter)));
+            state.claim_find_shortcut(action);
+            assert!(!state.text_repeat(key, true, false, false, Some(letter)));
+            assert!(!state.text_repeat(key, true, true, false, Some(letter)));
         }
     }
 

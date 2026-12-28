@@ -5,6 +5,7 @@ use super::state::TerminalApp;
 use crate::search::FindStep;
 use crate::{clipboard::TerminalPaste, config, keybindings, layout};
 use eframe::egui;
+use jterm_core::terminal_find::FindCopy;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PromptFillEnterKeyRoute {
@@ -724,8 +725,39 @@ pub(crate) fn should_block_terminal_input(
 
 pub(crate) enum DeferredFind {
     Step(FindStep),
+    Copy(FindCopy, String),
     OpenNumber(Vec<egui::Event>),
     RefocusQuery,
+}
+
+// An overloaded frame can already contain repeats by the time the
+// native hold is claimed. Drop only this press and its own paired text.
+fn consume_find_shortcut(events: &mut Vec<egui::Event>, start: usize) {
+    let egui::Event::Key {
+        key, physical_key, ..
+    } = events[start]
+    else {
+        return;
+    };
+    let mut presses = vec![start];
+    for (index, event) in events.iter().enumerate().skip(start + 1) {
+        if let egui::Event::Key {
+            key: logical,
+            physical_key: physical,
+            pressed,
+            repeat,
+            ..
+        } = event
+        {
+            if physical.unwrap_or(*logical) == physical_key.unwrap_or(key) {
+                if !pressed || !repeat {
+                    break;
+                }
+                presses.push(index);
+            }
+        }
+    }
+    remove_handled_frame_events(events, presses, Vec::new());
 }
 
 fn take_find_number_events(events: &mut Vec<egui::Event>) -> Vec<egui::Event> {
@@ -743,7 +775,7 @@ fn take_find_number_events(events: &mut Vec<egui::Event>) -> Vec<egui::Event> {
         return Vec::new();
     };
     let mut after = events.split_off(start);
-    consume_bound_key_event(&mut after, egui::Key::G, egui::Modifiers::ALT);
+    consume_find_shortcut(&mut after, 0);
     after
 }
 
@@ -755,6 +787,7 @@ pub(super) struct FindShortcuts {
     pub previous: bool,
     pub number: bool,
     pub jumps: [bool; 4],
+    pub copies: [bool; 4],
 }
 
 // Keep the shortcut prepass and the visible Find controls in sync.
@@ -765,14 +798,28 @@ pub(super) const FIND_JUMPS: [(egui::Key, &str, FindStep); 4] = [
     (egui::Key::End, "alt+end", FindStep::Last),
 ];
 
+// The two low bits are Shift and Alt, in that order.
+pub(super) const FIND_COPIES: [(&str, FindCopy); 4] = [
+    ("ctrl+y", FindCopy::Match),
+    ("ctrl+shift+y", FindCopy::Line),
+    ("ctrl+alt+y", FindCopy::Rows),
+    ("ctrl+shift+alt+y", FindCopy::Matches),
+];
+
 impl FindShortcuts {
     pub(super) fn unbound(bindings: &keybindings::KeyBindings) -> Self {
         Self {
             next: !bindings.bindings.contains_key("f3"),
             previous: !bindings.bindings.contains_key("shift+f3"),
             number: !bindings.bindings.contains_key("alt+g"),
+            copies: FIND_COPIES.map(|(chord, _)| !bindings.bindings.contains_key(chord)),
             jumps: FIND_JUMPS.map(|(_, chord, _)| !bindings.bindings.contains_key(chord)),
         }
+    }
+
+    fn copy(self, modifiers: egui::Modifiers) -> Option<FindCopy> {
+        let i = usize::from(modifiers.shift) + 2 * usize::from(modifiers.alt);
+        (modifiers.ctrl && !modifiers.mac_cmd && self.copies[i]).then_some(FIND_COPIES[i].1)
     }
 
     fn step(self, key: egui::Key, modifiers: egui::Modifiers) -> Option<FindStep> {
@@ -793,6 +840,48 @@ impl FindShortcuts {
             _ => None,
         }
     }
+}
+
+// Ctrl+Y is an existing TextEdit fallback for Redo. Preserve it when
+// the query has a redo point or when undo can create one in this frame.
+// Inspect the undo stack only on the rare, unmodified Ctrl+Y press.
+fn find_redo_owns_ctrl_y(
+    ctx: &egui::Context,
+    id: egui::Id,
+    query: &str,
+    events: &[egui::Event],
+) -> bool {
+    let Some(index) = events.iter().position(|event| {
+        matches!(event,
+            egui::Event::Key { key: egui::Key::Y, pressed: true, modifiers, .. }
+            if modifiers.command && modifiers.ctrl && !modifiers.shift && !modifiers.alt
+        )
+    }) else {
+        return false;
+    };
+    if events[..index].iter().any(|event| {
+        matches!(event,
+            egui::Event::Key { key: egui::Key::Z, pressed: true, modifiers, .. }
+            if modifiers.command && !modifiers.shift && !modifiers.alt
+        )
+    }) {
+        return true;
+    }
+    egui::TextEdit::load_state(ctx, id).is_some_and(|state| {
+        state
+            .cursor
+            .char_range()
+            .is_some_and(|cursor| state.undoer().has_redo(&(cursor, query.to_owned())))
+    })
+}
+
+// A layout can report AltGr as Ctrl+Alt. Do not steal a text-producing
+// key from Find, even next to an identical unpaired shortcut.
+fn find_copy_press(events: &[egui::Event], index: usize, modifiers: egui::Modifiers) -> bool {
+    matches!(&events[index], egui::Event::Key {
+        key: egui::Key::Y, pressed: true, repeat: false, modifiers: actual, ..
+    } if modifiers == *actual)
+        && paired_bound_text(events, index).is_none()
 }
 
 /// The terminal's frame_events deliberately omit IME when a text field owns
@@ -842,7 +931,22 @@ fn dispatch_search_panel_keys(
         return;
     }
     let mut pending_edit = false;
-    for event in events {
+    for (index, event) in events.iter().enumerate() {
+        if query_owns_navigation {
+            if let egui::Event::Key {
+                key: egui::Key::Y,
+                modifiers,
+                ..
+            } = event
+            {
+                if shortcuts.copy(*modifiers).is_some()
+                    && find_copy_press(events, index, *modifiers)
+                {
+                    dispatch(egui::Key::Y, *modifiers, pending_edit);
+                    continue;
+                }
+            }
+        }
         // TextEdit runs after this prepass. A pasted query followed by
         // Alt+End must never reveal the previous query's last match.
         pending_edit |= match event {
@@ -3572,6 +3676,34 @@ impl TerminalApp {
         );
     }
 
+    pub(super) fn copy_find_result(&mut self, part: FindCopy) {
+        let index = self.session_manager.active_index();
+        let result = {
+            let session = self.session_manager.get_active_session_mut();
+            let terminal = session.terminal.lock();
+            self.search_state
+                .copy_find_text(&terminal, index, &session.metadata.session_id, part)
+        };
+        // Clipboard providers may wait on an external process. Release
+        // the terminal before starting that work.
+        let note = match (result, &self.clipboard) {
+            (Err(reason), _) => reason,
+            (_, None) => "Clipboard is unavailable",
+            (Ok(text), Some(clipboard)) => match clipboard.copy(&text) {
+                Ok(()) => match part {
+                    FindCopy::Match => "Hit copied",
+                    FindCopy::Line => "Row copied",
+                    FindCopy::Rows => "Rows copied",
+                    FindCopy::Matches => "Hits copied",
+                },
+                Err(_) => "Copy failed. Check the system clipboard and try again.",
+            },
+        };
+        // A floating toast could cover the count, the selected hit or the
+        // next copy button. Keep this feedback inside the editor instead.
+        self.search_state.copy_feedback = Some((note, std::time::Instant::now()));
+    }
+
     pub(crate) fn reveal_current_search_match(&mut self) {
         self.reveal_search_match(None);
     }
@@ -3962,16 +4094,49 @@ impl TerminalApp {
                 .is_some_and(|id| find_ime_owns_navigation(ctx, id))
             && window_focused
             && !egui::Popup::is_any_open(ctx);
-        let shortcuts = FindShortcuts::unbound(&self.keybindings);
+        let mut shortcuts = FindShortcuts::unbound(&self.keybindings);
+        if query_owns_navigation
+            && shortcuts.copies[0]
+            && self
+                .find_query_focus_id
+                .is_some_and(|id| find_redo_owns_ctrl_y(ctx, id, &self.search_state.query, &events))
+        {
+            shortcuts.copies[0] = false;
+        }
         dispatch_search_panel_keys(
             &events,
             true,
             query_owns_navigation,
             shortcuts,
             |key, modifiers, pending_edit| {
+                if key == egui::Key::Y {
+                    if let Some(part) = shortcuts.copy(modifiers) {
+                        self.native_enter_ownership
+                            .claim_find_shortcut(crate::native_enter::FindShortcut::Copy);
+                        ctx.input_mut(|input| {
+                            if let Some(index) = (0..input.events.len())
+                                .find(|&index| find_copy_press(&input.events, index, modifiers))
+                            {
+                                consume_find_shortcut(&mut input.events, index);
+                            }
+                        });
+                        if pending_edit {
+                            let session = self.session_manager.get_active_session_mut();
+                            self.deferred_find.push(DeferredFind::Copy(
+                                part,
+                                session.metadata.session_id.clone(),
+                            ));
+                        } else {
+                            self.copy_find_result(part);
+                        }
+                    }
+                    return;
+                }
                 // TextEdit reads a copy of the event list. Split at the
                 // shortcut so a paste can never populate both fields.
                 if key == egui::Key::G {
+                    self.native_enter_ownership
+                        .claim_find_shortcut(crate::native_enter::FindShortcut::Number);
                     let after = ctx.input_mut(|input| take_find_number_events(&mut input.events));
                     self.deferred_find.push(DeferredFind::OpenNumber(after));
                     return;
@@ -9211,6 +9376,38 @@ mod tests {
     }
 
     #[test]
+    fn find_shortcut_retires_batch_repeats_until_a_fresh_press() {
+        use egui::{Event, Key, Modifiers};
+        for (key, modifiers) in [(Key::G, Modifiers::ALT), (Key::Y, Modifiers::CTRL)] {
+            let mut repeat = key_press(key, Modifiers::NONE);
+            if let Event::Key { repeat, .. } = &mut repeat {
+                *repeat = true;
+            }
+            let fresh = key_press(key, Modifiers::NONE);
+            let mut events = vec![
+                key_press(key, modifiers),
+                Event::Text("old".into()),
+                key_press(Key::Num1, Modifiers::NONE),
+                Event::Text("1".into()),
+                repeat,
+                Event::Text("repeat".into()),
+                fresh.clone(),
+                Event::Text("fresh".into()),
+            ];
+            consume_find_shortcut(&mut events, 0);
+            assert_eq!(
+                events,
+                [
+                    key_press(Key::Num1, Modifiers::NONE),
+                    Event::Text("1".into()),
+                    fresh,
+                    Event::Text("fresh".into())
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn find_number_shortcut_separates_edits_and_yields_to_configured_keys() {
         use egui::{Event, Key, Modifiers};
         let mut bindings = keybindings::KeyBindings::default();
@@ -9277,6 +9474,92 @@ mod tests {
                 actions,
                 [(Key::Home, false), (Key::End, true), (Key::Enter, true)]
             );
+        }
+    }
+
+    #[test]
+    fn find_copy_chords_follow_edits_and_yield_to_altgr_bindings_and_redo() {
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("query");
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let y = key_press(Key::Y, ctrl);
+        assert!(!find_redo_owns_ctrl_y(
+            &ctx,
+            id,
+            "",
+            std::slice::from_ref(&y)
+        ));
+        assert!(find_redo_owns_ctrl_y(
+            &ctx,
+            id,
+            "",
+            &[key_press(Key::Z, ctrl), y]
+        ));
+        let mut state = egui::text_edit::TextEditState::default();
+        let cursor = egui::text::CCursorRange::default();
+        state.cursor.set_char_range(Some(cursor));
+        let mut undoer = state.undoer();
+        undoer.add_undo(&(cursor, "ab".to_owned()));
+        undoer.undo(&(cursor, "abc".to_owned())).unwrap();
+        state.set_undoer(undoer);
+        state.store(&ctx, id);
+        let y = key_press(Key::Y, ctrl);
+        assert!(find_redo_owns_ctrl_y(
+            &ctx,
+            id,
+            "ab",
+            std::slice::from_ref(&y)
+        ));
+        assert!(!find_redo_owns_ctrl_y(&ctx, id, "abc", &[y]));
+        for (i, (chord, part)) in FIND_COPIES.into_iter().enumerate() {
+            let mut bindings = keybindings::KeyBindings::default();
+            let mods = Modifiers {
+                ctrl: true,
+                command: true,
+                shift: i & 1 != 0,
+                alt: i & 2 != 0,
+                ..Default::default()
+            };
+            let press = key_press(Key::Y, mods);
+            let mut repeat = press.clone();
+            if let Event::Key { repeat, .. } = &mut repeat {
+                *repeat = true;
+            }
+            let events = [
+                press.clone(),
+                repeat,
+                press.clone(),
+                Event::Text("¥".into()),
+                Event::Paste("tag".into()),
+                press.clone(),
+                key_press(Key::Tab, Modifiers::NONE),
+                press,
+            ];
+            let actions = |bindings: &keybindings::KeyBindings, owns| {
+                let shortcuts = FindShortcuts::unbound(bindings);
+                let mut actions = Vec::new();
+                dispatch_search_panel_keys(
+                    &events,
+                    true,
+                    owns,
+                    shortcuts,
+                    |key, modifiers, edited| {
+                        assert_eq!(key, Key::Y);
+                        actions.push((shortcuts.copy(modifiers), edited));
+                    },
+                );
+                actions
+            };
+            assert_eq!(
+                actions(&bindings, true),
+                [(Some(part), false), (Some(part), true)]
+            );
+            assert!(actions(&bindings, false).is_empty());
+            bindings
+                .bindings
+                .insert(chord.to_owned(), "session:next".to_owned());
+            assert!(actions(&bindings, true).is_empty());
         }
     }
 

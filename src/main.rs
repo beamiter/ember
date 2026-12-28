@@ -7142,7 +7142,7 @@ impl eframe::App for TerminalApp {
             && self.native_enter_ownership.observe(
                 event,
                 is_synthetic,
-                self.command_palette.quick_select.is_some(),
+                self.command_palette.quick_select.is_some() || self.search_state.is_open,
             )
     }
 

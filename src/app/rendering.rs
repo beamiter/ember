@@ -4,6 +4,7 @@ use super::state::TerminalApp;
 use crate::theme::ThemeExt as _;
 use crate::{command_palette, config, config_panel, layout, search_replace_panel, theme};
 use eframe::egui;
+use jterm_core::terminal_find::{parse_match_number, FindCopy, MATCH_NUMBER_DIGITS};
 
 /// Reuse formatted chords across frames and openings, including after a
 /// binding is removed or remapped without changing the size of the map.
@@ -783,27 +784,6 @@ fn open_find_number(
     ctx.request_repaint();
 }
 
-// Accept ASCII or full-width decimal digits, with no sign or separators.
-// Keep one extra character in the editor so truncating an oversized paste
-// can never turn it into a valid match number.
-const MATCH_NUMBER_DIGITS: usize = crate::search::MAX_SEARCH_MATCHES.ilog10() as usize + 1;
-
-fn parse_match_number(draft: &str, count: usize) -> Option<usize> {
-    if draft.chars().count() > MATCH_NUMBER_DIGITS {
-        return None;
-    }
-    let mut number = 0;
-    for ch in draft.chars() {
-        let digit = match ch {
-            '0'..='9' => ch as usize - '0' as usize,
-            '０'..='９' => ch as usize - '０' as usize,
-            _ => return None,
-        };
-        number = number * 10 + digit;
-    }
-    (1..=count).contains(&number).then_some(number)
-}
-
 fn find_number_controls(
     ui: &mut egui::Ui,
     query_id: egui::Id,
@@ -913,6 +893,74 @@ fn find_jump_controls(
         if let Some((index, total)) = state.match_in_row().filter(|&(_, total)| total > 1) {
             ui.weak(format!("{index}/{total} on this row"));
         }
+    });
+    action
+}
+
+fn find_copy_controls(
+    ui: &mut egui::Ui,
+    state: &crate::search::SearchState,
+    shortcuts: super::input::FindShortcuts,
+    ready: bool,
+) -> Option<FindCopy> {
+    if state.matches.is_empty() || state.number_draft.is_some() {
+        return None;
+    }
+    let mut action = None;
+    let labels = [
+        ("Copy hit", "Copy the original matched text"),
+        ("Copy row", "Copy this physical terminal row"),
+        (
+            "Copy all rows",
+            "Copy each matching row once, in terminal order",
+        ),
+        (
+            "Copy all hits",
+            "Copy every match in order, including repeats",
+        ),
+    ];
+    ui.push_id(state.copy_control_identity(), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (((chord, part), bound), (label, hint)) in super::input::FIND_COPIES
+                .into_iter()
+                .zip(shortcuts.copies)
+                .zip(labels)
+            {
+                let reason = state.copy_edit_error().or_else(|| {
+                    if !ready {
+                        Some("Choose a current match to copy")
+                    } else if part.batch() {
+                        state.batch_copy_error()
+                    } else {
+                        None
+                    }
+                });
+                let button = ui.add_enabled(reason.is_none(), egui::Button::new(label));
+                if button.clicked() {
+                    action = Some(part);
+                }
+                if let Some(reason) = reason {
+                    button.on_disabled_hover_text(reason);
+                } else {
+                    button.on_hover_ui(|ui| {
+                        ui.label(hint);
+                        if bound {
+                            ui.monospace(crate::keybindings::KeyBindings::prettify_binding(chord));
+                            if part == FindCopy::Match {
+                                ui.weak("Redo takes precedence after Undo");
+                            }
+                        }
+                    });
+                }
+            }
+            if let Some((note, started)) = state.copy_feedback {
+                let left = std::time::Duration::from_secs(3).saturating_sub(started.elapsed());
+                if !left.is_zero() {
+                    ui.weak(note);
+                    ui.ctx().request_repaint_after(left);
+                }
+            }
+        });
     });
     action
 }
@@ -5646,6 +5694,12 @@ impl TerminalApp {
                                     DeferredFind::Step(step) => {
                                         self.reveal_search_match(Some(step))
                                     }
+                                    DeferredFind::Copy(part, owner) => {
+                                        let session = self.session_manager.get_active_session_mut();
+                                        if session.metadata.session_id == owner {
+                                            self.copy_find_result(part);
+                                        }
+                                    }
                                     DeferredFind::OpenNumber(after) => {
                                         query_events = Some(ui.input_mut(|i| {
                                             std::mem::replace(&mut i.events, after)
@@ -5752,6 +5806,32 @@ impl TerminalApp {
                             if self.search_state.number_draft.is_none() {
                                 refocus_find_query(ctx, query_id);
                             }
+                            ctx.request_repaint();
+                        }
+                    }
+                    if self.search_state.is_open
+                        && !self.search_state.matches.is_empty()
+                        && self.search_state.number_draft.is_none()
+                    {
+                        let index = self.session_manager.active_index();
+                        let available =
+                            self.clipboard.is_some()
+                                && self.session_manager.sessions().get(index).is_some_and(
+                                    |session| {
+                                        session.terminal.try_lock().is_some_and(|terminal| {
+                                            self.search_state.can_copy_find(
+                                                &terminal,
+                                                index,
+                                                &session.metadata.session_id,
+                                            )
+                                        })
+                                    },
+                                );
+                        if let Some(part) =
+                            find_copy_controls(ui, &self.search_state, shortcuts, available)
+                        {
+                            self.copy_find_result(part);
+                            refocus_find_query(ctx, query_id);
                             ctx.request_repaint();
                         }
                     }
@@ -8592,6 +8672,60 @@ mod tests {
         assert_eq!(parse_match_number("１2", 12), Some(12));
         assert_eq!(parse_match_number("１２", 11), None);
         assert_eq!(parse_match_number("20000", 20000), Some(20000));
+    }
+
+    #[test]
+    fn find_copy_buttons_wrap_and_retire_their_press_on_a_changed_target() {
+        use crate::search::{FindStep, SearchState};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut state = SearchState::new();
+        let mut terminal = crate::terminal::TerminalState::new(24, 2);
+        terminal.process_batch(b"abc abc abc");
+        state.open();
+        state.set_query("abc");
+        state.refresh_for_terminal(&terminal, 0, "source", 0);
+        let frame = |state: &SearchState, ready: bool, events| {
+            let mut action = None;
+            let output = run_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(212.0, 180.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let shortcuts = super::super::input::FindShortcuts::unbound(
+                        &crate::keybindings::KeyBindings::default(),
+                    );
+                    action = find_copy_controls(ui, state, shortcuts, ready);
+                },
+            );
+            (output, action)
+        };
+        for (label, part) in [
+            ("Copy hit", FindCopy::Match),
+            ("Copy row", FindCopy::Line),
+            ("Copy all rows", FindCopy::Rows),
+            ("Copy all hits", FindCopy::Matches),
+        ] {
+            let pos = quick_button(&frame(&state, true, vec![]).0, label);
+            assert!(pos.x <= 212.0 && pos.y <= 180.0);
+            frame(&state, true, quick_pointer(pos, true));
+            assert_eq!(frame(&state, true, quick_pointer(pos, false)).1, Some(part));
+            frame(&state, true, quick_pointer(pos, true));
+            state.navigate_to(&terminal, 0, "source", 0, FindStep::Next);
+            assert_eq!(frame(&state, true, quick_pointer(pos, false)).1, None);
+            frame(&state, false, quick_pointer(pos, true));
+            assert_eq!(frame(&state, false, quick_pointer(pos, false)).1, None);
+        }
+        state.results_truncated = true;
+        let pos = quick_button(&frame(&state, true, vec![]).0, "Copy all hits");
+        frame(&state, true, quick_pointer(pos, true));
+        assert_eq!(frame(&state, true, quick_pointer(pos, false)).1, None);
     }
 
     #[test]
