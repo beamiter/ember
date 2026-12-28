@@ -91,6 +91,18 @@ fn theme_colors(theme: WelcomeTheme) -> (Color32, Color32) {
             Color32::from_rgb(255, 217, 166),
             Color32::from_rgb(77, 51, 46),
         ),
+        WelcomeTheme::Dunes => (
+            Color32::from_rgb(255, 186, 134),
+            Color32::from_rgb(83, 44, 38),
+        ),
+        WelcomeTheme::Fireflies => (
+            Color32::from_rgb(181, 246, 156),
+            Color32::from_rgb(27, 65, 49),
+        ),
+        WelcomeTheme::Orbit => (
+            Color32::from_rgb(186, 196, 255),
+            Color32::from_rgb(42, 42, 83),
+        ),
     }
 }
 
@@ -107,6 +119,38 @@ pub(crate) fn picker_owns_keyboard(ctx: &egui::Context) -> bool {
         return false;
     };
     egui::Popup::is_id_open(ctx, popup) || ctx.memory(|m| m.has_focus(trigger) || m.has_focus(next))
+}
+
+// The preview lives with the popup and never changes persisted preferences.
+pub(crate) fn preview_theme(
+    ctx: &egui::Context,
+    current: WelcomeTheme,
+    session: &str,
+) -> WelcomeTheme {
+    let Some((_, _, popup)) =
+        ctx.data(|d| d.get_temp::<(egui::Id, egui::Id, egui::Id)>(picker_id()))
+    else {
+        return current;
+    };
+    if !egui::Popup::is_id_open(ctx, popup) {
+        return current;
+    }
+    let owner = ctx.data(|d| d.get_temp::<egui::Id>(picker_id().with("session")));
+    if owner != Some(egui::Id::new(session)) {
+        egui::Popup::close_id(ctx, popup);
+        return current;
+    }
+    ctx.data(|d| d.get_temp::<WelcomeTheme>(picker_id().with("preview")))
+        .unwrap_or(current)
+}
+
+fn move_theme(theme: WelcomeTheme, step: isize) -> WelcomeTheme {
+    let themes = WelcomeTheme::ALL;
+    let index = themes
+        .iter()
+        .position(|item| *item == theme)
+        .unwrap_or_default();
+    themes[(index as isize + step).rem_euclid(themes.len() as isize) as usize]
 }
 
 fn theme_picker(
@@ -180,7 +224,7 @@ fn theme_picker(
     }
     let mut selected = None;
     let cell = vec2(102., 68.) * scale;
-    let grid = vec2(318., 216.) * scale;
+    let grid = vec2(426., 216.) * scale;
     egui::Popup::menu(&response)
         .align(egui::RectAlign::BOTTOM_END)
         .width(grid.x)
@@ -192,12 +236,78 @@ fn theme_picker(
                 .inner_margin(7. * scale),
         )
         .show(|ui| {
+            let preview_id = picker_id().with("preview");
+            let mut preview = ui
+                .ctx()
+                .data(|d| d.get_temp::<WelcomeTheme>(preview_id))
+                .unwrap_or(current);
+            if response.clicked() {
+                preview = current;
+            }
+            // egui queues spatial focus changes before the popup is painted.
+            // Cancel that second navigation step or a key can select a
+            // different tile (or even a button on the card underneath).
+            let mut moved = false;
+            let mut apply = false;
+            ui.input_mut(|input| {
+                input.events.retain(|event| {
+                    use egui::Key;
+                    let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat,
+                        modifiers,
+                        ..
+                    } = event
+                    else {
+                        return true;
+                    };
+                    if modifiers.any() {
+                        return true;
+                    }
+                    if apply {
+                        return false;
+                    }
+                    preview = match key {
+                        Key::ArrowLeft => move_theme(preview, -1),
+                        Key::ArrowRight => move_theme(preview, 1),
+                        Key::ArrowUp => move_theme(preview, -4),
+                        Key::ArrowDown => move_theme(preview, 4),
+                        Key::Home => items[0],
+                        Key::End => items[items.len() - 1],
+                        Key::Enter => {
+                            apply = !repeat && !response.clicked();
+                            return false;
+                        }
+                        _ => return true,
+                    };
+                    moved = true;
+                    false
+                })
+            });
+            if moved {
+                ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+            }
+            if apply {
+                ui.memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                });
+                selected = (preview != current).then_some(Action::SetWelcomeTheme(preview));
+                ui.close();
+                return;
+            }
+            let pointer_moved = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
             let (body, _) = ui.allocate_exact_size(grid, egui::Sense::hover());
             for (i, theme) in items.into_iter().enumerate() {
-                let origin = body.min + vec2((i % 3) as f32 * 108., (i / 3) as f32 * 74.) * scale;
+                let origin = body.min + vec2((i % 4) as f32 * 108., (i / 4) as f32 * 74.) * scale;
                 let tile = Rect::from_min_size(origin, cell);
                 let hit = ui.interact(tile, ui.id().with(theme.as_str()), egui::Sense::click());
-                if response.clicked() && theme == current {
+                if ((response.clicked() || moved) && theme == preview)
+                    || (hit.hovered() && pointer_moved)
+                {
+                    preview = theme;
                     hit.request_focus();
                 }
                 hit.widget_info(|| {
@@ -209,7 +319,7 @@ fn theme_picker(
                     )
                 });
                 let (color, fill) = theme_colors(theme);
-                let highlighted = hit.hovered() || hit.has_focus();
+                let highlighted = theme == preview;
                 let active = theme == current;
                 let outline = if highlighted || active { color } else { BORDER };
                 let label = if active || highlighted { color } else { TEXT };
@@ -240,6 +350,15 @@ fn theme_picker(
                     selected = (!active).then_some(Action::SetWelcomeTheme(theme));
                     ui.close();
                 }
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(preview_id, preview));
+            ui.label(
+                RichText::new("Arrow keys preview · Enter applies · Esc cancels")
+                    .size(11. * scale)
+                    .color(MUTED),
+            );
+            if moved || pointer_moved || response.clicked() {
+                ui.ctx().request_repaint();
             }
         });
     selected
@@ -311,8 +430,9 @@ pub(crate) fn show(
         return None;
     }
 
+    let displayed_theme = preview_theme(ui.ctx(), theme, session);
     let anim_phase = wallpaper::phase(ui.ctx());
-    let breath = if theme == WelcomeTheme::Aura {
+    let breath = if displayed_theme == WelcomeTheme::Aura {
         welcome_scene::breath(anim_phase.rem_euclid(6.4) as f32)
     } else {
         0.5 + 0.5 * (anim_phase * 0.85).sin() as f32
@@ -320,6 +440,9 @@ pub(crate) fn show(
 
     entry.spacing_mut().interact_size.y = 24.0 * scale;
     entry.spacing_mut().button_padding = vec2(5.0, 2.0) * scale;
+    entry
+        .ctx()
+        .data_mut(|d| d.insert_temp(picker_id().with("session"), egui::Id::new(session)));
     let selection = theme_picker(&mut entry, area, theme, scale);
 
     let bold = egui::FontFamily::Name("reference-chrome-bold".into());
@@ -347,7 +470,7 @@ pub(crate) fn show(
     let top = (area.center().y - card_h * 0.5 - lift * scale).max(area.top() + 58.0 * scale);
     let at = |dx, dy| pos2(x + dx * scale, top + (above + dy) * scale);
     let card_w = (540.0 * scale).min((area.width() - 28.0 * scale).max(440.0 * scale));
-    let (tint, background) = theme_colors(theme);
+    let (tint, background) = theme_colors(displayed_theme);
     let card_rect = Rect::from_min_size(pos2(x - card_w * 0.5, top), vec2(card_w, card_h));
     painter.rect(
         card_rect.expand(1.5 * scale),
@@ -647,10 +770,41 @@ mod tests {
         assert_eq!(click(gallery, true), None);
         frame(vec![], true);
         assert!(picker_owns_keyboard(&ctx));
-        // Middle tile of the middle row beneath the trigger.
+        let key = |key| {
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        assert_eq!(frame(key(egui::Key::ArrowDown), true), None);
         assert_eq!(
-            click(area.right_top() + vec2(-215., 164.), true),
-            Some(Action::SetWelcomeTheme(WelcomeTheme::Aurora))
+            preview_theme(&ctx, WelcomeTheme::Winter, "test"),
+            WelcomeTheme::Sakura
+        );
+        assert_eq!(frame(key(egui::Key::Escape), true), None);
+        assert_eq!(
+            preview_theme(&ctx, WelcomeTheme::Winter, "test"),
+            WelcomeTheme::Winter
+        );
+        assert_eq!(click(gallery, true), None);
+        frame(vec![], true);
+        assert_eq!(frame(key(egui::Key::End), true), None);
+        assert_eq!(frame(key(egui::Key::ArrowLeft), true), None);
+        frame(vec![], true);
+        assert_eq!(
+            frame(key(egui::Key::Enter), true),
+            Some(Action::SetWelcomeTheme(WelcomeTheme::Fireflies))
+        );
+        assert!(!picker_owns_keyboard(&ctx));
+        assert_eq!(click(gallery, true), None);
+        frame(vec![], true);
+        // Second tile of the middle row beneath the trigger.
+        assert_eq!(
+            click(area.right_top() + vec2(-323., 164.), true),
+            Some(Action::SetWelcomeTheme(WelcomeTheme::Sakura))
         );
         assert!(!picker_owns_keyboard(&ctx));
         let christmas = area.right_top() + vec2(-33.0, 29.0);

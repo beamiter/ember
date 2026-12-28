@@ -49,9 +49,11 @@ Ember 会复核 JVide 自动标题。收到以点开头的文件名、`id_ed2551
 打开远程主机选择或配置提示，**New shell** 在新标签中打开终端。
 可用空间不足时显示精简提示。开始输入后，引导会自动消失。
 
-点欢迎页右上角的主题名打开九宫格预览，点旁边的箭头可以快速切换。也可从 **Settings → Appearance → Wallpaper** 选择。Ember 会记住你的选择。配置项 `welcome_theme` 使用小写主题名，例如 `welcome_theme = "aurora"`。
+点欢迎页右上角的主题名打开四列三行的十二款壁纸预览，点旁边的箭头可以快速切换。也可从 **Settings → Appearance → Wallpaper** 选择。Ember 会记住你的选择。配置项 `welcome_theme` 使用小写主题名，例如 `welcome_theme = "aurora"`。 鼠标悬停或用方向键浏览时，大背景会同步预览。点击或按 Enter 才会保存，Esc 取消并恢复当前壁纸。
 
 默认的 **Winter** 会飘雪，**Christmas** 有在雪地上走动的驯鹿，**Aura** 的四色光晕每 6.4 秒完成一次呼吸。你还可以选 **Rain** 雨夜玻璃、**Aurora** 极光、**Sakura** 樱花、**Ocean** 深海、**Meteors** 流星雨，或让 **Daylight** 根据本地时间切换晨昏和昼夜。
+
+**Dunes** 展示暮色沙丘与流沙，**Fireflies** 展示林间萤火，**Orbit** 展示行星与星轨。配置名称分别是 `dunes`、`fireflies`、`orbit`。
 
 移动指针会拨开雪花、带动光晕。打字、滚动和终端持续输出时，壁纸降低刷新率，空闲后恢复。窗口失焦或系统关闭动画时，壁纸暂停运动。Daylight 仍会按分钟更新天空。
 

@@ -5361,10 +5361,15 @@ impl TerminalApp {
                 }
                 let welcome_scale =
                     self.config.effective_ui_font_size() / crate::config::DEFAULT_FONT_SIZE;
+                let welcome = session.purpose == crate::session::SessionPurpose::Interactive
+                    && session.entry == crate::session::EntryPhase::Welcome;
                 self.renderer.wallpaper = Some(crate::ui::wallpaper::Wallpaper {
-                    welcome_scale: (session.purpose == crate::session::SessionPurpose::Interactive
-                        && session.entry == crate::session::EntryPhase::Welcome)
-                        .then_some(welcome_scale),
+                    theme: if welcome && terminal_interaction_enabled {
+                        crate::terminal_entry::preview_theme(ctx, wallpaper.theme, &session_id)
+                    } else {
+                        wallpaper.theme
+                    },
+                    welcome_scale: welcome.then_some(welcome_scale),
                     ..wallpaper
                 });
                 let response = self.renderer.render_in_rect(
@@ -5436,6 +5441,7 @@ impl TerminalApp {
                                     let _ = self.save_config_now();
                                 }
                                 crate::terminal_entry::Action::SetWelcomeTheme(theme) => {
+                                    self.claim_enter_for_prompt_recall();
                                     self.config.welcome_theme = theme;
                                     self.config_panel.sync_from_config(&self.config);
                                     let _ = self.save_config_now();
