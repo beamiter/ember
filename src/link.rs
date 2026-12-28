@@ -821,7 +821,7 @@ mod tests {
             .collect();
         keep_uncovered(&mut links, &overlays);
         assert_eq!(links.len(), 96);
-        for (index, pair) in links.chunks_exact(2).enumerate() {
+        for (index, pair) in links.as_chunks::<2>().0.iter().enumerate() {
             let first = index * 4;
             assert_eq!(
                 (pair[0].line, pair[0].col_start, pair[0].col_end),

@@ -45,9 +45,34 @@ class DisplayTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 os.fstat(kwargs['pass_fds'][0])
 
+    def test_display_number_and_newline_can_arrive_in_separate_reads(self):
+        spawn, server = self.fixture()
+        env = {}
+        read = os.read
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(display.os, 'read', side_effect=lambda fd, size: read(fd, 1)), \
+                patch.object(display.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stderr='')) as probe:
+            self.assertIs(display.start_xvfb(spawn, env, Path(folder), '640x480x24'), server)
+        self.assertEqual(env['DISPLAY'], ':137')
+        self.assertEqual(len(self.calls), 1)
+        probe.assert_called_once()
+
+    def test_incomplete_number_does_not_restart_the_allocation_deadline(self):
+        spawn, _ = self.fixture(b'137')
+        env = {}
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(display.time, 'monotonic', side_effect=[10, 10.25, 10.75]), \
+                patch.object(display.select, 'select', side_effect=[([1], [], []), ([], [], [])]) as wait, \
+                patch.object(display.subprocess, 'run') as probe:
+            with self.assertRaisesRegex(RuntimeError, 'timed out'):
+                display.start_xvfb(spawn, env, Path(folder), '640x480x24', timeout=1)
+        self.assertEqual([call.args[-1] for call in wait.call_args_list], [0.75, 0.25])
+        self.assertNotIn('DISPLAY', env)
+        probe.assert_not_called()
+
     def test_dead_server_and_invalid_allocation_never_probe_or_publish_display(self):
         for data, status in [(b'', None), (b'99', None), (b'99\nextra\n', None),
-                             (b':99\n', None), (b'99\n', 1)]:
+                             (b':99\n', None), (b'99\n', 1), (b'1' * 64 + b'\n', None)]:
             with self.subTest(data=data, status=status), tempfile.TemporaryDirectory() as folder, patch.object(display.subprocess, 'run') as run:
                 spawn, _ = self.fixture(data, status)
                 env = {}

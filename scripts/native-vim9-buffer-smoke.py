@@ -25,6 +25,32 @@ from native_x11_capture import X11StripCapture
 from native_x11_plain_key import resolve_plain_f5
 
 
+VIM_RENDER_READER = r"""
+function! NativeFixtureRender() abort
+  let scripts = getscriptinfo({'name': 'vim9-ide-bridge.vim$'})
+  if empty(scripts) | return {} | endif
+  let vars = getscriptinfo({'sid': scripts[-1].sid})[0].variables
+  let encoded = get(vars, 'previousRender', '')
+  if empty(encoded) | return {} | endif
+  " RenderMetadata caches the prefix shared by keyframes and row deltas.
+  " Close only that prefix. Older bridges and fallback frames store full JSON.
+  if has_key(vars, 'KEYFRAME_RUNS') && !empty(get(vars, 'previousRenderLayout', ''))
+    let encoded .= '}'
+  endif
+  let frame = json_decode(encoded)
+  let windows = get(frame, 'windows', [])
+  let first = get(windows, 0, {})
+  return {
+        \ 'cursor': get(frame, 'cursor', {}), 'completion': get(frame, 'completion', v:null),
+        \ 'views': map(copy(windows), {_, w -> w.view}),
+        \ 'supported': frame.supported, 'reason': frame.fallback_reason,
+        \ 'rows': frame.rows, 'columns': frame.columns, 'leftcol': get(frame, 'leftcol', 0),
+        \ 'native_pointer': get(first, 'native_pointer', 0),
+        \ 'native_scroll': get(first, 'native_scroll', 0), 'scroll_ack': get(first, 'scroll_ack', 0)}
+endfunction
+"""
+
+
 def wait_for(probe, label, process, timeout=25):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -284,15 +310,7 @@ def main():
         "autocmd BufEnter * syntax match NativeRgb /^GUI_TRUECOLOR.*/\n"
         "autocmd BufEnter * syntax match NativeDecoration /^Styled_underlines/\n"
         "augroup END\n"
-        "function! NativeFixtureRender() abort\n"
-        "let scripts = getscriptinfo({'name': 'vim9-ide-bridge.vim$'})\n"
-        "if empty(scripts) | return {} | endif\n"
-        "let info = getscriptinfo({'sid': scripts[-1].sid})\n"
-        "let encoded = get(get(info[0], 'variables', {}), 'previousRender', '')\n"
-        "if empty(encoded) | return {} | endif\n"
-        "let frame = json_decode(encoded)\n"
-        "return {'cursor': get(frame, 'cursor', {}), 'completion': get(frame, 'completion', v:null), 'views': map(copy(get(frame, 'windows', [])), {_, w -> w.view}), 'supported': frame.supported, 'reason': frame.fallback_reason, 'rows': frame.rows, 'columns': frame.columns, 'leftcol': get(frame, 'leftcol', 0), 'native_pointer': get(get(get(frame, 'windows', []), 0, {}), 'native_pointer', 0), 'native_scroll': get(get(get(frame, 'windows', []), 0, {}), 'native_scroll', 0), 'scroll_ack': get(get(get(frame, 'windows', []), 0, {}), 'scroll_ack', 0)}\n"
-        "endfunction\n"
+        f"{VIM_RENDER_READER}"
         "function! NativeFixtureState(timer) abort\n"
         f"call writefile([json_encode({{'pid': getpid(), 'termguicolors': &termguicolors, 'mode': mode(), 'windows': winnr('$'), 'screen_columns': &columns, 'screen_rows': &lines, 'line': line('.'), 'column': col('.'), 'topline': line('w0'), 'text': getline('.'), 'modified': &modified, 'leftcol': winsaveview().leftcol, 'completion': complete_info(['selected', 'pum_visible']), 'fixture_input': {{'f5_mapping': strpart(maparg('<F5>', 'i'), 0, 512), 'f5_termcode': strpart(&t_k5, 0, 64), 'completeopt': strpart(&completeopt, 0, 160), 'error': strpart(v:errmsg, 0, 160)}}, 'render': NativeFixtureRender()}})], {quoted(str(state_file) + '.tmp')})\n"
         f"call rename({quoted(str(state_file) + '.tmp')}, {quoted(state_file)})\n"

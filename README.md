@@ -81,6 +81,8 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 
 按 `Ctrl+Shift+L` 打开 **Switch Tab**，也可在命令面板搜索 `Switch Tab`、`切换标签` 或 `切换标签页`。输入已打开标签的显示标题进行模糊搜索，↑/↓ 或 Page Up/Down 选择，`Enter` 切换到目标标签原来聚焦的窗格，`Esc` 取消。此入口只列出标签，不启动命令或进入 AI 模式。默认绑定可在快捷键配置中通过 `session:switcher` 改绑或取消。
 
+遇到同名标签时，可以按 `Tab` 逐条移动焦点，再按 `Enter` 打开当前聚焦的那一项。若标签列表恰好发生变化，请核对结果后再确认。
+
 可以在标题前加状态条件，例如 `is:pinned`、`is:marked`、`is:split`、`is:private` 或 `is:active`（也可用 `is:current`），前导 `-` 表示排除。`panes:2`、`panes:2+`、`panes:2-4` 匹配完整分屏窗格数量，包含缩放后暂时隐藏的窗格。中文可用 `状态：置顶`、`状态：标记`、`状态：分屏`、`状态：私密`、`状态：当前`、`窗格数：2+` 和 `标题：项目`。以 `title:` 或 `标题：` 开始后，剩余内容全部作为标题文字。
 
 例如，`is:split -is:active panes:2-4 项目` 查找其它有二至四个窗格的项目标签。私密标签仅显示和匹配 `Private`，真实标题与目录不会进入索引。无效、冲突或超长条件会停止切换。列表更新时保留标签成员身份并取消旧确认，真正切换前会再次检查源窗格和目标成员，关闭、重排、隐私或分屏变化不会误跳到同一位置的另一标签。
@@ -1681,7 +1683,7 @@ Press `Ctrl+Shift+H` to browse the most recent 2,000 available shell commands.
 
 历史查询可用 `within:24h older:1h`，或 `近：24小时 早于：1小时`，将记录限定在打开选择器前 1 至 24 小时内。时间以选择器打开时为基准，刷新和翻页保持同一基准。相同条件取交集，缺少结束时间和未来时间不会匹配；无效条件会暂停回填及复制。
 
-按 `Alt+D` 或点击 **Copy directory**，复制选中历史记录的原始工作目录。缺少或不安全的目录不会覆盖剪贴板，私密、已分离或切换后的来源会被拒绝。复制后历史选择器保持打开。
+按 `Alt+D` 或点击 **Copy directory**（紧凑窗口中为 **Copy dir**），复制选中历史记录的原始工作目录。缺少或不安全的目录不会覆盖剪贴板，私密、已分离或切换后的来源会被拒绝。复制后历史选择器保持打开。
 Page Up / Page Down 按当前可见高度和实际行高移动，Alt+Page Up / Page Down 仍切换结果页。
 
 Type part of a command or working directory to narrow the list. Toggle **Failed**
@@ -1834,6 +1836,9 @@ For example, `panes:2+ -is:active` lists other tabs with at least two panes.
 Use `is:pinned`, `is:marked`, `is:split` and `is:private` to narrow the list.
 Use `title:is:split` to find those literal words. Press Enter to restore the
 target tab's focused pane, or Esc to cancel. The command ID is `session:switcher`.
+When several tabs have the same title, press Tab to focus each result in
+turn and Enter to open the focused tab. If the list changes while you
+confirm, check the results and press Enter again.
 
 Press `Ctrl+Shift+Space` to open **Quick Select**. You can also press
 `Ctrl+Shift+P`, search for `Quick Select` and press `Enter`. The picker freezes

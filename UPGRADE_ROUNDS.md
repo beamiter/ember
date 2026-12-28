@@ -1190,3 +1190,20 @@ query answers, control handling and resize.
      width can now grow or shrink at the start of a wrapped row. A
      combining mark that belongs to the last cell stays on its original
      row, even at the bottom of the screen.
+
+225. **Accessible search** — Quick Select and the other search fields
+     expose the original characters to screen readers when a font groups
+     several characters into a glyph cluster. Selection offsets and text
+     bounds follow the same layout as the visible editor.
+
+226. **Switch Tab** — Enter opens the result focused with Tab. Moving
+     with the arrow keys and confirming in the same input batch uses the
+     new selection. Reordering the list cancels a pending confirmation.
+
+227. **Command history** — the compact window uses a shorter directory
+     button label so large text leaves room for the first result. Its
+     accessible name remains “Copy directory”.
+
+228. **Native Vim checks** — the GUI fixture can read both full render
+     frames and metadata stored separately from row updates. It still
+     checks the rendered colors and fails on truncated full frames.

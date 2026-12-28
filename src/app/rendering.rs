@@ -351,7 +351,7 @@ fn tab_switch_results(
                 if click.has_focus() || (pointer_moved && click.hovered()) {
                     hovered = Some(position);
                 }
-                if click.clicked() {
+                if palette.control_activated(&click) {
                     accepted = Some((row.target.clone(), query.clone()));
                 }
             }
@@ -855,7 +855,8 @@ fn find_query_edit(ui: &mut egui::Ui, query: &mut String, refocus: bool) -> egui
         .hint_text("Find in terminal")
         .desired_width(ui.available_width().min(220.0))
         .return_key(None);
-    let output = crate::edit_guard::with_focused_events(ui, |ui| edit.show(ui));
+    let output =
+        crate::edit_guard::with_focused_events(ui, |ui| crate::edit_guard::show_query(ui, edit));
     if output.response.has_focus() {
         // egui collapses a stored selection once the input loses IME ownership.
         // Keep its last focused range for explicit Find-control activation only.
@@ -1393,10 +1394,12 @@ fn draw_history_picker(
                         refresh_requested |= refresh.on_hover_text(REFRESH).clicked();
                         let (search_response, draft) = crate::edit_guard::field(ui, |ui| ui.add_sized(
                             [ui.available_width(), ui.spacing().interact_size.y],
-                            egui::TextEdit::singleline(state.query_buffer_mut())
-                                .id(window_id.with("query"))
-                                .return_key(None)
-                                .hint_text("Search history or try exit:1 git"),
+                            crate::edit_guard::query_widget(
+                                egui::TextEdit::singleline(state.query_buffer_mut())
+                                    .id(window_id.with("query"))
+                                    .return_key(None)
+                                    .hint_text("Search history or try exit:1 git"),
+                            ),
                         ));
                         composing = draft;
                         if search_response.changed() {
@@ -1415,13 +1418,24 @@ fn draw_history_picker(
                     if composing || !crate::edit_guard::window_focused(ctx) {
                         ui.disable();
                     }
-                    if ui.available_width() < 320.0 {
+                    let narrow = ui.available_width() < 320.0;
+                    if narrow {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.spacing_mut().icon_spacing = 2.0;
                     }
-                    copy_directory |= ui.add_enabled(
-                        state.selected_directory().is_some(), egui::Button::new("Copy directory"),
-                    ).on_hover_text("Copy the selected command's recorded working directory (Alt+D)").clicked();
+                    // A fourth toolbar line would clip the first history result
+                    // with large text. Keep the full name for assistive tools.
+                    let short = compact && narrow;
+                    let copy = ui.add_enabled(
+                        state.selected_directory().is_some(),
+                        egui::Button::new(if short { "Copy dir" } else { "Copy directory" }),
+                    );
+                    if short {
+                        ui.ctx().accesskit_node_builder(copy.id, |node| node.set_label("Copy directory"));
+                    }
+                    copy_directory |= copy
+                        .on_hover_text("Copy the selected command's recorded working directory (Alt+D)")
+                        .clicked();
                     let mut failed = state.failed_only();
                     if ui
                         .checkbox(&mut failed, "Failed")
@@ -1787,9 +1801,11 @@ fn draw_workflow_picker(
             let (response, draft) = crate::edit_guard::field(ui, |ui| ui
                 .add_sized(
                     [ui.available_width(), ui.spacing().interact_size.y],
-                    egui::TextEdit::singleline(state.query_buffer_mut())
-                        .return_key(None)
-                        .hint_text("Search workflows or try tag:git"),
+                    crate::edit_guard::query_widget(
+                        egui::TextEdit::singleline(state.query_buffer_mut())
+                            .return_key(None)
+                            .hint_text("Search workflows or try tag:git"),
+                    ),
                 )
                 .on_hover_text(
                     "Try tag:git arg:target -tag:demo or shell:bash\nUse args:required, args:optional or args:no",
@@ -6670,8 +6686,10 @@ impl TerminalApp {
                         ui.label("🔍");
                         let search_response = ui.add_sized(
                             [ui.available_width(), ui.spacing().interact_size.y],
-                            egui::TextEdit::singleline(&mut self.block_search.query)
-                                .hint_text("Search block commands and output…"),
+                            crate::edit_guard::query_widget(
+                                egui::TextEdit::singleline(&mut self.block_search.query)
+                                    .hint_text("Search block commands and output…"),
+                            ),
                         );
                         if search_response.changed() {
                             self.block_search.query =
@@ -8442,6 +8460,147 @@ mod tests {
         output
     }
 
+    #[test]
+    fn tab_switcher_only_accepts_enter_on_the_focused_result() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut palette = command_palette::CommandPalette::new();
+        let tab = |index, id: &str| {
+            crate::tab_picker::TabChoice::new(
+                index,
+                vec![id.into()],
+                "work",
+                false,
+                false,
+                false,
+                index == 0,
+            )
+            .unwrap()
+        };
+        let mut first = tab(0, "one");
+        let mut second = tab(1, "two");
+        palette.open();
+        palette.set_tab_choices(vec![first.clone(), second.clone()]);
+        palette.set_query("work");
+        let row = palette.window_id().with(("tab-choice", &second.target));
+        let frame = |palette: &mut command_palette::CommandPalette, events| {
+            let mut accepted = None;
+            run_frame(
+                &ctx,
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    palette.query_edit(ui);
+                    let (hovered, clicked) = tab_switch_results(ui, palette, false);
+                    accepted = clicked;
+                    // A sidebar can overlap the list behind the overlay.
+                    let rect = ctx.read_response(row).unwrap().rect;
+                    ui.interact(
+                        egui::Rect::from_center_size(
+                            rect.center() - egui::vec2(0.0, rect.height() * 0.8),
+                            egui::vec2(40.0, 12.0),
+                        ),
+                        egui::Id::new("background button"),
+                        egui::Sense::click(),
+                    );
+                    if let Some(action) = palette.take_confirm_action() {
+                        assert!(accepted.is_none(), "only one tab may activate");
+                        let command_palette::PaletteAction::SwitchTab(target, query) = action
+                        else {
+                            panic!("unexpected non-tab action");
+                        };
+                        accepted = Some((target, query));
+                    }
+                    if let Some(index) = hovered {
+                        palette.selected_index = index;
+                    }
+                },
+            );
+            accepted
+        };
+        assert!(frame(&mut palette, vec![]).is_none());
+        for _ in 0..2 {
+            let tab = egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+                repeat: false,
+            };
+            assert!(frame(&mut palette, vec![tab]).is_none());
+        }
+        assert_eq!(ctx.memory(|m| m.focused()), Some(row));
+        palette.request_confirm();
+        assert_eq!(
+            frame(&mut palette, vec![]),
+            Some((second.target.clone(), "work".into()))
+        );
+        assert!(frame(&mut palette, vec![]).is_none());
+
+        // A simultaneous accessibility click belongs to its own target.
+        let click = egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: palette
+                .window_id()
+                .with(("tab-choice", &first.target))
+                .accesskit_id(),
+            data: None,
+        });
+        palette.request_confirm();
+        assert_eq!(
+            frame(&mut palette, vec![click]),
+            Some((first.target.clone(), "work".into()))
+        );
+
+        // Navigation followed by Enter in one batch targets the new row,
+        // even before egui can move focus away from the previous one.
+        ctx.memory_mut(|mem| mem.request_focus(row));
+        palette.selected_index = 1;
+        palette.select_prev();
+        palette.request_confirm();
+        assert_eq!(
+            frame(&mut palette, vec![]),
+            Some((first.target.clone(), "work".into()))
+        );
+
+        // Even if Enter arrives a frame later, the background button
+        // must never steal focus from the result chosen by the arrow key.
+        ctx.memory_mut(|mem| mem.request_focus(row));
+        palette.selected_index = 1;
+        let up = egui::Event::Key {
+            key: egui::Key::ArrowUp,
+            physical_key: None,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+            repeat: false,
+        };
+        palette.select_prev();
+        assert!(frame(&mut palette, vec![up]).is_none());
+        assert_eq!(ctx.memory(|m| m.focused()), palette.query_widget_id);
+        palette.request_confirm();
+        assert_eq!(
+            frame(&mut palette, vec![]),
+            Some((first.target.clone(), "work".into()))
+        );
+
+        // A reorder cancels this Enter. A fresh press can still activate
+        // the same tab by identity at its new position.
+        ctx.memory_mut(|mem| mem.request_focus(row));
+        palette.request_confirm();
+        first.index = 1;
+        second.index = 0;
+        palette.refresh_tab_choices(vec![second.clone(), first]);
+        assert!(frame(&mut palette, vec![]).is_none());
+        palette.request_confirm();
+        assert_eq!(
+            frame(&mut palette, vec![]),
+            Some((second.target, "work".into()))
+        );
+    }
+
     fn quick_select_frame(
         ctx: &egui::Context,
         palette: &mut command_palette::CommandPalette,
@@ -8590,6 +8749,13 @@ mod tests {
             let (output, copied) = quick_select_frame_at(&ctx, &mut palette, vec![], size);
             assert!(copied.is_none());
             let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+            let query = palette.query_widget_id.unwrap().accesskit_id();
+            let input = &nodes.iter().find(|(id, _)| *id == query).unwrap().1;
+            assert!(nodes.iter().any(|(id, node)| {
+                input.children().contains(id)
+                    && node.role() == egui::accesskit::Role::TextRun
+                    && node.value() == Some("name:*\u{fe0f}")
+            }));
             for message in [
                 "Incomplete keycap",
                 "Finish the keycap or remove its emoji selector.",
@@ -11345,6 +11511,7 @@ mod tests {
                     };
                     let first = bounds("Recall cargo test");
                     assert!(bounds("Refresh command history (F5)").y1 <= first.y0);
+                    assert!(bounds("Copy directory").y1 <= first.y0);
                     assert!(bounds("Mixed").y1 <= first.y0);
                     assert!(bounds("Next").y1 <= first.y0);
                     if size > 14.0 {

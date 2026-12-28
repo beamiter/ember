@@ -75,6 +75,7 @@ pub(crate) struct TabPicker {
     entries: Vec<TabChoice>,
     results: Vec<(usize, i64)>,
     pub error: Option<&'static str>,
+    pub keyboard_navigation: bool,
 }
 
 impl TabPicker {
@@ -83,6 +84,7 @@ impl TabPicker {
             entries,
             results: Vec::new(),
             error: None,
+            keyboard_navigation: false,
         };
         state.filter("");
         state
@@ -119,6 +121,7 @@ impl TabPicker {
         self.entries == entries
     }
     pub(crate) fn replace_entries(&mut self, entries: Vec<TabChoice>, query: &str) {
+        self.keyboard_navigation = false;
         self.entries = entries;
         self.filter(query);
     }
@@ -229,7 +232,10 @@ mod tests {
             resolve_target(&target, "is:pinned beta", &[b.clone(), a.clone()]),
             Some(0)
         );
-        assert_eq!(resolve_target(&target, "beta", &[a.clone()]), None);
+        assert_eq!(
+            resolve_target(&target, "beta", std::slice::from_ref(&a)),
+            None
+        );
         let mut changed = b.clone();
         changed.target.members.push("new-pane".into());
         assert_eq!(resolve_target(&target, "beta", &[changed]), None);

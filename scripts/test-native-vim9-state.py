@@ -2,6 +2,8 @@
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 from unittest import mock
 
@@ -11,6 +13,53 @@ spec.loader.exec_module(smoke)
 
 
 class NativeVimStateTests(unittest.TestCase):
+    def read_render(self, encoded, *, modern=True, layout=True):
+        # Exercise the same script-local cache and getscriptinfo() as the GUI probe.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "frame.txt").write_text(encoded + "\n", encoding="utf-8")
+            layout_key = "[28, 83]" if layout else ""
+            (root / "vim9-ide-bridge.vim").write_text(
+                "vim9script\n"
+                + ("const KEYFRAME_RUNS = ',\"event\":\"render\",\"runs\":['\n" if modern else "")
+                + "var previousRender = readfile('frame.txt')[0]\n"
+                + f"var previousRenderLayout = '{layout_key}'\n",
+                encoding="utf-8",
+            )
+            (root / "read.vim").write_text(
+                "source vim9-ide-bridge.vim\n" + smoke.VIM_RENDER_READER
+                + "try\nlet result = NativeFixtureRender()\ncatch\nlet result = v:exception\nendtry\n"
+                + "call writefile([json_encode(result)], 'result.json')\nqa!\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["vim", "-Nu", "NONE", "-i", "NONE", "-n", "-es", "-S", "read.vim"],
+                           cwd=directory, check=True, timeout=5)
+            return json.loads((root / "result.json").read_text(encoding="utf-8"))
+
+    def test_render_reader_preserves_row_metadata_and_full_frames(self):
+        frame = dict(supported=True, fallback_reason="", columns=83, rows=28,
+                     windows=[dict(view={"leftcol": 3}, native_scroll=True, scroll_ack=9)],
+                     cursor={"width": 2})
+        # A prefix ending in a nested object already ends in a closing brace.
+        metadata = self.read_render(json.dumps(frame)[:-1])
+        self.assertTrue(metadata["supported"])
+        self.assertEqual(metadata["views"], [{"leftcol": 3}])
+        self.assertEqual(metadata["cursor"], {"width": 2})
+        self.assertEqual(metadata["scroll_ack"], 9)
+        full = json.dumps(dict(frame, event="render", runs=[]))
+        self.assertEqual(self.read_render(full, modern=False), metadata)
+        self.assertEqual(self.read_render(full, layout=False), metadata)
+        fallback = dict(frame, supported=False, fallback_reason="compatibility view")
+        result = self.read_render(json.dumps(fallback), layout=False)
+        self.assertFalse(result["supported"])
+        self.assertEqual(result["reason"], fallback["fallback_reason"])
+
+    def test_render_reader_never_repairs_truncated_full_frames(self):
+        truncated = json.dumps(dict(supported=True, fallback_reason="", columns=83, rows=28))[:-1]
+        self.assertIn("E491", self.read_render(truncated, modern=False))
+        self.assertIn("E491", self.read_render(truncated, layout=False))
+        self.assertIn("E491", self.read_render('{"supported":true,"cursor":'))
+
     def test_wide_receipt_and_painted_pixels_must_agree(self):
         measure = mock.Mock(side_effect=[None, {"width": 12}, {"width": 21}, {"width": 24}])
         before = {"width": 12}

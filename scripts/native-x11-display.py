@@ -19,9 +19,17 @@ def start_xvfb(spawn, env, out, geometry, timeout=30):
                            'xvfb', pass_fds=(write_fd,))
         finally:
             os.close(write_fd)
-        if not select.select([read_fd], [], [], max(0, deadline - time.monotonic()))[0]:
-            raise RuntimeError('Xvfb display allocation timed out; see xvfb.log')
-        number = os.read(read_fd, 64)
+        # Xvfb can write the digits and newline separately. Closing the pipe
+        # after just the digits can kill the server during its second write.
+        number = b''
+        while len(number) < 64 and b'\n' not in number:
+            remaining = max(0, deadline - time.monotonic())
+            if not select.select([read_fd], [], [], remaining)[0]:
+                raise RuntimeError('Xvfb display allocation timed out; see xvfb.log')
+            chunk = os.read(read_fd, 64 - len(number))
+            if not chunk:
+                break
+            number += chunk
         if not number.endswith(b'\n') or not number[:-1].isdigit() or server.poll() is not None:
             raise RuntimeError('Xvfb exited or returned an invalid display; see xvfb.log')
         env['DISPLAY'] = ':' + number[:-1].decode('ascii')

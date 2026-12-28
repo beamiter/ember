@@ -272,8 +272,9 @@ impl SearchReplacePanel {
             // Check each field even after Tab moves focus. The IME guard
             // must see exactly the editor's events, excluding late pastes.
             let draw = |ui: &mut egui::Ui| {
-                let (response, composing) =
-                    crate::edit_guard::field(ui, |ui| edit.show(ui).response.response);
+                let (response, composing) = crate::edit_guard::field(ui, |ui| {
+                    ui.add(crate::edit_guard::query_widget(edit))
+                });
                 if composing {
                     draft = Some(name);
                 }

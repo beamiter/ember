@@ -1917,7 +1917,7 @@ impl CommandPalette {
     pub fn query_edit(&mut self, ui: &mut egui::Ui) -> egui::Response {
         let id = self.window_id().with("query");
         let (response, composing) = crate::edit_guard::field(ui, |ui| {
-            ui.add(
+            ui.add(crate::edit_guard::query_widget(
                 egui::TextEdit::singleline(&mut self.search_query)
                     .id(id)
                     .hint_text(if self.tab_picker.is_some() {
@@ -1929,7 +1929,7 @@ impl CommandPalette {
                     })
                     .desired_width(ui.available_width())
                     .return_key(None),
-            )
+            ))
         });
         self.query_widget_id = Some(response.id);
         self.query_preedit = composing;
@@ -1946,9 +1946,14 @@ impl CommandPalette {
                     | Confirmation::Directories
             )
         );
+        let tab_navigation = self
+            .tab_picker
+            .as_mut()
+            .is_some_and(|picker| std::mem::take(&mut picker.keyboard_navigation));
         if !self.query_ready(ui.ctx())
-            || (self.quick_select.is_some()
-                && self.confirm_requested.is_some()
+            || (self.tab_picker.is_some() && self.awaiting_paste_edit)
+            || ((self.quick_select.is_some() || self.tab_picker.is_some())
+                && (tab_navigation || self.confirm_requested.is_some())
                 && ui.input(|input| {
                     input.events.iter().any(|event| {
                         matches!(event, egui::Event::PointerButton { .. })
@@ -1962,6 +1967,15 @@ impl CommandPalette {
             || (needs_query && !response.has_focus())
         {
             self.confirm_requested = None;
+        } else if tab_navigation {
+            // The picker already handled the key. Stop egui from moving
+            // focus a second time, possibly to a sidebar behind the list.
+            ui.memory_mut(|memory| {
+                memory.move_focus(egui::FocusDirection::None);
+                if !memory.has_focus(id) {
+                    memory.request_focus(id);
+                }
+            });
         } else if matches!(self.confirm_requested, Some(Confirmation::Selected))
             && !self.needs_focus
         {
@@ -2023,28 +2037,29 @@ impl CommandPalette {
         }
     }
 
+    /// The input router already consumed Enter. Only the still-focused
+    /// control that owned the key may activate when its row is drawn.
+    pub(crate) fn control_activated(&self, response: &egui::Response) -> bool {
+        response.clicked()
+            || (matches!(self.confirm_requested, Some(Confirmation::Control(id)) if id == response.id)
+                && response.has_focus()
+                && response.enabled())
+    }
+
     pub fn category_bar(&mut self, ui: &mut egui::Ui) {
         let (filter, _) = split_category(&self.search_query);
-        let enter = match self.confirm_requested {
-            Some(Confirmation::Control(id)) => Some(id),
-            _ => None,
-        };
-        let activated = |response: egui::Response| {
-            response.clicked()
-                || (enter == Some(response.id) && response.has_focus() && response.enabled())
-        };
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if activated(
-                ui.selectable_label(filter == CategoryFilter::All, "All")
+            if self.control_activated(
+                &ui.selectable_label(filter == CategoryFilter::All, "All")
                     .on_hover_text("Remove the category filter"),
             ) {
                 self.switch_category(ui.ctx(), None);
             }
             for category in CommandCategory::ALL {
                 let selected = filter == CategoryFilter::Only(category);
-                if activated(
-                    ui.selectable_label(selected, category.name())
+                if self.control_activated(
+                    &ui.selectable_label(selected, category.name())
                         .on_hover_ui(|ui| {
                             ui.label(format!(
                                 "cat:{} · 分类：{}",
@@ -2262,25 +2277,31 @@ impl CommandPalette {
         )
     }
 
+    fn note_navigation(&mut self) {
+        self.awaiting_paste_edit = false;
+        self.scroll_to_selected = true;
+        if let Some(picker) = &mut self.tab_picker {
+            picker.keyboard_navigation = true;
+        }
+    }
+
     /// 选择下一个命令
     pub fn select_next(&mut self) {
         if self.result_count() > 0 {
-            self.awaiting_paste_edit = false;
             self.selected_index = (self.selected_index + 1) % self.result_count();
-            self.scroll_to_selected = true;
+            self.note_navigation();
         }
     }
 
     /// 选择上一个命令
     pub fn select_prev(&mut self) {
         if self.result_count() > 0 {
-            self.awaiting_paste_edit = false;
             self.selected_index = if self.selected_index == 0 {
                 self.result_count() - 1
             } else {
                 self.selected_index - 1
             };
-            self.scroll_to_selected = true;
+            self.note_navigation();
         }
     }
 
@@ -2297,7 +2318,6 @@ impl CommandPalette {
             self.selected_index = 0;
             return;
         }
-        self.awaiting_paste_edit = false;
         self.selected_index = if delta >= 0 {
             self.selected_index
                 .saturating_add(delta as usize)
@@ -2305,22 +2325,20 @@ impl CommandPalette {
         } else {
             self.selected_index.saturating_sub(delta.unsigned_abs())
         };
-        self.scroll_to_selected = true;
+        self.note_navigation();
     }
 
     pub fn select_first(&mut self) {
         if self.result_count() > 0 {
-            self.awaiting_paste_edit = false;
             self.selected_index = 0;
-            self.scroll_to_selected = true;
+            self.note_navigation();
         }
     }
 
     pub fn select_last(&mut self) {
         if self.result_count() > 0 {
-            self.awaiting_paste_edit = false;
             self.selected_index = self.result_count() - 1;
-            self.scroll_to_selected = true;
+            self.note_navigation();
         }
     }
 
