@@ -7,6 +7,8 @@ use std::time::Duration;
 pub(crate) struct Wallpaper {
     pub theme: WelcomeTheme,
     pub keep: bool,
+    /// Host preference plus modal eligibility; focus and system motion are checked locally.
+    pub animate: bool,
     /// Only the initial single-pane session can display the full card.
     pub welcome_scale: Option<f32>,
 }
@@ -144,7 +146,7 @@ impl Wallpaper {
             });
             (i.time, active, hover, busy)
         });
-        let animate = active && !reduced;
+        let animate = active && self.animate && !reduced;
         let running = state.due.is_some();
         let interval = state.interval(now, revision, input, welcome, target.is_some());
         let elapsed = now - state.sampled;
@@ -439,6 +441,7 @@ mod tests {
         let wallpaper = Wallpaper {
             theme: WelcomeTheme::Rain,
             keep: true,
+            animate: true,
             welcome_scale: None,
         };
         let mut frame = |time, revision, typing| {
@@ -491,12 +494,14 @@ mod tests {
         let mut animation = Animation::default();
         let ctx = egui::Context::default();
         let area = Rect::from_min_size(Pos2::ZERO, vec2(800., 480.));
-        let wallpaper = Wallpaper {
+        let mut wallpaper = Wallpaper {
             theme: WelcomeTheme::Rain,
             keep: true,
+            animate: true,
             welcome_scale: Some(1.),
         };
-        let mut frame = |time, focused, reduced| {
+        let mut frame = |time, focused, reduced, animate| {
+            wallpaper.animate = animate;
             ctx.data_mut(|d| {
                 d.insert_temp(egui::Id::new("organism_system_reduced_motion"), reduced)
             });
@@ -533,20 +538,31 @@ mod tests {
                 mesh(&animation.motion),
             )
         };
-        let initial = frame(0., true, false);
+        let initial = frame(0., true, false, true);
         assert!(initial.2.is_some());
-        let early = frame(0.01, true, false);
+        let early = frame(0.01, true, false, true);
         assert!(std::sync::Arc::ptr_eq(&initial.4, &early.4));
-        let late = frame(0.11, true, false);
+        let late = frame(0.11, true, false, true);
         assert!(late.1.unwrap() > 0.20);
         assert!(std::sync::Arc::ptr_eq(&late.3, &initial.3));
         assert!(!std::sync::Arc::ptr_eq(&late.4, &initial.4));
-        let paused = frame(0.13, false, false);
+        let paused = frame(0.13, false, false, true);
         assert!(paused.1.is_none() && paused.2.is_none());
         assert_eq!(paused.0, late.0);
-        let resumed = frame(1000., true, false);
+        let resumed = frame(1000., true, false, true);
         assert_eq!(resumed.0, late.0);
-        let still = frame(1000.2, true, true);
+        let static_frame = frame(1000.1, true, false, false);
+        assert!(static_frame.1.is_none() && static_frame.2.is_none());
+        assert_eq!(static_frame.0, resumed.0);
+        assert!(std::sync::Arc::ptr_eq(&static_frame.3, &resumed.3));
+        let static_again = frame(1100., true, false, false);
+        assert_eq!(static_again.0, static_frame.0);
+        assert!(static_again.1.is_none());
+        assert!(std::sync::Arc::ptr_eq(&static_frame.4, &static_again.4));
+        let motion_resumed = frame(1200., true, false, true);
+        assert_eq!(motion_resumed.0, static_frame.0);
+        assert!(motion_resumed.1.is_some());
+        let still = frame(1200.2, true, true, true);
         assert!(still.1.is_none() && still.2.is_none());
         assert_eq!(still.0, 0.85);
     }

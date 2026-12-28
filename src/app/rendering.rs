@@ -4782,6 +4782,7 @@ impl TerminalApp {
         let wallpaper = crate::ui::wallpaper::Wallpaper {
             theme: self.config.welcome_theme,
             keep: self.config.workspace_wallpaper,
+            animate: self.config.wallpaper_animation && !self.terminal_input_blocked(ctx),
             welcome_scale: None,
         };
         for renderer in &mut self.pane_renderers {
@@ -12538,6 +12539,7 @@ mod tests {
                     renderer.wallpaper = Some(crate::ui::wallpaper::Wallpaper {
                         theme: choice.unwrap_or_default(),
                         keep: choice.is_some(),
+                        animate: true,
                         welcome_scale: None,
                     });
                     let mut output = ctx.run_ui(

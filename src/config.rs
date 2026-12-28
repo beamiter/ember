@@ -442,6 +442,10 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub workspace_wallpaper: bool,
 
+    /// Animate the selected wallpaper independently of companion motion.
+    #[serde(default = "default_true")]
+    pub wallpaper_animation: bool,
+
     /// 把 OSC 133 上报的已完成命令追加到家族共享的 JSONL 历史索引（与
     /// anvil/forge/frost 同名配置键、同文件格式），供 Ctrl+Shift+H 选择器
     /// 跨重启召回。只记录命令行、cwd、exit code 与结束时间——绝不记录输出。
@@ -794,6 +798,7 @@ impl Default for Config {
             show_welcome_on_startup: true,
             welcome_theme: WelcomeTheme::default(),
             workspace_wallpaper: true,
+            wallpaper_animation: true,
             command_history_enabled: default_command_history_enabled(),
             command_history_path: None,
             command_history_max_entries: default_command_history_max_entries(),
@@ -1606,6 +1611,25 @@ mod tests {
             assert!(!restored.workspace_wallpaper);
             assert_eq!(restored.theme, config.theme);
             assert!(!restored.show_welcome_on_startup);
+        }
+    }
+
+    #[test]
+    fn wallpaper_animation_defaults_and_round_trips_independently_of_other_controls() {
+        let mut config: Config = toml::from_str("").unwrap();
+        assert!(config.wallpaper_animation && Config::default().wallpaper_animation);
+        config.ascii_organism_motion = Some(OrganismMotion::Static);
+        config.workspace_wallpaper = false;
+        for animate in [false, true] {
+            config.wallpaper_animation = animate;
+            for theme in WelcomeTheme::ALL {
+                config.welcome_theme = theme;
+                let restored: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+                assert_eq!(restored.wallpaper_animation, animate);
+                assert_eq!(restored.welcome_theme, theme);
+                assert!(!restored.workspace_wallpaper);
+                assert_eq!(restored.ascii_organism_motion, Some(OrganismMotion::Static));
+            }
         }
     }
 

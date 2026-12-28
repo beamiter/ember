@@ -147,6 +147,7 @@ pub struct ConfigPanel {
     edit_block_compact: bool,
     edit_show_welcome_on_startup: bool,
     edit_workspace_wallpaper: bool,
+    edit_wallpaper_animation: bool,
     edit_welcome_theme: crate::config::WelcomeTheme,
     edit_ai_enabled: bool,
     edit_ai_provider: String,
@@ -233,6 +234,7 @@ impl ConfigPanel {
             edit_block_compact: false,
             edit_show_welcome_on_startup: true,
             edit_workspace_wallpaper: true,
+            edit_wallpaper_animation: true,
             edit_welcome_theme: crate::config::WelcomeTheme::default(),
             edit_ai_enabled: false,
             edit_ai_provider: "anthropic".to_string(),
@@ -366,6 +368,7 @@ impl ConfigPanel {
         self.edit_block_compact = config.block_compact;
         self.edit_show_welcome_on_startup = config.show_welcome_on_startup;
         self.edit_workspace_wallpaper = config.workspace_wallpaper;
+        self.edit_wallpaper_animation = config.wallpaper_animation;
         self.edit_welcome_theme = config.welcome_theme;
         self.edit_ai_enabled = config.ai_enabled;
         self.edit_ai_provider = config.ai_provider.clone();
@@ -442,6 +445,7 @@ impl ConfigPanel {
         config.block_compact = self.edit_block_compact;
         config.show_welcome_on_startup = self.edit_show_welcome_on_startup;
         config.workspace_wallpaper = self.edit_workspace_wallpaper;
+        config.wallpaper_animation = self.edit_wallpaper_animation;
         config.welcome_theme = self.edit_welcome_theme;
         config.ai_enabled = self.edit_ai_enabled;
         config.ai_provider = self.edit_ai_provider.clone();
@@ -958,6 +962,10 @@ impl ConfigPanel {
                 "Keep background in terminal tabs",
             )
             .on_hover_text("Show a dimmer wallpaper in Block, Chat, Unified and Shell.")
+            .changed();
+        self.has_changes |= ui
+            .checkbox(&mut self.edit_wallpaper_animation, "Animate wallpaper")
+            .on_hover_text("Keep the scene visible while pausing wallpaper motion. Independent of companion motion.")
             .changed();
         ui.separator();
 
@@ -2625,11 +2633,14 @@ mod tests {
         let mut panel = ConfigPanel::new();
         panel.sync_from_config(&config);
         assert!(panel.edit_workspace_wallpaper);
+        assert!(panel.edit_wallpaper_animation);
+        panel.edit_wallpaper_animation = false;
         panel.edit_welcome_theme = crate::config::WelcomeTheme::Christmas;
         panel.edit_workspace_wallpaper = false;
         panel.apply_to_config(&mut config);
         assert_eq!(config.welcome_theme, crate::config::WelcomeTheme::Christmas);
         assert!(!config.workspace_wallpaper);
+        assert!(!config.wallpaper_animation);
         assert!(!config.show_welcome_on_startup);
     }
 
