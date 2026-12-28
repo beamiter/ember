@@ -1665,6 +1665,12 @@ keep the original text, including when a full-screen program clears the screen.
 Input checks for invisible formatting characters still apply.
 
 Press `Ctrl+Shift+H` to browse the most recent 2,000 available shell commands.
+
+历史查询可用 `within:24h older:1h`，或 `近：24小时 早于：1小时`，将记录限定在打开选择器前 1 至 24 小时内。时间以选择器打开时为基准，刷新和翻页保持同一基准。相同条件取交集，缺少结束时间和未来时间不会匹配；无效条件会暂停回填及复制。
+
+按 `Alt+D` 或点击 **Copy directory**，复制选中历史记录的原始工作目录。缺少或不安全的目录不会覆盖剪贴板，私密、已分离或切换后的来源会被拒绝。复制后历史选择器保持打开。
+Page Up / Page Down 按当前可见高度和实际行高移动，Alt+Page Up / Page Down 仍切换结果页。
+
 Type part of a command or working directory to narrow the list. Toggle **Failed**
 with `F2` to see only commands with a nonzero exit status. Toggle **Unique**
 with `F3` to keep the latest matching run of each command per working

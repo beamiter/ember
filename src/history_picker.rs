@@ -5,6 +5,12 @@
 //! 指向同一份历史文件。Enter 只把选中的命令回填到活动 pane 的提示符，
 //! 从不执行。
 use crate::review_text::{bound_input_line, contains_spoofing_or_replacement};
+#[path = "../vendor/history_age.rs"]
+#[allow(
+    dead_code,
+    reason = "The common history helper also serves other terminal hosts"
+)]
+pub(crate) mod history_age;
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use jterm_core::command_history::{self, CommandHistoryRecord};
@@ -342,18 +348,7 @@ fn age_ms(opened_at_ms: Option<u64>, record: &CommandHistoryRecord) -> Option<u6
 }
 
 fn duration_ms(value: &str) -> Option<u64> {
-    let (number, unit) = value.split_at(value.find(|c: char| !c.is_ascii_digit())?);
-    let scale = match unit {
-        "m" | "M" | "分钟" => MINUTE_MS,
-        "h" | "H" | "小时" => HOUR_MS,
-        "d" | "D" | "天" => DAY_MS,
-        _ => return None,
-    };
-    number
-        .parse::<u64>()
-        .ok()?
-        .checked_mul(scale)
-        .filter(|&ms| ms > 0)
+    history_age::duration_ms(value)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -435,6 +430,7 @@ enum FilterKey {
     Outcome { exclude: bool },
     Within,
     Older,
+    InvalidAge,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -450,7 +446,9 @@ struct HistoryFilters {
 impl HistoryFilters {
     fn prefix(text: &str) -> Option<(FilterKey, &str)> {
         let (key, value) = text.split_once([':', '：'])?;
-        let kind = if key.eq_ignore_ascii_case("within") || key == "近" {
+        let kind = if key.starts_with('-') && history_age::is_key(key) {
+            FilterKey::InvalidAge
+        } else if key.eq_ignore_ascii_case("within") || key == "近" {
             FilterKey::Within
         } else if key.eq_ignore_ascii_case("older") || key == "早于" {
             FilterKey::Older
@@ -504,6 +502,7 @@ impl HistoryFilters {
                 values.split_at(values.find(char::is_whitespace).unwrap_or(values.len()))
             };
             match key {
+                FilterKey::InvalidAge => return Err(BAD_AGE),
                 FilterKey::Field { field, exclude } => {
                     if field == HistoryField::DirectoryTree
                         && absolute_history_path(value).is_none()
@@ -595,6 +594,7 @@ enum HistoryIntent {
     Refresh,
     Fill,
     Copy,
+    CopyDirectory { revision: u64, index: usize },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -714,6 +714,7 @@ pub struct HistoryPickerState {
     results: Vec<usize>,
     scroll_to_selected: bool,
     intent: Option<HistoryIntent>,
+    pub(crate) viewport: crate::command_palette::viewport::Viewport,
     #[cfg(test)]
     rebuild_count: usize,
     #[cfg(test)]
@@ -760,6 +761,7 @@ impl HistoryPickerState {
             results: Vec::new(),
             scroll_to_selected: true,
             intent: None,
+            viewport: Default::default(),
             #[cfg(test)]
             rebuild_count: 0,
             #[cfg(test)]
@@ -1102,6 +1104,10 @@ impl HistoryPickerState {
     }
 
     fn apply_filter(&mut self) {
+        self.viewport.reset(0.);
+        if self.directory_copy_requested() {
+            self.intent = None;
+        }
         self.ranked.clear();
         // Equal (command, cwd) pairs have the same fuzzy score and Folder
         // membership. Neither a fuzzy edit nor Folder changes group counts.
@@ -1323,12 +1329,46 @@ impl HistoryPickerState {
         !self.loading
     }
 
+    pub fn request_copy_directory(&mut self) {
+        self.intent = (!self.loading)
+            .then(|| self.results.get(self.selected).copied())
+            .flatten()
+            .map(|index| HistoryIntent::CopyDirectory {
+                revision: self.library_revision,
+                index,
+            });
+    }
+
+    pub fn directory_copy_requested(&self) -> bool {
+        matches!(self.intent, Some(HistoryIntent::CopyDirectory { .. }))
+    }
+
+    pub fn take_directory_copy_request(&mut self) -> bool {
+        let Some(HistoryIntent::CopyDirectory { revision, index }) = self.intent else {
+            return false;
+        };
+        self.intent = None;
+        !self.loading
+            && self.filter_error().is_none()
+            && self.library_revision == revision
+            && self.results.get(self.selected).copied() == Some(index)
+    }
+
+    pub fn take_directory_copy_action(&mut self, button_clicked: bool) -> bool {
+        // Drain keyboard ownership even when the button also fired this frame.
+        let pending = self.take_directory_copy_request();
+        button_clicked || pending
+    }
+
     pub fn request_copy(&mut self) {
         self.intent = (!self.loading).then_some(HistoryIntent::Copy);
     }
 
     pub fn copy_requested(&self) -> bool {
-        self.intent == Some(HistoryIntent::Copy)
+        matches!(
+            self.intent,
+            Some(HistoryIntent::Copy | HistoryIntent::CopyDirectory { .. })
+        )
     }
 
     pub fn take_copy_request(&mut self) -> bool {
@@ -1379,12 +1419,11 @@ impl HistoryPickerState {
         });
     }
 
-    pub fn select_page(&mut self, delta: isize) {
-        self.select_by_keyboard(
-            self.selected
-                .saturating_add_signed(delta)
-                .min(self.results.len().saturating_sub(1)),
-        );
+    pub fn select_viewport_page(&mut self, forward: bool) {
+        let next = self
+            .viewport
+            .target(self.selected, self.results.len(), forward);
+        self.select_by_keyboard(next);
     }
 
     pub fn select_first(&mut self) {
@@ -1393,6 +1432,17 @@ impl HistoryPickerState {
 
     pub fn select_last(&mut self) {
         self.select_by_keyboard(self.results.len().saturating_sub(1));
+    }
+
+    pub fn selected_directory(&self) -> Option<&str> {
+        if self.loading || self.filter_error().is_some() {
+            return None;
+        }
+        let record = &self.entries[*self.results.get(self.selected)?];
+        record
+            .cwd
+            .as_deref()
+            .filter(|cwd| history_age::copyable_directory(cwd))
     }
 
     pub fn selected_command(&self) -> Option<String> {
@@ -1422,6 +1472,52 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn recorded_directory_copy_is_exact_and_retires_on_navigation_or_filter_edits() {
+        let mut state = HistoryPickerState::new(vec![
+            record("echo one", Some("/project/中文 folder "), 0),
+            record("echo two", Some("relative"), 0),
+            record("echo three", None, 0),
+        ]);
+        assert_eq!(state.selected_directory(), Some("/project/中文 folder "));
+        state.request_copy_directory();
+        assert!(state.take_directory_copy_request());
+        state.request_copy_directory();
+        assert!(state.take_directory_copy_action(true));
+        assert!(!state.take_directory_copy_action(false));
+        state.request_copy_directory();
+        state.select_next();
+        assert!(!state.take_directory_copy_request());
+        assert_eq!(state.selected_directory(), None);
+        state.select_first();
+        state.request_copy_directory();
+        state.set_query("within:");
+        assert!(!state.take_directory_copy_request());
+        assert_eq!(state.selected_directory(), None);
+        state.set_query("echo one");
+        assert_eq!(state.selected_directory(), Some("/project/中文 folder "));
+    }
+
+    #[test]
+    fn history_viewport_paging_reuses_the_complete_row_layout() {
+        let mut state = HistoryPickerState::new(
+            (0..12)
+                .map(|i| record(&format!("echo {i}"), None, 0))
+                .collect(),
+        );
+        state.viewport.reset(100.);
+        for i in 0..12 {
+            state.viewport.record(i as f32 * 24., i as f32 * 24. + 20.);
+        }
+        state.select_viewport_page(true);
+        assert_eq!(state.selected, 3);
+        state.select_viewport_page(false);
+        assert_eq!(state.selected, 0);
+        state.set_query("echo 1");
+        state.select_viewport_page(true);
+        assert_eq!(state.selected, 1);
     }
 
     #[test]

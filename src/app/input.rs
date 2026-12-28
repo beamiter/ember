@@ -268,19 +268,88 @@ fn history_focus_changes(events: &[egui::Event]) -> bool {
     })
 }
 
+// A native shortcut can emit Text before or after Key. Reserve one matching
+// text for every ordinary D press first, then remove at most one per Alt+D.
+// Never remove IME commits or an unpaired ordinary text event.
+fn remove_history_directory_text(events: &mut Vec<egui::Event>) {
+    use egui::{Event, Key, Modifiers};
+    let mut available: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(i, event)| {
+            matches!(event, Event::Text(text) if text.eq_ignore_ascii_case("d")).then_some(i)
+        })
+        .collect();
+    let mut removed = Vec::new();
+    for shortcut in [false, true] {
+        for (index, event) in events.iter().enumerate() {
+            let Event::Key {
+                key: Key::D,
+                modifiers,
+                pressed: true,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            let eligible = if shortcut {
+                *modifiers == Modifiers::ALT
+            } else {
+                *modifiers == Modifiers::NONE || *modifiers == Modifiers::SHIFT
+            };
+            if !eligible {
+                continue;
+            }
+            if let Some(position) = available
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, text)| (index.abs_diff(**text), usize::from(**text < index)))
+                .map(|(position, _)| position)
+            {
+                let text = available.remove(position);
+                if shortcut {
+                    removed.push(text);
+                }
+            }
+        }
+    }
+    let mut index = 0;
+    events.retain(|_| {
+        let keep = !removed.contains(&index);
+        index += 1;
+        keep
+    });
+}
+
 fn route_history_picker_frame(
     ctx: &egui::Context,
     picker: &mut Option<crate::history_picker::HistoryPickerState>,
     enter_held: &mut PromptFillEnterLatch,
     events: &mut Vec<egui::Event>,
+    directory_shortcut: bool,
 ) -> bool {
     let before = events.len();
+    // Pair shortcut text independently in the PTY and editor streams: IME
+    // events may already be absent from the former.
+    if directory_shortcut && picker.is_some() {
+        ctx.input_mut(|input| remove_history_directory_text(&mut input.events));
+    }
     let guard = if let Some(state) = picker.as_ref() {
         let mut guard = ctx.input(|input| HistoryEditGuard {
             unfocused: !input.focused,
             ..HistoryEditGuard::from_editor(&input.events)
         });
-        if events.iter().any(history_toolbar_shortcut) {
+        if events.iter().any(|event| {
+            history_toolbar_shortcut(event)
+                || matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::D,
+                        modifiers: egui::Modifiers::ALT,
+                        ..
+                    }
+                )
+        }) {
             let query = history_picker_window_id(state.opening_id()).with("query");
             guard.block_filters |= crate::edit_guard::has_preedit(ctx, query);
         }
@@ -288,7 +357,7 @@ fn route_history_picker_frame(
     } else {
         HistoryEditGuard::default()
     };
-    let owned = route_history_picker_input(picker, enter_held, events, &guard);
+    let owned = route_history_picker_input(picker, enter_held, events, &guard, directory_shortcut);
     if owned && events.len() != before {
         let editing = ctx.text_edit_focused();
         ctx.input_mut(|input| {
@@ -298,6 +367,18 @@ fn route_history_picker_frame(
                 || !guard.candidates.is_empty()
                 || history_focus_changes(&input.events)
                 || guard.modified_enter
+                || (directory_shortcut
+                    && input.events.iter().any(|event| {
+                        matches!(
+                            event,
+                            egui::Event::Key {
+                                key: egui::Key::D,
+                                modifiers: egui::Modifiers::ALT,
+                                pressed: true,
+                                ..
+                            }
+                        )
+                    }))
             {
                 sync_picker_keys(&mut input.events, events);
             }
@@ -313,7 +394,7 @@ pub(super) fn route_history_picker_events(
     events: &mut Vec<egui::Event>,
 ) -> bool {
     let guard = HistoryEditGuard::from_editor(events);
-    route_history_picker_input(picker, enter_held, events, &guard)
+    route_history_picker_input(picker, enter_held, events, &guard, true)
 }
 
 fn route_history_picker_input(
@@ -321,8 +402,12 @@ fn route_history_picker_input(
     enter_held: &mut PromptFillEnterLatch,
     events: &mut Vec<egui::Event>,
     guard: &HistoryEditGuard,
+    directory_shortcut: bool,
 ) -> bool {
     let owned_frame = picker.is_some();
+    if owned_frame && directory_shortcut {
+        remove_history_directory_text(events);
+    }
     // Tab and filter changes can move focus or change which row is first.
     // Don't fill a command before the user has seen the new selection.
     let changing_focus = owned_frame && history_focus_changes(events);
@@ -333,6 +418,12 @@ fn route_history_picker_input(
         .iter()
         .any(|event| matches!(event, egui::Event::WindowFocused(false)));
     let mut gesture = 0;
+    let changing_query = events.iter().any(|event| {
+        matches!(
+            event,
+            egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Cut
+        )
+    });
     events.retain(|event| {
         gesture += usize::from(HistoryEditGuard::boundary(event));
         match route_prompt_fill_enter_event(enter_held, event, owned_frame, loses_focus) {
@@ -370,6 +461,12 @@ fn route_history_picker_input(
         {
             let ctrl_only = modifiers.ctrl && !modifiers.alt && !modifiers.shift;
             match key {
+                egui::Key::D if directory_shortcut && *modifiers == egui::Modifiers::ALT => {
+                    if !repeat && !loses_focus && !changing_focus && !changing_query && !guard.unfocused && !guard.block_filters {
+                        if let Some(state) = picker.as_mut() { state.request_copy_directory(); }
+                    }
+                    return false;
+                }
                 egui::Key::Escape => *picker = None,
                 egui::Key::ArrowUp => {
                     if let Some(state) = picker.as_mut() {
@@ -416,13 +513,13 @@ fn route_history_picker_input(
                 }
                 egui::Key::PageUp => {
                     if let Some(state) = picker.as_mut() {
-                        state.select_page(-6);
+                        state.select_viewport_page(false);
                     }
                     return false;
                 }
                 egui::Key::PageDown => {
                     if let Some(state) = picker.as_mut() {
-                        state.select_page(6);
+                        state.select_viewport_page(true);
                     }
                     return false;
                 }
@@ -4343,6 +4440,7 @@ impl TerminalApp {
             &mut self.history_picker,
             &mut self.prompt_fill_enter_latch,
             &mut self.frame_events,
+            !self.keybindings.bindings.contains_key("alt+d"),
         );
         if owned {
             // Native identities may still be held even if an aliased logical
@@ -5452,6 +5550,126 @@ impl TerminalApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_directory_shortcut_is_explicit_and_composition_safe() {
+        use egui::{Event, Key, Modifiers};
+        let mut picker = Some(crate::history_picker::HistoryPickerState::new(vec![]));
+        let mut latch = PromptFillEnterLatch::Idle;
+        let d = Event::Key {
+            key: Key::D,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::ALT,
+        };
+        let mut events = vec![d.clone(), Event::Text("d".into())];
+        let guard = HistoryEditGuard::default();
+        assert!(route_history_picker_input(
+            &mut picker,
+            &mut latch,
+            &mut events,
+            &guard,
+            false
+        ));
+        assert_eq!(events[0], d);
+        assert!(!picker.as_ref().unwrap().directory_copy_requested());
+        let mut events = vec![d, Event::Text("d".into())];
+        let guard = HistoryEditGuard {
+            block_filters: true,
+            ..Default::default()
+        };
+        route_history_picker_input(&mut picker, &mut latch, &mut events, &guard, true);
+        assert!(events.is_empty());
+        assert!(!picker.as_ref().unwrap().directory_copy_requested());
+    }
+
+    #[test]
+    fn history_directory_shortcut_removes_x11_text_from_both_streams() {
+        use egui::{Event, ImeEvent, Key, Modifiers};
+        for text_first in [false, true] {
+            let ctx = egui::Context::default();
+            let mut picker = Some(crate::history_picker::HistoryPickerState::new(vec![]));
+            let mut latch = PromptFillEnterLatch::Idle;
+            let key = key_press(Key::D, Modifiers::ALT);
+            let text = Event::Text("d".into());
+            let commit = Event::Ime(ImeEvent::Commit("d".into()));
+            let mut events = if text_first {
+                vec![text, key]
+            } else {
+                vec![key, text]
+            };
+            events.push(commit.clone());
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |_| {
+                    let mut frame = ctx.input(|i| i.events.clone());
+                    route_history_picker_frame(&ctx, &mut picker, &mut latch, &mut frame, true);
+                    assert!(!frame.iter().any(|e| matches!(e, Event::Text(_))));
+                    ctx.input(|i| {
+                        assert!(!i.events.iter().any(|e| matches!(e, Event::Text(_))));
+                        assert!(i.events.contains(&commit));
+                    });
+                },
+            )
+            .drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn history_directory_chord_preserves_same_frame_plain_d_and_blocks_stale_copy() {
+        use egui::{Event, Key, Modifiers};
+        for text_first in [false, true] {
+            let ctx = egui::Context::default();
+            let record = jterm_core::command_history::CommandHistoryRecord {
+                command: "echo old".into(),
+                cwd: Some("/old directory".into()),
+                exit_code: 0,
+                end_time_ms: None,
+            };
+            let mut picker = Some(crate::history_picker::HistoryPickerState::new(vec![record]));
+            let mut latch = PromptFillEnterLatch::Idle;
+            let pair = |mods| {
+                let key = key_press(Key::D, mods);
+                let text = Event::Text("d".into());
+                if text_first {
+                    vec![text, key]
+                } else {
+                    vec![key, text]
+                }
+            };
+            let mut events = pair(Modifiers::NONE);
+            events.extend(pair(Modifiers::ALT));
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |_| {
+                    let mut frame = ctx.input(|i| i.events.clone());
+                    route_history_picker_frame(&ctx, &mut picker, &mut latch, &mut frame, true);
+                    assert_eq!(
+                        frame.iter().filter(|e| matches!(e, Event::Text(_))).count(),
+                        1
+                    );
+                    ctx.input(|i| {
+                        assert_eq!(
+                            i.events
+                                .iter()
+                                .filter(|e| matches!(e, Event::Text(_)))
+                                .count(),
+                            1
+                        )
+                    });
+                    assert!(!picker.as_ref().unwrap().directory_copy_requested());
+                },
+            )
+            .drop_without_applying_deltas();
+        }
+    }
 
     #[test]
     fn terminal_tab_after_focus_loss_does_not_arm_the_next_control() {
@@ -6849,7 +7067,8 @@ mod tests {
                     &ctx,
                     &mut picker,
                     &mut latch,
-                    &mut frame
+                    &mut frame,
+                    true
                 ));
                 ctx.input(|i| assert_eq!(i.events.as_slice(), std::slice::from_ref(&commit)));
             },
@@ -6928,7 +7147,8 @@ mod tests {
                 &ctx,
                 &mut picker,
                 &mut held,
-                &mut frame
+                &mut frame,
+                true
             ));
             assert!(!frame.iter().any(|e| matches!(e, Event::Key { .. })));
             ctx.input(|input| {
@@ -7006,7 +7226,8 @@ mod tests {
                         &ctx,
                         &mut picker,
                         &mut latch,
-                        &mut routed
+                        &mut routed,
+                        true
                     ));
                     if has_commit {
                         ctx.input(|input| {
@@ -7317,7 +7538,8 @@ mod tests {
                         &ctx,
                         &mut picker,
                         &mut latch,
-                        &mut batch
+                        &mut batch,
+                        true
                     ));
                     let mut checked = picker.as_ref().unwrap().directory_only();
                     let response = ui.checkbox(&mut checked, "Folder");

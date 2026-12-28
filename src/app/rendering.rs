@@ -1214,6 +1214,7 @@ fn history_picker_row(
 enum HistoryPickerAction {
     Close,
     Copy(String),
+    CopyDirectory(String),
     Fill(String),
     Refresh,
 }
@@ -1224,11 +1225,13 @@ fn draw_history_picker(
     current_theme: &theme::Theme,
 ) -> Option<HistoryPickerAction> {
     let copying = state.copy_requested();
+    let directory_copy = state.directory_copy_requested();
     let mut composing = false;
     let mut accepted_history_command = None;
     let mut hovered_history_index = None;
     let mut focused_history_index = None;
     let mut refresh_requested = state.take_refresh_request();
+    let mut copy_directory = false;
     let pointer_moved = ctx.input(|input| input.pointer.delta() != egui::Vec2::ZERO);
     {
         let picker_rect = history_picker_rect(ctx.content_rect());
@@ -1290,6 +1293,9 @@ fn draw_history_picker(
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.spacing_mut().icon_spacing = 2.0;
                     }
+                    copy_directory |= ui.add_enabled(
+                        state.selected_directory().is_some(), egui::Button::new("Copy directory"),
+                    ).on_hover_text("Copy the selected command's recorded working directory (Alt+D)").clicked();
                     let mut failed = state.failed_only();
                     if ui
                         .checkbox(&mut failed, "Failed")
@@ -1426,6 +1432,7 @@ fn draw_history_picker(
                 // Borrow cached visible rows. Only an accepted command needs a
                 // copy; repainting long history must not clone every payload.
                 let scroll_to_selected = state.take_scroll_to_selected();
+                let mut page = std::mem::take(&mut state.viewport);
                 let results = state.filtered();
                 let selected_index = state.selected;
 
@@ -1438,6 +1445,8 @@ fn draw_history_picker(
                 // At large font sizes prioritize a full result over the shortcut hint.
                 let show_hint = ui.available_height() >= footer + 2.0 * line;
                 let footer = if show_hint { footer } else { 0.0 };
+                let page_height = (ui.available_height() - footer).max(1.0);
+                page.reset(page_height);
                 egui::ScrollArea::vertical()
                     .min_scrolled_height(1.0)
                     .max_height((ui.available_height() - footer).max(1.0))
@@ -1465,6 +1474,7 @@ fn draw_history_picker(
                                     current_theme,
                                     state.run_outcomes(idx),
                                 );
+                                page.record(click_response.rect.top(), click_response.rect.bottom());
                                 if (is_selected && scroll_to_selected)
                                     || click_response.gained_focus()
                                 {
@@ -1510,6 +1520,9 @@ fn draw_history_picker(
                             });
                         }
                     });
+
+                drop(results);
+                state.viewport = page;
 
                 // 底部提示：Enter 只回填，不执行
                 if !show_hint {
@@ -1558,6 +1571,7 @@ fn draw_history_picker(
     if !crate::edit_guard::window_focused(ctx) {
         state.take_confirm_request();
         state.take_copy_request();
+        state.take_directory_copy_request();
         return None;
     }
     if refresh_requested {
@@ -1570,6 +1584,15 @@ fn draw_history_picker(
     }
     // Text edits above may change the matches. Hovering a different row in
     // this same frame must not retarget the keyboard's confirmation.
+    if directory_copy || copy_directory {
+        let requested = state.take_directory_copy_action(copy_directory);
+        if requested && !composing {
+            return state
+                .selected_directory()
+                .map(|cwd| HistoryPickerAction::CopyDirectory(cwd.into()));
+        }
+        return None;
+    }
     if copying {
         if state.take_copy_request() && !composing {
             return state.selected_command().map(HistoryPickerAction::Copy);
@@ -6341,6 +6364,33 @@ impl TerminalApp {
                     HistoryPickerAction::Refresh => {
                         if let Some(path) = state.source_path().map(std::path::Path::to_owned) {
                             self.refresh_history_library(path);
+                        }
+                    }
+                    HistoryPickerAction::CopyDirectory(directory) => {
+                        let target = state.target_session_id().map(str::to_owned);
+                        let current = self
+                            .session_manager
+                            .sessions()
+                            .get(self.session_manager.active_index());
+                        let allowed =
+                            current.is_some_and(|session| {
+                                target.as_deref() == Some(session.metadata.session_id.as_str())
+                                    && session.shell.view_attached()
+                            }) && !self.tabs.flags(self.tabs.active_index()).private_title;
+                        if !allowed {
+                            self.set_status("The original history pane is unavailable or private");
+                        } else {
+                            match self
+                                .clipboard
+                                .as_ref()
+                                .map(|clipboard| clipboard.copy(&directory))
+                            {
+                                Some(Ok(())) => self.set_status("Copied recorded directory"),
+                                Some(Err(_)) => self.set_status(
+                                    "Copy failed. Check the system clipboard and try again.",
+                                ),
+                                None => self.set_status("Clipboard is unavailable"),
+                            }
                         }
                     }
                     HistoryPickerAction::Copy(command) => {
