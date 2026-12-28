@@ -819,10 +819,11 @@ fn find_number_controls(
                         ..
                     }
                 )
-            }) && !input
-                .events
-                .iter()
-                .any(|e| matches!(e, egui::Event::Ime(_)))
+            }) && !input.events.iter().any(|e| {
+                // A new X11 input context can open on the same frame as
+                // Return. Only an actual IME edit owns that confirmation.
+                matches!(e, egui::Event::Ime(_)) && !crate::command_palette::ime_lifecycle(e)
+            })
         });
     let go = ui.add_enabled(enabled, egui::Button::new("Go")).clicked();
     let cancel = ui
@@ -8782,6 +8783,33 @@ mod tests {
         assert_eq!(
             frame(true, vec![Event::Paste("3".into()), enter(), release()]),
             Some(FindStep::Number(3))
+        );
+        // A fast Alt+G, digit and Return can straddle the editor's X11
+        // context switch. Preedit and commit still own the same Return.
+        #[allow(deprecated)]
+        let reopen = [
+            Event::Ime(egui::ImeEvent::Disabled),
+            Event::Ime(egui::ImeEvent::Enabled),
+        ];
+        for lifecycle in reopen {
+            assert_eq!(
+                frame(
+                    true,
+                    vec![Event::Text("2".into()), lifecycle, enter(), release()]
+                ),
+                Some(FindStep::Number(2))
+            );
+        }
+        assert_eq!(
+            frame(
+                true,
+                vec![
+                    Event::Ime(egui::ImeEvent::Commit("2".into())),
+                    enter(),
+                    release()
+                ]
+            ),
+            None
         );
         assert_eq!(
             frame(false, vec![Event::WindowFocused(false), enter()]),
