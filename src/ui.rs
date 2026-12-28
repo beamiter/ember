@@ -6244,12 +6244,12 @@ impl TerminalRenderer {
                 bg_with_opacity,
             );
             // Both the GPU and software paths paint explicit cell backgrounds,
-            // selections, images and text after this layer. Full-screen clients
-            // and applications that set OSC 11 own their backdrop.
+            // selections, images and text after this layer. Alternate-screen
+            // clients retain the wallpaper behind default cells, while native
+            // editors and applications that set OSC 11 own their backdrop.
             if let Some(mut wallpaper) = self.wallpaper {
-                wallpaper.keep &= native_buffer.is_none()
-                    && !terminal.is_alt_buffer()
-                    && terminal.colors.background_override().is_none();
+                wallpaper.keep &=
+                    native_buffer.is_none() && terminal.colors.background_override().is_none();
                 // The adapter is fixed for this renderer's lifetime. Querying
                 // its descriptive strings on every repaint would allocate.
                 if let Some(render) = &self.wgpu_render_state {

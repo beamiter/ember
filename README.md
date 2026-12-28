@@ -57,7 +57,7 @@ Ember 会复核 JVide 自动标题。收到以点开头的文件名、`id_ed2551
 
 移动指针会拨开雪花、带动光晕。打字、滚动和终端持续输出时，壁纸降低刷新率，空闲后恢复。窗口失焦或系统关闭动画时，壁纸暂停运动。Daylight 仍会按分钟更新天空。
 
-默认情况下，Block、Chat、Unified 和 Shell 的工作区会保留较淡的同款背景，跳过欢迎页也生效。取消勾选 **Keep background** 或设置 `workspace_wallpaper = false` 即可仅在欢迎页显示。壁纸在文字和选区下方绘制，不改变终端配色。全屏程序进入备用屏幕或显式指定终端底色时会让出背景。
+默认情况下，Block、Chat、Unified 和 Shell 的工作区会保留较淡的同款背景，跳过欢迎页也生效。取消勾选 **Keep background** 或设置 `workspace_wallpaper = false` 即可仅在欢迎页显示。壁纸在文字和选区下方绘制，不改变终端配色。Codex CLI 等程序进入备用屏幕后，使用默认底色的区域仍能看到壁纸。程序显式指定的 ANSI 彩色底色、反色和选区仍照常绘制。通过 OSC 11 修改整个终端底色时会让出背景。
 
 命令面板还提供 **Toggle workspace wallpaper**、**Next wallpaper** 和 **Previous wallpaper**，分别支持搜索“切换壁纸”“下一张壁纸”“上一张壁纸”。前后切换会启用工作区背景，并记住场景，跳过欢迎页也可使用。**Copy current directory**（“复制当前目录”）按当前聚焦窗格和会话上下文的隐私规则复制目录，并显示结果提示。四项操作不占用默认快捷键，可选命令 ID 为 `wallpaper:toggle`、`wallpaper:next`、`wallpaper:previous`、`edit:copy_directory`。
 

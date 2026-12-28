@@ -12508,77 +12508,93 @@ mod tests {
         }
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(920., 540.));
         for mode in TerminalMode::PRESENTATIONS {
-            let ctx = egui::Context::default();
-            let mut capture = super::super::visual_test_support::OffscreenCapture::default();
-            let mut renderer = crate::ui::TerminalRenderer::new(
-                15.,
-                8.,
-                1.25,
-                config::ScrollbarVisibility::Auto,
-                theme::Theme::default(),
-            );
-            renderer.gpu_rendering = false;
-            renderer.select_presentation(mode);
-            let (cols, rows) = renderer.grid_dimensions(screen.size());
-            let mut terminal = crate::terminal::TerminalState::new(cols, rows);
-            terminal.process_input(b"\x1b]133;A\x07\x1b[36m~/winter\x1b[0m $ \x1b]133;B;jsh_id=check\x07cargo test\r\n\x1b]133;C;jsh_id=check\x07running tests\r\n\x1b[48;2;37;94;80m PASS \x1b[0m  rendering\r\n\x1b]133;D;0;jsh_id=check\x07\r\n\x1b]133;A\x07\x1b[36m~/winter\x1b[0m $ \x1b]133;B;jsh_id=live\x07");
-            let cursor = terminal.get_cursor_pos();
-            for choice in WelcomeTheme::ALL.into_iter().map(Some).chain([None]) {
-                renderer.wallpaper = Some(crate::ui::wallpaper::Wallpaper {
-                    theme: choice.unwrap_or_default(),
-                    keep: choice.is_some(),
-                    welcome_scale: None,
-                });
-                let mut output = ctx.run_ui(
-                    egui::RawInput {
-                        time: Some(2.1),
-                        screen_rect: Some(screen),
-                        ..Default::default()
-                    },
-                    |ui| {
-                        renderer.render_in_rect(
-                            ui,
-                            &mut terminal,
-                            true,
-                            true,
-                            true,
-                            &crate::search::SearchState::default(),
-                            &[],
-                            &None,
-                            screen,
-                        );
-                    },
+            for (alternate, dynamic_background) in [(false, false), (true, false), (true, true)] {
+                let ctx = egui::Context::default();
+                let mut capture = super::super::visual_test_support::OffscreenCapture::default();
+                let mut renderer = crate::ui::TerminalRenderer::new(
+                    15.,
+                    8.,
+                    1.25,
+                    config::ScrollbarVisibility::Auto,
+                    theme::Theme::default(),
                 );
-                let ansi = output
-                    .shapes
-                    .iter()
-                    .position(|s| {
-                        matches!(&s.shape, egui::Shape::Rect(rect)
-                        if rect.fill == egui::Color32::from_rgb(37,94,80))
-                    })
-                    .expect("the program's explicit background must be preserved");
-                let wallpaper_vertices = output.shapes[..ansi]
-                    .iter()
-                    .filter_map(|s| match &s.shape {
-                        egui::Shape::Mesh(mesh) => Some(mesh.vertices.len()),
-                        _ => None,
-                    })
-                    .sum::<usize>();
-                assert_eq!(
-                    wallpaper_vertices > 500,
-                    choice.is_some(),
-                    "{mode:?} {choice:?}"
-                );
-                assert_eq!(terminal.get_cursor_pos(), cursor);
-                if let (Some(path), Some(choice)) = (&snapshots, choice) {
-                    capture.save(
-                        &ctx,
-                        &mut output,
-                        [920, 540],
-                        &path.join(format!("{}-{}.png", mode.label(), choice.as_str())),
+                renderer.gpu_rendering = false;
+                renderer.select_presentation(mode);
+                let (cols, rows) = renderer.grid_dimensions(screen.size());
+                let mut terminal = crate::terminal::TerminalState::new(cols, rows);
+                terminal.process_input(b"\x1b]133;A\x07\x1b[36m~/winter\x1b[0m $ \x1b]133;B;jsh_id=check\x07cargo test\r\n\x1b]133;C;jsh_id=check\x07running tests\r\n\x1b[48;2;37;94;80m PASS \x1b[0m  rendering\r\n\x1b]133;D;0;jsh_id=check\x07\r\n\x1b]133;A\x07\x1b[36m~/winter\x1b[0m $ \x1b]133;B;jsh_id=live\x07");
+                if alternate {
+                    // Codex CLI takes the alternate screen, while retaining the
+                    // default terminal background outside its explicit accents.
+                    terminal.process_input(b"\x1b[?1049h\x1b[2J\x1b[HDefault background\r\n\x1b[48;2;37;94;80m PASS \x1b[0m\r\n");
+                    assert!(terminal.is_alt_buffer_active());
+                }
+                if dynamic_background {
+                    terminal.process_input(b"\x1b]11;rgb:1212/2323/3434\x07");
+                    assert!(terminal.colors.background_override().is_some());
+                }
+                let cursor = terminal.get_cursor_pos();
+                for choice in WelcomeTheme::ALL.into_iter().map(Some).chain([None]) {
+                    renderer.wallpaper = Some(crate::ui::wallpaper::Wallpaper {
+                        theme: choice.unwrap_or_default(),
+                        keep: choice.is_some(),
+                        welcome_scale: None,
+                    });
+                    let mut output = ctx.run_ui(
+                        egui::RawInput {
+                            time: Some(2.1),
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            renderer.render_in_rect(
+                                ui,
+                                &mut terminal,
+                                true,
+                                true,
+                                true,
+                                &crate::search::SearchState::default(),
+                                &[],
+                                &None,
+                                screen,
+                            );
+                        },
                     );
-                } else {
-                    output.textures_delta.clear();
+                    let ansi = output
+                        .shapes
+                        .iter()
+                        .position(|s| {
+                            matches!(&s.shape, egui::Shape::Rect(rect)
+                        if rect.fill == egui::Color32::from_rgb(37,94,80))
+                        })
+                        .expect("the program's explicit background must be preserved");
+                    let wallpaper_vertices = output.shapes[..ansi]
+                        .iter()
+                        .filter_map(|s| match &s.shape {
+                            egui::Shape::Mesh(mesh) => Some(mesh.vertices.len()),
+                            _ => None,
+                        })
+                        .sum::<usize>();
+                    assert_eq!(
+                        wallpaper_vertices > 500,
+                        choice.is_some() && !dynamic_background,
+                        "{mode:?} {choice:?} alternate={alternate} dynamic={dynamic_background}"
+                    );
+                    assert_eq!(terminal.get_cursor_pos(), cursor);
+                    if let (Some(path), Some(choice)) = (&snapshots, choice) {
+                        capture.save(
+                            &ctx,
+                            &mut output,
+                            [920, 540],
+                            &path.join(format!(
+                                "{}-{}-alt{alternate}-osc11{dynamic_background}.png",
+                                mode.label(),
+                                choice.as_str()
+                            )),
+                        );
+                    } else {
+                        output.textures_delta.clear();
+                    }
                 }
             }
         }
