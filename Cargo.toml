@@ -17,11 +17,11 @@ vaapi-dmabuf = ["dep:ash", "dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-
 
 [dependencies]
 # Pin the engine, protocol and media-enabled core to the same Git revision.
-jterm_engine = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "a7abb0a518740cd6cc74fc9d46b409c9a41b1fb8" }
+jterm_engine = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "147ff80852e0f980259fd6b7aeeaee34ef7e8389" }
 companion-host = { version = "0.1.0", path = "vendor/companion-host" }
 libc = "0.2"
-jterm_core = { version = "0.2.0", features = ["terminal-session-actor", "image-viewer", "inline-media-ffmpeg"], git = "https://github.com/beamiter/jterm_core.git", rev = "a7abb0a518740cd6cc74fc9d46b409c9a41b1fb8" }
-jterm_protocol = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "a7abb0a518740cd6cc74fc9d46b409c9a41b1fb8" }
+jterm_core = { version = "0.2.0", features = ["terminal-session-actor", "image-viewer", "inline-media-ffmpeg"], git = "https://github.com/beamiter/jterm_core.git", rev = "147ff80852e0f980259fd6b7aeeaee34ef7e8389" }
+jterm_protocol = { version = "0.1.0", git = "https://github.com/beamiter/jterm_core.git", rev = "147ff80852e0f980259fd6b7aeeaee34ef7e8389" }
 log = "0.4"
 env_logger = "0.11"
 crossbeam-channel = "0.5"
@@ -70,7 +70,7 @@ pollster = "1"
 unicode-normalization = "=0.1.26"
 # Test-only lossless original-production oracle transport.
 flate2 = "=1.1.9"
-jterm_core = { version = "0.2.0", features = ["session-parity-tests", "terminal-session-actor-test-hooks"], git = "https://github.com/beamiter/jterm_core.git", rev = "a7abb0a518740cd6cc74fc9d46b409c9a41b1fb8" }
+jterm_core = { version = "0.2.0", features = ["session-parity-tests", "terminal-session-actor-test-hooks"], git = "https://github.com/beamiter/jterm_core.git", rev = "147ff80852e0f980259fd6b7aeeaee34ef7e8389" }
 criterion = { version = "0.8", features = ["html_reports"] }
 
 [[bench]]
