@@ -318,6 +318,10 @@ const CHINESE_COMMANDS: &[(crate::keybindings::Command, &[&str])] = {
         ),
         (TaskToggle, &["切换任务面板", "智能体任务"]),
         (SidebarToggle, &["切换侧栏", "切换侧边栏"]),
+        (CopyDirectory, &["复制当前目录", "复制工作目录", "复制目录"]),
+        (WallpaperToggle, &["切换壁纸", "切换工作区壁纸"]),
+        (WallpaperNext, &["下一张壁纸", "下一个壁纸"]),
+        (WallpaperPrevious, &["上一张壁纸", "上一个壁纸"]),
         (HelpToggle, &["键盘快捷键", "快捷键帮助"]),
         (RemotePicker, &["连接远程主机", "远程连接"]),
         (RemoteDesktop, &["远程桌面"]),
@@ -1057,6 +1061,30 @@ impl CommandPalette {
                 crate::keybindings::Command::WindowClose,
             ),
             CommandInfo::new(
+                "Copy current directory",
+                CommandCategory::Edit,
+                "Copy the focused session directory using the same privacy and redaction rules as Session context",
+                crate::keybindings::Command::CopyDirectory,
+            ),
+            CommandInfo::new(
+                "Toggle workspace wallpaper",
+                CommandCategory::Window,
+                "Show or hide the current wallpaper behind terminal sessions",
+                crate::keybindings::Command::WallpaperToggle,
+            ),
+            CommandInfo::new(
+                "Next wallpaper",
+                CommandCategory::Window,
+                "Choose the next scene and enable the workspace wallpaper",
+                crate::keybindings::Command::WallpaperNext,
+            ),
+            CommandInfo::new(
+                "Previous wallpaper",
+                CommandCategory::Window,
+                "Choose the previous scene and enable the workspace wallpaper",
+                crate::keybindings::Command::WallpaperPrevious,
+            ),
+            CommandInfo::new(
                 "Toggle Sidebar",
                 CommandCategory::Window,
                 "Show/hide the file tree sidebar",
@@ -1793,7 +1821,7 @@ impl CommandPalette {
                 egui::TextEdit::singleline(&mut self.search_query)
                     .id(id)
                     .hint_text(if self.quick_select.is_some() {
-                        "Filter, e.g. ext:rs line:7-20 col:3…"
+                        "Filter, e.g. tree:src ext:rs line:7…"
                     } else {
                         "Search commands, cat:terminal, id:… or ? for AI"
                     })
@@ -2096,6 +2124,10 @@ impl CommandPalette {
                 for (index, key) in candidates {
                     if preferred.as_ref() == Some(&self.all_commands[index].command) {
                         self.search_results.push((index, i64::MAX));
+                    } else if self.all_commands[index].name.eq_ignore_ascii_case(query) {
+                        // A longer item's description can outscore an exact title
+                        // in Skim. Keep complete titles ahead of fuzzy matches.
+                        self.search_results.push((index, i64::MAX - 1));
                     } else if let Some(score) = key.fuzzy_score(&self.matcher, query) {
                         self.search_results.push((index, score));
                     }
@@ -2182,7 +2214,12 @@ impl CommandPalette {
     // Keep CLI launches and history replacement out of the default Enter
     // action, including when reading recents from an older window.
     fn eligible_for_recents(command: &crate::keybindings::Command) -> bool {
-        !Self::launches_cli(command) && *command != crate::keybindings::Command::UiHistoryReload
+        !Self::launches_cli(command)
+            && !matches!(
+                command,
+                crate::keybindings::Command::UiHistoryReload
+                    | crate::keybindings::Command::CopyDirectory
+            )
     }
 
     fn launches_cli(command: &crate::keybindings::Command) -> bool {
@@ -2263,6 +2300,31 @@ impl Default for CommandPalette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_productivity_actions_are_searchable_in_both_languages() {
+        use crate::keybindings::Command;
+        let mut palette = CommandPalette::new();
+        palette.open();
+        for (query, expected) in [
+            ("Toggle sidebar", Command::SidebarToggle),
+            ("Copy current directory", Command::CopyDirectory),
+            ("复制当前目录", Command::CopyDirectory),
+            ("Toggle workspace wallpaper", Command::WallpaperToggle),
+            ("切换壁纸", Command::WallpaperToggle),
+            ("wallpaper:next", Command::WallpaperNext),
+            ("下一张壁纸", Command::WallpaperNext),
+            ("Previous wallpaper", Command::WallpaperPrevious),
+            ("上一张壁纸", Command::WallpaperPrevious),
+        ] {
+            palette.set_query(query);
+            assert_eq!(palette.get_selected_command(), Some(expected), "{query}");
+        }
+        palette.execute_command(Command::CopyDirectory);
+        assert!(!palette
+            .recent_commands_snapshot()
+            .contains(&Command::CopyDirectory));
+    }
 
     #[test]
     fn quick_select_refresh_retires_gestures_but_keeps_filter_and_editor() {
@@ -4669,6 +4731,10 @@ mod tests {
             Command::ConfigToggle,
             Command::DebugToggle,
             Command::SidebarToggle,
+            Command::CopyDirectory,
+            Command::WallpaperToggle,
+            Command::WallpaperNext,
+            Command::WallpaperPrevious,
             Command::AgentWorkspaceToggle,
             Command::ShowCodexCli,
             #[cfg(unix)]

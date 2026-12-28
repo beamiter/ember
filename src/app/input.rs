@@ -3262,6 +3262,48 @@ impl TerminalApp {
                 self.debug_panel.toggle();
                 self.set_status("Debug overlay toggled");
             }
+            keybindings::Command::CopyDirectory => {
+                if let Some(directory) = self.palette_directory_copy() {
+                    ctx.copy_text(directory);
+                    self.set_status("Copied current directory");
+                } else {
+                    self.set_status("The current directory is unavailable or private");
+                }
+            }
+            command @ (keybindings::Command::WallpaperToggle
+            | keybindings::Command::WallpaperNext
+            | keybindings::Command::WallpaperPrevious) => {
+                match command {
+                    keybindings::Command::WallpaperToggle => {
+                        self.config.workspace_wallpaper = !self.config.workspace_wallpaper
+                    }
+                    keybindings::Command::WallpaperNext => {
+                        self.config.welcome_theme = self.config.welcome_theme.offset(1);
+                        self.config.workspace_wallpaper = true;
+                    }
+                    keybindings::Command::WallpaperPrevious => {
+                        self.config.welcome_theme = self.config.welcome_theme.offset(-1);
+                        self.config.workspace_wallpaper = true;
+                    }
+                    _ => unreachable!(),
+                }
+                self.config_panel.sync_from_config(&self.config);
+                if let Err(error) = self.save_config_now() {
+                    self.set_status(format!("Wallpaper changed, but saving failed: {error}"));
+                } else {
+                    self.set_status(format!(
+                        "{} wallpaper {}",
+                        self.config.welcome_theme.label(),
+                        if self.config.workspace_wallpaper {
+                            "enabled"
+                        } else {
+                            "hidden"
+                        }
+                    ));
+                }
+                self.return_focus_to_terminal(ctx);
+                ctx.request_repaint();
+            }
             keybindings::Command::SidebarToggle => {
                 if self.toggle_reference_navigation_drawer(ctx) {
                     return true;
@@ -3381,6 +3423,15 @@ impl TerminalApp {
             if !self.palette_source_is_current() {
                 self.set_status(
                     "The source pane changed. Reopen the palette in the target terminal.",
+                );
+                return false;
+            }
+        }
+        if command == keybindings::Command::CopyDirectory {
+            self.restore_palette_focus(ctx);
+            if !self.palette_source_is_current() {
+                self.set_status(
+                    "The source pane changed. Reopen the command palette to copy its directory.",
                 );
                 return false;
             }

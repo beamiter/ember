@@ -59,6 +59,9 @@ Ember 会复核 JVide 自动标题。收到以点开头的文件名、`id_ed2551
 
 默认情况下，Block、Chat、Unified 和 Shell 的工作区会保留较淡的同款背景，跳过欢迎页也生效。取消勾选 **Keep background** 或设置 `workspace_wallpaper = false` 即可仅在欢迎页显示。壁纸在文字和选区下方绘制，不改变终端配色。全屏程序进入备用屏幕或显式指定终端底色时会让出背景。
 
+命令面板还提供 **Toggle workspace wallpaper**、**Next wallpaper** 和 **Previous wallpaper**，分别支持搜索“切换壁纸”“下一张壁纸”“上一张壁纸”。前后切换会启用工作区背景，并记住场景，跳过欢迎页也可使用。**Copy current directory**（“复制当前目录”）按当前聚焦窗格和会话上下文的隐私规则复制目录，并显示结果提示。四项操作不占用默认快捷键，可选命令 ID 为 `wallpaper:toggle`、`wallpaper:next`、`wallpaper:previous`、`edit:copy_directory`。
+
+
 Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取路径和行号、网址、命令参数或中文词段。按住第二次点击向两侧拖动，可以整词扩展或缩回选区。
 
 ## 快速查找与命令历史
@@ -1901,6 +1904,8 @@ A displayed path such as `“./monthly report.pdf”` stays in one piece. Use
 Quoted phrases search only the value you would copy, ignoring case. Use
 double quotes, `“”`, `「」` or `『』` and separate terms with spaces. Empty or
 unfinished phrases display `Invalid phrase` and disable copying.
+
+Quick Select 支持按完整目录筛选。用 `parent:src` 只看直接位于 `src` 的文件，用 `tree:src -tree:src/build ext:rs` 检索整棵子树并排除构建目录。也可输入 `目录树：“项目 甲” -父目录：“项目 甲”` 只看下级目录。匹配忽略大小写，保留 `src`、`./src`、`/src` 的区别，不访问磁盘，不改写复制内容。
 
 Use `ext:rs,md` or `后缀：rs、md` to filter paths and URLs by filename.
 For example, `type:path ext:rs -ext:test.rs` excludes files ending in

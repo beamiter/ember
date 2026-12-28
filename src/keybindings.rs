@@ -179,6 +179,11 @@ pub enum Command {
 
     // === 侧边栏 ===
     SidebarToggle,
+    CopyDirectory,
+    WallpaperToggle,
+    WallpaperNext,
+    WallpaperPrevious,
+
     /// Switch the sidebar between Agent Workspace and terminal tabs.
     AgentWorkspaceToggle,
     /// Reveal Codex CLI history in Agent Workspace without resuming a session.
@@ -337,6 +342,11 @@ impl std::fmt::Display for Command {
             Command::ConfigToggle => write!(f, "config:toggle"),
             Command::DebugToggle => write!(f, "debug:toggle"),
             Command::SidebarToggle => write!(f, "sidebar:toggle"),
+            Command::CopyDirectory => write!(f, "edit:copy_directory"),
+            Command::WallpaperToggle => write!(f, "wallpaper:toggle"),
+            Command::WallpaperNext => write!(f, "wallpaper:next"),
+            Command::WallpaperPrevious => write!(f, "wallpaper:previous"),
+
             Command::AgentWorkspaceToggle => write!(f, "agent_workspace:toggle"),
             Command::ShowCodexCli => write!(f, "agent_workspace:codex"),
             Command::ShowCodexIde => write!(f, "codex_ide:show"),
@@ -471,6 +481,11 @@ impl std::str::FromStr for Command {
             "config:toggle" => Ok(Command::ConfigToggle),
             "debug:toggle" => Ok(Command::DebugToggle),
             "sidebar:toggle" => Ok(Command::SidebarToggle),
+            "edit:copy_directory" => Ok(Command::CopyDirectory),
+            "wallpaper:toggle" => Ok(Command::WallpaperToggle),
+            "wallpaper:next" => Ok(Command::WallpaperNext),
+            "wallpaper:previous" => Ok(Command::WallpaperPrevious),
+
             "agent_workspace:toggle" => Ok(Command::AgentWorkspaceToggle),
             "agent_workspace:codex" => Ok(Command::ShowCodexCli),
             "codex_ide:show" => Ok(Command::ShowCodexIde),
@@ -948,6 +963,21 @@ impl Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_productivity_commands_are_opt_in_bindings() {
+        let defaults = KeyBindings::default_bindings();
+        for (id, expected) in [
+            ("edit:copy_directory", Command::CopyDirectory),
+            ("wallpaper:toggle", Command::WallpaperToggle),
+            ("wallpaper:next", Command::WallpaperNext),
+            ("wallpaper:previous", Command::WallpaperPrevious),
+        ] {
+            assert_eq!(id.parse::<Command>().unwrap(), expected);
+            assert_eq!(expected.to_string(), id);
+            assert!(defaults.pretty_bindings_for(id).is_empty());
+        }
+    }
 
     #[test]
     fn quick_select_uses_the_family_chord_and_round_trips() {

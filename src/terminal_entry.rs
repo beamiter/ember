@@ -144,15 +144,6 @@ pub(crate) fn preview_theme(
         .unwrap_or(current)
 }
 
-fn move_theme(theme: WelcomeTheme, step: isize) -> WelcomeTheme {
-    let themes = WelcomeTheme::ALL;
-    let index = themes
-        .iter()
-        .position(|item| *item == theme)
-        .unwrap_or_default();
-    themes[(index as isize + step).rem_euclid(themes.len() as isize) as usize]
-}
-
 fn theme_picker(
     ui: &mut egui::Ui,
     area: Rect,
@@ -211,13 +202,9 @@ fn theme_picker(
     ui.ctx()
         .data_mut(|data| data.insert_temp(picker_id(), (response.id, arrow.id, popup)));
     let items = WelcomeTheme::ALL;
-    let index = items
-        .iter()
-        .position(|theme| *theme == current)
-        .unwrap_or_default();
     if arrow.clicked() {
         arrow.surrender_focus();
-        return Some(Action::SetWelcomeTheme(items[(index + 1) % items.len()]));
+        return Some(Action::SetWelcomeTheme(current.offset(1)));
     }
     if !ui.is_enabled() {
         return None;
@@ -269,10 +256,10 @@ fn theme_picker(
                         return false;
                     }
                     preview = match key {
-                        Key::ArrowLeft => move_theme(preview, -1),
-                        Key::ArrowRight => move_theme(preview, 1),
-                        Key::ArrowUp => move_theme(preview, -4),
-                        Key::ArrowDown => move_theme(preview, 4),
+                        Key::ArrowLeft => preview.offset(-1),
+                        Key::ArrowRight => preview.offset(1),
+                        Key::ArrowUp => preview.offset(-4),
+                        Key::ArrowDown => preview.offset(4),
                         Key::Home => items[0],
                         Key::End => items[items.len() - 1],
                         Key::Enter => {

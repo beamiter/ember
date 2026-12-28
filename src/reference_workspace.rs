@@ -340,6 +340,37 @@ pub(crate) fn chrome_style(ui: &mut egui::Ui, scale: f32) {
 }
 
 impl TerminalApp {
+    pub(crate) fn palette_directory_copy(&self) -> Option<String> {
+        if self.reference_private_title() {
+            return None;
+        }
+        let session = self
+            .session_manager
+            .sessions()
+            .get(self.session_manager.active_index())?;
+        let reported = session.terminal.lock().current_working_dir.clone();
+        let directory = reported.or_else(|| {
+            (session.purpose == crate::session::SessionPurpose::Interactive
+                && session.shell.shell_program().is_some())
+            .then(|| jterm_core::process::process_cwd(session.get_shell_pid()))
+            .flatten()
+        })?;
+        if directory.is_empty()
+            || directory.len() > 4096
+            || !std::path::Path::new(&directory).is_absolute()
+            || crate::review_text::contains_spoofing_or_replacement(&directory)
+            || directory.chars().any(char::is_control)
+        {
+            return None;
+        }
+        Some(inspector_context_text(
+            &directory,
+            false,
+            self.config.ai_redact_secrets,
+            4096,
+        ))
+    }
+
     fn reference_private_title(&self) -> bool {
         self.tabs.flags(self.tabs.active_index()).private_title
     }
