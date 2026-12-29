@@ -6,6 +6,7 @@
 )]
 mod tab_scope;
 use fuzzy_matcher::{skim::SkimMatcherV2, FuzzyMatcher};
+use std::borrow::Cow;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TabTarget {
@@ -50,25 +51,6 @@ impl TabChoice {
             active,
         })
     }
-
-    fn score(&self, scope: &tab_scope::TabScope<'_>, matcher: &SkimMatcherV2) -> Option<i64> {
-        if !scope.matches(
-            self.pinned,
-            self.marked,
-            self.target.private,
-            self.active,
-            self.target.members.len(),
-        ) {
-            return None;
-        }
-        if scope.title.is_empty() {
-            return Some(0);
-        }
-        if self.title.eq_ignore_ascii_case(scope.title) {
-            return Some(i64::MAX);
-        }
-        matcher.fuzzy_match(&self.title, scope.title)
-    }
 }
 
 pub(crate) struct TabPicker {
@@ -93,25 +75,20 @@ impl TabPicker {
     pub(crate) fn filter(&mut self, query: &str) {
         self.results.clear();
         self.error = None;
-        if jterm_core::review_input::contains_visual_spoofing(query) {
-            self.error = Some("Remove unsupported characters from the tab search");
-            return;
-        }
-        let scope = match tab_scope::TabScope::parse(query) {
-            Ok(scope) => scope,
+        let search = match TabSearch::parse(query) {
+            Ok(search) => search,
             Err(error) => {
                 self.error = Some(error);
                 return;
             }
         };
-        let matcher = matcher(scope.title);
         self.results.extend(
             self.entries
                 .iter()
                 .enumerate()
-                .filter_map(|(index, row)| row.score(&scope, &matcher).map(|score| (index, score))),
+                .filter_map(|(index, row)| search.score(row).map(|score| (index, score))),
         );
-        if !scope.title.is_empty() {
+        if !search.scope.title.is_empty() {
             self.results
                 .sort_unstable_by_key(|&(index, score)| (std::cmp::Reverse(score), index));
         }
@@ -140,11 +117,87 @@ impl TabPicker {
     }
 }
 
-fn matcher(title: &str) -> SkimMatcherV2 {
-    // Bound fuzzy work while retaining full-title membership on long queries.
-    SkimMatcherV2::default()
-        .smart_case()
-        .element_limit((64 * 1024 / title.len().max(1)).max(1) * 2)
+struct TabSearch<'a> {
+    scope: tab_scope::TabScope<'a>,
+    fuzzy: SkimMatcherV2,
+    folded: Cow<'a, str>,
+    smart_case: bool,
+}
+
+// Fold per scalar so the same letter matches at any position, including
+// both forms of Greek sigma. Neither the displayed title nor its id changes.
+fn lowercase(text: &str) -> Cow<'_, str> {
+    // ASCII case is already handled by Skim. Avoid an allocation for
+    // uncased text (for example, Chinese titles) and unchanged queries.
+    if text.is_ascii()
+        || !text
+            .chars()
+            .any(|c| !c.is_ascii() && (c == 'ς' || c.to_lowercase().next() != Some(c)))
+    {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        text.chars()
+            .flat_map(char::to_lowercase)
+            .map(|ch| if ch == 'ς' { 'σ' } else { ch })
+            .collect(),
+    )
+}
+
+impl<'a> TabSearch<'a> {
+    fn parse(query: &'a str) -> Result<Self, &'static str> {
+        if jterm_core::review_input::contains_visual_spoofing(query) {
+            return Err("Remove unsupported characters from the tab search");
+        }
+        let scope = tab_scope::TabScope::parse(query)?;
+        let query = scope.title;
+        // Bound fuzzy work while retaining full-title membership on long queries.
+        Ok(Self {
+            scope,
+            fuzzy: SkimMatcherV2::default()
+                .smart_case()
+                .element_limit((64 * 1024 / query.len().max(1)).max(1) * 2),
+            folded: lowercase(query),
+            smart_case: query.chars().any(char::is_uppercase),
+        })
+    }
+
+    fn score(&self, row: &TabChoice) -> Option<i64> {
+        if !self.scope.matches(
+            row.pinned,
+            row.marked,
+            row.target.private,
+            row.active,
+            row.target.members.len(),
+        ) {
+            return None;
+        }
+        let title = &row.title;
+        let query = self.scope.title;
+        if query.is_empty() {
+            return Some(0);
+        }
+        if title.eq_ignore_ascii_case(query) {
+            return Some(i64::MAX);
+        }
+        // Preserve Skim's existing camel-case scores. Skim only folds
+        // ASCII, so retry Unicode misses on a lowercase search key.
+        let score = self.fuzzy.fuzzy_match(title, query);
+        if score.is_some() || (title.is_ascii() && query.is_ascii()) {
+            return score;
+        }
+        let folded = lowercase(title);
+        if matches!(folded, Cow::Borrowed(_)) && matches!(self.folded, Cow::Borrowed(_)) {
+            return None;
+        }
+        if folded.eq_ignore_ascii_case(&self.folded) {
+            return Some(i64::MAX);
+        }
+        if self.smart_case {
+            return None;
+        }
+        self.fuzzy.fuzzy_match(&folded, &self.folded)
+    }
 }
 
 /// Resolve the original tab membership again after close, split or pinning.
@@ -154,15 +207,11 @@ pub(crate) fn resolve_target(
     query: &str,
     current: &[TabChoice],
 ) -> Option<usize> {
-    let scope = tab_scope::TabScope::parse(query).ok()?;
-    if jterm_core::review_input::contains_visual_spoofing(query) {
-        return None;
-    }
-    let matcher = matcher(scope.title);
+    let search = TabSearch::parse(query).ok()?;
     let mut matches = current
         .iter()
         .enumerate()
-        .filter(|(_, row)| row.target == *target && row.score(&scope, &matcher).is_some());
+        .filter(|(_, row)| row.target == *target && search.score(row).is_some());
     let first = matches.next()?.1.index;
     matches.next().is_none().then_some(first)
 }
@@ -247,5 +296,62 @@ mod tests {
         unpinned.pinned = false;
         assert_eq!(resolve_target(&target, "is:pinned", &[unpinned]), None);
         assert_eq!(resolve_target(&target, "beta", &[b.clone(), b]), None);
+    }
+    #[test]
+    fn unicode_tab_titles_share_search_and_confirmation_case_handling() {
+        let mut tab = choice("work", "РЕПОЗИТОРИЙ", false, true, false, false);
+        tab.index = 4;
+        let mut picker = TabPicker::new(vec![
+            choice("other", "репозиторий backup", false, true, false, false),
+            tab.clone(),
+            choice("private", "РЕПОЗИТОРИЙ", true, true, false, false),
+        ]);
+        for query in ["is:pinned репозиторий", "状态：置顶 标题：репозиторий"]
+        {
+            picker.filter(query);
+            assert_eq!(picker.len(), 2);
+            assert_eq!(picker.selected(0), Some(&tab));
+            assert_eq!(
+                resolve_target(&tab.target, query, std::slice::from_ref(&tab)),
+                Some(4)
+            );
+        }
+        tab.pinned = false;
+        assert_eq!(
+            resolve_target(
+                &tab.target,
+                "is:pinned репозиторий",
+                std::slice::from_ref(&tab)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn lowercase_fuzzy_matches_leave_display_text_and_smart_case_intact() {
+        for (title, query, matched) in [
+            ("仓库 ÉDIT", "仓库 édi", true),
+            ("Öffnen", "öfn", true),
+            ("ΑΘΗΝΑ", "αθα", true),
+            ("ΣΙΣΥΦΟΣ", "σισυφος", true),
+            ("отчет", "ОТЧЕТ", true),
+            ("отчет", "ОТЧ", false),
+            ("Édit", "éD", false),
+            ("Édit", "edit", false),
+            ("Build", "bU", false),
+        ] {
+            let tab = choice("work", title, false, false, false, false);
+            let mut picker = TabPicker::new(vec![tab.clone()]);
+            picker.filter(query);
+            assert_eq!(
+                picker.selected(0),
+                matched.then_some(&tab),
+                "{title}: {query}"
+            );
+            assert_eq!(
+                resolve_target(&tab.target, query, std::slice::from_ref(&tab)).is_some(),
+                matched
+            );
+        }
     }
 }

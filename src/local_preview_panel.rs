@@ -396,7 +396,7 @@ enum PreviewShortcut {
     GoToPage,
     Reload,
     OpenDefault,
-    Step { previous: bool },
+    Step { previous: bool, offset: isize },
 }
 
 pub struct LocalPreviewPanel {
@@ -440,6 +440,8 @@ pub struct LocalPreviewPanel {
     outline_open: bool,
     checkerboard: bool,
     copied_feedback: Option<(&'static str, Instant)>,
+    // Find keeps its draft across pages, but never across file openings.
+    opening_revision: u64,
     content_revision: u64,
 }
 
@@ -483,6 +485,7 @@ impl Default for LocalPreviewPanel {
             outline_open: false,
             checkerboard: true,
             copied_feedback: None,
+            opening_revision: 0,
             content_revision: 0,
         }
     }
@@ -778,12 +781,19 @@ impl LocalPreviewPanel {
                     (target != page.index || self.reading_current_content()).then_some(target);
                 return true;
             }
-            _ if !control_focused || self.reading_current_content() => return false,
+            // A confirmed Codex inspector keeps ownership after a page
+            // button or text selection, until focus returns to the terminal.
+            _ if !control_focused && !self.can_open_default() => return false,
             egui::Key::F if command && text => PreviewShortcut::Find,
             egui::Key::G if command && text => PreviewShortcut::GoToLine,
-            egui::Key::F3 if self.find_open && (modifiers.is_none() || modifiers.shift_only()) => {
+            egui::Key::F3
+                if self.find_open
+                    && !self.markdown_rendered
+                    && (modifiers.is_none() || modifiers.shift_only()) =>
+            {
                 PreviewShortcut::Step {
                     previous: modifiers.shift,
+                    offset: 0,
                 }
             }
             _ => return false,
@@ -799,11 +809,19 @@ impl LocalPreviewPanel {
         {
             return true;
         }
-        if self
-            .pending_shortcut
-            .is_none_or(|(pending, _)| pending != frame)
-        {
-            self.pending_shortcut = Some((frame, shortcut));
+        match &mut self.pending_shortcut {
+            Some((pending, first)) if *pending == frame => {
+                // The first step anchors at the selected line. Subsequent
+                // steps navigate the match list, even after a reversal.
+                if let (
+                    PreviewShortcut::Step { offset, .. },
+                    PreviewShortcut::Step { previous, .. },
+                ) = (first, shortcut)
+                {
+                    *offset = offset.saturating_add(if previous { -1 } else { 1 });
+                }
+            }
+            slot => *slot = Some((frame, shortcut)),
         }
         true
     }
@@ -843,6 +861,7 @@ impl LocalPreviewPanel {
     pub fn close(&mut self) {
         // Keep the receiver until completion so a blocked read still holds the worker slot.
         self.content_revision = self.content_revision.wrapping_add(1);
+        self.opening_revision = self.content_revision;
         self.visible = false;
         self.owns_escape = false;
         self.pending_shortcut = None;
@@ -930,6 +949,8 @@ impl LocalPreviewPanel {
                     // Update the visible page and its viewport only on success.
                     self.content_revision = self.content_revision.wrapping_add(1);
                     self.selected_line = None;
+                    // Equal offsets on different pages are unrelated hits.
+                    self.matches.clear_active();
                     self.line_input.clear();
                     self.line_error = None;
                     self.seek_pending = false;
@@ -1184,7 +1205,7 @@ impl LocalPreviewPanel {
         let focus_line_shortcut = matches!(shortcut, Some(PreviewShortcut::GoToLine));
         let trigger_reload = matches!(shortcut, Some(PreviewShortcut::Reload));
         let step_shortcut = shortcut.and_then(|shortcut| match shortcut {
-            PreviewShortcut::Step { previous } => Some(previous),
+            PreviewShortcut::Step { previous, offset } => Some((previous, offset)),
             _ => None,
         });
         if focus_find_shortcut || focus_line_shortcut {
@@ -1223,14 +1244,7 @@ impl LocalPreviewPanel {
                     if matches!(shortcut, Some(PreviewShortcut::GoToPage)) {
                         // DragValue keeps the uncommitted text private. TextEdit
                         // clamps the selection to that draft's actual length.
-                        page.request_focus();
-                        let mut state = egui::TextEdit::load_state(ui.ctx(), page.id).unwrap_or_default();
-                        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                            egui::text::CCursor::default(),
-                            egui::text::CCursor::new(usize::MAX),
-                        )));
-                        state.store(ui.ctx(), page.id);
-                        ui.ctx().request_repaint();
+                        focus_preview_input(&page, usize::MAX);
                     }
                     crate::ui::remember_inspector_control(ui, &page);
                 });
@@ -1721,7 +1735,7 @@ impl LocalPreviewPanel {
         lang: Language,
         focus_find_shortcut: bool,
         focus_line_shortcut: bool,
-        step_shortcut: Option<bool>,
+        step_shortcut: Option<(bool, isize)>,
     ) {
         let Some(text) = &self.text else {
             return;
@@ -1734,21 +1748,29 @@ impl LocalPreviewPanel {
         let mut jump = false;
         let mut focus_find = focus_find_shortcut;
         ui.horizontal_wrapped(|ui| {
-            let input = ui.add(
-                egui::TextEdit::singleline(&mut self.line_input)
-                    .hint_text("Line")
-                    .char_limit(10)
-                    .desired_width(57.0),
-            );
+            let (input, composing) = crate::edit_guard::field(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.line_input)
+                        .id_salt(("local_preview_line", self.content_revision))
+                        .hint_text("Line")
+                        .char_limit(10)
+                        .desired_width(57.0),
+                )
+            });
             crate::ui::remember_inspector_control(ui, &input);
-            if focus_line_shortcut {
-                input.request_focus();
+            if focus_line_shortcut && !composing {
+                focus_preview_input(&input, self.line_input.chars().count());
             }
-            let button = ui.button("Go to line");
+            let button = ui.button("Go to line").on_hover_text("Go to line (Ctrl+G)");
             crate::ui::remember_inspector_control(ui, &button);
-            jump = button.clicked()
-                || (input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)));
-            let find = ui.toggle_value(&mut self.find_open, "Find");
+            jump = !composing
+                && crate::edit_guard::window_focused(ui.ctx())
+                && (button.clicked()
+                    || (input.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter))));
+            let find = ui
+                .toggle_value(&mut self.find_open, "Find")
+                .on_hover_text("Find on this page (Ctrl+F)");
             crate::ui::remember_inspector_control(ui, &find);
             focus_find |= find.clicked() && self.find_open;
         });
@@ -1767,17 +1789,21 @@ impl LocalPreviewPanel {
         if self.find_open {
             let step = ui
                 .horizontal_wrapped(|ui| {
-                    let input = ui
-                        .add(
+                    let (input, composing) = crate::edit_guard::field(ui, |ui| {
+                        ui.add(crate::edit_guard::query_widget(
                             egui::TextEdit::singleline(&mut self.find_query)
+                                .id_salt(("local_preview_find", self.opening_revision))
                                 .hint_text("Find text")
                                 .char_limit(256)
                                 .desired_width(96.0),
+                        ))
+                        .on_hover_text(
+                            "Find on this page · Enter for next · Shift+Enter for previous",
                         )
-                        .on_hover_text("Search literal text (Enter: next, Shift+Enter: prev)");
+                    });
                     crate::ui::remember_inspector_control(ui, &input);
-                    if focus_find {
-                        input.request_focus();
+                    if focus_find && !composing {
+                        focus_preview_input(&input, self.find_query.chars().count());
                     }
                     let mut match_case = !self.ignore_case;
                     let case = ui.checkbox(&mut match_case, "Match case");
@@ -1796,7 +1822,8 @@ impl LocalPreviewPanel {
                             self.whole_word,
                         );
                     }
-                    let available = !self.matches.is_empty();
+                    let can_step = !composing && crate::edit_guard::window_focused(ui.ctx());
+                    let available = can_step && !self.matches.is_empty();
                     let previous = ui
                         .add_enabled(available, egui::Button::new("Prev"))
                         .on_hover_text("Previous match (Shift+F3)");
@@ -1808,22 +1835,24 @@ impl LocalPreviewPanel {
                     }
                     let (enter, shift) =
                         ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.shift));
-                    if previous.clicked() {
-                        Some(true)
+                    if !can_step {
+                        None
+                    } else if previous.clicked() {
+                        Some((true, 0))
                     } else if next.clicked() {
-                        Some(false)
+                        Some((false, 0))
                     } else if input.lost_focus() && enter {
                         // Keep focus in Find box so repeated Enter steps smoothly through matches.
                         input.request_focus();
-                        Some(shift)
+                        Some((shift, 0))
                     } else {
                         step_shortcut
                     }
                 })
                 .inner;
-            if let Some(hit) =
-                step.and_then(|previous| self.matches.step(self.selected_line, previous))
-            {
+            if let Some(hit) = step.and_then(|(previous, offset)| {
+                self.matches.step_by(self.selected_line, previous, offset)
+            }) {
                 self.selected_line = Some(hit.line);
                 self.line_input = hit.line.to_string();
                 self.location = None;
@@ -2019,6 +2048,7 @@ impl LocalPreviewPanel {
             });
         if let Some(row) = clicked_row {
             self.selected_line = Some(row);
+            self.matches.clear_active();
             self.line_input = row.to_string();
             self.location = None;
             self.line_error = None;
@@ -2456,6 +2486,19 @@ fn display_path(path: &Path) -> String {
         .map(str::to_owned)
         .unwrap_or_else(|| format!("{:?}", path.as_os_str()));
     jterm_core::review_input::safe_inline_display(&value, 32 * 1024)
+}
+
+fn focus_preview_input(input: &egui::Response, len: usize) {
+    input.request_focus();
+    let mut state = egui::TextEdit::load_state(&input.ctx, input.id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::default(),
+            egui::text::CCursor::new(len),
+        )));
+    state.store(&input.ctx, input.id);
+    input.ctx.request_repaint();
 }
 
 fn location_label(location: &SourceLocation) -> String {
@@ -3253,6 +3296,191 @@ mod tests {
         }
         result
     }
+    fn find_panel() -> LocalPreviewPanel {
+        let source = "界abc 界abc\nno hit\n界abc\n界abc";
+        let mut panel = LocalPreviewPanel {
+            visible: true,
+            session_id: "owner".into(),
+            path: PathBuf::from("/tmp/preview.txt"),
+            text: Some(PreviewText::new(source.into(), Language::Plain)),
+            find_open: true,
+            find_query: "界abc".into(),
+            ..Default::default()
+        };
+        panel.matches.update(source, &panel.find_query, true);
+        panel
+    }
+
+    fn preview_key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn preview_find_bursts_match_separate_frames_in_both_directions() {
+        use egui::{Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut panel = find_panel();
+        panel.selected_line = Some(2);
+        let next = preview_key(Key::F3, Modifiers::NONE);
+        let prev = preview_key(Key::F3, Modifiers::SHIFT);
+        assert!(!panel.route_shortcut(&next, 0, false));
+        assert!(!panel.route_shortcut(&preview_key(Key::F3, Modifiers::CTRL), 0, true));
+        for (keys, line, start) in [
+            (vec![&prev, &next], 3, 0),
+            (vec![&next, &next, &next], 1, 7),
+            (vec![&prev, &prev, &next], 1, 0),
+            (vec![&prev, &prev], 3, 0),
+        ] {
+            for event in keys {
+                assert!(panel.route_shortcut(event, ctx.cumulative_frame_nr(), true));
+            }
+            frame(&mut panel, &ctx, "owner", vec![]);
+            let hit = panel.matches.active().unwrap();
+            assert_eq!((hit.line, hit.start), (line, start));
+            assert_eq!(panel.selected_line, Some(line));
+        }
+        // A hidden inspector must not replay keys from an earlier frame.
+        assert!(panel.route_shortcut(&next, ctx.cumulative_frame_nr(), true));
+        frame(&mut panel, &ctx, "other", vec![]);
+        frame(&mut panel, &ctx, "owner", vec![]);
+        assert_eq!(panel.matches.status(), "Match 3 of 4");
+    }
+
+    #[test]
+    fn preview_find_and_line_start_clean_after_closing_with_an_ime_draft() {
+        use egui::{Event, ImeEvent, Key, Modifiers};
+
+        for (key, value) in [(Key::F, "hit"), (Key::G, "3")] {
+            let ctx = egui::Context::default();
+            let mut panel = find_panel();
+            let focus = |panel: &mut LocalPreviewPanel| {
+                assert!(panel.route_shortcut(
+                    &preview_key(key, Modifiers::CTRL),
+                    ctx.cumulative_frame_nr(),
+                    true,
+                ));
+                frame(panel, &ctx, "owner", vec![]);
+                ctx.memory(|memory| memory.focused()).unwrap()
+            };
+            let first = focus(&mut panel);
+            frame(
+                &mut panel,
+                &ctx,
+                "owner",
+                vec![Event::Ime(ImeEvent::Preedit {
+                    text: "文".into(),
+                    active_range_chars: None,
+                })],
+            );
+            assert!(crate::edit_guard::has_preedit(&ctx, first));
+
+            // Reopen the same path before the IME sends a commit or cancel.
+            panel.close();
+            ctx.memory_mut(|memory| memory.stop_text_input());
+            frame(&mut panel, &ctx, "owner", vec![]);
+            panel.present("owner".into(), std::path::Path::new("/tmp/preview.txt"));
+            panel.text = find_panel().text;
+            let reopened = focus(&mut panel);
+            assert!(!crate::edit_guard::has_preedit(&ctx, reopened));
+            frame(&mut panel, &ctx, "owner", vec![Event::Text(value.into())]);
+            assert_eq!(
+                if key == Key::F {
+                    &panel.find_query
+                } else {
+                    &panel.line_input
+                },
+                value,
+            );
+        }
+    }
+
+    #[test]
+    fn preview_find_starts_each_page_without_skipping_its_first_match() {
+        let ctx = egui::Context::default();
+        let mut panel = find_panel();
+        let page = |index| DocumentPage {
+            rendered: true,
+            index,
+            count: 2,
+            label: "Log".to_owned(),
+        };
+        panel.page = Some(page(0));
+        panel.matches.step(None, false);
+        panel.selected_line = Some(1);
+        let deliver = |index, panel: &mut LocalPreviewPanel| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            panel.pending = Some((panel.content_revision, rx));
+            tx.send(Ok(LoadedPreview {
+                page: Some(page(index)),
+                path: panel.path.clone(),
+                location: None,
+                remote: None,
+                content: crate::local_preview::PreviewContent::Text(
+                    "界abc here\n界abc there".into(),
+                ),
+            }))
+            .unwrap();
+            panel.poll(&ctx);
+        };
+        deliver(0, &mut panel);
+        assert_eq!(panel.matches.status(), "Match 1 of 2");
+        deliver(1, &mut panel);
+        assert_eq!(panel.matches.status(), "2 matches");
+        assert_eq!(panel.matches.step(None, false).unwrap().line, 1);
+    }
+
+    #[test]
+    fn preview_find_shortcuts_follow_the_active_inspector_and_do_not_replay() {
+        let mut panel = find_panel();
+        panel.origin = Origin::VerifiedCodexFile;
+        panel.last_request = Some(ReadTarget::exact(panel.path.clone()));
+        let key = preview_key(egui::Key::F, egui::Modifiers::CTRL);
+        let step = preview_key(egui::Key::F3, egui::Modifiers::NONE);
+        panel.set_escape_owner(true);
+        assert!(panel.route_shortcut(&key, 0, false));
+        assert!(matches!(
+            panel.pending_shortcut.take(),
+            Some((0, PreviewShortcut::Find))
+        ));
+        let (_tx, rx) = mpsc::sync_channel(1);
+        panel.pending = Some((panel.content_revision, rx));
+        assert!(panel.route_shortcut(&step, 1, true));
+        assert!(panel.pending_shortcut.is_none());
+        panel.set_escape_owner(false);
+        assert!(!panel.route_shortcut(&key, 2, false));
+        assert!(!panel.route_shortcut(&step, 2, false));
+    }
+
+    #[test]
+    fn preview_find_and_line_shortcuts_replace_the_previous_value() {
+        let ctx = egui::Context::default();
+        let mut panel = find_panel();
+        panel.line_input = "1".to_string();
+        for (key, replacement) in [(egui::Key::F, "hit"), (egui::Key::G, "3")] {
+            assert!(panel.route_shortcut(
+                &preview_key(key, egui::Modifiers::CTRL),
+                ctx.cumulative_frame_nr(),
+                true
+            ));
+            frame(&mut panel, &ctx, "owner", vec![]);
+            frame(
+                &mut panel,
+                &ctx,
+                "owner",
+                vec![egui::Event::Text(replacement.into())],
+            );
+        }
+        assert_eq!(panel.find_query, "hit");
+        assert_eq!(panel.matches.status(), "1 match");
+        assert_eq!(panel.line_input, "3");
+    }
+
     #[test]
     fn egui_find_reveals_the_second_occurrence_and_copies_the_source_line() {
         let line = format!("界needle {} NEEDLE", "x".repeat(240));

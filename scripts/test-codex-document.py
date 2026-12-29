@@ -252,6 +252,53 @@ class Documents(unittest.TestCase):
         self.assertEqual(decode("records", "tsv", tsv)[0], 1)
         self.assertEqual(decode("records", "csv", b"")[0], 1)
 
+    def test_csv_separator_directives_keep_real_headers_and_logical_rows(self):
+        for sep, marker, encoding, newline in (
+            (";", "sep=;", "utf-8-sig", "\r\n"),
+            (",", "SEP=,", "utf-16", "\n"),
+            ("\t", "sep=\t", "gb18030", "\r"),
+            ("|", '"sep=|"', "utf-8", "\r\n"),
+        ):
+            with self.subTest(marker=marker):
+                raw = marker + newline + f"ID{sep}备注" + newline
+                raw += "".join(f'{i}{sep}"a,b;{sep}行\n{i}"{newline}' for i in range(1, 401))
+                data = raw.encode(encoding)
+                pages, label, body = decode("records", "csv", data, 1)
+                self.assertEqual(pages, 2)
+                self.assertIn("201–400 / 400", label)
+                lines = body.splitlines()
+                self.assertEqual([v.strip() for v in lines[0].split("│")], ["ID", "备注"])
+                self.assertEqual([int(line.split("│")[0]) for line in lines[2:]], list(range(201, 401)))
+                self.assertIn("行 ↵ 400", lines[-1])
+                with self.assertRaises(subprocess.CalledProcessError) as stale:
+                    decode("records", "csv", data, 2)
+                self.assertEqual(stale.exception.returncode, 42)
+
+    def test_csv_declared_pipe_preserves_wide_columns_and_rejects_incomplete_writes(self):
+        raw = "sep=|\n" + "|".join(f"C{i}" for i in range(1, 18)) + "\n"
+        raw += "a|" + "|" * 15 + "end\n"
+        pages, label, body = decode("records", "csv", raw.encode(), 1)
+        self.assertEqual(pages, 2)
+        self.assertIn("cols 17–17 / 17 + col 1", label)
+        self.assertEqual(body.splitlines(), ["C1 │ C17", "───┼────", "a  │ end"])
+        for page in (0, 2):
+            with self.assertRaises(subprocess.CalledProcessError) as invalid:
+                decode("records", "csv", (raw + 'b|"unfinished').encode(), page)
+            self.assertNotEqual(invalid.exception.returncode, 42)
+
+    def test_csv_separator_lookalikes_remain_data(self):
+        for ext, data, first in (
+            ("csv", b'"sep=;"\n"foo;bar"\n', "sep=;"),
+            ("csv", b'sep=;,label\n1,A\n', "sep=;"),
+            ("csv", b"sep=|\n", "sep=|"),
+            ("csv", b"ID;Note\nsep=;\n1;hello\n", "ID"),
+            ("tsv", b"sep=;\nA;B\n", "sep=;"),
+        ):
+            with self.subTest(ext=ext, data=data):
+                body = decode("records", ext, data)[2]
+                self.assertTrue(body.startswith(first), body)
+                self.assertIn("sep=", body)
+
     def test_ambiguous_decimal_commas_do_not_create_a_phantom_page(self):
         raw = "SKU;Price,EUR;Description,EN\n"
         raw += "".join(f"{i};4,99;red, small\n" for i in range(1, 400))

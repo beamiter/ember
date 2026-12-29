@@ -11550,6 +11550,103 @@ mod tests {
     }
 
     #[test]
+    fn preview_find_in_excel_csv_uses_the_declared_columns_and_repeated_keys() {
+        use egui::{Event, Key, Modifiers};
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::apply_theme_visuals(&ctx, &theme::Theme::default());
+        let path = std::env::temp_dir().join(format!("pipeline-{}.csv", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &path,
+            "sep=|\r\nStage|Status|Duration\r\nCompile|Ready|13 s\r\nLint|Running|2 s\r\nUnit tests|Ready|28 s\r\nPackage|Queued|-\r\nDesktop|Ready|16 s\r\n",
+        )
+        .unwrap();
+        let mut panel = crate::local_preview_panel::LocalPreviewPanel::default();
+        panel.open_codex_file("owner".into(), path.clone());
+        let key = |key, modifiers| Event::Key {
+            key,
+            modifiers,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            panel.poll(&ctx);
+            if panel.route_shortcut(
+                &key(Key::F, Modifiers::CTRL),
+                ctx.cumulative_frame_nr(),
+                false,
+            ) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "preview did not open");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::fs::remove_file(&path).unwrap();
+
+        let destination = std::env::var_os("EMBER_UI_SNAPSHOT_DIR").map(std::path::PathBuf::from);
+        let mut capture = super::super::visual_test_support::OffscreenCapture::default();
+        let mut draw = |panel: &mut crate::local_preview_panel::LocalPreviewPanel,
+                        events,
+                        name: &str| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640.0, 430.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| panel.show(ui));
+                },
+            );
+            if let Some(dir) = &destination {
+                std::fs::create_dir_all(dir).unwrap();
+                capture.save(
+                    &ctx,
+                    &mut output,
+                    [640, 430],
+                    &dir.join(format!("preview-{name}.png")),
+                );
+            } else {
+                output.textures_delta.clear();
+            }
+            output
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .into_iter()
+                .filter_map(|(_, node)| node.label().or_else(|| node.value()).map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        draw(&mut panel, vec![], "open");
+        let labels = draw(&mut panel, vec![Event::Text("Ready".into())], "query");
+        assert!(labels.iter().any(|s| s == "3 matches"), "{labels:?}");
+        assert!(
+            labels
+                .iter()
+                .any(|s| s.contains("Stage") && s.contains('│')),
+            "{labels:?}"
+        );
+        assert!(!labels.iter().any(|s| s.contains("sep=|")));
+        for _ in 0..2 {
+            assert!(panel.route_shortcut(
+                &key(Key::F3, Modifiers::NONE),
+                ctx.cumulative_frame_nr(),
+                true
+            ));
+        }
+        let labels = draw(&mut panel, vec![], "second");
+        assert!(labels.iter().any(|s| s == "Match 2 of 3"), "{labels:?}");
+        assert!(labels.iter().any(|s| s == "Line 5"), "{labels:?}");
+    }
+
+    #[test]
     fn history_picker_offscreen_layout_snapshots() {
         let destination = std::env::var_os("EMBER_UI_SNAPSHOT_DIR").map(std::path::PathBuf::from);
         if let Some(path) = &destination {

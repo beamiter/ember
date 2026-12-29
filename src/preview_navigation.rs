@@ -18,17 +18,8 @@ pub(crate) struct SourceMatches {
 }
 
 fn is_word_char(c: char) -> bool {
-    if c.is_ascii() {
-        return c.is_ascii_alphanumeric() || c == '_';
-    }
-    if c.is_alphanumeric() {
-        return true;
-    }
-    // Preserve alphanumerics (including superscripts) and recognize
-    // Unicode marks, join controls and connector punctuation too.
-    static WORD: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"\A\w\z").expect("valid word class"));
-    WORD.is_match(c.encode_utf8(&mut [0; 4]))
+    // Include superscript numbers in addition to the Unicode regex word class.
+    c.is_alphanumeric() || c == '_' || (!c.is_ascii() && regex_syntax::is_word_character(c))
 }
 
 impl SourceMatches {
@@ -53,64 +44,128 @@ impl SourceMatches {
         }
         let check_left = whole_word && query.chars().next().is_some_and(is_word_char);
         let check_right = whole_word && query.chars().next_back().is_some_and(is_word_char);
+        let blocked = |text: &str, start: usize, end: usize| {
+            check_left && text[..start].chars().next_back().is_some_and(is_word_char)
+                || check_right && text[end..].chars().next().is_some_and(is_word_char)
+        };
         let can_overlap = (check_left || check_right) && !query.chars().all(is_word_char);
-        // Keep the literal fast path for plain searches and unbroken words.
-        // For phrases, reject partial words inside the matcher so repeated
-        // overlaps do not restart a long literal search at every position.
-        let mut literal = regex::escape(query);
-        if can_overlap && check_left {
-            literal.insert_str(0, r"\b{start-half}");
-        }
-        if can_overlap && check_right {
-            literal.push_str(r"\b{end-half}");
-        }
-        let Ok(pattern) = regex::RegexBuilder::new(&literal)
-            .case_insensitive(!match_case)
-            .build()
-        else {
-            return;
-        };
-        // Unicode simple folding keeps scalar count, but not UTF-8 byte
-        // lengths (e.g. K and k). Reject only provably shorter lines.
-        let min_bytes = if match_case {
-            query.len()
+        // Unbroken words cannot contain another valid start. Search ordinary
+        // literals across the buffer and only count lines up to retained hits.
+        if !can_overlap {
+            let Ok(pattern) = regex::RegexBuilder::new(&regex::escape(query))
+                .case_insensitive(!match_case)
+                .build()
+            else {
+                return;
+            };
+            let (mut line, mut base, mut cursor) = (1, 0, 0);
+            for hit in pattern.find_iter(source) {
+                // As with str::lines, a CR in CRLF is not source content.
+                if (query.ends_with('\r') && source[hit.end()..].starts_with('\n'))
+                    || blocked(source, hit.start(), hit.end())
+                {
+                    continue;
+                }
+                for (offset, _) in source[cursor..hit.start()].match_indices('\n') {
+                    line += 1;
+                    base = cursor + offset + 1;
+                }
+                if !self.record(line, hit.start() - base, hit.end() - base) {
+                    break;
+                }
+                cursor = hit.end();
+            }
         } else {
-            query.chars().count()
+            self.scan_phrase(source, query, match_case, blocked);
+        }
+        self.current = previous.and_then(|hit| self.hits.binary_search(&hit).ok());
+    }
+
+    fn scan_phrase(
+        &mut self,
+        source: &str,
+        query: &str,
+        match_case: bool,
+        blocked: impl Fn(&str, usize, usize) -> bool,
+    ) {
+        // A Unicode word-boundary regex can rescan a long phrase at every
+        // possible start. Build a KMP prefix table to visit each scalar once,
+        // including overlapping candidates after a failed boundary test.
+        let chars: Vec<_> = query.chars().collect();
+        let mut folded = Vec::new();
+        if !match_case {
+            use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
+            for &c in &chars {
+                let mut class = ClassUnicode::new([ClassUnicodeRange::new(c, c)]);
+                class.case_fold_simple();
+                folded.push(class);
+            }
+        }
+        let matches = |n: usize, ch: char| {
+            let expected = chars[n];
+            if match_case {
+                ch == expected
+            } else if expected.is_ascii() && ch.is_ascii() {
+                expected.eq_ignore_ascii_case(&ch)
+            } else {
+                ch == expected || folded[n].iter().any(|r| r.start() <= ch && ch <= r.end())
+            }
         };
+        let advance = |prefix: &[usize], mut n: usize, ch: char| loop {
+            if matches(n, ch) {
+                return n + 1;
+            }
+            if n == 0 {
+                return 0;
+            }
+            n = prefix[n - 1];
+        };
+        let mut prefix = vec![0; chars.len()];
+        for i in 1..chars.len() {
+            prefix[i] = advance(&prefix, prefix[i - 1], chars[i]);
+        }
+
+        // Simple folding preserves scalar counts, but K and k have
+        // different UTF-8 lengths. Retain the last needle's worth of
+        // source offsets so even a rejected hit needs no backwards scan.
+        let min_bytes = if match_case { query.len() } else { chars.len() };
+        let mut offsets = vec![0; chars.len()];
         'source: for (row, line) in source.lines().enumerate() {
             if line.len() < min_bytes {
                 continue;
             }
-            let mut base = 0;
-            let mut candidates = pattern.find_iter(line);
-            while let Some(hit) = candidates.next() {
-                let start = base + hit.start();
-                let end = base + hit.end();
-                let left_blocked =
-                    check_left && line[..start].chars().next_back().is_some_and(is_word_char);
-                let right_blocked =
-                    check_right && line[end..].chars().next().is_some_and(is_word_char);
-                if left_blocked || right_blocked {
-                    // Some numbers (e.g. ²) are not in regex's word class.
-                    // "²foo.foo.foo" can still match at the second "foo".
-                    if can_overlap {
-                        base = line.ceil_char_boundary(start + 1);
-                        candidates = pattern.find_iter(&line[base..]);
-                    }
+            let (mut n, mut slot) = (0, 0);
+            for (byte, ch) in line.char_indices() {
+                offsets[slot] = byte;
+                slot += 1;
+                if slot == chars.len() {
+                    slot = 0;
+                }
+                n = advance(&prefix, n, ch);
+                if n < chars.len() {
                     continue;
                 }
-                if self.hits.len() == MATCH_LIMIT {
-                    self.truncated = true;
+                let start = offsets[slot];
+                let end = byte + ch.len_utf8();
+                if blocked(line, start, end) {
+                    n = prefix[n - 1];
+                    continue;
+                }
+                if !self.record(row + 1, start, end) {
                     break 'source;
                 }
-                self.hits.push(Occurrence {
-                    line: row + 1,
-                    start,
-                    end,
-                });
+                n = 0;
             }
         }
-        self.current = previous.and_then(|hit| self.hits.binary_search(&hit).ok());
+    }
+
+    fn record(&mut self, line: usize, start: usize, end: usize) -> bool {
+        if self.hits.len() == MATCH_LIMIT {
+            self.truncated = true;
+            return false;
+        }
+        self.hits.push(Occurrence { line, start, end });
+        true
     }
 
     pub fn hits(&self, line: Option<usize>) -> &[Occurrence] {
@@ -153,6 +208,21 @@ impl SourceMatches {
             }
         };
         self.current = Some(index);
+        self.active()
+    }
+
+    /// Anchor the first step at the selected line, then apply the
+    /// remaining signed movement in one wrap, even for mixed directions.
+    pub fn step_by(
+        &mut self,
+        line: Option<usize>,
+        previous: bool,
+        offset: isize,
+    ) -> Option<Occurrence> {
+        self.step(line, previous)?;
+        let count = self.hits.len();
+        let delta = offset.rem_euclid(count as isize) as usize;
+        self.current = self.current.map(|index| (index + delta) % count);
         self.active()
     }
 
@@ -381,6 +451,8 @@ mod tests {
         assert_eq!(positions(&matches), [(2, 4, 5), (2, 6, 7), (4, 0, 1)]);
         matches.update(text, "\r", true);
         assert_eq!(positions(&matches), [(2, 5, 6), (4, 1, 2)]);
+        matches.update(text, "x\r", true);
+        assert_eq!(positions(&matches), [(2, 4, 6), (4, 0, 2)]);
         matches.update(text, "x\r\n", true);
         assert!(matches.is_empty());
         matches.update_with_options("k\r\nK\nK", "K", false, true);
@@ -388,6 +460,42 @@ mod tests {
         let long = format!("{}雪 Needle", "junk\r\n".repeat(100_000));
         matches.update(&long, "needle", false);
         assert_eq!(positions(&matches), [(100_001, 4, 10)]);
+    }
+
+    #[test]
+    fn source_phrase_reuses_unicode_prefixes_and_keeps_the_original_byte_range() {
+        let mut matches = SourceMatches::default();
+        for match_case in [false, true] {
+            let query = "字。".repeat(125) + "Z";
+            let line = "字。".repeat(10_000) + &query;
+            matches.update_with_options(&line, &query, match_case, true);
+            assert_eq!(positions(&matches), [(1, 60_000, line.len())]);
+        }
+        // The first candidate fails the left boundary test. Folding the
+        // Kelvin sign changes the length of the overlapping prefixes.
+        let text = "xk.K.k.Ky K.k.K\r\n²k.K.k";
+        matches.update_with_options(text, "k.k", false, true);
+        assert_eq!(positions(&matches), [(1, 3, 8), (1, 12, 17), (2, 4, 9)]);
+        matches.update_with_options("Σςσſ\r\nİIıi", "σs", false, false);
+        assert_eq!(positions(&matches), [(1, 4, 8)]);
+        matches.update_with_options("İIıi", "i", false, true);
+        assert!(matches.is_empty());
+        matches.update("İIıi", "i", false);
+        assert_eq!(positions(&matches), [(1, 2, 3), (1, 5, 6)]);
+    }
+
+    #[test]
+    fn batched_navigation_anchors_once_and_wraps_signed_offsets() {
+        let mut matches = SourceMatches::default();
+        assert!(matches.step_by(None, false, 1).is_none());
+        matches.update("x\nnone\nx x\nx", "x", true);
+        assert_eq!(matches.step_by(Some(2), false, 1).unwrap().start, 2);
+        assert_eq!(matches.step_by(None, true, -2).unwrap().line, 4);
+        matches.clear_active();
+        assert_eq!(matches.step_by(Some(3), true, 1).unwrap().line, 4);
+        matches.clear_active();
+        assert_eq!(matches.step_by(None, true, isize::MIN).unwrap().line, 4);
+        assert_eq!(matches.step_by(None, false, isize::MAX).unwrap().line, 4);
     }
 
     #[test]

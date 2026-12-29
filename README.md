@@ -127,6 +127,8 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 
 按 `Ctrl+Shift+L` 打开 **Switch Tab**，也可在命令面板搜索 `Switch Tab`、`切换标签` 或 `切换标签页`。输入已打开标签的显示标题进行模糊搜索，↑/↓ 或 Page Up/Down 选择，`Enter` 切换到目标标签原来聚焦的窗格，`Esc` 取消。此入口只列出标签，不启动命令或进入 AI 模式。默认绑定可在快捷键配置中通过 `session:switcher` 改绑或取消。
 
+搜索外文标签时可用小写字母。例如，输入 `öfn` 可找到 `Öffnen`，输入 `title:проект` 可找到 `ПРОЕКТ`。
+
 遇到同名标签时，可以按 `Tab` 逐条移动焦点，再按 `Enter` 打开当前聚焦的那一项。若标签列表恰好发生变化，请核对结果后再确认。
 如果把切换标签改绑到 `Ctrl+Alt` 组合键，当系统紧接着发送 AltGr 字符时，该字符会留给当前输入框或终端。
 
@@ -1884,6 +1886,8 @@ For example, `panes:2+ -is:active` lists other tabs with at least two panes.
 Use `is:pinned`, `is:marked`, `is:split` and `is:private` to narrow the list.
 Use `title:is:split` to find those literal words. Press Enter to restore the
 target tab's focused pane, or Esc to cancel. The command ID is `session:switcher`.
+Lowercase queries also match non-ASCII titles. Try `öfn` for `Öffnen` or
+`title:проект` for `ПРОЕКТ`.
 When several tabs have the same title, press Tab to focus each result in
 turn and Enter to open the focused tab. If the list changes while you
 confirm, check the results and press Enter again.

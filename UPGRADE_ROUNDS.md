@@ -1222,3 +1222,19 @@ query answers, control handling and resize.
 
 232. **JVide tabs** — compact titles retain the complete trailing
      number when it fits alongside the status and file extension.
+
+233. **Preview navigation** — Ctrl+F and Ctrl+G select the existing
+     query or line number. Repeated F3 and Shift+F3 steps keep their
+     order. Changing pages resets the active match and keeps the query.
+     Reopening a file clears uncommitted input method drafts.
+
+234. **Whole-word search** — overlapping phrases reuse matching
+     prefixes when a word boundary fails. Match highlights keep their
+     original UTF-8 offsets even when letters fold to different lengths.
+
+235. **Switch Tab** — lowercase searches such as “öfn” can find
+     “Öffnen”. Confirmation checks the same title and state filters.
+
+236. **CSV previews** — a leading Excel separator declaration can
+     select a comma, semicolon, tab or vertical bar. The next record
+     becomes the header when it has multiple fields in that format.

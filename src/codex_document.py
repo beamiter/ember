@@ -239,8 +239,20 @@ def data_file():
         except UnicodeDecodeError:
             raw = data.decode("gb18030")
     if ext in ("csv", "tsv", "tab", "psv"):
+        stream = io.StringIO(raw, newline="")
+        start = 0
         delimiter = "|" if ext == "psv" else "\t"
         if ext == "csv":
+            # Excel-style exports may start with sep=; or "sep=;". Only
+            # skip that line if the next logical record actually has columns
+            # in the declared dialect. Keep lookalikes in ordinary data.
+            marker = re.match(r'("?)sep=([,;\t|])\1(?:\r\n?|\n)', raw, re.I | re.ASCII)
+            if marker:
+                stream.seek(marker.end())
+                probe = csv.reader(stream, delimiter=marker[2])
+                if len(next(probe, [])) > 1:
+                    start, delimiter = marker.end(), marker[2]
+        if ext == "csv" and not start:
             # Compare logical rows. Sniffer counts physical lines on some
             # Python versions, misreading quoted multiline exports as commas.
             def score(candidate):
@@ -258,7 +270,7 @@ def data_file():
             delimiter = tied[0] if len(tied) == 1 else max(tied, key=lambda c: raw.count(c + '"'))
         # A half-written quoted record must not swallow the remaining rows
         # and turn a failed refresh into a seemingly shorter document.
-        stream = io.StringIO(raw, newline="")
+        stream.seek(start)
         reader = csv.reader(stream, delimiter=delimiter, strict=True)
         # Determine shape from every logical record, including ragged exports.
         # Validate through EOF before treating a page as stale on refresh.
@@ -269,7 +281,7 @@ def data_file():
             if count > 200 * 10000:
                 raise ValueError("too many rows")
         _, offset, columns, pages, span = table_page([(count, width)])
-        stream.seek(0)
+        stream.seek(start)
         records = csv.reader(stream, delimiter=delimiter, strict=True)
         rows = itertools.islice(records, offset + 1, offset + 201)
 
