@@ -7015,8 +7015,11 @@ impl TerminalApp {
         self.render_reference_navigation_scrim(root_ui);
         self.local_preview_panel
             .validate_files_source(&self.sidebar);
-        self.local_preview_panel.poll(root_ui.ctx());
         let preview_was_open = self.active_file_preview_is_open();
+        if !preview_was_open {
+            self.local_preview_panel.cancel_page_navigation();
+        }
+        self.local_preview_panel.poll(root_ui.ctx());
         self.render_reference_inspector(root_ui);
         self.render_reference_files_navigation(root_ui);
         self.render_sidebar(root_ui, preview_was_open);

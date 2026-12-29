@@ -388,7 +388,6 @@ enum PreviewShortcut {
     GoToPage,
     Reload,
     OpenDefault,
-    Page(usize),
     Step { previous: bool },
 }
 
@@ -397,6 +396,9 @@ pub struct LocalPreviewPanel {
     project_root: Option<PathBuf>,
     origin: Origin,
     page: Option<DocumentPage>,
+    // The page stays committed until a read succeeds. Fold rapid navigation
+    // into one absolute destination, even across events in the same frame.
+    page_target: Option<usize>,
     path: PathBuf,
     visible: bool,
     owns_escape: bool,
@@ -440,6 +442,7 @@ impl Default for LocalPreviewPanel {
             project_root: None,
             origin: Origin::Standard,
             page: None,
+            page_target: None,
             path: PathBuf::new(),
             visible: false,
             owns_escape: false,
@@ -598,6 +601,10 @@ impl LocalPreviewPanel {
         self.read_page(self.page.as_ref().map_or(0, |page| page.index));
     }
 
+    pub(crate) fn cancel_page_navigation(&mut self) {
+        self.page_target = None;
+    }
+
     fn read_page(&mut self, index: usize) {
         if self.pending.is_some() {
             self.error = Some("Another preview is still reading. Try again shortly.".into());
@@ -655,6 +662,7 @@ impl LocalPreviewPanel {
         }
         self.candidate = None;
         self.last_request = Some(target);
+        self.page_target = self.page.as_ref().map(|_| index);
         self.pending = Some((self.content_revision, rx));
         self.error = None;
     }
@@ -746,16 +754,16 @@ impl LocalPreviewPanel {
                 let Some(page) = self.page.as_ref().filter(|page| page.count > 1) else {
                     return false;
                 };
+                let index = self.page_target.unwrap_or(page.index);
                 let target = match key {
                     egui::Key::Home => 0,
                     egui::Key::End => page.count - 1,
-                    egui::Key::PageUp => page.index.saturating_sub(1),
-                    _ => (page.index + 1).min(page.count - 1),
+                    egui::Key::PageUp => index.saturating_sub(1),
+                    _ => (index + 1).min(page.count - 1),
                 };
-                if target == page.index {
-                    return true;
-                }
-                PreviewShortcut::Page(target)
+                self.page_target =
+                    (target != page.index || self.reading_current_content()).then_some(target);
+                return true;
             }
             _ if !control_focused || self.reading_current_content() => return false,
             egui::Key::F if command && text => PreviewShortcut::Find,
@@ -767,7 +775,7 @@ impl LocalPreviewPanel {
             }
             _ => return false,
         };
-        if self.reading_current_content()
+        if (self.reading_current_content() && !matches!(shortcut, PreviewShortcut::GoToPage))
             || (*repeat
                 && matches!(
                     shortcut,
@@ -831,6 +839,7 @@ impl LocalPreviewPanel {
         self.project_root = None;
         self.origin = Origin::Standard;
         self.page = None;
+        self.cancel_page_navigation();
         self.candidate = None;
         self.last_request = None;
         self.text = None;
@@ -883,8 +892,25 @@ impl LocalPreviewPanel {
         if !self.visible || revision != self.content_revision {
             return;
         }
+        let target = self.page_target.take();
         match result {
             Ok(loaded) => {
+                if let (Some(target), Some(current), Some(result)) =
+                    (target, &self.page, &loaded.page)
+                {
+                    // A new page count invalidates the old navigation range.
+                    // Otherwise skip superseded pages, including their textures.
+                    if current.count == result.count
+                        && target < result.count
+                        && target != result.index
+                    {
+                        if target != current.index {
+                            self.read_page(target);
+                            ctx.request_repaint();
+                        }
+                        return;
+                    }
+                }
                 if self.page.as_ref().map(|page| page.index)
                     != loaded.page.as_ref().map(|page| page.index)
                 {
@@ -1156,19 +1182,24 @@ impl LocalPreviewPanel {
         }
 
         if let Some(page) = self.page.as_ref().filter(|page| page.count > 1) {
-            let (index, count) = (page.index, page.count);
+            let (current, count) = (page.index, page.count);
+            let index = self.page_target.unwrap_or(current);
             let mut number = index + 1;
             ui.horizontal_wrapped(|ui| {
                 let prev = ui
-                    .add_enabled(!reading && index > 0, egui::Button::new("Previous"))
+                    .add_enabled(index > 0, egui::Button::new("Previous"))
                     .on_hover_text("Previous page (Alt+PageUp)");
                 crate::ui::remember_inspector_control(ui, &prev);
-                ui.push_id(("preview-page", self.content_revision), |ui| {
+                // A page completing while the user types must not steal the draft.
+                ui.push_id(("preview-page", &self.session_id, &self.path, count), |ui| {
                     let page = ui
-                        .add_enabled(
-                            !reading,
+                        .add(
                             egui::DragValue::new(&mut number)
                                 .range(1..=count)
+                                .custom_parser(|text| {
+                                    let n = text.trim().parse::<usize>().ok()?;
+                                    (1..=count).contains(&n).then_some(n as f64)
+                                })
                                 .prefix("Page ")
                                 .suffix(format!(" / {count}"))
                                 .update_while_editing(false),
@@ -1176,7 +1207,7 @@ impl LocalPreviewPanel {
                         .on_hover_text(
                             "Go to page (Ctrl+J) · Enter to jump · First (Alt+Home) · Last (Alt+End)",
                         );
-                    if !reading && matches!(shortcut, Some(PreviewShortcut::GoToPage)) {
+                    if matches!(shortcut, Some(PreviewShortcut::GoToPage)) {
                         // DragValue keeps the uncommitted text private. TextEdit
                         // clamps the selection to that draft's actual length.
                         page.request_focus();
@@ -1191,21 +1222,25 @@ impl LocalPreviewPanel {
                     crate::ui::remember_inspector_control(ui, &page);
                 });
                 let next = ui
-                    .add_enabled(!reading && index + 1 < count, egui::Button::new("Next"))
+                    .add_enabled(index + 1 < count, egui::Button::new("Next"))
                     .on_hover_text("Next page (Alt+PageDown)");
                 crate::ui::remember_inspector_control(ui, &next);
                 let target = if prev.clicked() {
                     index - 1
                 } else if next.clicked() {
                     index + 1
-                } else if let Some(PreviewShortcut::Page(target)) = shortcut {
-                    target
                 } else {
-                    number.saturating_sub(1)
+                    // DragValue applies batched arrow steps after its range check.
+                    number.clamp(1, count) - 1
                 };
-                if !reading && target != index && target < count {
-                    self.read_page(target);
-                    ui.ctx().request_repaint();
+                if reading && target != index {
+                    self.page_target = Some(target);
+                } else if !reading {
+                    self.page_target = None;
+                    if target != current {
+                        self.read_page(target);
+                        ui.ctx().request_repaint();
+                    }
                 }
             });
         }
@@ -1301,11 +1336,13 @@ impl LocalPreviewPanel {
         if reading {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(if self.text.is_some() || self.texture.is_some() {
-                    "Reloading file…"
+                if let Some(target) = self.page_target {
+                    ui.label(format!("Loading page {}…", target + 1));
+                } else if self.text.is_some() || self.texture.is_some() {
+                    ui.label("Reloading file…");
                 } else {
-                    "Reading file…"
-                });
+                    ui.label("Reading file…");
+                }
             });
         }
         for error in self.error.iter().chain(self.open_error.iter()) {
@@ -2666,9 +2703,7 @@ mod tests {
                 false
             ));
             assert!(panel.route_shortcut(&event, 1, false));
-            assert!(
-                matches!(panel.pending_shortcut.take(), Some((1, PreviewShortcut::Page(page))) if page == target)
-            );
+            assert_eq!(panel.page_target.take(), Some(target));
         }
         let reload = key(Key::R, Modifiers::CTRL);
         panel.set_escape_owner(false);
@@ -2681,16 +2716,143 @@ mod tests {
         ));
         panel.page.as_mut().unwrap().index = 4;
         assert!(panel.route_shortcut(&next, 3, false));
-        assert!(panel.pending_shortcut.is_none());
+        assert!(panel.page_target.is_none());
         let (_tx, rx) = mpsc::sync_channel(1);
         panel.pending = Some((panel.content_revision, rx));
         assert!(panel.route_shortcut(&key(Key::Home, Modifiers::ALT), 4, false));
+        assert_eq!(panel.page_target, Some(0));
         assert!(panel.route_shortcut(&jump, 4, true));
-        assert!(panel.pending_shortcut.is_none());
+        assert!(matches!(
+            panel.pending_shortcut.take(),
+            Some((4, PreviewShortcut::GoToPage))
+        ));
         panel.page.as_mut().unwrap().count = 1;
         assert!(!panel.route_shortcut(&jump, 4, true));
         panel.close();
+        assert!(panel.page_target.is_none());
         assert!(!panel.route_shortcut(&next, 5, true));
+    }
+
+    #[test]
+    fn page_bursts_fold_in_order_and_reversing_preserves_the_committed_page() {
+        use egui::{Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut panel = LocalPreviewPanel::default();
+        panel.present("owner".into(), Path::new("/tmp/preview.cbz"));
+        panel.page = Some(DocumentPage {
+            index: 0,
+            count: 9,
+            label: "CBZ".into(),
+        });
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            modifiers: Modifiers::ALT,
+            pressed: true,
+            repeat: false,
+        };
+        for button in [Key::PageDown, Key::PageDown, Key::PageDown, Key::PageUp] {
+            assert!(panel.route_shortcut(&key(button), 0, false));
+        }
+        assert_eq!(panel.page_target, Some(2));
+        let (tx, rx) = mpsc::sync_channel(1);
+        panel.pending = Some((panel.content_revision, rx));
+        for button in [Key::End, Key::PageDown, Key::PageUp] {
+            assert!(panel.route_shortcut(&key(button), 1, false));
+        }
+        assert_eq!(panel.page_target, Some(7));
+        assert!(panel.route_shortcut(&key(Key::Home), 2, false));
+        let revision = panel.content_revision;
+        tx.send(Ok(LoadedPreview {
+            page: Some(DocumentPage {
+                index: 2,
+                count: 9,
+                label: "CBZ".into(),
+            }),
+            path: panel.path.clone(),
+            location: None,
+            remote: None,
+            content: crate::local_preview::PreviewContent::Text("superseded".into()),
+        }))
+        .unwrap();
+        panel.poll(&ctx);
+        assert_eq!(panel.content_revision, revision);
+        assert_eq!(panel.page.as_ref().unwrap().index, 0);
+        assert!(panel.text.is_none() && panel.error.is_none());
+        assert!(panel.pending.is_none() && panel.page_target.is_none());
+    }
+
+    #[test]
+    fn jump_and_buttons_retarget_one_busy_reader() {
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut panel = LocalPreviewPanel::default();
+        panel.present("owner".into(), Path::new("/tmp/preview.cbz"));
+        panel.page = Some(DocumentPage {
+            index: 0,
+            count: 9,
+            label: "CBZ".into(),
+        });
+        let (tx, rx) = mpsc::sync_channel(1);
+        panel.pending = Some((panel.content_revision, rx));
+        panel.page_target = Some(1);
+        let output = frame(&mut panel, &ctx, "owner", vec![]);
+        let pos = labels(&output)
+            .into_iter()
+            .find(|(label, _)| label == "Next")
+            .unwrap()
+            .1
+            + egui::vec2(3.0, 3.0);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(
+            &mut panel,
+            &ctx,
+            "owner",
+            vec![Event::PointerMoved(pos), button(true), button(false)],
+        );
+        assert_eq!(panel.page_target, Some(2));
+        for (input, target) in [("6", 5), ("99", 5)] {
+            panel.pending_shortcut = Some((ctx.cumulative_frame_nr(), PreviewShortcut::GoToPage));
+            frame(&mut panel, &ctx, "owner", vec![]);
+            frame(
+                &mut panel,
+                &ctx,
+                "owner",
+                vec![
+                    Event::Text(input.into()),
+                    Event::Key {
+                        key: Key::Enter,
+                        physical_key: None,
+                        modifiers: Modifiers::NONE,
+                        pressed: true,
+                        repeat: false,
+                    },
+                ],
+            );
+            assert_eq!(panel.page_target, Some(target));
+        }
+        panel.page_target = Some(8);
+        panel.pending_shortcut = Some((ctx.cumulative_frame_nr(), PreviewShortcut::GoToPage));
+        frame(&mut panel, &ctx, "owner", vec![]);
+        let up = Event::Key {
+            key: Key::ArrowUp,
+            physical_key: None,
+            modifiers: Modifiers::NONE,
+            pressed: true,
+            repeat: false,
+        };
+        frame(&mut panel, &ctx, "owner", vec![up; 4]);
+        assert_eq!(panel.page_target, Some(8));
+        assert_eq!(panel.page.as_ref().unwrap().index, 0);
+        tx.send(Err("Read failed".into())).unwrap();
+        panel.poll(&ctx);
+        assert!(panel.pending.is_none() && panel.page_target.is_none());
+        assert!(panel.error.is_some());
     }
 
     #[test]
@@ -2745,6 +2907,7 @@ mod tests {
         });
         panel.selected_line = Some(8);
         panel.start_read();
+        panel.page_target = Some(2);
         for _ in 0..400 {
             panel.poll(&ctx);
             if panel.pending.is_none() {
@@ -2754,6 +2917,7 @@ mod tests {
         }
         std::fs::remove_file(&path).unwrap();
         assert!(panel.pending.is_none() && panel.error.is_none());
+        assert!(panel.page_target.is_none());
         let page = panel.page.as_ref().unwrap();
         assert_eq!((page.index, page.count), (0, 1));
         assert_eq!(panel.text.as_ref().unwrap().source, "short");
