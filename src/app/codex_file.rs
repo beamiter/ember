@@ -113,6 +113,35 @@ enum Request {
     ClearAfterRedraw,
 }
 
+impl Request {
+    // A fully verified Open gesture belongs to the sidebar even when the
+    // PTY rejects the first toggle. Do not leak "o" to the terminal, or
+    // queue a control byte for a later foreground process.
+    fn after_toggle(admitted: bool, native_open: bool) -> Option<Self> {
+        if admitted {
+            Some(Self::Path)
+        } else if native_open {
+            Some(Self::Local(Feedback::Notice(
+                "Codex is busy. Focus the file sidebar and press o again.",
+            )))
+        } else {
+            None
+        }
+    }
+
+    fn timeout_notice(&self, native_open: bool, owner: Resume) -> Option<&'static str> {
+        if !native_open || owner != Resume::Ready {
+            return None;
+        }
+        match self {
+            Self::Path | Self::Restoring(_) => Some(
+                "Preview timed out. If File path is visible, press Esc. Focus the file and press o again.",
+            ),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Gesture {
     Key(Action),
@@ -491,18 +520,18 @@ pub(crate) fn route(
     {
         return None;
     }
+    let native_open = crate::codex_document::native_open(action);
     let request = if let Some(feedback) = session.codex_collection.local(&preview) {
         Request::Local(feedback)
-    } else if preview_key(
-        preview.initial_byte(),
-        session,
-        foreground,
-        barriers,
-        responses,
-    ) {
-        Request::Path
     } else {
-        return None;
+        let admitted = preview_key(
+            preview.initial_byte(),
+            session,
+            foreground,
+            barriers,
+            responses,
+        );
+        Request::after_toggle(admitted, native_open)?
     };
     state.first_click = None;
     state.remember_keys(held, session);
@@ -511,7 +540,7 @@ pub(crate) fn route(
         foreground,
         preview,
         request,
-        native_open: crate::codex_document::native_open(action),
+        native_open,
         queue: tail,
         overflow,
     });
@@ -552,7 +581,6 @@ impl TerminalApp {
         };
         if self.terminal_input_blocked(ctx)
             || self.active_terminal_is_read_only()
-            || pending.preview.expired()
             // The native sync watchdog can hold a frame for a full second.
             // Use the same original action deadline as route() and restored().
             // A later export cannot extend it or outlive the pending Clear.
@@ -581,6 +609,16 @@ impl TerminalApp {
         let (text, frame) = {
             let mut terminal = session.terminal.lock();
             if !preview_context(&terminal) {
+                return;
+            }
+            // Report timeouts only on the same live, focused attachment.
+            // Never resume a request or toggle Codex after its deadline.
+            if pending.preview.expired() {
+                drop(terminal);
+                if let Some(message) = pending.request.timeout_notice(pending.native_open, owner) {
+                    self.set_status_for(message, Duration::from_secs(6));
+                    ctx.request_repaint();
+                }
                 return;
             }
             if owner == Resume::Waiting
@@ -801,6 +839,39 @@ impl TerminalApp {
 mod tests {
     use super::*;
     use egui::{ImeEvent, Modifiers};
+
+    #[test]
+    fn a_busy_verified_open_returns_only_feedback_without_replaying_input() {
+        assert!(matches!(
+            Request::after_toggle(false, true),
+            Some(Request::Local(Feedback::Notice(message))) if message.contains("press o")
+        ));
+        assert!(Request::after_toggle(false, false).is_none());
+        for native in [false, true] {
+            assert!(matches!(
+                Request::after_toggle(true, native),
+                Some(Request::Path)
+            ));
+        }
+    }
+
+    #[test]
+    fn only_an_open_waiting_on_its_verified_owner_reports_a_timeout() {
+        for request in [Request::Path, Request::Restoring(None)] {
+            let message = request.timeout_notice(true, Resume::Ready).unwrap();
+            assert!(message.contains("Esc") && message.contains("press o"));
+            assert!(request.timeout_notice(false, Resume::Ready).is_none());
+            for owner in [Resume::Cancel, Resume::Waiting] {
+                assert!(request.timeout_notice(true, owner).is_none());
+            }
+        }
+        assert!(Request::ContinueQueue
+            .timeout_notice(true, Resume::Ready)
+            .is_none());
+        assert!(Request::ClearAfterRedraw
+            .timeout_notice(true, Resume::Ready)
+            .is_none());
+    }
 
     #[test]
     fn only_clear_can_wait_on_a_recent_panel_during_synchronized_output() {
