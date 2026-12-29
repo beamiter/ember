@@ -84,48 +84,67 @@ impl<'a> Heading<'a> {
                 .unwrap_or("")
                 .to_owned();
         };
-        let short = format!("{mark}{file}");
-        if fits(&short) {
-            return short;
-        }
-
-        // Keep a common extension such as .tsx intact even on a narrow
-        // inactive tab. Drop the space, then the brackets, only if needed.
         let tight = mark.trim_end();
         let symbol = tight.trim_matches(['[', ']']);
-        let marker = file
-            .rfind('.')
-            .filter(|_| !mark.is_empty())
-            .and_then(|dot| {
-                [mark, tight, symbol]
-                    .into_iter()
-                    .find(|m| fits(&format!("{m}…{}", &file[dot..])))
-            })
-            .unwrap_or(mark);
-        let prefix = format!("{marker}…");
-        if !fits(&prefix) {
-            // Severity remains visible in the color when only one glyph fits.
-            let single = match symbol {
-                "E+" | "W+" => "+",
-                "E*" | "W*" => "*",
-                "RO" => "R",
-                _ => "",
-            };
-            return [tight, symbol, single]
-                .into_iter()
-                .find(|s| fits(s))
-                .unwrap_or("")
-                .to_owned();
+        let markers = [mark, tight, symbol];
+        for marker in markers {
+            let short = format!("{marker}{file}");
+            if fits(&short) {
+                return short;
+            }
         }
-        // Measure the actual proportional font, including CJK fallback.
-        // Start on a visible character, never a combining mark.
-        let starts: Vec<_> = file
-            .char_indices()
-            .filter_map(|(i, ch)| (cached_char_width(ch) > 0).then_some(i))
+
+        // A bare extension cannot distinguish two tabs. Reserve the first
+        // grapheme before trying to keep the extension or the brackets.
+        let name =
+            file.trim_start_matches(|c: char| c.is_whitespace() || cached_char_width(c) == 0);
+        let ends: Vec<_> = unicode_segmentation::UnicodeSegmentation::grapheme_indices(name, true)
+            .map(|(start, g)| start + g.len())
             .collect();
-        let first = starts.partition_point(|&i| !fits(&format!("{prefix}{}", &file[i..])));
-        let start = starts.get(first).copied().unwrap_or(file.len());
-        format!("{prefix}{}", &file[start..])
+        if let Some(&first) = ends.first() {
+            let extension = name
+                .rfind('.')
+                .filter(|&dot| dot >= first && dot + 1 < name.len());
+            for suffix in extension.map(|dot| &name[dot..]).into_iter().chain([""]) {
+                let Some(marker) = markers
+                    .into_iter()
+                    .find(|m| fits(&format!("{m}{}…{suffix}", &name[..first])))
+                else {
+                    continue;
+                };
+                let candidate = |end: usize| format!("{marker}{}…{suffix}", &name[..end]);
+                // Measure the actual proportional font, including CJK fallback.
+                let count = ends.partition_point(|&end| {
+                    end < name.len() - suffix.len() && fits(&candidate(end))
+                });
+                if count > 0 {
+                    return candidate(ends[count - 1]);
+                }
+            }
+            let initial = format!("{symbol}{}", &name[..first]);
+            if fits(&initial) {
+                return initial;
+            }
+        }
+        // Severity remains visible in the color when only one glyph fits.
+        let single = match symbol {
+            "E+" | "W+" => "+",
+            "E*" | "W*" => "*",
+            "RO" => "R",
+            _ => "",
+        };
+        if symbol.is_empty() {
+            return if fits("…") {
+                "…".to_owned()
+            } else {
+                String::new()
+            };
+        }
+        [tight, symbol, single]
+            .into_iter()
+            .find(|s| fits(s))
+            .unwrap_or("")
+            .to_owned()
     }
 }
 
@@ -183,24 +202,42 @@ mod tests {
         let title = "JVide [+] · 订单明细.py";
         assert_eq!(fit(title, 23).unwrap(), title);
         assert_eq!(fit(title, 15).unwrap(), "[+] 订单明细.py");
-        assert_eq!(fit(title, 10).unwrap(), "[+] …细.py");
-        assert_eq!(fit(title, 3).unwrap(), "[+]");
+        assert_eq!(fit(title, 10).unwrap(), "[+] 订….py");
+        assert_eq!(fit(title, 3).unwrap(), "+订");
         assert_eq!(fit(title, 1).unwrap(), "+");
         assert_eq!(fit(title, 0).unwrap(), "");
         let other = "JVide [*] · 订单明细.py";
-        assert_eq!(fit(other, 10).unwrap(), "[*] …细.py");
-        assert_eq!(fit(other, 3).unwrap(), "[*]");
+        assert_eq!(fit(other, 10).unwrap(), "[*] 订….py");
+        assert_eq!(fit(other, 3).unwrap(), "*订");
         assert_eq!(fit(other, 1).unwrap(), "*");
         let readonly = "JVide [RO] · 订单明细.py";
         assert_eq!(fit(readonly, 24).unwrap(), readonly);
         assert_eq!(fit(readonly, 16).unwrap(), "[RO] 订单明细.py");
-        assert_eq!(fit(readonly, 11).unwrap(), "[RO] …细.py");
-        assert_eq!(fit(readonly, 4).unwrap(), "[RO]");
+        assert_eq!(fit(readonly, 11).unwrap(), "[RO] 订….py");
+        assert_eq!(fit(readonly, 4).unwrap(), "RO订");
         assert_eq!(fit(readonly, 2).unwrap(), "RO");
         assert_eq!(fit(readonly, 1).unwrap(), "R");
         assert_eq!(fit(readonly, 0).unwrap(), "");
-        assert_eq!(fit("JVide · Cafe\u{301}.rs", 4).unwrap(), "….rs");
-        assert_eq!(fit("JVide · Cafe\u{301}.rs", 5).unwrap(), "…e\u{301}.rs");
+        assert_eq!(fit("JVide · Cafe\u{301}.rs", 4).unwrap(), "Caf…");
+        assert_eq!(fit("JVide · Cafe\u{301}.rs", 5).unwrap(), "C….rs");
+    }
+
+    #[test]
+    fn files_of_the_same_type_stay_distinct_when_the_tab_shrinks() {
+        for (name, initial) in [
+            ("checkout.py", "c"),
+            ("refund.py", "r"),
+            ("e\u{301}criture.py", "e\u{301}"),
+        ] {
+            let title = format!("JVide [E+] · {name}");
+            assert_eq!(fit(&title, 7).unwrap(), format!("E+{initial}….py"));
+            assert_eq!(fit(&title, 4).unwrap(), format!("E+{initial}…"));
+            assert_eq!(fit(&title, 3).unwrap(), format!("E+{initial}"));
+        }
+        assert_eq!(fit("JVide · 订单详情", 5).unwrap(), "订单…");
+        assert_eq!(fit("JVide · archive.tar.gz", 8).unwrap(), "arch….gz");
+        assert_eq!(fit("JVide · e\u{301}criture.rs", 1).unwrap(), "e\u{301}");
+        assert_eq!(fit("JVide · 订单.py", 1).unwrap(), "…");
     }
 
     #[test]
@@ -215,7 +252,7 @@ mod tests {
             Heading::new("JVide [+] · WWW.rs", true)
                 .unwrap()
                 .compact(fits),
-            "[+] ….rs"
+            "[+]W….rs"
         );
         assert_eq!(
             Heading::new("JVide [+] · iii.rs", true)
@@ -279,7 +316,7 @@ mod tests {
                 Heading::new(&title, true).unwrap().emphasis(),
                 Some(severity)
             );
-            assert_eq!(fit(&title, 3).unwrap(), format!("[{mark}]"));
+            assert_eq!(fit(&title, 3).unwrap(), format!("{mark}预"));
             assert_eq!(fit(&title, 1).unwrap(), mark);
             assert_eq!(fit(&title, 0).unwrap(), "");
         }
@@ -302,8 +339,8 @@ mod tests {
                         "{title}\nTerminal {description} in this file · Unsaved changes {where_}"
                     )
                 );
-                assert_eq!(fit(&title, 7).unwrap(), format!("{mark}….tsx"));
-                assert_eq!(fit(&title, 4).unwrap(), format!("[{mark}]"));
+                assert_eq!(fit(&title, 9).unwrap(), format!("{mark}订….tsx"));
+                assert_eq!(fit(&title, 4).unwrap(), format!("{mark}订"));
                 assert_eq!(fit(&title, 2).unwrap(), mark);
                 assert_eq!(fit(&title, 1).unwrap(), edit);
                 assert_eq!(fit(&title, 0).unwrap(), "");
@@ -316,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn jvide_heading_prefers_a_complete_extension_in_tight_spaces() {
+    fn jvide_heading_keeps_the_initial_before_the_extension() {
         for (mark, symbol) in [
             ("[+]", "+"),
             ("[*]", "*"),
@@ -329,10 +366,10 @@ mod tests {
             ("[W*]", "W*"),
         ] {
             let title = format!("JVide {mark} · 订单明细.tsx");
-            let width = mark.len() + 5;
-            assert_eq!(fit(&title, width + 1).unwrap(), format!("{mark} ….tsx"));
-            assert_eq!(fit(&title, width).unwrap(), format!("{mark}….tsx"));
-            assert_eq!(fit(&title, width - 2).unwrap(), format!("{symbol}….tsx"));
+            let width = mark.len() + 7;
+            assert_eq!(fit(&title, width + 1).unwrap(), format!("{mark} 订….tsx"));
+            assert_eq!(fit(&title, width).unwrap(), format!("{mark}订….tsx"));
+            assert_eq!(fit(&title, width - 2).unwrap(), format!("{symbol}订….tsx"));
             for cells in 0..=28 {
                 let visible = fit(&title, cells).unwrap();
                 assert!(visible.chars().map(cached_char_width).sum::<usize>() <= cells);
