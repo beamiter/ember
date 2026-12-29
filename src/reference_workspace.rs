@@ -2617,16 +2617,19 @@ impl TerminalApp {
                     .max_rect(title_rect)
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
+            let mut text = RichText::new(compact.as_deref().unwrap_or(&full_title))
+                .font(font)
+                .strong();
+            if let Some(ink) = crate::app::tabs::editor_color(
+                editor,
+                ui.visuals(),
+                rgb(color::ACCENT),
+                rgb(color::CANVAS),
+            ) {
+                text = text.color(ink);
+            }
             let response = heading
-                .add(
-                    egui::Label::new(
-                        RichText::new(compact.as_deref().unwrap_or(&full_title))
-                            .font(font)
-                            .strong(),
-                    )
-                    .truncate()
-                    .halign(egui::Align::Min),
-                )
+                .add(egui::Label::new(text).truncate().halign(egui::Align::Min))
                 .on_hover_text(editor.map_or_else(
                     || full_title.clone(),
                     |h| format!("Workspace / {}", h.tooltip()),

@@ -3,7 +3,9 @@
 use jterm_core::char_width::cached_char_width;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Diagnostic {
+pub(crate) enum Emphasis {
+    Unsaved,
+    Shell,
     Error,
     Warning,
 }
@@ -35,10 +37,12 @@ impl<'a> Heading<'a> {
         })
     }
 
-    pub(crate) fn diagnostic(self) -> Option<Diagnostic> {
+    pub(crate) fn emphasis(self) -> Option<Emphasis> {
         match self.mark {
-            "[E] " => Some(Diagnostic::Error),
-            "[W] " => Some(Diagnostic::Warning),
+            "[+] " | "[*] " | "[SH*]" => Some(Emphasis::Unsaved),
+            "[SH]" => Some(Emphasis::Shell),
+            "[E] " => Some(Emphasis::Error),
+            "[W] " => Some(Emphasis::Warning),
             _ => None,
         }
     }
@@ -141,7 +145,6 @@ mod tests {
         ] {
             let heading = Heading::new(title, true).unwrap();
             assert_eq!(heading.tooltip(), format!("{title}\n{status}"));
-            assert_eq!(heading.diagnostic(), None);
             assert_eq!(fit(title, title.len()).unwrap(), title);
             for (cells, visible) in labels.into_iter().enumerate() {
                 assert_eq!(fit(title, cells).unwrap(), visible);
@@ -241,23 +244,33 @@ mod tests {
     }
 
     #[test]
+    fn emphasis_uses_only_the_automatic_marker_not_filename_text() {
+        for (title, expected) in [
+            ("JVide [+] · [W] file.rs", Some(Emphasis::Unsaved)),
+            ("JVide [*] · file.rs", Some(Emphasis::Unsaved)),
+            ("JVide [SH*]", Some(Emphasis::Unsaved)),
+            ("JVide [SH]", Some(Emphasis::Shell)),
+            ("JVide · [SH*]", None),
+            ("JVide · [+] · file.rs", None),
+            ("JVide · [E] · name.rs", None),
+            ("JVide [RO] · W", None),
+        ] {
+            assert_eq!(Heading::new(title, true).unwrap().emphasis(), expected);
+            assert!(Heading::new(title, false).is_none());
+        }
+    }
+
+    #[test]
     fn only_an_explicit_diagnostic_marker_sets_severity() {
-        for (mark, severity) in [("E", Diagnostic::Error), ("W", Diagnostic::Warning)] {
+        for (mark, severity) in [("E", Emphasis::Error), ("W", Emphasis::Warning)] {
             let title = format!("JVide [{mark}] · 预览.rs");
             assert_eq!(
-                Heading::new(&title, true).unwrap().diagnostic(),
+                Heading::new(&title, true).unwrap().emphasis(),
                 Some(severity)
             );
             assert_eq!(fit(&title, 3).unwrap(), format!("[{mark}]"));
             assert_eq!(fit(&title, 1).unwrap(), mark);
             assert_eq!(fit(&title, 0).unwrap(), "");
-        }
-        for title in [
-            "JVide · [E] · name.rs",
-            "JVide [+] · [W] file.rs",
-            "JVide [RO] · W",
-        ] {
-            assert_eq!(Heading::new(title, true).unwrap().diagnostic(), None);
         }
     }
 

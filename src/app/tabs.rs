@@ -274,15 +274,40 @@ fn revalidate_tab_menu_action(
     }
 }
 
-fn diagnostic_color(
+fn luminance(color: egui::Color32) -> f32 {
+    let [r, g, b, _] = egui::Rgba::from(color.to_opaque()).to_array();
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+// A border accent may have too little contrast for small text, especially
+// when the terminal theme and workspace chrome use different backgrounds.
+pub(crate) fn editor_color(
     editor: Option<crate::jvide_heading::Heading<'_>>,
     visuals: &egui::Visuals,
+    accent: egui::Color32,
+    surface: egui::Color32,
 ) -> Option<egui::Color32> {
-    use crate::jvide_heading::Diagnostic;
-    Some(match editor?.diagnostic()? {
-        Diagnostic::Error => visuals.error_fg_color,
-        Diagnostic::Warning => visuals.warn_fg_color,
-    })
+    use crate::jvide_heading::Emphasis;
+    let ink = match editor?.emphasis()? {
+        Emphasis::Unsaved => accent,
+        Emphasis::Shell => visuals.strong_text_color(),
+        Emphasis::Error => visuals.error_fg_color,
+        Emphasis::Warning => visuals.warn_fg_color,
+    };
+    let bg = luminance(surface) + 0.05;
+    let target = if bg / 0.05 >= 4.5 {
+        egui::Color32::BLACK
+    } else {
+        egui::Color32::WHITE
+    };
+    for amount in [0.0, 0.2, 0.4, 0.6, 0.8] {
+        let color = ink.lerp_to_gamma(target, amount);
+        let fg = luminance(color) + 0.05;
+        if fg.max(bg) / fg.min(bg) >= 4.5 {
+            return Some(color);
+        }
+    }
+    Some(target)
 }
 
 impl TerminalApp {
@@ -1076,9 +1101,18 @@ impl TerminalApp {
                                     egui::RichText::new(format!("{marker}{pin}{mark} {display}"))
                                         .color(if dim {
                                             ui.visuals().weak_text_color()
-                                        } else if let Some(color) =
-                                            diagnostic_color(editor, ui.visuals())
-                                        {
+                                        } else if let Some(color) = editor_color(
+                                            editor,
+                                            ui.visuals(),
+                                            crate::theme::Theme::rgb_to_color32(
+                                                self.renderer.theme.tabbar.active_border,
+                                            ),
+                                            if is_active {
+                                                ui.visuals().selection.bg_fill
+                                            } else {
+                                                ui.visuals().panel_fill
+                                            },
+                                        ) {
                                             color
                                         } else if is_active || flags.marked {
                                             ui.visuals().strong_text_color()
@@ -2668,11 +2702,13 @@ impl TerminalApp {
                     egui::Align2::LEFT_CENTER,
                     compact.as_deref().unwrap_or(display_text),
                     egui::FontId::monospace(font_size),
-                    diagnostic_color(editor, ui.visuals()).unwrap_or(if is_active {
-                        tb_active_text
-                    } else {
-                        tb_inactive_text
-                    }),
+                    editor_color(editor, ui.visuals(), tb_accent, tb_bg.blend(bg_color)).unwrap_or(
+                        if is_active {
+                            tb_active_text
+                        } else {
+                            tb_inactive_text
+                        },
+                    ),
                 );
             }
 
@@ -3001,6 +3037,45 @@ mod tests {
     };
     use crate::app::commands::CommandTarget;
     use eframe::egui;
+
+    #[test]
+    fn editor_labels_keep_contrast_even_when_the_accent_matches_the_surface() {
+        use crate::jvide_heading::Heading;
+        use egui::Color32;
+        for visuals in [egui::Visuals::dark(), egui::Visuals::light()] {
+            let accent = if visuals.dark_mode {
+                Color32::LIGHT_BLUE
+            } else {
+                Color32::DARK_BLUE
+            };
+            let color = |name| {
+                super::editor_color(
+                    Heading::new(name, true),
+                    &visuals,
+                    accent,
+                    visuals.panel_fill,
+                )
+            };
+            assert_eq!(color("JVide [SH*]"), Some(accent));
+            assert_ne!(color("JVide [SH]"), Some(accent));
+            assert_eq!(color("JVide · [+]"), None);
+            for gray in [0, 40, 116, 117, 200, 255] {
+                let panel = Color32::from_gray(gray);
+                for name in [
+                    "JVide [+] · a",
+                    "JVide [*] · a",
+                    "JVide [SH*]",
+                    "JVide [SH]",
+                ] {
+                    let editor = Heading::new(name, true);
+                    let ink = super::editor_color(editor, &visuals, panel, panel).unwrap();
+                    let fg = super::luminance(ink) + 0.05;
+                    let bg = super::luminance(panel) + 0.05;
+                    assert!(fg.max(bg) / fg.min(bg) >= 4.5);
+                }
+            }
+        }
+    }
 
     #[test]
     fn sidebar_drag_consumes_only_its_escape_gesture() {

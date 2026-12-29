@@ -40,7 +40,8 @@ jwm-remote terminal serve --apps ember --allow-lan
 工作区标题、顶部标签和侧栏会按实际字体宽度保留状态标记和文件名末尾。
 空间不足时先收起 `JVide` 前缀。为了保留扩展名，窄标签可将 `JVide [RO] · 订单明细.tsx`
 缩为 `[RO]….tsx` 或 `RO….tsx`。
-悬停可查看完整文件名和标记含义。
+带有 `[+]`、`[*]` 或 `[SH*]` 的标题用主题强调色提示未保存的修改。`[SH]` 使用普通文字色。
+文字颜色会随背景调整，悬停可查看完整文件名和标记含义。
 
 退出 Vim 后恢复原来的标题，手动重命名和隐藏标题仍优先。宿主通过 `JTERM_JVIDE_TUI=title-v1` 告知 JVide 可以保存和恢复窗口标题。该标记不会传给原生 IDE、远程连接启动器和一次性命令。要关闭标题同步，可在 `~/.vimrc.before` 中添加 `let g:jvide_terminal_title = 0`。
 
