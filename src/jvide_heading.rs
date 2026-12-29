@@ -12,7 +12,7 @@ pub(crate) enum Diagnostic {
 pub(crate) struct Heading<'a> {
     title: &'a str,
     mark: &'static str,
-    file: &'a str,
+    file: Option<&'a str>,
 }
 
 impl<'a> Heading<'a> {
@@ -20,8 +20,19 @@ impl<'a> Heading<'a> {
         if !automatic {
             return None;
         }
+        if let Some(dirty) = crate::jvide_title::shell(title) {
+            return Some(Self {
+                title,
+                mark: if dirty { "[SH*]" } else { "[SH]" },
+                file: None,
+            });
+        }
         let (mark, file) = crate::jvide_title::parts(title)?;
-        crate::jvide_title::public_file(file).then_some(Self { title, mark, file })
+        crate::jvide_title::public_file(file).then_some(Self {
+            title,
+            mark,
+            file: Some(file),
+        })
     }
 
     pub(crate) fn diagnostic(self) -> Option<Diagnostic> {
@@ -39,6 +50,8 @@ impl<'a> Heading<'a> {
             "[RO] " => "Read-only file",
             "[E] " => "Terminal error in this file",
             "[W] " => "Terminal warning in this file",
+            "[SH]" => "Embedded shell",
+            "[SH*]" => "Embedded shell · Unsaved changes in a file",
             _ => return self.title.to_owned(),
         };
         format!("{}\n{status}", self.title)
@@ -49,6 +62,20 @@ impl<'a> Heading<'a> {
         if fits(title) {
             return title.to_owned();
         }
+        let Some(file) = file else {
+            // Preserve the unsaved indicator down to a single glyph.
+            let labels: &[&str] = if mark == "[SH*]" {
+                &[mark, "SH*", "S*", "*"]
+            } else {
+                &[mark, "SH", "S"]
+            };
+            return labels
+                .iter()
+                .copied()
+                .find(|s| fits(s))
+                .unwrap_or("")
+                .to_owned();
+        };
         let short = format!("{mark}{file}");
         if fits(&short) {
             return short;
@@ -96,6 +123,41 @@ mod tests {
             Heading::new(title, true)?
                 .compact(|s| s.chars().map(cached_char_width).sum::<usize>() <= cells),
         )
+    }
+
+    #[test]
+    fn embedded_shell_never_invents_a_filename_or_hides_the_star() {
+        for (title, status, labels) in [
+            (
+                "JVide [SH]",
+                "Embedded shell",
+                ["", "S", "SH", "SH", "[SH]", "[SH]"],
+            ),
+            (
+                "JVide [SH*]",
+                "Embedded shell · Unsaved changes in a file",
+                ["", "*", "S*", "SH*", "SH*", "[SH*]"],
+            ),
+        ] {
+            let heading = Heading::new(title, true).unwrap();
+            assert_eq!(heading.tooltip(), format!("{title}\n{status}"));
+            assert_eq!(heading.diagnostic(), None);
+            assert_eq!(fit(title, title.len()).unwrap(), title);
+            for (cells, visible) in labels.into_iter().enumerate() {
+                assert_eq!(fit(title, cells).unwrap(), visible);
+            }
+            assert!(Heading::new(title, false).is_none());
+        }
+        for fake in [
+            "JVide [sh]",
+            "JVide [SH] · foo",
+            "JVide [SH*] /tmp",
+            "JVide [SH**]",
+        ] {
+            assert!(Heading::new(fake, true).is_none());
+        }
+        let file = "JVide · [SH*]";
+        assert_eq!(Heading::new(file, true).unwrap().tooltip(), file);
     }
 
     #[test]

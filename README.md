@@ -48,12 +48,21 @@ jwm-remote terminal serve --apps ember --allow-lan
 新开的本地交互式 shell 会移除外层终端的会话标记。JVide 可以直接同步新窗标题和明暗。
 SSH 会话、显式命令和为子进程单独指定的环境变量保持原样。
 
-新版 JVide 只显示当前文件名，最多带一个状态标记。`[+]` 表示当前文件有未保存的修改。
+在 JVide 中按 `Space vT`，再按 `s` 打开本地内嵌终端，标题变为 `JVide [SH]`。有可公开显示的普通文件尚未保存时，
+标题为 `JVide [SH*]`。这两种标题都不含文件名、目录或命令。窄标签可缩为 `SH`、`SH*`，
+极窄时优先保留星号。悬停可查看含义。按 `F8` 隐藏终端后恢复编辑标题。
+要关闭这两种标记，在 `~/.vimrc.before` 中设置 `let g:jvide_terminal_title_shell = 0`。
+
+在从内嵌终端导入的诊断列表中按 `s`，可以回到产生这批报错的原终端。按 `F8` 返回列表中的同一行。
+从源码窗口按 `Space vj` 回到 quickfix 对应的终端，按 `Space vg` 刷新报错，按 `Space vx` 清除这批报错。
+操作当前窗口的位置列表时，分别使用 `Space vJ`、`Space vG`、`Space vX`。
+
+编辑文件时，JVide 显示当前文件名，最多带一个状态标记。`[+]` 表示当前文件有未保存的修改。
 当前文件未修改时，若其他可公开显示的本地文件有修改，标题会显示 `[*]`。
 这两种标记都未显示时，`JVide [RO] · main.rs` 表示 Vim 为当前文件设置了
 `readonly` 或 `nomodifiable`。在 `~/.vimrc.before` 中设置
 `let g:jvide_terminal_title_readonly = 0` 可隐藏 `[RO]`，设置
-`let g:jvide_terminal_title_others = 0` 可隐藏 `[*]`。
+`let g:jvide_terminal_title_others = 0` 可隐藏 `[*]` 和内嵌终端标记中的星号。
 
 当 `[+]`、`[*]`、`[RO]` 都未显示时，`JVide [E] · main.rs` 表示当前文件有终端报错，
 `[W]` 表示有警告。JVide 只检查当前 quickfix 列表和当前窗口位置列表中的终端诊断。

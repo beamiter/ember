@@ -3285,8 +3285,12 @@ fn jvide_tui_title_and_focus_survive_shell_handoff() {
     // Replay Vim's paired saves and a :! command that changes OSC 2.
     terminal.process_input(b"\x1b]0;shell\x07\x1b[?1049h\x1b[22;2t\x1b[?1004h\x1b[22;2t");
     assert_eq!(terminal.get_output(), b"\x1b[I");
-    for mark in ["[W]", "[E]"] {
-        let title = format!("JVide {mark} · 测试.rs");
+    for title in [
+        "JVide [W] · 测试.rs",
+        "JVide [E] · 测试.rs",
+        "JVide [SH]",
+        "JVide [SH*]",
+    ] {
         for byte in format!("\x1b]2;{title}\x07").as_bytes() {
             terminal.process_input(std::slice::from_ref(byte));
         }
