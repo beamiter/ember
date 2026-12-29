@@ -2850,10 +2850,10 @@ Agent and Tasks surfaces remain available.
 
 | 在原生侧栏中操作 | 快捷键或按钮 |
 | --- | --- |
-| 翻页或切换工作表、幻灯片、图像帧 | `Alt+PageUp`、`Alt+PageDown` 或 **Previous**、**Next** |
+| 翻页或切换工作表、数据库表、幻灯片、图像帧 | `Alt+PageUp`、`Alt+PageDown` 或 **Previous**、**Next** |
 | 跳到第一页或最后一页 | `Alt+Home`、`Alt+End` |
-| 跳到指定页 | 单击页码，输入数字并按 `Enter` |
-| 重新读取当前页 | `Ctrl+R` 或 **Reload** |
+| 跳到指定页 | 多页预览中按 `Ctrl+J` 或单击页码，输入数字并按 `Enter` |
+| 重新读取当前页 | `Ctrl+R` 或 **Reload**。如果文件已缩短且当前页不存在，自动返回首页 |
 | 用系统默认应用打开原文件 | `Ctrl+O` 或 **Open in default app** |
 | 关闭预览，返回原会话 | `Esc` 或 **Close** |
 

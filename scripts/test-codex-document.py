@@ -43,7 +43,7 @@ def decode(kind, ext, data, page=0):
 
 class Documents(unittest.TestCase):
     def test_tables_and_inert_code(self):
-        rows = decode("data", "csv", '字段,Value\n甲,"a,b"\n乙,"2\n3"'.encode())[2]
+        rows = decode("records", "csv", '字段,Value\n甲,"a,b"\n乙,"2\n3"'.encode())[2]
         self.assertIn("a,b", rows)
         self.assertIn("2 ↵ 3", rows)
         self.assertIn("甲", rows)
@@ -51,11 +51,83 @@ class Documents(unittest.TestCase):
         notebook = b'{"cells":[{"cell_type":"code","source":["raise Exception()"],"outputs":["not source"]}]}'
         self.assertEqual(decode("data", "ipynb", notebook)[2], "[code]\nraise Exception()")
 
+    def test_csv_record_pages_keep_headers_and_quoted_newlines(self):
+        raw = '序号;备注\r\n' + ''.join(f'{i};"end {i}\nnext"\r\n' for i in range(1, 402))
+        for encoding in ("utf-16", "gb18030"):
+            data = raw.encode(encoding)
+            pages, label, middle = decode("records", "csv", data, 1)
+            self.assertEqual(pages, 3)
+            self.assertIn("201–400 / 401", label)
+            self.assertTrue(middle.startswith("序号"))
+            self.assertIn("end 201 ↵ next", middle)
+            self.assertIn("end 400 ↵ next", middle)
+            self.assertNotIn("end 200 ↵ next", middle)
+            self.assertNotIn("end 401 ↵ next", middle)
+            self.assertEqual(len(middle.splitlines()), 202)
+        last = decode("records", "csv", raw.encode(), 2)[2]
+        self.assertIn("end 401 ↵ next", last)
+        self.assertEqual(len(last.splitlines()), 3)
+        tsv = b"key\tvalue\n" + b"abc\tdef\n" * 200
+        self.assertEqual(decode("records", "tsv", tsv)[0], 1)
+        self.assertEqual(decode("records", "csv", b"")[0], 1)
+
+    def test_json_lines_and_notebooks_page_without_running_cells(self):
+        raw = b"".join(b'{"id":%d}\n\n' % i for i in range(1, 102))
+        pages, label, last = decode("records", "ndjson", raw, 1)
+        self.assertEqual((pages, json.loads(last)), (2, [{"id": 101}]))
+        self.assertIn("101–101", label)
+        bad = decode("records", "jsonl", raw + b'{unfinished', 1)
+        self.assertEqual(bad[0], 2)
+        self.assertIn("unformatted", bad[1])
+        self.assertNotIn('"id":100', bad[2])
+        self.assertIn("{unfinished", bad[2])
+        cells = [{"cell_type": "code", "source": [f"print({i})"], "outputs": ["secret"]}
+                 for i in range(21)]
+        pages, _, body = decode("data", "ipynb", json.dumps({"cells": cells}).encode(), 1)
+        self.assertEqual((pages, body), (2, "[code]\nprint(20)"))
+
+    def test_logs_and_subtitles_preserve_lines_and_encodings(self):
+        raw = "日志\r\n" * 300 + "第301行"
+        pages, label, end = decode("records", "log", raw.encode("utf-16"), 1)
+        self.assertEqual((pages, end), (2, "第301行"))
+        self.assertIn("301–301 / 301", label)
+        for ext in ("lrc", "srt", "vtt"):
+            self.assertEqual(decode("records", ext, "字幕".encode("gb18030"))[2], "字幕")
+        self.assertEqual(json.loads(decode("data", "geojson", b'{"type":"Point"}')[2])["type"], "Point")
+
+    def test_archive_pages_reach_late_entries_without_extracting_them(self):
+        import tarfile
+        paths = [f"data/entry-{i:04d}" for i in range(1, 503)]
+        zipped = archive(**dict.fromkeys(paths, "contents"))
+        buf = io.BytesIO()
+        with tarfile.open(mode="w:gz", fileobj=buf) as tar:
+            for path in paths:
+                tar.addfile(tarfile.TarInfo(path))
+        for ext, data in (("zip", zipped), ("tgz", buf.getvalue())):
+            pages, label, text = decode("archive", ext, data, 2)
+            self.assertEqual(pages, 3)
+            self.assertIn("401–502 / 502", label)
+            self.assertIn(paths[-1], text)
+            self.assertNotIn(paths[399], text)
+            self.assertNotIn("contents", text)
+
+    def test_only_out_of_range_pages_signal_a_stale_preview(self):
+        book = archive(**{"xl/worksheets/sheet1.xml": "<sheet/>"})
+        for kind, ext, data in (("office", "xlsx", book), ("records", "csv", b"a\n1\n"),
+                                ("archive", "zip", archive(a="x"))):
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                decode(kind, ext, data, 1)
+            self.assertEqual(failure.exception.returncode, 42)
+        for kind, ext in (("office", "xlsx"), ("archive", "zip"), ("pdf", "pdf")):
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                decode(kind, ext, b"broken", 1)
+            self.assertNotEqual(failure.exception.returncode, 42)
+
     def test_regional_tables(self):
         for enc in ("utf-16", "gb18030", "utf-8-sig"):
             for sep in (";", "\t", ","):
                 data = f'城市{sep}销售额\r\n杭州{sep}"1,900"\r\n北京{sep}100'.encode(enc)
-                rows = decode("data", "csv", data)[2]
+                rows = decode("records", "csv", data)[2]
                 self.assertIn("城市", rows)
                 self.assertIn("杭州", rows)
                 self.assertIn("1,900", rows)

@@ -219,7 +219,7 @@ struct LoadedPreview {
 
 impl LoadedPreview {
     fn document(path: PathBuf, index: usize) -> PreviewResult {
-        let document = codex_document::load(&path, index)?;
+        let (index, document) = codex_document::load_current(&path, index)?;
         let content = match document.content {
             codex_document::Content::Text(text) => crate::local_preview::PreviewContent::Text(text),
             codex_document::Content::Image {
@@ -385,6 +385,7 @@ type PreviewResult = Result<LoadedPreview, String>;
 enum PreviewShortcut {
     Find,
     GoToLine,
+    GoToPage,
     Reload,
     OpenDefault,
     Page(usize),
@@ -729,6 +730,9 @@ impl LocalPreviewPanel {
             // A clicked page button and an image have no focused text widget.
             // The inspector retains these actions until a terminal click.
             egui::Key::O if command && self.can_open_default() => PreviewShortcut::OpenDefault,
+            egui::Key::J if command && self.page.as_ref().is_some_and(|page| page.count > 1) => {
+                PreviewShortcut::GoToPage
+            }
             egui::Key::R
                 if command
                     && (self.can_open_default()
@@ -767,7 +771,9 @@ impl LocalPreviewPanel {
             || (*repeat
                 && matches!(
                     shortcut,
-                    PreviewShortcut::OpenDefault | PreviewShortcut::Reload
+                    PreviewShortcut::OpenDefault
+                        | PreviewShortcut::Reload
+                        | PreviewShortcut::GoToPage
                 ))
         {
             return true;
@@ -1165,8 +1171,20 @@ impl LocalPreviewPanel {
                                 .update_while_editing(false),
                         )
                         .on_hover_text(
-                            "Click and enter a page number. First (Alt+Home) · Last (Alt+End)",
+                            "Go to page (Ctrl+J) · Enter to jump · First (Alt+Home) · Last (Alt+End)",
                         );
+                    if !reading && matches!(shortcut, Some(PreviewShortcut::GoToPage)) {
+                        // DragValue shares its ID with the number editor. Seed
+                        // the selection before it receives the next keystroke.
+                        page.request_focus();
+                        let mut state = egui::TextEdit::load_state(ui.ctx(), page.id).unwrap_or_default();
+                        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::default(),
+                            egui::text::CCursor::new(number.to_string().len()),
+                        )));
+                        state.store(ui.ctx(), page.id);
+                        ui.ctx().request_repaint();
+                    }
                     crate::ui::remember_inspector_control(ui, &page);
                 });
                 let next = ui
@@ -2610,12 +2628,24 @@ mod tests {
             repeat: false,
         };
         let next = key(Key::PageDown, Modifiers::ALT);
+        let jump = key(Key::J, Modifiers::CTRL);
         assert!(!panel.route_shortcut(&next, 0, false));
+        assert!(!panel.route_shortcut(&jump, 0, true));
         panel.page = Some(DocumentPage {
             index: 2,
             count: 5,
             label: "PDF".into(),
         });
+        panel.set_escape_owner(false);
+        assert!(!panel.route_shortcut(&jump, 0, false));
+        assert!(!panel.route_shortcut(&key(Key::J, Modifiers::NONE), 0, true));
+        assert!(!panel.route_shortcut(&key(Key::J, Modifiers::CTRL | Modifiers::SHIFT), 0, true));
+        panel.set_escape_owner(true);
+        assert!(panel.route_shortcut(&jump, 0, false));
+        assert!(matches!(
+            panel.pending_shortcut.take(),
+            Some((0, PreviewShortcut::GoToPage))
+        ));
         for (button, target) in [
             (Key::PageUp, 1),
             (Key::PageDown, 3),
@@ -2652,9 +2682,73 @@ mod tests {
         let (_tx, rx) = mpsc::sync_channel(1);
         panel.pending = Some((panel.content_revision, rx));
         assert!(panel.route_shortcut(&key(Key::Home, Modifiers::ALT), 4, false));
+        assert!(panel.route_shortcut(&jump, 4, true));
         assert!(panel.pending_shortcut.is_none());
+        panel.page.as_mut().unwrap().count = 1;
+        assert!(!panel.route_shortcut(&jump, 4, true));
         panel.close();
         assert!(!panel.route_shortcut(&next, 5, true));
+    }
+
+    #[test]
+    fn jump_shortcut_selects_the_whole_page_number() {
+        let ctx = egui::Context::default();
+        let mut panel = LocalPreviewPanel::default();
+        panel.present("owner".into(), Path::new("/tmp/preview.csv"));
+        panel.page = Some(DocumentPage {
+            index: 11,
+            count: 21,
+            label: "CSV".into(),
+        });
+        panel.text = Some(PreviewText::new("sample".into(), Language::Plain));
+        frame(&mut panel, &ctx, "owner", vec![]);
+        panel.pending_shortcut = Some((ctx.cumulative_frame_nr(), PreviewShortcut::GoToPage));
+        frame(&mut panel, &ctx, "owner", vec![]);
+        let id = ctx.memory(|m| m.focused()).expect("page field has focus");
+        let state = egui::TextEdit::load_state(&ctx, id).unwrap();
+        assert_eq!(
+            state.cursor.char_range().unwrap().as_sorted_char_range(),
+            0usize.into()..2usize.into()
+        );
+        let edited = frame(
+            &mut panel,
+            &ctx,
+            "owner",
+            vec![egui::Event::Text("3".into())],
+        );
+        assert!(labels(&edited).iter().any(|(label, _)| label == "3"));
+        assert_eq!(panel.page.as_ref().unwrap().index, 11);
+    }
+
+    #[test]
+    fn first_page_after_shrink_replaces_the_old_page_and_clears_its_selection() {
+        let ctx = egui::Context::default();
+        let path = std::env::temp_dir().join(format!("ember-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&path, "short").unwrap();
+        let mut panel = LocalPreviewPanel::default();
+        panel.present("owner".into(), &path);
+        panel.origin = Origin::VerifiedCodexFile;
+        panel.last_request = Some(ReadTarget::exact(path.clone()));
+        panel.page = Some(DocumentPage {
+            index: 3,
+            count: 4,
+            label: "Source".into(),
+        });
+        panel.selected_line = Some(8);
+        panel.start_read();
+        for _ in 0..400 {
+            panel.poll(&ctx);
+            if panel.pending.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(panel.pending.is_none() && panel.error.is_none());
+        let page = panel.page.as_ref().unwrap();
+        assert_eq!((page.index, page.count), (0, 1));
+        assert_eq!(panel.text.as_ref().unwrap().source, "short");
+        assert!(panel.selected_line.is_none());
     }
 
     #[test]
