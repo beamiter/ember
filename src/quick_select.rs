@@ -83,6 +83,38 @@ enum FilterError {
     Column,
 }
 
+// Host labels and suffix components need a letter or digit. A combining
+// mark may follow that base, even outside the Latin combining block (e.g.
+// the virama in हिन्दी). Some Thai marks have combining class zero.
+fn valid_label(label: &str, allow_plus: bool) -> bool {
+    use unicode_normalization::char::is_combining_mark;
+
+    let mut has_base = false;
+    let mut attached = false;
+    for ch in label.chars() {
+        if jterm_core::artifact_uri::unsafe_character(ch) {
+            return false;
+        }
+        if !ch.is_ascii() && is_combining_mark(ch) {
+            // Exclude enclosing marks (Unicode Me), including keycaps.
+            let enclosing = matches!(ch,
+                '\u{0488}'..='\u{0489}' | '\u{1abe}' | '\u{20dd}'..='\u{20e0}'
+                | '\u{20e2}'..='\u{20e4}' | '\u{a670}'..='\u{a672}');
+            if !attached || enclosing {
+                return false;
+            }
+        } else if ch.is_alphanumeric() {
+            has_base = true;
+            attached = true;
+        } else if matches!(ch, '_' | '-') || (allow_plus && ch == '+') {
+            attached = false;
+        } else {
+            return false;
+        }
+    }
+    has_base
+}
+
 #[derive(PartialEq)]
 enum Host<'a> {
     Ip(IpAddr),
@@ -113,16 +145,9 @@ impl<'a> Endpoint<'a> {
         } else {
             let name = name.strip_suffix('.').unwrap_or(name);
             let bare = name.strip_prefix("*.").unwrap_or(name);
-            if bare.chars().any(jterm_core::artifact_uri::unsafe_character)
-                || (bare.contains('.') && bare.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+            if (bare.contains('.') && bare.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
                 || !bare.split('.').all(|label| {
-                    label.chars().any(char::is_alphanumeric)
-                        && !label.starts_with('-')
-                        && !label.ends_with('-')
-                        && label.chars().all(|ch| {
-                            ch.is_alphanumeric()
-                                || matches!(ch, '_' | '-' | '\u{0300}'..='\u{036f}')
-                        })
+                    !label.starts_with('-') && !label.ends_with('-') && valid_label(label, false)
                 })
             {
                 return None;
@@ -179,14 +204,7 @@ impl<'a> ExtensionGroup<'a> {
         let mut suffixes = Vec::new();
         for label in list.split([',', '，', '、']) {
             let suffix = label.strip_prefix('.').unwrap_or(label);
-            // Lowercasing can add combining accents, including the dot of İ.
-            if !suffix.split('.').all(|part| {
-                part.chars().any(char::is_alphanumeric)
-                    && part.chars().all(|ch| {
-                        ch.is_alphanumeric()
-                            || matches!(ch, '_' | '-' | '+' | '\u{0300}'..='\u{036f}')
-                    })
-            }) {
+            if !suffix.split('.').all(|part| valid_label(part, true)) {
                 return None;
             }
             suffixes.push(suffix);
@@ -1149,6 +1167,29 @@ mod tests {
     }
 
     #[test]
+    fn host_ports_and_extensions_accept_attached_marks_in_other_scripts() {
+        let url = "https://परीक्षा.भारत:8443/doc.हिन्दी";
+        let file = "./draft.हिन्दी:15";
+        let subdomain = "https://www.उदाहरण.परीक्षा:443/a.rs";
+        let thai = "https://เว็บ.ไทย/doc.เว็บ";
+        let mut picker = QuickSelect::new();
+        picker.scan(&format!("{url} {file} ./old.rs {subdomain} {thai}"));
+        for (query, expected) in [
+            ("port:8443", vec![url]),
+            ("host:परीक्षा.भारत", vec![url]),
+            ("主机：*.उदाहरण.परीक्षा 端口：443", vec![subdomain]),
+            ("ext:हिन्दी", vec![url, file]),
+            ("后缀：हिन्दी line:15", vec![file]),
+            ("-host:परीक्षा.भारत -ext:rs type:path", vec![file]),
+            ("host:เว็บ.ไทย ext:เว็บ", vec![thai]),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.filter_error(), None, "{query}");
+            assert_eq!(picker.copy_all(), Some(expected.join("\n")), "{query}");
+        }
+    }
+
+    #[test]
     fn invalid_host_exclusions_disable_all_copy_actions() {
         let mut picker = QuickSelect::new();
         picker.scan("https://example.com ./local");
@@ -1182,6 +1223,12 @@ mod tests {
             "a\u{fffd}",
             "a\u{202e}",
             "a\u{034f}",
+            "\u{0301}a",
+            "x.\u{094d}a",
+            "a.\u{093e}",
+            "1\u{20e3}",
+            "a\u{20dd}",
+            "a\u{fe00}",
         ] {
             let query = format!("-主机：example.com,{invalid}");
             picker.filter(&query);
@@ -2660,6 +2707,13 @@ mod tests {
             "ext:/rs",
             "type:url -扩展名：rs,",
             "ext:rs:42",
+            "-ext:\u{0301}a",
+            "-ext:r\u{034f}s",
+            "-ext:test.\u{094d}a",
+            "-ext:\u{093e}",
+            "-ext:1\u{20e3}",
+            "-ext:a\u{20dd}",
+            "-ext:a\u{fe00}",
         ] {
             picker.filter(invalid);
             assert_eq!(

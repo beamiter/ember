@@ -14,6 +14,7 @@ import sys
 
 MIB = 1024 * 1024
 TEXT_LIMIT = 180 * 1024
+CELL_LIMIT = 48
 source = sys.stdin.buffer
 kind, ext, number = sys.argv[1:]
 page = int(number)
@@ -196,7 +197,7 @@ def table(rows, limit=200):
 
     def cell(s):
         # Bound work before replacing newlines on repeated spreadsheet cells.
-        return s[:49].replace("\n", " ↵ ").replace("\r", " ").replace("\t", " ")
+        return s[:CELL_LIMIT + 1].replace("\n", " ↵ ").replace("\r", " ").replace("\t", " ")
 
     data = [[cell(v) for v in row] for row in itertools.islice(rows, limit + 1)]
     clipped = len(data) > limit
@@ -204,7 +205,7 @@ def table(rows, limit=200):
     # emit() caps text by UTF-8 bytes. Shorten long cells before that cap
     # can hide whole records, including on pages of wide CJK or emoji text.
     # Leave room for the sheet/table name and keep short cells intact.
-    for size in (48, 32, 24, 16, 12, 8):
+    for size in (CELL_LIMIT, 32, 24, 16, 12, 8):
         view = [[s if len(s) <= size else s[:size - 1] + "…" for s in row] for row in data]
         widths = [max(map(width, col)) for col in itertools.zip_longest(*view, fillvalue="")]
         lines = [" │ ".join(s + " " * (w - width(s)) for s, w in zip(row, widths)).rstrip() for row in view]
@@ -667,6 +668,11 @@ def office(file_type=ext):
     def text(el):
         return "".join(t.text or "" for t in el.iter() if tag(t) == "t")
 
+    def excel_text(string):
+        # Only the base string and rich runs hold the cell value. Phonetic
+        # guides (rPh) contain their own <t> nodes alongside the base text.
+        return "".join(text(run) for run in string if tag(run) in ("t", "r"))
+
     def excel_number(row, previous):
         # A row may omit its own reference. Look for a cell reference
         # before assuming the row follows its predecessor immediately.
@@ -707,7 +713,7 @@ def office(file_type=ext):
             if cell.get("t") == "s" and value:
                 value = shared[int(value)]
             elif cell.get("t") == "inlineStr":
-                value = text(cell)
+                value = next((excel_text(v) for v in cell if tag(v) == "is"), "")
             if value or any(tag(item) == "f" for item in cell):
                 width = max(width, col + 1)
                 if col in positions:
@@ -785,9 +791,38 @@ def office(file_type=ext):
         def attr(el, name, default=""):
             return next((v for k, v in el.items() if k.rsplit("}", 1)[-1] == name), default)
 
+        def inline(el):
+            # Formatting boundaries don't imply spaces. The table renderer
+            # needs one extra character to decide whether to add an ellipsis.
+            yield el.text or ""
+            for child in el:
+                kind = tag(child)
+                if kind == "s":
+                    count = int(attr(child, "c", "1"))
+                    if count < 1:
+                        raise ValueError("invalid space count")
+                    yield " " * min(count, CELL_LIMIT + 1)
+                elif kind == "line-break":
+                    yield "\n"
+                elif kind == "tab":
+                    yield "\t"
+                elif kind != "annotation":
+                    yield from inline(child)
+                yield child.tail or ""
+
+        def paragraphs(el):
+            # Lists can nest. Only descend through body containers so a
+            # comment's author and paragraphs never become cell contents.
+            for child in el:
+                kind = tag(child)
+                if kind in ("p", "h"):
+                    yield "".join(inline(child))
+                elif kind in ("list", "list-header", "list-item", "numbered-paragraph", "section"):
+                    yield from paragraphs(child)
+
         # Office suites often encode the unused tail as a million empty
-        # rows. Preserve internal gaps without expanding any such runs.
-        blank = 0
+        # rows. Start counting gaps only after the first populated row.
+        blank = None
         for row in root.iter():
             if tag(row) != "table-row":
                 continue
@@ -800,7 +835,7 @@ def office(file_type=ext):
                 n = int(attr(c, "number-columns-repeated", "1"))
                 if n < 1:
                     raise ValueError("invalid column count")
-                value = " ".join(c.itertext())
+                value = "\n".join(paragraphs(c)) or c.text or ""
                 if not value.strip():
                     value = (attr(c, "value") or attr(c, "date-value") or attr(c, "boolean-value")
                              or attr(c, "time-value") or attr(c, "string-value"))
@@ -813,11 +848,12 @@ def office(file_type=ext):
                             cells[i] = value
                 start += n
             if not width:
-                blank += repeat
+                if blank is not None:
+                    blank += repeat
                 continue
             if blank:
                 yield blank, 0, [""]
-                blank = 0
+            blank = 0
             yield repeat, width, cells
 
     def sheet_runs(part, columns=(), offset=0):
@@ -871,7 +907,7 @@ def office(file_type=ext):
             if ext == "xlsx":
                 shared = []
                 if "xl/sharedStrings.xml" in z.namelist():
-                    shared = [text(si) for si in xml("xl/sharedStrings.xml") if tag(si) == "si"]
+                    shared = [excel_text(si) for si in xml("xl/sharedStrings.xml") if tag(si) == "si"]
                 return spreadsheet(parts)
             check_page(len(parts))
             root = xml(parts[page])

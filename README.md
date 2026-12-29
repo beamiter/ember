@@ -127,9 +127,11 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 
 按 `Ctrl+Shift+L` 打开 **Switch Tab**，也可在命令面板搜索 `Switch Tab`、`切换标签` 或 `切换标签页`。输入已打开标签的显示标题进行模糊搜索，↑/↓ 或 Page Up/Down 选择，`Enter` 切换到目标标签原来聚焦的窗格，`Esc` 取消。此入口只列出标签，不启动命令或进入 AI 模式。默认绑定可在快捷键配置中通过 `session:switcher` 改绑或取消。
 
-搜索外文标签时可用小写字母。例如，输入 `öfn` 可找到 `Öffnen`，输入 `title:проект` 可找到 `ПРОЕКТ`。
+搜索外文标签时可用小写字母。例如，输入 `öfn` 可找到 `Öffnen`，输入 `title:проект` 可找到 `ПРОЕКТ`。切换标签和搜索命令历史时，模糊查找词只要含有大写字母，整段就会区分大小写。在切换标签时，`Éd` 能找到 `Édit work`，会跳过 `ÉDIT`。与完整标题仅有大小写差异的结果仍优先显示。搜索历史时，命令和工作目录一起参与模糊匹配。
 
 **组合字符的查找**　切换标签时的搜索、快速提取的筛选和命令历史的模糊查找都能识别 `Café` 的两种写法。最后一个字母可以是 `é`，也可以是 `e` 加组合重音符。重音仍有意义。用 `dir:Café` 筛选时，两种写法的路径都能找到，复制时保留各自的原文。命令历史的精确目录筛选和去重仍按原始记录判断。
+
+**工作流标签**　按 `Ctrl+Shift+M` 后，用 `标签：“发布 说明”` 查找含空格的标签，用 `tag:"QA, EU",ops` 查找 `QA, EU` 或 `ops`。引号内的逗号是标签内容。可以加 `-标签：“仅 测试”` 排除整项。若标签本身是带引号的 `「生产」`，用另一种引号包住它，例如 `-标签："「生产」"`。
 
 遇到同名标签时，可以按 `Tab` 逐条移动焦点，再按 `Enter` 打开当前聚焦的那一项。若标签列表恰好发生变化，请核对结果后再确认。
 如果把切换标签改绑到 `Ctrl+Alt` 组合键，当系统紧接着发送 AltGr 字符时，该字符会留给当前输入框或终端。
@@ -1516,9 +1518,17 @@ Chinese filters work too, as in `标签：git、net 参数：有`.
 `args:no` matches templates without parameters. An argument with a default
 still counts as a parameter. `shell:bash,zsh` or `解释器：bash，zsh` matches
 only templates that explicitly declare one of those shells. The filter
-doesn't change which shell receives the command. Tags and shells use
-whole values and ignore ASCII case. An invalid filter keeps the picker
-open so you can correct it.
+doesn't change which shell receives the command. Shell names match whole
+values and ignore ASCII case.
+
+Quote a workflow tag containing spaces or commas, as in `tag:"release notes"`
+or `标签：“QA, EU”`. For example, `tag:"QA, EU",ops -tag:"local only"`
+accepts either `QA, EU` or `ops` and excludes `local only`. Tags match
+whole values. If the tag itself includes quotation marks, surround it with
+a different pair. For example, `-tag:"「生产」"` excludes the literal tag
+`「生产」`. The picker lowercases tags and recognizes composed and
+decomposed accents. An unfinished quote keeps the picker open and disables
+confirmation and copying until corrected.
 
 Use `args:required` to find a template with at least one parameter that
 has no default. Use `args:optional` to find templates with parameters that
@@ -1903,6 +1913,12 @@ followed by a combining acute accent. Accents still matter. For example,
 original spelling. Exact history filters and grouping still distinguish the
 original records.
 
+In Switch Tab and fuzzy history searches, an uppercase letter anywhere
+in the search term makes the entire fuzzy match case-sensitive. In Switch
+Tab, `Éd` finds `Édit work` and skips `ÉDIT`. A whole title that differs only
+in case still takes priority. History searches match against the command
+and its working directory together.
+
 Press `Ctrl+Shift+Space` to open **Quick Select**. You can also press
 `Ctrl+Shift+P`, search for `Quick Select` and press `Enter`. The picker freezes
 matches from this pane when it opens. Filter by text or type, e.g. `path`,
@@ -1985,6 +2001,11 @@ endpoint, try `-host:localhost:3000` or `-host:[::1]:3000`. A port filter
 matches only an explicit port. Host matching ignores usernames, paths,
 queries and fragments, and performs no network lookups. Invalid host
 filters disable copying until corrected.
+
+For `https://परीक्षा.भारत:8443/doc.हिन्दी`, try `host:परीक्षा.भारत`,
+`port:8443` or `ext:हिन्दी`. Combining marks must follow a base character.
+On Linux, Ember includes Noto Sans Devanagari, Noto Sans Bengali and
+Noto Sans Thai in the fallback list when those families are installed.
 
 Use `port:443,8000-8090` to find URLs and addresses with port 443 or any
 port from 8000 through 8090. Add `-端口：8080` to exclude port 8080.

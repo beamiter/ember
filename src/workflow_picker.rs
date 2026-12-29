@@ -21,7 +21,9 @@
 //! 把 64 个参数名串起来，单行 egui label 不该拿到这种长度。加上错误串是这
 //! 个面上唯一没经过加载期校验的字符串，这一层保留。
 
-use crate::review_text::{bounded_picker_filter, contains_spoofing_or_replacement};
+use crate::review_text::{
+    bounded_picker_filter, canonical_text, contains_spoofing_or_replacement, lowercase_key,
+};
 use crate::workflows::{ArgsForm, Workflow, WorkflowArg};
 use jterm_core::workflows::{PickerPolicy, WorkflowPicker, MAX_WORKFLOW_COMMAND_BYTES};
 use std::borrow::Cow;
@@ -110,20 +112,68 @@ struct FieldFilter<'a> {
     values: Vec<Cow<'a, str>>,
 }
 
-impl FieldFilter<'_> {
-    fn matches(&self, workflow: &Workflow) -> bool {
-        let contains = |value: &str| self.values.iter().any(|v| value.eq_ignore_ascii_case(v));
-        let found = match self.field {
-            WorkflowField::Tag => workflow.tags.iter().any(|tag| contains(tag)),
-            WorkflowField::Shell => workflow.shell.as_deref().is_some_and(contains),
-            // Argument names are identifiers. Preserve the template's case.
-            WorkflowField::Argument => workflow.args.iter().any(|arg| {
-                self.values
-                    .binary_search_by(|name| name.as_ref().cmp(&arg.name))
-                    .is_ok()
-            }),
-        };
-        found != self.exclude
+// Tags are display metadata. Do not fold argument identifiers, shell names
+// or the free text that determines the core ranking.
+fn tag_key(text: &str) -> Cow<'_, str> {
+    let mut key = canonical_text(text);
+    if let Cow::Owned(lower) = lowercase_key(&key) {
+        key = Cow::Owned(lower);
+    } else if key.bytes().any(|b| b.is_ascii_uppercase()) {
+        key.to_mut().make_ascii_lowercase();
+    } else {
+        return key;
+    }
+    // Some uppercase sequences only compose after lowercasing, e.g.
+    // J followed by a caron becomes the single lowercase letter ǰ.
+    if let Cow::Owned(composed) = canonical_text(&key) {
+        return Cow::Owned(composed);
+    }
+    key
+}
+
+impl WorkflowField {
+    // Only a quote at the beginning of a tag value opens a phrase. Consume
+    // separators inside quotes literally, including commas in translated tags.
+    fn take_values<'a>(
+        &self,
+        input: &mut &'a str,
+        invalid: &'static str,
+    ) -> Result<Vec<Cow<'a, str>>, &'static str> {
+        const SEPARATORS: [char; 3] = [',', '，', '、'];
+        let mut values = Vec::new();
+        loop {
+            let (item, rest) = if let Some(quote @ ('“' | '‘' | '「' | '『' | '"' | '\'')) =
+                input.chars().next().filter(|_| *self == Self::Tag)
+            {
+                let close = jterm_core::artifact_uri::closing_bracket(quote).unwrap_or(quote);
+                input[quote.len_utf8()..]
+                    .split_once(close)
+                    .ok_or("Close the quoted tag.")?
+            } else {
+                let end = input
+                    .find(|c: char| c.is_whitespace() || SEPARATORS.contains(&c))
+                    .unwrap_or(input.len());
+                input.split_at(end)
+            };
+            if item.trim().is_empty() {
+                return Err(invalid);
+            }
+            values.push(match self {
+                Self::Tag => tag_key(item),
+                Self::Shell if item.bytes().any(|b| b.is_ascii_uppercase()) => {
+                    Cow::Owned(item.to_ascii_lowercase())
+                }
+                _ => Cow::Borrowed(item),
+            });
+            if let Some(more) = rest.strip_prefix(SEPARATORS) {
+                *input = more;
+            } else if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                *input = rest.trim_start();
+                return Ok(values);
+            } else {
+                return Err(invalid);
+            }
+        }
     }
 }
 
@@ -145,8 +195,11 @@ impl<'a> WorkflowFilter<'a> {
             return Ok((filter, query.to_owned()));
         }
         let mut words = Vec::new();
-        for word in query.split_whitespace() {
+        let mut rest = query.trim_start();
+        while let Some(word) = rest.split_whitespace().next() {
             let (key, value) = word.split_once([':', '：']).unwrap_or_default();
+            let value_and_tail = &rest[word.len() - value.len()..];
+            rest = rest[word.len()..].trim_start();
             if key.eq_ignore_ascii_case("args") || key == "参数" {
                 filter.args.restrict(ArgumentFilter::parse(value)?)?;
                 continue;
@@ -155,7 +208,10 @@ impl<'a> WorkflowFilter<'a> {
             let exclude = key.starts_with('-');
             let key = key.strip_prefix('-').unwrap_or(key);
             let (field, invalid) = if key.eq_ignore_ascii_case("tag") || key == "标签" {
-                (WorkflowField::Tag, "Supply a tag, e.g. tag:git,net.")
+                (
+                    WorkflowField::Tag,
+                    "Supply a tag, e.g. tag:git,\"release notes\".",
+                )
             } else if key.eq_ignore_ascii_case("shell") || key == "解释器" {
                 (WorkflowField::Shell, "Supply a shell, e.g. shell:bash.")
             } else if key.eq_ignore_ascii_case("arg") || key == "参数名" {
@@ -170,23 +226,9 @@ impl<'a> WorkflowFilter<'a> {
                 words.push(word);
                 continue;
             };
-            // Normalize only metadata. The same alternative or clause may
-            // occur hundreds of times in a pasted query. Collapse it here
-            // before scanning every tag and parameter in the library.
-            let mut values = Vec::new();
-            for item in value.split([',', '，', '、']) {
-                if item.is_empty() {
-                    return Err(invalid);
-                }
-                let item = if field != WorkflowField::Argument
-                    && item.bytes().any(|b| b.is_ascii_uppercase())
-                {
-                    Cow::Owned(item.to_ascii_lowercase())
-                } else {
-                    Cow::Borrowed(item)
-                };
-                values.push(item);
-            }
+            rest = value_and_tail;
+            let mut values = field.take_values(&mut rest, invalid)?;
+            // Collapse repeated alternatives and clauses before scanning the library.
             values.sort_unstable();
             values.dedup();
             filter.fields.push(FieldFilter {
@@ -207,7 +249,34 @@ impl<'a> WorkflowFilter<'a> {
     }
 
     fn matches(&self, workflow: &Workflow) -> bool {
-        self.args.matches(&workflow.args) && self.fields.iter().all(|field| field.matches(workflow))
+        // Multiple clauses can inspect the same tag. Compute each key at most
+        // once per workflow and only when this query actually uses tag filters.
+        let tags = OnceCell::new();
+        self.args.matches(&workflow.args)
+            && self.fields.iter().all(|filter| {
+                let found = match filter.field {
+                    WorkflowField::Tag => tags
+                        .get_or_init(|| {
+                            workflow
+                                .tags
+                                .iter()
+                                .map(|tag| tag_key(tag))
+                                .collect::<smallvec::SmallVec<[_; 4]>>()
+                        })
+                        .iter()
+                        .any(|tag| filter.values.binary_search(tag).is_ok()),
+                    WorkflowField::Shell => workflow.shell.as_deref().is_some_and(|shell| {
+                        filter.values.iter().any(|v| shell.eq_ignore_ascii_case(v))
+                    }),
+                    WorkflowField::Argument => workflow.args.iter().any(|arg| {
+                        filter
+                            .values
+                            .binary_search_by(|name| name.as_ref().cmp(&arg.name))
+                            .is_ok()
+                    }),
+                };
+                found != filter.exclude
+            })
     }
 }
 
@@ -1161,6 +1230,80 @@ mod tests {
     }
 
     #[test]
+    fn quoted_workflow_tags_keep_separators_and_filter_before_selection() {
+        let mut state = WorkflowPickerState::new(vec![
+            workflow(
+                "release",
+                "ship",
+                &["Release Notes", "QA, EU", "部署、上线"],
+            ),
+            workflow("local", "ship", &["QA", "Release"]),
+            workflow("both", "ship", &["ops", "Release notes"]),
+        ]);
+        assert_eq!(
+            search(&mut state, r#"tag:"release notes" -tag:ops ship"#),
+            ["release"]
+        );
+        assert_eq!(state.picker.query(), "ship");
+        assert_eq!(
+            search(&mut state, "标签：『部署、上线』、ops"),
+            ["release", "both"]
+        );
+        assert_eq!(
+            search(&mut state, "tag:QA,'QA, EU' -tag:ops"),
+            ["release", "local"]
+        );
+        assert_eq!(search(&mut state, r#"-tag:"release notes""#), ["local"]);
+        assert_eq!(search(&mut state, r#"tag:"qa, eu""#), ["release"]);
+        assert_eq!(state.selected_workflow().unwrap().tags[1], "QA, EU");
+    }
+
+    #[test]
+    fn workflow_tags_compose_again_after_case_conversion() {
+        for (upper, lower) in [("J\u{30c}", "ǰ"), ("Ϊ\u{301}", "ΐ")] {
+            assert_eq!(tag_key(upper), tag_key(lower));
+            let mut state = WorkflowPickerState::new(vec![
+                workflow("upper", "", &[upper]),
+                workflow("lower", "", &[lower]),
+            ]);
+            for spelling in [upper, lower] {
+                assert_eq!(
+                    search(&mut state, &format!("tag:{spelling}")),
+                    ["upper", "lower"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn workflow_tag_keys_preserve_accents_identifiers_and_original_commands() {
+        let mut entry = workflow("report", "", &["CAFE\u{301}", "ΣΟΣ", "한글"]);
+        entry.shell = Some("Écho".into());
+        entry.command = "echo Cafe\u{301}".into();
+        entry.args = vec![arg("Branch", None)];
+        let mut state = WorkflowPickerState::new(vec![entry]);
+        assert_eq!(
+            search(&mut state, "tag:café tag:σος 标签：한글 arg:Branch"),
+            ["report"]
+        );
+        let selected = state.selected_workflow().unwrap();
+        assert_eq!(selected.tags[0], "CAFE\u{301}");
+        assert_eq!(selected.command, "echo Cafe\u{301}");
+        for miss in [
+            "tag:cafe",
+            "tag:cafè",
+            "-tag:café",
+            "arg:branch",
+            "shell:écho",
+        ] {
+            assert!(search(&mut state, miss).is_empty(), "{miss}");
+        }
+        let (filter, _) = WorkflowFilter::parse("tag:café,CAFE\u{301} 标签：Café").unwrap();
+        assert_eq!(filter.fields.len(), 1);
+        assert_eq!(filter.fields[0].values.len(), 1);
+    }
+
+    #[test]
     fn workflow_repeated_filters_collapse_without_changing_names_or_fuzzy_words() {
         let (filter, fuzzy) = WorkflowFilter::parse(
             "ship -tag:Ops,git,OPS -标签：GIT、ops ship shell:BASH,bash 解释器：bash arg:Branch,branch,Branch 参数名：branch，Branch"
@@ -1289,6 +1432,13 @@ mod tests {
             "tag:",
             "标签：",
             "tag:,git",
+            r#"tag:"git"#,
+            r#"-tag:"git"suffix"#,
+            "tag:git,''",
+            "tag:' '",
+            "tag:'git',",
+            "tag:git,'ops",
+            "-标签：『git」",
             "tag:git,",
             "tag:git、、ops",
             "shell:",

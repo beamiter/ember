@@ -669,6 +669,21 @@ fn configure_fonts_and_gpu(
         eprintln!("[Fonts] Warning: no symbol fallback font file could be loaded");
     }
 
+    // Keep existing font priorities. International hostnames and filenames
+    // need the same script coverage in the picker and the terminal atlas.
+    let script_fallbacks = load_matching_fallback_fonts(
+        &mut fonts,
+        &mut loaded_font_paths,
+        &[
+            "Noto Sans Devanagari",
+            "Noto Sans Bengali",
+            "Noto Sans Thai",
+        ],
+        &[],
+        "script",
+        &[egui::FontFamily::Monospace, egui::FontFamily::Proportional],
+    );
+
     // Try to load bold variant of the configured monospace font
     let bold_font_data: Option<Vec<u8>> = {
         let family = cfg.get_font_family();
@@ -750,6 +765,7 @@ fn configure_fonts_and_gpu(
         let fallback_font_data: Vec<_> = cjk_fallbacks
             .iter()
             .chain(symbol_fallbacks.iter())
+            .chain(script_fallbacks.iter())
             .filter_map(|name| fonts.font_data.get(name))
             .cloned()
             .collect();
@@ -13790,6 +13806,30 @@ mod tests {
             assert!((550.0..565.0).contains(&bold), "shared 20px bold headline width={bold}");
             println!("REFERENCE_CHROME_FONT_PROOF faces={names:?} bold_file={bold_path} regular_file={regular_path} bold_width={bold} regular_width={regular}");
         }));
+        output.textures_delta.clear();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Noto Sans Devanagari, Bengali and Thai"]
+    fn picker_script_glyphs_are_available_in_both_font_families() {
+        let ctx = egui::Context::default();
+        super::configure_fonts_and_gpu(&ctx, None, &crate::config::Config::default());
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.fonts_mut(|fonts| {
+                for font in [
+                    egui::FontId::proportional(14.0),
+                    egui::FontId::monospace(14.0),
+                ] {
+                    for ch in "परीक्षा.भारत हिन्दी বাংলা ไทย"
+                        .chars()
+                        .filter(|ch| !ch.is_ascii())
+                    {
+                        assert!(fonts.has_glyph(&font, ch), "{font:?} missing {ch}");
+                    }
+                }
+            });
+        });
         output.textures_delta.clear();
     }
 

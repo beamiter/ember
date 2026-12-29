@@ -2028,20 +2028,28 @@ fn run_stream_to_open_file(
     max_bytes: u64,
     control: TransferControl,
 ) -> io::Result<Capture> {
-    run_stream_to_open_file_inheriting(argv, stdin_bytes, file, timeout, max_bytes, control, &[])
+    run_stream_to_open_file_with_spawn(
+        argv,
+        stdin_bytes,
+        file,
+        timeout,
+        max_bytes,
+        control,
+        spawn_piped,
+    )
 }
 
-fn run_stream_to_open_file_inheriting(
+fn run_stream_to_open_file_with_spawn(
     argv: &[String],
     stdin_bytes: &[u8],
     mut file: std::fs::File,
     timeout: Duration,
     max_bytes: u64,
     mut control: TransferControl,
-    inherited_fds: &[i32],
+    spawn: impl FnOnce(&[String]) -> io::Result<SupervisedChild>,
 ) -> io::Result<Capture> {
     let deadline = command_deadline(timeout, control.cancel.as_ref())?;
-    let mut child = spawn_piped_inheriting(argv, inherited_fds)?;
+    let mut child = spawn(argv)?;
     let stdin_pipe = child
         .take_stdin()
         .ok_or_else(|| io::Error::other("child stdin pipe missing"))?;
@@ -4196,14 +4204,14 @@ fn pack_upload_directory_with(
     use std::os::fd::AsRawFd;
     check_local_transfer(control.cancel.as_ref(), deadline)?;
     let remaining = remaining_transfer_timeout(deadline)?;
-    let packed = run_stream_to_open_file_inheriting(
+    let packed = run_stream_to_open_file_with_spawn(
         &tar_argv,
         &[],
         file,
         remaining,
         max_bytes,
         control,
-        &[source.as_raw_fd()],
+        |argv| spawn_piped_inheriting(argv, &[source.as_raw_fd()]),
     );
     packed.and_then(local_status)?;
     let final_manifest = source_directory_manifest(&source, max_bytes, cancel.as_ref(), deadline)
@@ -6042,21 +6050,31 @@ docker = true
     #[cfg(target_os = "linux")]
     fn lifecycle_download_bounds_an_escaped_stdout_holder() {
         let dir = TestDir::new();
-        let ready = sq(dir.join("ready").to_str().unwrap());
-        let argv = vec!["sh".into(), "-c".into(), format!(
-            "setsid sh -c 'printf ready > \"$1\"; sleep 2' sh {ready} & while [ ! -f {ready} ]; do sleep 0.01; done; exit 23"
-        )];
+        let ready_path = dir.join("ready");
+        let ready = sq(ready_path.to_str().unwrap());
+        let argv = vec![
+            "sh".into(),
+            "-c".into(),
+            format!(
+                "setsid sh -c 'printf ready > \"$1\"; sleep 2' sh {ready} & while [ ! -f {ready} ]; do sleep 0.01; done; exit 23"
+            ),
+        ];
+        // Measure the pipe deadline after the holder has inherited stdout
+        // and the leader has exited, independently of shell startup time.
+        let file = open_transfer_staging(&dir.join("output")).unwrap();
+        let child = spawn_ready_escaped_holder(&argv, &ready_path, true);
         let started = std::time::Instant::now();
-        let capture = run_stream_to_file(
+        let capture = run_stream_to_open_file_with_spawn(
             &argv,
             &[],
-            &dir.join("output"),
+            file,
             Duration::from_millis(100),
             MAX_TRANSFER_BYTES,
             TransferControl::default(),
+            |_| Ok(child),
         )
         .unwrap();
-        assert!(dir.join("ready").exists());
+        assert!(ready_path.exists());
         assert!(capture.timed_out);
         assert_eq!(capture.status, Some(23));
         assert!(started.elapsed() < Duration::from_secs(1));

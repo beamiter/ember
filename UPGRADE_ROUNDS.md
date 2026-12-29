@@ -1253,3 +1253,25 @@ query answers, control handling and resize.
 240. **JSON previews** — keep original number tokens, repeated keys and
      string escapes. JSON Lines recognizes CR, LF and CRLF within one
      file. Large gaps between fields can shrink to fit the preview.
+
+241. **Command history** — cache up to 256 KiB of changed Unicode search
+     text per picker. Skip impossible suffixes. When the first character
+     repeats in a search term, score rows independently so a preceding
+     row cannot affect the next score.
+
+242. **Switch Tab and history** — uppercase letters in any script now
+     trigger case-sensitive fuzzy matching. Switch Tab still prioritizes
+     a whole title that differs only in case.
+
+243. **Quick Select** — host, port and extension filters recognize attached
+     combining marks in Hindi and Thai. Invalid exclusions disable copying.
+     Installed Noto Sans Devanagari, Bengali and Thai faces can supply
+     missing glyphs in pickers and terminal text.
+
+244. **Workflow picker** — quote tags containing commas or spaces, combine
+     them with other filters and match equivalent Unicode spellings.
+     Parameter names retain their exact case.
+
+245. **Workbook previews** — skip leading empty ODS rows, preserve rich
+     text and list content, and keep comments and Excel phonetic guides
+     separate from the displayed cell value.

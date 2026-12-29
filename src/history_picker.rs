@@ -47,6 +47,25 @@ fn use_linear_history_match(haystack: &str, query: &str) -> bool {
     haystack.len().saturating_mul(query.len()) > MAX_HISTORY_FUZZY_WORK
 }
 
+// In fuzzy-matcher 0.3.7 Skim's two-row matrix can retain a bonus
+// at a column matching the first pattern character. It can affect a
+// later consecutive match only if the pattern matches that character
+// again. For example, scoring "_aab" before "aab" for "aab" can raise
+// the second score from 71 to 74. Isolate such patterns on every row.
+fn history_can_share_scores(pattern: &str, sensitive: bool) -> bool {
+    let mut chars = pattern.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    !chars.any(|c| {
+        if sensitive {
+            c == first
+        } else {
+            c.eq_ignore_ascii_case(&first)
+        }
+    })
+}
+
 /// 每页最多展示的条数。键盘选择、鼠标点击和回填使用同一页的索引。
 pub const MAX_RESULTS: usize = 15;
 /// 与共享历史文件的写入方保持一致：`jterm_core::command_history` 的
@@ -615,11 +634,51 @@ struct RankedHit {
     index: usize,
 }
 
+// Retain only changed search text and never more than this many bytes per
+// picker. Larger keys still participate in full, using a temporary value.
+const MAX_HISTORY_KEY_BYTES: usize = 256 * 1024;
+
+#[derive(Default)]
+enum HistoryKey {
+    #[default]
+    Unknown,
+    Original,
+    Changed(Box<str>),
+}
+
+impl HistoryKey {
+    fn changed(
+        &mut self,
+        text: &str,
+        transform: fn(&str) -> Cow<'_, str>,
+        used: &mut usize,
+    ) -> Option<Cow<'_, str>> {
+        if matches!(self, Self::Unknown) {
+            *self = match transform(text) {
+                Cow::Borrowed(_) => Self::Original,
+                Cow::Owned(key) if key.len() <= MAX_HISTORY_KEY_BYTES - *used => {
+                    *used += key.len();
+                    Self::Changed(key.into_boxed_str())
+                }
+                Cow::Owned(key) => return Some(Cow::Owned(key)),
+            };
+        }
+        match self {
+            Self::Changed(key) => Some(Cow::Borrowed(key)),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct HistoryGroups {
     // Stable across filter edits. Hash each (possibly long) command and
     // directory at most once per snapshot, on the first fuzzy or grouped view.
     ids: Vec<usize>,
+    // One NFC and one optional lowercase transformation per raw group.
+    // Invalidated together with ids on a changed library snapshot.
+    keys: Vec<[HistoryKey; 2]>,
+    key_bytes: usize,
     // Only the newest eligible record of a group has a nonzero count.
     counts: Vec<RunCounts>,
     // Each eligible occurrence points to that record. Keeping membership
@@ -695,8 +754,6 @@ pub struct HistoryPickerState {
     /// 是否需要聚焦搜索框（egui 文本框在浮层打开后的第一帧取焦）。
     pub needs_focus: bool,
     entries: Vec<CommandHistoryRecord>,
-    matcher: SkimMatcherV2,
-    linear_matcher: SkimMatcherV2,
     // Keep every matching index, including rows outside the visible top 15.
     // A longer query can promote any of them without reviving a non-match.
     candidates: Vec<(i64, usize)>,
@@ -748,8 +805,6 @@ impl HistoryPickerState {
             selected: 0,
             needs_focus: true,
             entries,
-            matcher: SkimMatcherV2::default(),
-            linear_matcher: SkimMatcherV2::default().element_limit(1),
             candidates: Vec::new(),
             failed_only: false,
             mixed_only: false,
@@ -1068,14 +1123,44 @@ impl HistoryPickerState {
 
         self.groups.ensure_ids(&self.entries);
         let query = self.fuzzy_query.as_str();
-        let folded_query = (!query.chars().any(char::is_uppercase)).then(|| lowercase_key(query));
-        let score = |text: &str, pattern: &str| {
-            let matcher = if use_linear_history_match(text, pattern) {
-                &self.linear_matcher
+        // Skim's smart case only detects ASCII capitals.
+        let sensitive = query.chars().any(char::is_uppercase);
+        let matcher = || {
+            let matcher = SkimMatcherV2::default();
+            if sensitive {
+                matcher.respect_case()
             } else {
-                &self.matcher
+                matcher.ignore_case()
+            }
+        };
+        let linear_matcher = matcher().element_limit(1);
+        // Keep scratch space local to this query. Folding final sigma can
+        // change which characters repeat, so check the two keys separately.
+        let shared = matcher();
+        let reuse = history_can_share_scores(query, sensitive);
+        let folded_query = (!sensitive).then(|| lowercase_key(query));
+        let folded_reuse = folded_query
+            .as_ref()
+            .is_some_and(|key| history_can_share_scores(key, false));
+        let score = |text: &str, pattern: &str, share: bool| {
+            if use_linear_history_match(text, pattern) {
+                return linear_matcher.fuzzy_match(text, pattern);
+            }
+            // No alignment can finish past the last occurrence of the
+            // final character. Skim scores prefixes, with no trailing
+            // penalty. Keep the original length for the work limit above.
+            let last = pattern.chars().next_back()?;
+            let offset = if sensitive || !last.is_ascii_alphabetic() {
+                text.rfind(last)?
+            } else {
+                text.rfind(|ch: char| ch.eq_ignore_ascii_case(&last))?
             };
-            matcher.fuzzy_match(text, pattern)
+            let text = &text[..offset + last.len_utf8()];
+            if share {
+                shared.fuzzy_match(text, pattern)
+            } else {
+                matcher().fuzzy_match(text, pattern)
+            }
         };
         // Reuse one join buffer per edit. Preserve the literal space between
         // command and cwd so a query can still match across the boundary.
@@ -1096,16 +1181,26 @@ impl HistoryPickerState {
             } else {
                 record.command.as_str()
             };
-            let text = canonical_text(haystack);
+            if haystack.is_ascii() && !matches!(folded_query, Some(Cow::Owned(_))) {
+                return score(haystack, query, reuse);
+            }
+            if self.groups.keys.is_empty() {
+                self.groups
+                    .keys
+                    .resize_with(self.entries.len(), Default::default);
+            }
+            let [nfc, folded] = &mut self.groups.keys[index];
+            let canonical = nfc.changed(haystack, canonical_text, &mut self.groups.key_bytes);
+            let text = canonical.as_deref().unwrap_or(haystack);
             // Preserve Skim's case bonuses. Retry misses only when Unicode
             // lowercasing changes a key, charging the actual transformed size.
-            score(&text, query).or_else(|| {
+            score(text, query, reuse).or_else(|| {
                 let pattern = folded_query.as_ref()?;
-                let lower = lowercase_key(&text);
-                if matches!(lower, Cow::Borrowed(_)) && matches!(pattern, Cow::Borrowed(_)) {
+                let lower = folded.changed(text, lowercase_key, &mut self.groups.key_bytes);
+                if lower.is_none() && matches!(pattern, Cow::Borrowed(_)) {
                     return None;
                 }
-                score(&lower, pattern)
+                score(lower.as_deref().unwrap_or(text), pattern, folded_reuse)
             })
         };
         // Once indexed, reuse hits and misses within this edit only. Retain
@@ -1113,7 +1208,7 @@ impl HistoryPickerState {
         let mut scores = vec![None; self.groups.ids.len()];
         self.candidates.retain_mut(|(score, index)| {
             let id = self.groups.ids[*index];
-            let Some(value) = *scores[id].get_or_insert_with(|| score_row(*index)) else {
+            let Some(value) = *scores[id].get_or_insert_with(|| score_row(id)) else {
                 return false;
             };
             *score = value;
@@ -1932,6 +2027,123 @@ mod tests {
             assert_eq!(picker.match_count(), count, "{query:?}");
         }
         assert_eq!(picker.selected_command().as_deref(), Some("cafe\u{301}"));
+    }
+
+    #[test]
+    fn history_keys_follow_raw_groups_and_refresh() {
+        let command = "CAFE\u{301}";
+        let mut picker = HistoryPickerState::new(vec![
+            record(command, Some("/界"), 0),
+            record(command, Some("/界"), 1),
+        ]);
+        picker.set_query("caf");
+        assert_eq!(picker.groups.key_bytes, "CAFÉ /界".len());
+        for query in ["café", "exit:1 café", "é 界", "cafe\u{301}"] {
+            picker.set_query(query);
+            assert_eq!(picker.groups.key_bytes, 2 * "CAFÉ /界".len());
+            assert_eq!(picker.selected_command().as_deref(), Some(command));
+        }
+        assert!(
+            picker.apply_library_snapshot(&jterm_core::workflows::RefreshSnapshot {
+                value: Arc::new(HistoryLibrary {
+                    records: vec![record("other", None, 0)],
+                    ..Default::default()
+                }),
+                revision: 1,
+                loading: false,
+                error: None,
+            })
+        );
+        assert!(picker.filtered().is_empty());
+        assert!(picker.groups.keys.is_empty());
+        assert_eq!(picker.groups.key_bytes, 0);
+    }
+
+    #[test]
+    fn history_key_budget_preserves_uncached_fuzzy_matches() {
+        let mut key = HistoryKey::default();
+        let mut used = MAX_HISTORY_KEY_BYTES - "é".len();
+        assert_eq!(
+            key.changed("e\u{301}", canonical_text, &mut used)
+                .as_deref(),
+            Some("é")
+        );
+        assert_eq!(used, MAX_HISTORY_KEY_BYTES);
+        let mut picker = HistoryPickerState::new(vec![record("CAFE\u{301}", None, 0)]);
+        picker.groups.key_bytes = used;
+        for query in ["café", "fé", "é"] {
+            picker.set_query(query);
+            assert_eq!(picker.match_count(), 1);
+            assert_eq!(picker.groups.key_bytes, MAX_HISTORY_KEY_BYTES);
+        }
+    }
+
+    #[test]
+    fn history_unicode_uppercase_selects_strict_case_for_the_entire_query() {
+        let rows = vec![
+            record("Éb", None, 0),
+            record("ÉB", None, 0),
+            record("éb", None, 0),
+            record(
+                &format!("{}ÉB", "x".repeat(MAX_HISTORY_FUZZY_WORK)),
+                None,
+                0,
+            ),
+        ];
+        let mut picker = HistoryPickerState::new(rows.clone());
+        for (query, count) in [("É", 3), ("Éb", 1), ("éb", 4), ("E\u{301}B", 2), ("éb", 4)] {
+            picker.set_query(query);
+            let mut fresh = HistoryPickerState::new(rows.clone());
+            fresh.set_query(query);
+            assert_eq!(picker.candidates, fresh.candidates, "{query}");
+            assert_eq!(picker.match_count(), count, "{query}");
+        }
+    }
+
+    #[test]
+    fn history_skim_reuse_checks_the_actual_pattern_and_case_mode() {
+        assert!(history_can_share_scores("cargo", false));
+        assert!(!history_can_share_scores("aab", false));
+        assert!(history_can_share_scores("Aa", true));
+        assert!(!history_can_share_scores("Aa", false));
+        assert!(history_can_share_scores("ςσb", false));
+        assert!(!history_can_share_scores(&lowercase_key("ςσb"), false));
+    }
+
+    #[test]
+    fn history_suffix_pruning_matches_full_skim_scores() {
+        let mut picker = HistoryPickerState::new(vec![
+            record("_aab", None, 0),
+            record("aab", None, 0),
+            record("a bc a-bc /abc tail", None, 0),
+            record("abc ABC", Some("/A_B-C"), 0),
+            record("git café", Some("/界/🦊/data"), 0),
+            record("abc", Some(&"x".repeat(MAX_HISTORY_CWD_BYTES)), 0),
+        ]);
+        for query in [
+            "aab", "a", "ab", "abc", "abC", "ABC", "café", "é 界", "🦊", "a-bc", "missing",
+        ] {
+            picker.set_query(query);
+            let full: Vec<_> = picker
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| {
+                    let mut text = row.command.clone();
+                    if let Some(cwd) = &row.cwd {
+                        text.push(' ');
+                        text.push_str(cwd);
+                    }
+                    let matcher = if use_linear_history_match(&text, query) {
+                        SkimMatcherV2::default().element_limit(1)
+                    } else {
+                        SkimMatcherV2::default()
+                    };
+                    matcher.fuzzy_match(&text, query).map(|score| (score, i))
+                })
+                .collect();
+            assert_eq!(picker.candidates, full, "{query}");
+        }
     }
 
     #[test]
@@ -2972,8 +3184,7 @@ mod tests {
                         if query.is_empty() {
                             Some((0, i))
                         } else {
-                            picker
-                                .matcher
+                            SkimMatcherV2::default()
                                 .fuzzy_match(&entry.command, query)
                                 .map(|score| (score, i))
                         }

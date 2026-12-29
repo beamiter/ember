@@ -134,17 +134,24 @@ impl<'a> TabSearch<'a> {
         let scope = tab_scope::TabScope::parse(query)?;
         // Parse and bound the original input. Only the title is a search key.
         let query = canonical_text(scope.title);
+        // Skim's smart case only recognizes ASCII capitals. Use the same
+        // decision for the direct match and the lowercase fallback.
+        let smart_case = query.chars().any(char::is_uppercase);
         // Bound fuzzy work while retaining full-title membership on long queries.
+        let fuzzy =
+            SkimMatcherV2::default().element_limit((64 * 1024 / query.len().max(1)).max(1) * 2);
         Ok(Self {
             scope: scope.state_only(),
-            fuzzy: SkimMatcherV2::default()
-                .smart_case()
-                .element_limit((64 * 1024 / query.len().max(1)).max(1) * 2),
+            fuzzy: if smart_case {
+                fuzzy.respect_case()
+            } else {
+                fuzzy.ignore_case()
+            },
             folded: match lowercase_key(&query) {
                 Cow::Owned(key) => Some(key),
                 Cow::Borrowed(_) => None,
             },
-            smart_case: query.chars().any(char::is_uppercase),
+            smart_case,
             query,
         })
     }
@@ -343,6 +350,26 @@ mod tests {
                 matched
             );
         }
+    }
+
+    #[test]
+    fn unicode_capitals_trigger_smart_case_for_the_entire_fuzzy_query() {
+        let upper = choice("upper", "ÉDIT", false, false, false, false);
+        let mut mixed = choice("mixed", "Édit work", false, false, false, false);
+        mixed.index = 1;
+        let entries = [upper.clone(), mixed.clone()];
+        let mut picker = TabPicker::new(entries.to_vec());
+        for query in ["Éd", "标题：E\u{301}d"] {
+            picker.filter(query);
+            assert_eq!(picker.len(), 1);
+            assert_eq!(picker.selected(0), Some(&mixed));
+            assert_eq!(resolve_target(&upper.target, query, &entries), None);
+            assert_eq!(resolve_target(&mixed.target, query, &entries), Some(1));
+        }
+        // A whole-title match remains first, irrespective of case.
+        picker.filter("Édit");
+        assert_eq!(picker.selected(0), Some(&upper));
+        assert_eq!(resolve_target(&upper.target, "Édit", &entries), Some(0));
     }
 
     #[test]

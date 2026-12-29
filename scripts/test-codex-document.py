@@ -668,6 +668,75 @@ class Documents(unittest.TestCase):
         self.assertEqual(last.splitlines()[-3:], ["68", "68", "2026-04-03"])
         self.assertIn("sheet 2/2", decode("office", "ods", ods, 3)[1])
 
+    def test_ods_uses_first_populated_row_across_column_and_row_windows(self):
+        ods = archive(**{"content.xml": """
+        <table xmlns:t="table" xmlns:o="office" xmlns:text="text">
+          <table-row t:number-rows-repeated="200"><table-cell/></table-row>
+          <table-row><table-cell><o:annotation><text:p>Note only</text:p></o:annotation></table-cell></table-row>
+          <table-row><table-cell><text:p>Key</text:p></table-cell>
+            <table-cell t:number-columns-repeated="15"/><table-cell><text:p>Cost</text:p></table-cell></table-row>
+          <table-row t:number-rows-repeated="199"><table-cell o:string-value="item"/></table-row>
+          <table-row><table-cell/></table-row>
+          <table-row><table-cell t:number-columns-repeated="16"/><table-cell o:value="0"/></table-row>
+          <table-row t:number-rows-repeated="999000"><table-cell/></table-row>
+        </table>"""})
+        for page in range(4):
+            pages, label, body = decode("office", "ods", ods, page)
+            self.assertEqual(pages, 4)
+            self.assertIn("1–200 / 201" if page < 2 else "201–201 / 201", label)
+            self.assertTrue(body.startswith("Key"))
+            self.assertNotIn("Note only", body)
+            self.assertEqual("Cost" in body, bool(page % 2))
+            if page == 3:
+                self.assertEqual([v.strip() for v in body.splitlines()[-1].split("│")], ["", "0"])
+        with self.assertRaises(subprocess.CalledProcessError) as stale:
+            decode("office", "ods", ods, 4)
+        self.assertEqual(stale.exception.returncode, 42)
+
+    def test_ods_rich_text_keeps_cell_boundaries_and_omits_annotations(self):
+        ods = archive(**{"content.xml": """
+        <table xmlns:o="office" xmlns:text="text">
+          <table-row><table-cell><text:p>ID</text:p></table-cell><table-cell>Value</table-cell></table-row>
+          <table-row>
+            <table-cell><o:annotation><creator>A</creator><text:p>Note</text:p></o:annotation>
+              <text:p>AB<text:span>1<text:span>2</text:span></text:span>3</text:p></table-cell>
+            <table-cell><text:p>X<text:s text:c="2"/>Y<text:line-break/>Z</text:p>
+              <text:p>尾<text:tab/>行</text:p></table-cell>
+          </table-row>
+          <table-row><table-cell o:boolean-value="false"><o:annotation>Note</o:annotation></table-cell>
+            <table-cell><text:p>A<text:s text:c="1000000000"/>B</text:p></table-cell></table-row>
+        </table>"""})
+        _, _, body = decode("office", "ods", ods)
+        self.assertEqual(body.splitlines()[2:], ["AB123 │ X  Y ↵ Z ↵ 尾 行", "false │ A" + " " * 46 + "…"])
+
+    def test_ods_list_paragraphs_and_exact_cell_limit(self):
+        ods = archive(**{"content.xml": """
+        <table xmlns:o="office" xmlns:text="text">
+          <table-row><table-cell><text:p>Tasks</text:p></table-cell></table-row>
+          <table-row><table-cell>
+            <o:annotation><text:list><text:list-item><text:p>Note</text:p></text:list-item></text:list></o:annotation>
+            <text:list><text:list-header><text:p>Today</text:p></text:list-header>
+              <text:list-item><text:p>A<text:span>1</text:span></text:p>
+                <text:list><text:list-item><text:p>B</text:p></text:list-item></text:list>
+              </text:list-item>
+            </text:list>
+          </table-cell></table-row>
+          <table-row><table-cell><text:p>A<text:s text:c="46"/>B</text:p></table-cell></table-row>
+          <table-row><table-cell><text:p>A<text:s text:c="47"/>B</text:p></table-cell></table-row>
+        </table>"""})
+        body = decode("office", "ods", ods)[2]
+        self.assertEqual(body.splitlines()[2:], ["Today ↵ A1 ↵ B", "A" + " " * 46 + "B", "A" + " " * 46 + "…"])
+
+    def test_excel_uses_base_text_without_phonetic_guides(self):
+        book = archive(**{
+            "xl/sharedStrings.xml": '<sst><si><r><t>大</t></r><r><t>阪</t></r>'
+                                    '<rPh sb="0" eb="2"><t>オオサカ</t></rPh></si></sst>',
+            "xl/worksheets/sheet1.xml": '<sheet><row><c t="s"><v>0</v></c>'
+                                        '<c t="inlineStr"><is><t>東京</t>'
+                                        '<rPh sb="0" eb="2"><t>トウキョウ</t></rPh></is></c></row></sheet>',
+        })
+        self.assertEqual(decode("office", "xlsx", book)[2], "大阪 │ 東京")
+
     def test_excel_row_gaps_survive_column_projection_and_page_boundaries(self):
         sheet = """<sheet>
           <row r="1"><c r="A1"><v>Key</v></c><c r="Q1"><v>Cost</v></c></row>
@@ -711,6 +780,7 @@ class Documents(unittest.TestCase):
     def test_invalid_sheet_data_does_not_trigger_stale_page_retry(self):
         for ext, parts in (
             ("ods", {"content.xml": '<table><table-row number-rows-repeated="-1"/></table>'}),
+            ("ods", {"content.xml": '<table><table-row><cell><p><s c="0"/></p></cell></table-row></table>'}),
             ("xlsx", {"xl/worksheets/sheet1.xml": "<sheet/>", "xl/worksheets/sheet2.xml": "<broken>"}),
             ("xlsx", {"xl/worksheets/sheet1.xml": '<sheet><row r="4"/><row r="3"/></sheet>'}),
             ("xlsx", {"xl/worksheets/sheet1.xml": '<row r="1"><c r="A2"/></row>'}),
