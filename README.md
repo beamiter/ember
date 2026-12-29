@@ -38,6 +38,10 @@ jwm-remote terminal serve --apps ember --allow-lan
 
 在本地交互式 shell 里执行 `jvide --tui 文件名`，兼容的 JVide 会把文件名与修改标记显示在标签页和窗口标题中。工作区标题和终端标签按实际字体宽度排版。窗口变窄时优先保留修改标记、文件名末尾和扩展名，悬停可看完整标题。退出 Vim 后恢复原来的标题，手动重命名和隐藏标题仍优先。宿主通过 `JTERM_JVIDE_TUI=title-v1` 告知 JVide 可以保存和恢复窗口标题。该标记不会传给原生 IDE、远程连接启动器和一次性命令。要关闭标题同步，可在 `~/.vimrc.before` 中添加 `let g:jvide_terminal_title = 0`。
 
+从 tmux、screen、Zellij 或编辑器内嵌终端直接运行 `ember --terminal`，
+新开的本地交互式 shell 会移除外层终端的会话标记。JVide 可以直接同步新窗标题和明暗。
+SSH 会话、显式命令和为子进程单独指定的环境变量保持原样。
+
 新版 JVide 用 `[+]` 表示当前文件有未保存的修改。切到没有修改的文件后，
 若其他本地文件仍有修改，标题会显示 `[*]`，文件名仍是当前文件。
 如需隐藏 `[*]`，可在 `~/.vimrc.before` 中设置 `let g:jvide_terminal_title_others = 0`。

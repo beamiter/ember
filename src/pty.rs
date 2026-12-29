@@ -56,6 +56,38 @@ fn jvide_environment(
 }
 
 #[cfg(unix)]
+// A fresh local PTY is outside the launching editor or multiplexer.
+// Match the exact names removed by JVide's new-window launcher, keeping
+// SSH sessions, per-child overrides and similarly named settings intact.
+fn detach_parent<T>(block: &mut Vec<T>, extra: &[(&str, &str)], bytes: impl Fn(&T) -> &[u8]) {
+    const SSH: &[&[u8]] = &[b"SSH_CLIENT=", b"SSH_TTY=", b"SSH_CONNECTION="];
+    if block.iter().any(|entry| {
+        let value = bytes(entry);
+        SSH.iter()
+            .any(|&prefix| value.starts_with(prefix) && value.len() > prefix.len())
+    }) {
+        return;
+    }
+    block.retain(|entry| {
+        let key = bytes(entry)
+            .split(|b| *b == b'=')
+            .next()
+            .unwrap_or_default();
+        !matches!(
+            key,
+            b"VIM_TERMINAL"
+                | b"VIM_SERVERNAME"
+                | b"NVIM"
+                | b"TMUX"
+                | b"TMUX_PANE"
+                | b"STY"
+                | b"ZELLIJ"
+                | b"ZELLIJ_SESSION_NAME"
+        ) || extra.iter().any(|(name, _)| name.as_bytes() == key)
+    });
+}
+
+#[cfg(unix)]
 mod unix_pty {
     use super::*;
     use jterm_core::native_pty_launch::{
@@ -372,6 +404,7 @@ mod unix_pty {
                     None => None,
                 };
 
+                let mut interactive = false;
                 let (exec_cstr, argv_cstrings): (CString, Vec<CString>) = if let Some(command) =
                     command_cstrings
                 {
@@ -382,6 +415,8 @@ mod unix_pty {
                     // means a broken interactive `shell =` setting cannot
                     // prevent a valid Agent/helper executable from starting.
                     let shell_path = choose_shell(configured_shell)?;
+                    interactive = local_shell
+                        && jterm_core::vim9::shell_argv_eligible(std::slice::from_ref(&shell_path));
                     let shell_cstr = CString::new(shell_path.clone())
                         .map_err(|_| anyhow!("Invalid shell path: {}", shell_path))?;
                     let shell_name = Path::new(&shell_path)
@@ -505,7 +540,14 @@ mod unix_pty {
                 let env_cstrings =
                     jterm_core::child_env::envp(&child_environment(), &extra_environment)
                         .map(crate::agent_cli::environment)
-                        .map(|block| jvide_environment(block, local_shell, background))
+                        .map(|mut block| {
+                            if interactive {
+                                detach_parent(&mut block, &extra_environment, |entry| {
+                                    entry.as_bytes()
+                                });
+                            }
+                            jvide_environment(block, local_shell, background)
+                        })
                         .map_err(|error| anyhow!("Invalid child environment: {error}"))?;
                 let directory = match cwd_directory.as_ref() {
                     Some(directory) => WorkingDirectory::Descriptor(directory.as_fd()),
@@ -1103,6 +1145,42 @@ pub use windows_pty::Pty;
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn fresh_shell_detaches_only_inherited_pty_markers() {
+        let mut block = vec![
+            "TMUX=session",
+            "TMUX_PANE=%1",
+            "TMUX_PLUGIN=keep",
+            "STY=screen",
+            "VIM_TERMINAL=901",
+            "VIM_SERVERNAME=parent",
+            "NVIM=override",
+            "NVIM_APPNAME=keep",
+            "ZELLIJ=0",
+            "ZELLIJ_SESSION_NAME=outer",
+            "ZELLIJ_CONFIG_DIR=/config",
+            "SSH_TTY=",
+        ];
+        let extra = [("JTERM_JVIDE_TUI", "title-v1"), ("NVIM", "override")];
+        let mut remote = block.clone();
+        remote.push("SSH_CONNECTION=remote");
+        let before = remote.clone();
+        super::detach_parent(&mut remote, &extra, |s| s.as_bytes());
+        assert_eq!(remote, before);
+        super::detach_parent(&mut block, &extra, |s| s.as_bytes());
+        assert_eq!(
+            block,
+            [
+                "TMUX_PLUGIN=keep",
+                "NVIM=override",
+                "NVIM_APPNAME=keep",
+                "ZELLIJ_CONFIG_DIR=/config",
+                "SSH_TTY="
+            ]
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn jvide_hints_belong_to_each_local_shell_and_follow_the_terminal_palette() {
