@@ -100,7 +100,8 @@ struct Pending {
     foreground: i32,
     preview: Preview,
     request: Request,
-    native_open: bool,
+    // Presentation only. Preview owns the action deadline across both toggles.
+    native_open_since: Option<Instant>,
     queue: Queue,
     overflow: bool,
 }
@@ -129,16 +130,20 @@ impl Request {
         }
     }
 
+    fn awaiting_path(&self, owner: Resume) -> bool {
+        owner == Resume::Ready && matches!(self, Self::Path | Self::Restoring(_))
+    }
+
+    fn show_progress(&self, open_since: Option<Instant>, owner: Resume, now: Instant) -> bool {
+        self.awaiting_path(owner)
+            && open_since
+                .is_some_and(|start| now.duration_since(start) >= Duration::from_millis(600))
+    }
+
     fn timeout_notice(&self, native_open: bool, owner: Resume) -> Option<&'static str> {
-        if !native_open || owner != Resume::Ready {
-            return None;
-        }
-        match self {
-            Self::Path | Self::Restoring(_) => Some(
-                "Preview timed out. If File path is visible, press Esc. Focus the file and press o again.",
-            ),
-            _ => None,
-        }
+        (native_open && self.awaiting_path(owner)).then_some(
+            "Preview timed out. If File path is visible, press Esc. Focus the file and press o again.",
+        )
     }
 }
 
@@ -459,7 +464,7 @@ pub(crate) fn route(
             foreground: prior.foreground,
             preview: prior.panel,
             request: Request::ClearAfterRedraw,
-            native_open: false,
+            native_open_since: None,
             queue: tail,
             overflow,
         });
@@ -540,7 +545,7 @@ pub(crate) fn route(
         foreground,
         preview,
         request,
-        native_open,
+        native_open_since: native_open.then(Instant::now),
         queue: tail,
         overflow,
     });
@@ -560,7 +565,25 @@ impl TerminalApp {
         }
     }
 
-    fn wait_for_preview(&mut self, ctx: &egui::Context, pending: Pending) {
+    fn wait_for_preview(&mut self, ctx: &egui::Context, pending: Pending, owner: Resume) {
+        // Paint only on frames that still own this request. Never replace a
+        // status message or leave a timer behind on cancellation or tab change.
+        if pending
+            .request
+            .show_progress(pending.native_open_since, owner, Instant::now())
+            && !pending.preview.expired()
+            && self.current_status_for_display().is_none()
+        {
+            egui::Area::new(egui::Id::new("codex_path_progress"))
+                .order(egui::Order::Tooltip)
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.label("Waiting for Codex to confirm the file path…");
+                    });
+                });
+        }
         self.codex_file.pending = Some(pending);
         ctx.request_repaint_after(Duration::from_millis(32));
     }
@@ -615,7 +638,10 @@ impl TerminalApp {
             // Never resume a request or toggle Codex after its deadline.
             if pending.preview.expired() {
                 drop(terminal);
-                if let Some(message) = pending.request.timeout_notice(pending.native_open, owner) {
+                if let Some(message) = pending
+                    .request
+                    .timeout_notice(pending.native_open_since.is_some(), owner)
+                {
                     self.set_status_for(message, Duration::from_secs(6));
                     ctx.request_repaint();
                 }
@@ -627,14 +653,14 @@ impl TerminalApp {
                     .holding_frame(&terminal, Instant::now())
             {
                 drop(terminal);
-                return self.wait_for_preview(ctx, pending);
+                return self.wait_for_preview(ctx, pending, owner);
             }
             let Some(frame) = screen(&mut terminal) else {
                 // The cursor or projection can change during the first
                 // toggle. Only wait for the matching path acknowledgement.
                 if matches!(pending.request, Request::Path) && pending.preview.queueable() {
                     drop(terminal);
-                    return self.wait_for_preview(ctx, pending);
+                    return self.wait_for_preview(ctx, pending, owner);
                 }
                 return;
             };
@@ -648,7 +674,7 @@ impl TerminalApp {
                 .preview
                 .poll(&text, pid, |row, col| cell_style(&frame, row, col));
             match result {
-                Poll::Waiting => return self.wait_for_preview(ctx, pending),
+                Poll::Waiting => return self.wait_for_preview(ctx, pending, owner),
                 Poll::Cancel => return,
                 Poll::ShowPath | Poll::Restore(_) => {}
             }
@@ -663,18 +689,18 @@ impl TerminalApp {
                     self.set_status("Codex is busy. Press e to edit the file.");
                     return;
                 }
-                return self.wait_for_preview(ctx, pending);
+                return self.wait_for_preview(ctx, pending, owner);
             }
             let Poll::Restore(target) = result else {
-                return self.wait_for_preview(ctx, pending);
+                return self.wait_for_preview(ctx, pending, owner);
             };
             // Opening Vim or a viewer also changes focus. Only do so after
             // observing the original reader again on this attachment.
             pending.request = Request::Restoring(target);
-            return self.wait_for_preview(ctx, pending);
+            return self.wait_for_preview(ctx, pending, owner);
         }
         match pending.preview.restored(&text, pid) {
-            Resume::Waiting => return self.wait_for_preview(ctx, pending),
+            Resume::Waiting => return self.wait_for_preview(ctx, pending, owner),
             Resume::Cancel => return,
             Resume::Ready => {}
         }
@@ -712,7 +738,8 @@ impl TerminalApp {
                 // targets. Only explicit open gestures use the inspector. Keep
                 // editing, gutter jumps, folder actions and HTML unchanged.
                 Some(Target::Vim(path, _) | Target::System(path))
-                    if pending.native_open && !crate::codex_document::is_html(&path) =>
+                    if pending.native_open_since.is_some()
+                        && !crate::codex_document::is_html(&path) =>
                 {
                     self.local_preview_panel
                         .open_codex_file(session.metadata.session_id.clone(), path);
@@ -818,7 +845,7 @@ impl TerminalApp {
                 pending.preview = preview;
                 pending.overflow = false;
                 self.codex_file.recent = None;
-                self.wait_for_preview(ctx, pending);
+                self.wait_for_preview(ctx, pending, owner);
             } else {
                 message = Some("Codex is busy. Try again.");
             }
@@ -852,6 +879,31 @@ mod tests {
                 Request::after_toggle(true, native),
                 Some(Request::Path)
             ));
+        }
+    }
+
+    #[test]
+    fn path_progress_is_delayed_and_requires_a_verified_native_open() {
+        let start = Instant::now();
+        let due = start + Duration::from_millis(600);
+        for request in [Request::Path, Request::Restoring(None)] {
+            assert!(!request.show_progress(
+                Some(start),
+                Resume::Ready,
+                due - Duration::from_millis(1)
+            ));
+            assert!(request.show_progress(Some(start), Resume::Ready, due));
+            assert!(!request.show_progress(None, Resume::Ready, due));
+            for owner in [Resume::Cancel, Resume::Waiting] {
+                assert!(!request.show_progress(Some(start), owner, due));
+            }
+        }
+        for request in [
+            Request::ContinueQueue,
+            Request::ClearAfterRedraw,
+            Request::Local(Feedback::Notice("Busy")),
+        ] {
+            assert!(!request.show_progress(Some(start), Resume::Ready, due));
         }
     }
 
