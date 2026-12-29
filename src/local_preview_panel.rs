@@ -944,6 +944,9 @@ impl LocalPreviewPanel {
                         self.wrapped_source_rows = None;
                         self.markdown_rendered = false;
                         self.outline_open = false;
+                        // A CBZ listing can turn into an image. Keep the query
+                        // for later, but don't let a hidden Find consume Escape.
+                        self.find_open = false;
                         self.matches = SourceMatches::default();
                         self.texture_nearest = None;
                         self.pending_nearest_image = Some(image.clone());
@@ -2790,6 +2793,45 @@ mod tests {
         panel.present("other".into(), Path::new("/tmp/other.pdf"));
         panel.poll(&ctx);
         assert!(panel.pending_open.is_none() && panel.open_error.is_none());
+    }
+
+    #[test]
+    fn leaving_a_searchable_listing_for_a_picture_does_not_consume_escape() {
+        let ctx = egui::Context::default();
+        let mut panel = LocalPreviewPanel {
+            session_id: "owner".into(),
+            visible: true,
+            path: PathBuf::from("/tmp/book.cbz"),
+            find_open: true,
+            find_query: "cover".into(),
+            text: Some(PreviewText::new("cover.png".into(), Language::Plain)),
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        panel.pending = Some((panel.content_revision, rx));
+        tx.send(Ok(LoadedPreview {
+            page: Some(DocumentPage {
+                index: 0,
+                count: 2,
+                label: "CBZ".into(),
+            }),
+            path: panel.path.clone(),
+            location: None,
+            remote: None,
+            content: crate::local_preview::PreviewContent::Image(egui::ColorImage::filled(
+                [2, 2],
+                egui::Color32::RED,
+            )),
+        }))
+        .unwrap();
+        panel.poll(&ctx);
+        assert!(panel.texture.is_some() && panel.text.is_none());
+        assert_eq!(panel.find_query, "cover");
+        assert!(
+            panel.dismiss_escape(),
+            "hidden Find must not consume Escape"
+        );
+        assert!(!panel.visible);
     }
 
     #[test]
