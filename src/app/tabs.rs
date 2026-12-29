@@ -274,6 +274,17 @@ fn revalidate_tab_menu_action(
     }
 }
 
+fn diagnostic_color(
+    editor: Option<crate::jvide_heading::Heading<'_>>,
+    visuals: &egui::Visuals,
+) -> Option<egui::Color32> {
+    use crate::jvide_heading::Diagnostic;
+    Some(match editor?.diagnostic()? {
+        Diagnostic::Error => visuals.error_fg_color,
+        Diagnostic::Warning => visuals.warn_fg_color,
+    })
+}
+
 impl TerminalApp {
     fn validate_tab_rename(&mut self) -> Option<usize> {
         let index = self
@@ -1065,6 +1076,10 @@ impl TerminalApp {
                                     egui::RichText::new(format!("{marker}{pin}{mark} {display}"))
                                         .color(if dim {
                                             ui.visuals().weak_text_color()
+                                        } else if let Some(color) =
+                                            diagnostic_color(editor, ui.visuals())
+                                        {
+                                            color
                                         } else if is_active || flags.marked {
                                             ui.visuals().strong_text_color()
                                         } else {
@@ -1089,6 +1104,12 @@ impl TerminalApp {
                                         editor.map_or_else(|| title.clone(), |h| h.tooltip()),
                                         Self::sidebar_tab_tooltip(*flags)
                                     ));
+                                if let Some(heading) = editor {
+                                    // Keep the button's existing action and selected state.
+                                    ui.ctx().accesskit_node_builder(resp.id, |node| {
+                                        node.set_label(heading.tooltip());
+                                    });
+                                }
 
                                 // Capture the row's primary press before the
                                 // first move can carry the pointer off the row.
@@ -2496,16 +2517,24 @@ impl TerminalApp {
             let hit_rect = tab_rect_item.intersect(tab_clip_rect);
             if hit_rect.is_positive() && menu_rows_current {
                 let title = self.tab_title(i);
-                let tooltip = self
-                    .tab_editor_heading(i, &title)
-                    .map_or_else(|| title.clone(), |h| h.tooltip());
+                let editor = self.tab_editor_heading(i, &title);
                 let response = ui
                     .interact(
                         hit_rect,
                         egui::Id::new(("top_tab_context_menu", i)),
                         egui::Sense::click(),
                     )
-                    .on_hover_text(tooltip);
+                    .on_hover_text(editor.map_or_else(|| title.clone(), |h| h.tooltip()));
+                if let Some(heading) = editor {
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::Button,
+                            response.enabled(),
+                            is_active,
+                            heading.tooltip(),
+                        )
+                    });
+                }
                 let info = SidebarTabInfo {
                     index: i,
                     title,
@@ -2632,19 +2661,18 @@ impl TerminalApp {
                 );
                 let text_painter = painter.with_clip_rect(text_clip.intersect(tab_clip_rect));
                 let room = text_clip.right() - text_left_x;
-                let compact = self
-                    .tab_editor_heading(i, display_text)
-                    .map(|h| h.compact(|s| measure(s) <= room));
+                let editor = self.tab_editor_heading(i, display_text);
+                let compact = editor.map(|h| h.compact(|s| measure(s) <= room));
                 text_painter.text(
                     egui::pos2(text_left_x, tab_rect_item.center().y),
                     egui::Align2::LEFT_CENTER,
                     compact.as_deref().unwrap_or(display_text),
                     egui::FontId::monospace(font_size),
-                    if is_active {
+                    diagnostic_color(editor, ui.visuals()).unwrap_or(if is_active {
                         tb_active_text
                     } else {
                         tb_inactive_text
-                    },
+                    }),
                 );
             }
 

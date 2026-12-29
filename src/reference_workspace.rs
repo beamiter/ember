@@ -2617,7 +2617,7 @@ impl TerminalApp {
                     .max_rect(title_rect)
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
-            heading
+            let response = heading
                 .add(
                     egui::Label::new(
                         RichText::new(compact.as_deref().unwrap_or(&full_title))
@@ -2631,6 +2631,11 @@ impl TerminalApp {
                     || full_title.clone(),
                     |h| format!("Workspace / {}", h.tooltip()),
                 ));
+            if let Some(heading) = editor {
+                ui.ctx().accesskit_node_builder(response.id, |node| {
+                    node.set_value(heading.tooltip());
+                });
+            }
             let subtitle = egui::Rect::from_min_size(
                 origin + egui::vec2(0.0, 18.0 * scale),
                 egui::vec2(title_width, 13.0 * scale),

@@ -2,6 +2,12 @@
 //! session or file path. Pass the privacy-filtered title, never a hidden name.
 use jterm_core::char_width::cached_char_width;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Diagnostic {
+    Error,
+    Warning,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Heading<'a> {
     title: &'a str,
@@ -18,11 +24,21 @@ impl<'a> Heading<'a> {
         crate::jvide_title::public_file(file).then_some(Self { title, mark, file })
     }
 
+    pub(crate) fn diagnostic(self) -> Option<Diagnostic> {
+        match self.mark {
+            "[E] " => Some(Diagnostic::Error),
+            "[W] " => Some(Diagnostic::Warning),
+            _ => None,
+        }
+    }
+
     pub(crate) fn tooltip(self) -> String {
         let status = match self.mark {
             "[+] " => "Unsaved changes in this file",
             "[*] " => "Unsaved changes in another file",
             "[RO] " => "Read-only file",
+            "[E] " => "Terminal error in this file",
+            "[W] " => "Terminal warning in this file",
             _ => return self.title.to_owned(),
         };
         format!("{}\n{status}", self.title)
@@ -139,6 +155,8 @@ mod tests {
             ("[+]", "Unsaved changes in this file"),
             ("[*]", "Unsaved changes in another file"),
             ("[RO]", "Read-only file"),
+            ("[E]", "Terminal error in this file"),
+            ("[W]", "Terminal warning in this file"),
         ] {
             let title = format!("JVide {marker} · 审核 · 项目.tsx");
             assert_eq!(
@@ -161,8 +179,35 @@ mod tests {
     }
 
     #[test]
+    fn only_an_explicit_diagnostic_marker_sets_severity() {
+        for (mark, severity) in [("E", Diagnostic::Error), ("W", Diagnostic::Warning)] {
+            let title = format!("JVide [{mark}] · 预览.rs");
+            assert_eq!(
+                Heading::new(&title, true).unwrap().diagnostic(),
+                Some(severity)
+            );
+            assert_eq!(fit(&title, 3).unwrap(), format!("[{mark}]"));
+            assert_eq!(fit(&title, 1).unwrap(), mark);
+            assert_eq!(fit(&title, 0).unwrap(), "");
+        }
+        for title in [
+            "JVide · [E] · name.rs",
+            "JVide [+] · [W] file.rs",
+            "JVide [RO] · W",
+        ] {
+            assert_eq!(Heading::new(title, true).unwrap().diagnostic(), None);
+        }
+    }
+
+    #[test]
     fn jvide_heading_prefers_a_complete_extension_in_tight_spaces() {
-        for (mark, symbol) in [("[+]", "+"), ("[*]", "*"), ("[RO]", "RO")] {
+        for (mark, symbol) in [
+            ("[+]", "+"),
+            ("[*]", "*"),
+            ("[RO]", "RO"),
+            ("[E]", "E"),
+            ("[W]", "W"),
+        ] {
             let title = format!("JVide {mark} · 订单明细.tsx");
             let width = mark.len() + 5;
             assert_eq!(fit(&title, width + 1).unwrap(), format!("{mark} ….tsx"));
