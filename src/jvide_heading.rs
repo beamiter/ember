@@ -3,11 +3,7 @@
 use jterm_core::char_width::cached_char_width;
 
 fn parts(label: &str) -> Option<(&'static str, &str)> {
-    let (mark, file) = if let Some(name) = label.strip_prefix("JVide [+] · ") {
-        ("[+] ", name)
-    } else {
-        ("", label.strip_prefix("JVide · ")?)
-    };
+    let (mark, file) = crate::jvide_title::parts(label)?;
     // JVide publishes at most 48 characters. Leave arbitrary OSC labels
     // outside this format to the host's usual clipping policy.
     if file.is_empty() || file.contains('/') || file.chars().take(49).count() > 48 {
@@ -34,7 +30,7 @@ pub(crate) fn compact(label: &str, fits: impl Fn(&str) -> bool) -> Option<String
     // only suffixes starting on a visible character, never a combining mark.
     let prefix = format!("{mark}…");
     if !fits(&prefix) {
-        let tiny = ["[+]", "+"]
+        let tiny = [mark.trim_end(), if mark == "[*] " { "*" } else { "+" }]
             .into_iter()
             .find(|s| !mark.is_empty() && fits(s));
         return Some(tiny.unwrap_or("").to_owned());
@@ -73,6 +69,10 @@ mod tests {
         assert_eq!(fit(title, 3).unwrap(), "[+]");
         assert_eq!(fit(title, 1).unwrap(), "+");
         assert_eq!(fit(title, 0).unwrap(), "");
+        let other = "JVide [*] · 订单明细.py";
+        assert_eq!(fit(other, 10).unwrap(), "[*] …细.py");
+        assert_eq!(fit(other, 3).unwrap(), "[*]");
+        assert_eq!(fit(other, 1).unwrap(), "*");
         assert_eq!(fit("JVide · Cafe\u{301}.rs", 4).unwrap(), "….rs");
         assert_eq!(fit("JVide · Cafe\u{301}.rs", 5).unwrap(), "…e\u{301}.rs");
     }
