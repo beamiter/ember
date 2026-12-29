@@ -1174,13 +1174,13 @@ impl LocalPreviewPanel {
                             "Go to page (Ctrl+J) · Enter to jump · First (Alt+Home) · Last (Alt+End)",
                         );
                     if !reading && matches!(shortcut, Some(PreviewShortcut::GoToPage)) {
-                        // DragValue shares its ID with the number editor. Seed
-                        // the selection before it receives the next keystroke.
+                        // DragValue keeps the uncommitted text private. TextEdit
+                        // clamps the selection to that draft's actual length.
                         page.request_focus();
                         let mut state = egui::TextEdit::load_state(ui.ctx(), page.id).unwrap_or_default();
                         state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
                             egui::text::CCursor::default(),
-                            egui::text::CCursor::new(number.to_string().len()),
+                            egui::text::CCursor::new(usize::MAX),
                         )));
                         state.store(ui.ctx(), page.id);
                         ui.ctx().request_repaint();
@@ -2697,19 +2697,25 @@ mod tests {
         panel.present("owner".into(), Path::new("/tmp/preview.csv"));
         panel.page = Some(DocumentPage {
             index: 11,
-            count: 21,
+            count: 321,
             label: "CSV".into(),
         });
         panel.text = Some(PreviewText::new("sample".into(), Language::Plain));
         frame(&mut panel, &ctx, "owner", vec![]);
         panel.pending_shortcut = Some((ctx.cumulative_frame_nr(), PreviewShortcut::GoToPage));
         frame(&mut panel, &ctx, "owner", vec![]);
-        let id = ctx.memory(|m| m.focused()).expect("page field has focus");
-        let state = egui::TextEdit::load_state(&ctx, id).unwrap();
-        assert_eq!(
-            state.cursor.char_range().unwrap().as_sorted_char_range(),
-            0usize.into()..2usize.into()
+        let draft = frame(
+            &mut panel,
+            &ctx,
+            "owner",
+            vec![egui::Event::Text("123".into())],
         );
+        assert!(labels(&draft).iter().any(|(label, _)| label == "123"));
+        assert_eq!(panel.page.as_ref().unwrap().index, 11);
+
+        // The draft now has one more digit than the committed page.
+        panel.pending_shortcut = Some((ctx.cumulative_frame_nr(), PreviewShortcut::GoToPage));
+        frame(&mut panel, &ctx, "owner", vec![]);
         let edited = frame(
             &mut panel,
             &ctx,

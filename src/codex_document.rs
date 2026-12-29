@@ -396,7 +396,11 @@ pub(crate) fn load(path: &Path, page: usize) -> Result<Document, String> {
         }
         return source(file, size).map_err(|e| e.to_string());
     };
-    if page == 0 && (matches!(kind, "data" | "records" | "database" | "message") || ext == "svg") {
+    // Notebook source previews must never fall back to serialized outputs.
+    if page == 0
+        && ext != "ipynb"
+        && (matches!(kind, "data" | "records" | "database" | "message") || ext == "svg")
+    {
         // Preserve a useful source preview if the optional renderer is
         // unavailable, the file is large or the edit is incomplete.
         use std::io::Seek;
@@ -539,6 +543,16 @@ mod tests {
         let damaged = dir.join("broken.zip");
         fs::write(&damaged, b"PK not a directory").unwrap();
         assert!(load_current(&damaged, 1).is_err());
+        fs::write(&file, "id,label\n1,\"unfinished\n2,more\n").unwrap();
+        assert!(load_current(&file, 2).is_err());
+        let notebook = dir.join("broken.ipynb");
+        fs::write(
+            &notebook,
+            r#"{"cells":[{"cell_type":"code","outputs":["private"]}]}"#,
+        )
+        .unwrap();
+        assert!(load_current(&notebook, 0).is_err());
+        assert!(load_current(&notebook, 1).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 

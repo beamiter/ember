@@ -71,6 +71,24 @@ class Documents(unittest.TestCase):
         self.assertEqual(decode("records", "tsv", tsv)[0], 1)
         self.assertEqual(decode("records", "csv", b"")[0], 1)
 
+    def test_ambiguous_decimal_commas_do_not_create_a_phantom_page(self):
+        raw = "SKU;Price,EUR;Description,EN\n"
+        raw += "".join(f"{i};4,99;red, small\n" for i in range(1, 400))
+        raw += '400;4,99;"red,\nsmall"\n'
+        pages, label, body = decode("records", "csv", raw.encode(), 1)
+        self.assertEqual(pages, 2)
+        self.assertIn("201–400 / 400", label)
+        self.assertIn("red, ↵ small", body)
+
+    def test_incomplete_quoted_records_are_not_missing_pages(self):
+        for ext, sep in (("csv", ","), ("csv", ";"), ("tsv", "\t")):
+            raw = f"id{sep}label\n" + "".join(f"{i}{sep}Label-{i}\n" for i in range(401))
+            incomplete = raw.replace(f"7{sep}Label-7\n", f'7{sep}"Label-7\n')
+            for page in (0, 2):
+                with self.assertRaises(subprocess.CalledProcessError) as failure:
+                    decode("records", ext, incomplete.encode(), page)
+                self.assertNotEqual(failure.exception.returncode, 42)
+
     def test_json_lines_and_notebooks_page_without_running_cells(self):
         raw = b"".join(b'{"id":%d}\n\n' % i for i in range(1, 102))
         pages, label, last = decode("records", "ndjson", raw, 1)
@@ -85,6 +103,17 @@ class Documents(unittest.TestCase):
                  for i in range(21)]
         pages, _, body = decode("data", "ipynb", json.dumps({"cells": cells}).encode(), 1)
         self.assertEqual((pages, body), (2, "[code]\nprint(20)"))
+
+    def test_malformed_notebooks_never_fall_back_to_outputs(self):
+        cell = {"cell_type": "code", "outputs": ["private"]}
+        data = json.dumps({"cells": [cell]}).encode()
+        for page in (0, 1):
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                decode("data", "ipynb", data, page)
+            self.assertNotEqual(failure.exception.returncode, 42)
+        cell["source"] = "print(42)"
+        self.assertEqual(decode("data", "ipynb", json.dumps({"cells": [cell]}).encode())[2],
+                         "[code]\nprint(42)")
 
     def test_logs_and_subtitles_preserve_lines_and_encodings(self):
         raw = "日志\r\n" * 300 + "第301行"

@@ -235,8 +235,15 @@ def data_file():
                     return (0, 0)
                 return (widths.count(widths[0]) / len(widths), widths[0])
 
-            delimiter = max((",", ";", "\t"), key=score)
-        reader = csv.reader(io.StringIO(raw, newline=""), delimiter=delimiter)
+            scores = {candidate: score(candidate) for candidate in (",", ";", "\t")}
+            best = max(scores.values())
+            tied = [candidate for candidate, rank in scores.items() if rank == best]
+            # Decimal commas may look as consistent as field separators.
+            # A quoted field later in the file can resolve the ambiguity.
+            delimiter = tied[0] if len(tied) == 1 else max(tied, key=lambda c: raw.count(c + '"'))
+        # A half-written quoted record must not swallow the remaining rows
+        # and turn a failed refresh into a seemingly shorter document.
+        reader = csv.reader(io.StringIO(raw, newline=""), delimiter=delimiter, strict=True)
         # Work in CSV records, including quoted newlines, not physical lines.
         header = next(reader, [])
         rows, pages, span = window(reader, 200)
@@ -256,12 +263,23 @@ def data_file():
         except (ValueError, RecursionError):
             return emit(ext.upper() + span + " · unformatted", "".join(rows), pages)
         return emit(ext.upper() + span, body, pages)
+    if ext == "ipynb":
+        # Validate every cell before declaring a page missing. Never fall
+        # back to raw JSON, which would include outputs and attachments.
+        def sources():
+            cells = json.loads(raw)["cells"]
+            if not isinstance(cells, list):
+                raise ValueError("invalid notebook cells")
+            for cell in cells:
+                kind, body = cell["cell_type"], cell["source"]
+                if not isinstance(kind, str) or not isinstance(body, (list, str)):
+                    raise ValueError("invalid notebook source")
+                yield f"[{kind}]\n" + ("".join(body) if isinstance(body, list) else body)
+
+        parts, pages, span = window(sources(), 20)
+        return emit("Notebook · source cells" + span, "\n\n".join(parts), pages)
     try:
         value = json.loads(raw)
-        if ext == "ipynb":
-            cells, pages, span = window(value["cells"], 20)
-            parts = [f"[{c['cell_type']}]\n" + "".join(c["source"]) for c in cells]
-            return emit("Notebook · source cells" + span, "\n\n".join(parts), pages)
         emit(ext.upper(), json.dumps(value, ensure_ascii=False, indent=2))
     except (ValueError, KeyError, TypeError, RecursionError):
         if page:
