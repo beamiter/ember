@@ -187,19 +187,27 @@ def table(rows, limit=200):
         return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
 
     def cell(s):
-        s = s.replace("\n", " ↵ ").replace("\r", " ").replace("\t", " ")
-        return s if len(s) <= 48 else s[:47] + "…"
+        # Bound work before replacing newlines on repeated spreadsheet cells.
+        return s[:49].replace("\n", " ↵ ").replace("\r", " ").replace("\t", " ")
 
     data = [[cell(v) for v in row[:16]] for row in itertools.islice(rows, limit + 1)]
     clipped = len(data) > limit
     data = data[:limit]
-    widths = [max(map(width, col)) for col in itertools.zip_longest(*data, fillvalue="")]
-    lines = [" │ ".join(s + " " * (w - width(s)) for s, w in zip(row, widths)).rstrip() for row in data]
-    if len(lines) > 1:
-        lines.insert(1, "─┼─".join("─" * w for w in widths))
-    if clipped:
-        lines.append(f"… [first {limit} rows]")
-    return "\n".join(lines)
+    # emit() caps text by UTF-8 bytes. Shorten long cells before that cap
+    # can hide whole records, including on pages of wide CJK or emoji text.
+    # Leave room for the sheet/table name and keep short cells intact.
+    for size in (48, 32, 24, 16, 12, 8):
+        view = [[s if len(s) <= size else s[:size - 1] + "…" for s in row] for row in data]
+        widths = [max(map(width, col)) for col in itertools.zip_longest(*view, fillvalue="")]
+        lines = [" │ ".join(s + " " * (w - width(s)) for s, w in zip(row, widths)).rstrip() for row in view]
+        if len(lines) > 1:
+            lines.insert(1, "─┼─".join("─" * w for w in widths))
+        if clipped:
+            lines.append(f"… [first {limit} rows]")
+        body = "\n".join(lines)
+        if len(body.encode("utf-8", "replace")) <= 176 * 1024:
+            return body
+    raise ValueError("oversized table page")
 
 
 def data_file():
@@ -353,7 +361,7 @@ def database():
         fields = ", ".join(map(quote, columns))
         rows = db.execute(f"SELECT {fields} FROM main.{name} NOT INDEXED{order} LIMIT 200 OFFSET ?", (offset,))
         body = table(itertools.chain([columns], ([display(v) for v in row] for row in rows)), limit=201)
-        emit(f"SQLite · table {index + 1}/{len(tables)}" + span, f"{tables[index]!r}\n\n{body}", pages)
+        emit(f"SQLite · table {index + 1}/{len(tables)}" + span, f"{tables[index][:128]!r}\n\n{body}", pages)
 
 
 def message():
@@ -531,7 +539,10 @@ def office(file_type=ext):
                 n = int(attr(c, "number-columns-repeated", "1"))
                 if n < 1:
                     raise ValueError("invalid column count")
-                value = " ".join(c.itertext()) or attr(c, "value") or attr(c, "date-value")
+                value = " ".join(c.itertext())
+                if not value.strip():
+                    value = (attr(c, "value") or attr(c, "date-value") or attr(c, "boolean-value")
+                             or attr(c, "time-value") or attr(c, "string-value"))
                 cells.extend([value] * min(n, 16 - len(cells)))
                 if len(cells) >= 16:
                     break

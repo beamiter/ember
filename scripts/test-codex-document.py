@@ -482,6 +482,39 @@ class Documents(unittest.TestCase):
             self.assertEqual(ids, list(range(start, end + 1)))
         self.assertIn("'c'\n\nempty", decode("database", "sqlite", snapshot, 3)[2])
 
+    def test_wide_table_pages_never_discard_the_last_records(self):
+        header = ["id"] + ["Field"] * 14 + ["end"]
+        records = [[f"R{i:03}", *(["数据📚" * 12] * 14), f"END-{i:03}"] for i in range(1, 202)]
+        csv = "\n".join(",".join(row) for row in [header, *records]).encode()
+        rows = "".join("<row>" + "".join(f"<c><v>{v}</v></c>" for v in row) + "</row>"
+                       for row in [header, *records])
+        book = archive(**{"xl/worksheets/sheet1.xml": f"<sheet>{rows}</sheet>"})
+        for kind, ext, data in (("records", "csv", csv), ("office", "xlsx", book)):
+            pages, _, body = decode(kind, ext, data)
+            self.assertEqual(pages, 2)
+            self.assertLessEqual(len(body.encode()), 180 * 1024)
+            self.assertIn("…", body)
+            lines = body.splitlines()[2:]
+            self.assertEqual(len(lines), 200)
+            for line, record in zip(lines, records):
+                self.assertTrue(line.startswith(record[0]) and line.endswith(record[-1]))
+            last = decode(kind, ext, data, 1)[2]
+            self.assertIn(records[-1][1], last)
+            self.assertTrue(last.endswith("END-201"))
+
+    def test_ods_values_without_visible_paragraphs_are_not_empty_rows(self):
+        ods = archive(**{"content.xml": """
+        <table xmlns:o="office" xmlns:t="table">
+          <table-row><cell>Flag</cell><cell>Time</cell><cell>State</cell></table-row>
+          <table-row t:number-rows-repeated="201">
+            <cell o:boolean-value="false"/><cell o:time-value="PT12H34M"/>
+            <cell o:string-value="pending"> </cell>
+          </table-row>
+        </table>"""})
+        pages, _, body = decode("office", "ods", ods, 1)
+        self.assertEqual(pages, 2)
+        self.assertEqual(body.splitlines()[-1], "false │ PT12H34M │ pending")
+
     def test_sheets_keep_empty_cells(self):
         book = archive(**{"xl/sharedStrings.xml": "<sst><si><t>甲</t></si></sst>",
                           "xl/worksheets/sheet1.xml": "<sheet/>",
