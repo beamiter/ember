@@ -22,12 +22,15 @@ pub(crate) fn standalone_info(args: &[OsString]) -> Option<&'static str> {
 Usage
   ember [--mode MODE] [--no-restore]
   ember --terminal [DIRECTORY]
+  ember [-d DIRECTORY] -e PROGRAM [ARG...]
   ember --ide [PATH]
   ember --help | --version
 
 Options
   --mode MODE      Set the initial tab to shell, block, unified or chat
   --no-restore     Start a fresh window and leave the saved session intact
+  -d, --working-directory DIR  Select the initial command directory
+  -e, --execute PROGRAM ...    Run a program in a fresh terminal
   --terminal       Start a fresh shell in DIRECTORY or the current directory
   --ide            Open a file or project in the Vim9 IDE
   -h, --help       Print this help and exit
@@ -43,8 +46,10 @@ For a path beginning with '-', use --terminal -- DIRECTORY or --ide -- PATH."#
 pub(crate) struct Launch {
     pub mode: Option<TerminalMode>,
     pub no_restore: bool,
-    /// Set only by --terminal. Remains separate from the user's saved preferences.
+    /// One fresh window, independent of saved preferences and session state.
     pub terminal_directory: Option<String>,
+    /// Initial PTY only. Never replay this command when adding a tab.
+    pub execute: Option<Vec<String>>,
 }
 
 impl Launch {
@@ -70,7 +75,7 @@ impl Launch {
     fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, &'static str> {
         let mut args = args.into_iter().peekable();
         let mut launch = Self::default();
-        const USAGE: &str = "Use --terminal [--] [DIRECTORY] alone, or --mode shell|block|unified|chat and/or --no-restore";
+        const USAGE: &str = "Use --terminal [--] [DIRECTORY] alone, [--working-directory DIR] --execute PROGRAM [ARG...], or --mode shell|block|unified|chat and/or --no-restore";
         if args.next_if(|arg| arg == "--terminal").is_some() {
             let directory = match args.next() {
                 Some(arg) if arg == "--" => args.next().ok_or(USAGE)?,
@@ -81,33 +86,46 @@ impl Launch {
             if args.next().is_some() {
                 return Err(USAGE);
             }
-            // Use a PTY working directory, never shell text or a process-wide chdir.
-            let path = Path::new(&directory)
-                .canonicalize()
-                .ok()
-                .filter(|path| path.is_dir())
-                .ok_or("--terminal requires an existing directory")?;
-            return Ok(Self {
-                mode: Some(TerminalMode::Shell),
-                no_restore: true,
-                terminal_directory: Some(
-                    path.into_os_string()
-                        .into_string()
-                        .map_err(|_| "--terminal requires a UTF-8 directory")?,
-                ),
-            });
+            return Self::fresh(directory, None);
         }
         while let Some(arg) = args.next() {
             if arg == "--no-restore" {
                 launch.no_restore = true;
                 continue;
             }
+            if arg == "-d" || arg == "--working-directory" || arg == "-e" || arg == "--execute" {
+                if launch.mode.is_some() {
+                    return Err(USAGE);
+                }
+                let directory = if arg == "-d" || arg == "--working-directory" {
+                    let dir = args.next().ok_or(USAGE)?;
+                    args.next_if(|flag| flag == "-e" || flag == "--execute")
+                        .ok_or(USAGE)?;
+                    dir
+                } else {
+                    OsString::from(".")
+                };
+                // Everything after -e belongs to the child, including flags.
+                let argv = args
+                    .map(|value| {
+                        value
+                            .into_string()
+                            .map_err(|_| "Command arguments must be UTF-8")
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if argv.first().is_none_or(String::is_empty) {
+                    return Err("--execute requires a program");
+                }
+                return Self::fresh(directory, Some(argv));
+            }
             let value = if arg == "--mode" {
                 args.next().ok_or(USAGE)?
             } else if let Some(name) = arg.to_str().and_then(|s| s.strip_prefix("--mode=")) {
                 OsString::from(name)
             } else if launch == Self::default()
-                && !arg.as_encoded_bytes().starts_with(b"--terminal=")
+                && !["--terminal=", "--working-directory=", "--execute="]
+                    .iter()
+                    .any(|prefix| arg.as_encoded_bytes().starts_with(prefix.as_bytes()))
             {
                 // Preserve existing positional and editor launches.
                 break;
@@ -129,6 +147,25 @@ impl Launch {
         }
         Ok(launch)
     }
+
+    fn fresh(directory: OsString, execute: Option<Vec<String>>) -> Result<Self, &'static str> {
+        // Use a PTY working directory, never shell text or a process-wide chdir.
+        let path = Path::new(&directory)
+            .canonicalize()
+            .ok()
+            .filter(|path| path.is_dir())
+            .ok_or("Terminal launch requires an existing directory")?;
+        Ok(Self {
+            mode: Some(TerminalMode::Shell),
+            no_restore: true,
+            terminal_directory: Some(
+                path.into_os_string()
+                    .into_string()
+                    .map_err(|_| "Terminal launch requires a UTF-8 directory")?,
+            ),
+            execute,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -149,6 +186,49 @@ mod tests {
         ] {
             let args = argv.iter().map(OsString::from).collect::<Vec<_>>();
             assert_eq!(standalone_info(&args), None, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn explicit_child_owns_its_arguments_in_one_fresh_terminal() {
+        let parse = |argv: &[&str]| Launch::parse(argv.iter().map(OsString::from));
+        let argv = [
+            "vim",
+            "-R",
+            "--",
+            "报价 1:2 | $(false)",
+            "--ide",
+            "--terminal",
+            "",
+        ];
+        for prefix in [
+            vec!["-e"],
+            vec!["-d", ".", "-e"],
+            vec!["--no-restore", "--working-directory", ".", "--execute"],
+        ] {
+            let launch = parse(&[prefix.as_slice(), &argv].concat()).unwrap();
+            assert_eq!(launch.execute.unwrap_or_default(), argv);
+            assert_eq!(launch.mode, Some(TerminalMode::Shell));
+            assert!(launch.no_restore);
+            assert_eq!(
+                launch.terminal_directory.as_deref(),
+                std::env::current_dir()
+                    .unwrap()
+                    .canonicalize()
+                    .unwrap()
+                    .to_str()
+            );
+        }
+        assert_eq!(parse(&["--terminal"]).unwrap().execute, None);
+        for invalid in [
+            vec!["--terminal", "-e", "vim"],
+            vec!["--mode", "chat", "-e", "vim"],
+            vec!["-d", "."],
+            vec!["-d", "Cargo.toml", "-e", "vim"],
+            vec!["-e"],
+            vec!["-e", ""],
+        ] {
+            assert!(parse(&invalid).is_err());
         }
     }
 
@@ -182,6 +262,8 @@ mod tests {
         for argv in [
             vec!["--terminal", "--terminal"],
             vec!["--terminal=."],
+            vec!["--execute=vim"],
+            vec!["--working-directory=."],
             vec!["--terminal", "--ide"],
             vec!["--terminal", "--mode", "shell"],
             vec!["--mode", "chat", "--terminal"],
@@ -211,6 +293,7 @@ mod tests {
                     mode: Some(mode),
                     no_restore: true,
                     terminal_directory: None,
+                    execute: None,
                 }
             );
         }

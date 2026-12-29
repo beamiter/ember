@@ -36,6 +36,13 @@ jwm-remote terminal serve --apps ember --allow-lan
 
 运行 `ember --terminal` 在当前目录直接进入 Shell，也可用 `ember --terminal "$HOME/项目"` 指定已有目录。目录名以 `-` 开头时用 `ember --terminal -- -demo`。这个窗口跳过欢迎页，不恢复或覆盖上次的会话布局。窗口里的本地 shell 运行 `vim` 时使用终端显示，仍会加载自己的 vimrc 和插件。随时可手动打开 Vim9 IDE。该选项单独使用，不改变已保存的设置。
 
+在 JVide 的「终端」面板点 Ember 这一行的「新窗查看」，可以在新窗口只读查看磁盘文件。
+也可以执行 `jvide --host ember --view --at 42:8 -- src/app.py`。原窗口保留未保存的编辑。
+
+`ember -d DIR -e PROGRAM [ARG...]` 在新窗口的首个终端直接启动指定程序。
+目录可省略，长选项为 `--working-directory` 和 `--execute`。
+程序后的参数原样传入。该窗口不恢复或覆盖已保存的布局，新标签仍启动常规 shell。
+
 在本地交互式 shell 里执行 `jvide --tui 文件名`，兼容的 JVide 会把文件名与状态标记显示在标签页和窗口标题中。
 工作区标题、顶部标签和侧栏会按实际字体宽度保留状态标记和文件名开头。
 窄标签先收起 `JVide` 前缀。比如 `JVide [E+] · 订单明细.tsx` 可以缩为 `[E+] 订….tsx` 或 `E+订….tsx`。

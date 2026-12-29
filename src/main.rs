@@ -3689,7 +3689,10 @@ impl TerminalApp {
             .map(|snapshot| snapshot.tabs.clone())
             .unwrap_or_default();
         let saved_active_tab = saved_snapshot.as_ref().and_then(|s| s.active_tab);
-        let terminal = TerminalState::new_native_session(cols, rows);
+        let mut terminal = TerminalState::new_native_session(cols, rows);
+        if let Some(argv) = launch.execute.as_deref() {
+            terminal.set_inline_cli_launch(crate::agent_cli::is_inline_launch(argv));
+        }
 
         let configured_shell = std::env::var("EMBER_SHELL").ok().or(cfg.shell.clone());
         // Resolve once before spawning the first shell and restoring saved panes.
@@ -3702,7 +3705,7 @@ impl TerminalApp {
             first_cwd.as_deref(),
             Some(&first_session_id),
             configured_shell.as_deref(),
-            startup_argv.as_deref(),
+            startup_argv.as_deref().or(launch.execute.as_deref()),
             None,
             Some(colors.background),
             crate::runtime_wake::shell_wake(repaint_ctx.clone()),
@@ -3746,8 +3749,10 @@ impl TerminalApp {
         );
         let mut vim9_editors = std::collections::HashMap::new();
         let vim9_shell_entry_session = shell_entry.then(|| first_session_id.clone());
-        if let Some(editor) = startup_editor {
+        if startup_editor.is_some() || launch.execute.is_some() {
             session.purpose = crate::session::SessionPurpose::EphemeralCommand;
+        }
+        if let Some(editor) = startup_editor {
             session.metadata.name = "Vim9 IDE".to_string();
             vim9_editors.insert(
                 first_session_id,
