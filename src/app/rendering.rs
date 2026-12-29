@@ -3168,6 +3168,47 @@ fn block_workspace_readable_accent(accent: egui::Color32) -> egui::Color32 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockWorkspaceStatusTone {
+    LiveOk,
+    Failed,
+    ReadingSelected,
+    PausedWaiting,
+}
+
+fn block_workspace_status_tone(snapshot: &BlockWorkspaceSnapshot) -> BlockWorkspaceStatusTone {
+    let selected = snapshot.selected_count > 0 && !snapshot.alternate_screen;
+    if snapshot.alternate_screen {
+        BlockWorkspaceStatusTone::PausedWaiting
+    } else if snapshot.failed {
+        BlockWorkspaceStatusTone::Failed
+    } else if selected {
+        if snapshot.active_record_id.is_none() {
+            BlockWorkspaceStatusTone::PausedWaiting
+        } else {
+            BlockWorkspaceStatusTone::ReadingSelected
+        }
+    } else if snapshot.in_history || snapshot.unseen_completed > 0 {
+        BlockWorkspaceStatusTone::ReadingSelected
+    } else if snapshot.read_only || !snapshot.has_prompt_marks {
+        BlockWorkspaceStatusTone::PausedWaiting
+    } else {
+        BlockWorkspaceStatusTone::LiveOk
+    }
+}
+
+fn block_workspace_status_dot_color(
+    tone: BlockWorkspaceStatusTone,
+    accent: egui::Color32,
+) -> egui::Color32 {
+    match tone {
+        BlockWorkspaceStatusTone::LiveOk => egui::Color32::from_rgb(88, 214, 152),
+        BlockWorkspaceStatusTone::Failed => egui::Color32::from_rgb(245, 118, 128),
+        BlockWorkspaceStatusTone::ReadingSelected => accent,
+        BlockWorkspaceStatusTone::PausedWaiting => egui::Color32::from_rgb(245, 194, 108),
+    }
+}
+
 /// Paint a single stable row. Context actions replace optional navigation;
 /// full selection and session actions always remain available in the menu.
 fn draw_block_workspace(
@@ -3418,6 +3459,8 @@ fn draw_block_workspace(
             action = Some(BlockWorkspaceAction::JumpToPinned);
         }
     } else if row.available_width() > 24.0 {
+        let tone = block_workspace_status_tone(snapshot);
+        let dot_color = block_workspace_status_dot_color(tone, accent);
         let color = if snapshot.failed && !snapshot.alternate_screen {
             row.visuals().error_fg_color
         } else if selected {
@@ -3433,6 +3476,20 @@ fn draw_block_workspace(
         } else {
             format!("{status}\n{guidance}")
         };
+        if row.available_width() > 38.0 {
+            let (dot_rect, dot_resp) =
+                row.allocate_exact_size(egui::vec2(8.0, inner.height()), egui::Sense::hover());
+            let center = dot_rect.center();
+            let halo = egui::Color32::from_rgba_unmultiplied(
+                dot_color.r(),
+                dot_color.g(),
+                dot_color.b(),
+                48,
+            );
+            row.painter().circle_filled(center, 4.5, halo);
+            row.painter().circle_filled(center, 3.0, dot_color);
+            dot_resp.on_hover_text(&detail);
+        }
         row.add(egui::Label::new(egui::RichText::new(&status).color(color)).truncate())
             .on_hover_text(detail);
     }
@@ -12034,6 +12091,87 @@ mod tests {
         // its original frame even after focus has changed.
         let _clean = run_frame(&ctx, input, render);
         assert!(!block_workspace_has_focus(&ctx));
+    }
+
+    #[test]
+    fn block_workspace_status_dot_tracks_semantic_states() {
+        let accent = egui::Color32::from_rgb(120, 180, 255);
+        let live = BlockWorkspaceSnapshot {
+            has_prompt_marks: true,
+            prompt_ready: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            block_workspace_status_tone(&live),
+            BlockWorkspaceStatusTone::LiveOk
+        );
+        assert_eq!(
+            block_workspace_status_dot_color(block_workspace_status_tone(&live), accent),
+            egui::Color32::from_rgb(88, 214, 152)
+        );
+
+        let failed = BlockWorkspaceSnapshot {
+            has_prompt_marks: true,
+            failed: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            block_workspace_status_tone(&failed),
+            BlockWorkspaceStatusTone::Failed
+        );
+        assert_eq!(
+            block_workspace_status_dot_color(block_workspace_status_tone(&failed), accent),
+            egui::Color32::from_rgb(245, 118, 128)
+        );
+
+        let selected = BlockWorkspaceSnapshot {
+            has_prompt_marks: true,
+            selected_count: 1,
+            active_record_id: Some("cmd-1".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            block_workspace_status_tone(&selected),
+            BlockWorkspaceStatusTone::ReadingSelected
+        );
+        assert_eq!(
+            block_workspace_status_dot_color(block_workspace_status_tone(&selected), accent),
+            accent
+        );
+
+        let reading = BlockWorkspaceSnapshot {
+            has_prompt_marks: true,
+            in_history: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            block_workspace_status_tone(&reading),
+            BlockWorkspaceStatusTone::ReadingSelected
+        );
+
+        let paused = BlockWorkspaceSnapshot {
+            has_prompt_marks: true,
+            alternate_screen: true,
+            failed: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            block_workspace_status_tone(&paused),
+            BlockWorkspaceStatusTone::PausedWaiting
+        );
+        assert_eq!(
+            block_workspace_status_dot_color(block_workspace_status_tone(&paused), accent),
+            egui::Color32::from_rgb(245, 194, 108)
+        );
+
+        let waiting = BlockWorkspaceSnapshot {
+            has_prompt_marks: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            block_workspace_status_tone(&waiting),
+            BlockWorkspaceStatusTone::PausedWaiting
+        );
     }
 
     #[test]

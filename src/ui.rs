@@ -1218,6 +1218,36 @@ struct BlockChromeEntry {
     finished_at: Option<std::time::SystemTime>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnifiedQuickActionKind {
+    CopyCommand,
+    ActionsMenu,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct UnifiedQuickActionLayout {
+    copy_rect: Option<egui::Rect>,
+    menu_rect: egui::Rect,
+    cluster_left: f32,
+}
+
+fn unified_row_chars(grid: &[Vec<crate::terminal::TerminalCell>], row: usize) -> Vec<char> {
+    grid.get(row)
+        .map(|cells| {
+            cells
+                .iter()
+                .map(|cell| {
+                    if cell.flags.wide_continuation() {
+                        '\u{fffd}'
+                    } else {
+                        cell.character
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn previous_buffer_cell(
     boundary: (u64, usize),
     cols: usize,
@@ -2082,6 +2112,8 @@ pub struct TerminalRenderer {
     /// never get recomputed from the release position.
     block_primary_press: Option<BlockPrimaryPress>,
     summary_primary_press: Option<SummaryPrimaryPress>,
+    unified_quick_action_press: Option<usize>,
+    unified_context_menu_anchor: Option<egui::Pos2>,
     projected_scroll_request: Option<ProjectedScrollRequest>,
     /// Whether to use GPU-accelerated grid rendering
     pub gpu_rendering: bool,
@@ -2278,6 +2310,8 @@ impl TerminalRenderer {
             last_active_block_anchor_pos: None,
             block_primary_press: None,
             summary_primary_press: None,
+            unified_quick_action_press: None,
+            unified_context_menu_anchor: None,
             projected_scroll_request: None,
             gpu_rendering: true,
             texture_cache: kitty_textures::Cache::default(),
@@ -2332,6 +2366,8 @@ impl TerminalRenderer {
             self.foreground_footer_rect = None;
             self.projection_view_rows = None;
         }
+        self.unified_quick_action_press = None;
+        self.unified_context_menu_anchor = None;
     }
 
     /// One projection band includes the toolbar and its actual native-padding gap.
@@ -4753,7 +4789,7 @@ impl TerminalRenderer {
             }
             if self.context_block_id.as_deref() == Some(entry.id.as_str()) {
                 action_target_visible = true;
-                self.show_block_context_menu(&response, terminal, rendered_terminal, true);
+                self.show_block_context_menu(&response, terminal, rendered_terminal, true, false);
             }
             response.on_hover_text(format!("{label}\nCopy, insert, collapse or bookmark\nSelect a command header, or press Ctrl+↑, for keyboard navigation"));
         }
@@ -4761,6 +4797,7 @@ impl TerminalRenderer {
             if let Some(id) = self.context_action_popup.take() {
                 egui::Popup::close_id(ui.ctx(), id);
                 self.context_block_id = None;
+                self.unified_context_menu_anchor = None;
             }
         }
     }
@@ -4771,9 +4808,11 @@ impl TerminalRenderer {
         terminal: &TerminalState,
         rendered_terminal: usize,
         from_action_button: bool,
+        suppress_primary_close: bool,
     ) {
         if self.context_block_terminal != Some(rendered_terminal) {
             self.context_block_id = None;
+            self.unified_context_menu_anchor = None;
             self.context_block_terminal = Some(rendered_terminal);
             if let Some(id) = self.context_action_popup.take() {
                 egui::Popup::close_id(&response.ctx, id);
@@ -4786,6 +4825,7 @@ impl TerminalRenderer {
         let records = terminal.command_records();
         let Some(clicked_index) = records.iter().position(|record| record.id == target_id) else {
             self.context_block_id = None;
+            self.unified_context_menu_anchor = None;
             if let Some(id) = self.context_action_popup.take() {
                 egui::Popup::close_id(&response.ctx, id);
             }
@@ -4820,6 +4860,7 @@ impl TerminalRenderer {
         let clicked = &records[clicked_index];
         if !clicked.complete {
             self.context_block_id = None;
+            self.unified_context_menu_anchor = None;
             if let Some(id) = self.context_action_popup.take() {
                 egui::Popup::close_id(&response.ctx, id);
             }
@@ -4886,6 +4927,16 @@ impl TerminalRenderer {
 
         let popup = if from_action_button {
             egui::Popup::menu(response)
+        } else if let Some(anchor) = self.unified_context_menu_anchor {
+            egui::Popup::menu(response)
+                .open_memory(if suppress_primary_close || response.secondary_clicked() {
+                    Some(egui::SetOpenCommand::Bool(true))
+                } else if response.clicked() {
+                    Some(egui::SetOpenCommand::Bool(false))
+                } else {
+                    None
+                })
+                .at_position(anchor)
         } else {
             egui::Popup::context_menu(response)
         };
@@ -5119,6 +5170,8 @@ impl TerminalRenderer {
             if from_action_button {
                 self.context_action_popup = Some(popup_id);
             }
+        } else if !suppress_primary_close {
+            self.unified_context_menu_anchor = None;
         }
         if let Some(action) = chosen {
             egui::Popup::close_id(&response.ctx, popup_id);
@@ -5128,6 +5181,7 @@ impl TerminalRenderer {
                 action,
             });
             self.context_block_id = None;
+            self.unified_context_menu_anchor = None;
         }
     }
 
@@ -5556,6 +5610,137 @@ impl TerminalRenderer {
             .find(|entry| !entry.live && row >= entry.span.first_row && row <= entry.span.last_row)
     }
 
+    fn unified_record_has_command(terminal: &TerminalState, entry: &BlockChromeEntry) -> bool {
+        terminal
+            .command_records()
+            .get(entry.span.record_index)
+            .filter(|record| record.id == entry.id)
+            .is_some_and(|record| {
+                record.command_truncated
+                    || record
+                        .command
+                        .as_deref()
+                        .is_some_and(|cmd| !cmd.trim().is_empty())
+            })
+    }
+
+    fn unified_quick_actions_for_entry(
+        &self,
+        entry: &BlockChromeEntry,
+        has_command: bool,
+        grid: &[Vec<crate::terminal::TerminalCell>],
+        content_rect: egui::Rect,
+        char_width: f32,
+        line_height: f32,
+    ) -> Option<UnifiedQuickActionLayout> {
+        use crate::block_mode::{self, BlockOutcome};
+        const RIGHT_MARGIN: f32 = 8.0;
+        const ACTION_GAP: f32 = 4.0;
+
+        if entry.live
+            || entry.outcome == BlockOutcome::Prompt
+            || (!entry.hovered && self.context_block_id.as_deref() != Some(entry.id.as_str()))
+            || (!entry.span.starts_in_viewport && !entry.first_row_is_raw)
+            || !char_width.is_finite()
+            || char_width <= 0.0
+            || !line_height.is_finite()
+            || line_height <= 0.0
+        {
+            return None;
+        }
+        let row_chars = unified_row_chars(grid, entry.span.first_row);
+        if row_chars.is_empty() {
+            return None;
+        }
+        let (top_y, _) = self.canvas_row_span(content_rect, entry.span.first_row, line_height);
+        let btn_height = (line_height - 2.0).clamp(10.0_f32.min(line_height), line_height);
+        let btn_top = top_y + ((line_height - btn_height) * 0.5).max(0.0);
+        if btn_top < content_rect.top() || btn_top + btn_height > content_rect.bottom() {
+            return None;
+        }
+        let font_size = (btn_height * 0.68).clamp(9.0, 12.0);
+        let menu_w = (btn_height + 4.0).clamp(18.0, 24.0);
+        let copy_w = (font_size * 3.1 + 12.0).ceil().clamp(38.0, 52.0);
+        let right_edge = content_rect.right() - RIGHT_MARGIN;
+        let menu_rect = egui::Rect::from_min_size(
+            egui::pos2(right_edge - menu_w, btn_top),
+            egui::vec2(menu_w, btn_height),
+        );
+        if menu_rect.left() < content_rect.left() {
+            return None;
+        }
+        let menu_start_col =
+            ((menu_rect.left() - content_rect.left()) / char_width).floor() as usize;
+        if !block_mode::badge_covers_only_blank_cells(&row_chars, menu_start_col) {
+            return None;
+        }
+        let copy_rect = if has_command {
+            let candidate = egui::Rect::from_min_size(
+                egui::pos2(menu_rect.left() - ACTION_GAP - copy_w, btn_top),
+                egui::vec2(copy_w, btn_height),
+            );
+            if candidate.left() >= content_rect.left() {
+                let start_col =
+                    ((candidate.left() - content_rect.left()) / char_width).floor() as usize;
+                block_mode::badge_covers_only_blank_cells(&row_chars, start_col)
+                    .then_some(candidate)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let cluster_left = copy_rect.map_or(menu_rect.left(), |rect| rect.left());
+        Some(UnifiedQuickActionLayout {
+            copy_rect,
+            menu_rect,
+            cluster_left,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn unified_quick_action_at_position(
+        &self,
+        entries: &[BlockChromeEntry],
+        terminal: &TerminalState,
+        grid: &[Vec<crate::terminal::TerminalCell>],
+        pos: egui::Pos2,
+        content_rect: egui::Rect,
+        char_width: f32,
+        line_height: f32,
+    ) -> Option<(String, UnifiedQuickActionKind, egui::Rect)> {
+        if !content_rect.contains(pos) {
+            return None;
+        }
+        for entry in entries.iter().rev() {
+            let Some(layout) = self.unified_quick_actions_for_entry(
+                entry,
+                Self::unified_record_has_command(terminal, entry),
+                grid,
+                content_rect,
+                char_width,
+                line_height,
+            ) else {
+                continue;
+            };
+            if let Some(copy_rect) = layout.copy_rect.filter(|rect| rect.contains(pos)) {
+                return Some((
+                    entry.id.clone(),
+                    UnifiedQuickActionKind::CopyCommand,
+                    copy_rect,
+                ));
+            }
+            if layout.menu_rect.contains(pos) {
+                return Some((
+                    entry.id.clone(),
+                    UnifiedQuickActionKind::ActionsMenu,
+                    layout.menu_rect,
+                ));
+            }
+        }
+        None
+    }
+
     fn draw_unified_chrome_backgrounds(
         &self,
         painter: &egui::Painter,
@@ -5606,19 +5791,24 @@ impl TerminalRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_unified_chrome(
         &self,
         painter: &egui::Painter,
+        terminal: &TerminalState,
         entries: &[BlockChromeEntry],
         grid: &[Vec<crate::terminal::TerminalCell>],
         content_rect: egui::Rect,
         char_width: f32,
         line_height: f32,
+        interaction_enabled: bool,
+        pointer_hover: Option<egui::Pos2>,
     ) {
         use crate::block_mode::{self, BlockOutcome};
         const BADGE_PAD_X: f32 = 6.0;
         const BADGE_PAD_Y: f32 = block_mode::BADGE_PAD_Y;
         const BADGE_RIGHT_MARGIN: f32 = 8.0;
+        const ACTION_GAP: f32 = 4.0;
 
         let viewport_rows = grid.len();
         let fg = self.theme.terminal_foreground();
@@ -5735,6 +5925,73 @@ impl TerminalRenderer {
             if !entry.span.starts_in_viewport && !entry.first_row_is_raw {
                 continue;
             }
+            let quick_actions = interaction_enabled
+                .then(|| {
+                    self.unified_quick_actions_for_entry(
+                        entry,
+                        Self::unified_record_has_command(terminal, entry),
+                        grid,
+                        content_rect,
+                        char_width,
+                        line_height,
+                    )
+                })
+                .flatten();
+            if let Some(layout) = quick_actions {
+                let paint_chip = |btn_rect: egui::Rect,
+                                  label: &str,
+                                  font_size: f32,
+                                  active: bool| {
+                    let fill = if active {
+                        Color32::from_rgba_unmultiplied(
+                            ((u16::from(panel_bg[0]) * 3 + u16::from(accent.r())) / 4) as u8,
+                            ((u16::from(panel_bg[1]) * 3 + u16::from(accent.g())) / 4) as u8,
+                            ((u16::from(panel_bg[2]) * 3 + u16::from(accent.b())) / 4) as u8,
+                            238,
+                        )
+                    } else {
+                        Color32::from_rgba_unmultiplied(panel_bg[0], panel_bg[1], panel_bg[2], 216)
+                    };
+                    let stroke = if active {
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 195)
+                    } else {
+                        Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 68)
+                    };
+                    let text_color = if active {
+                        fg
+                    } else {
+                        Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 218)
+                    };
+                    painter.rect(
+                        btn_rect,
+                        egui::CornerRadius::same(4),
+                        fill,
+                        egui::Stroke::new(1.0, stroke),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.text(
+                        btn_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        label,
+                        FontId::proportional(font_size),
+                        text_color,
+                    );
+                };
+                let chip_font = (layout.menu_rect.height() * 0.68).clamp(9.0, 12.0);
+                if let Some(copy_rect) = layout.copy_rect {
+                    let copy_hovered = pointer_hover.is_some_and(|pos| copy_rect.contains(pos));
+                    paint_chip(copy_rect, "Copy", chip_font, copy_hovered);
+                }
+                let menu_active = pointer_hover.is_some_and(|pos| layout.menu_rect.contains(pos))
+                    || self.context_block_id.as_deref() == Some(entry.id.as_str());
+                paint_chip(
+                    layout.menu_rect,
+                    "⋮",
+                    (chip_font + 1.0).min(13.0),
+                    menu_active,
+                );
+            }
+
             let clock = entry
                 .active
                 .then(|| entry.finished_at.and_then(block_mode::epoch_secs))
@@ -5760,20 +6017,11 @@ impl TerminalRenderer {
             if candidates.is_empty() {
                 continue;
             }
-            let row_chars: Vec<char> = grid
-                .get(entry.span.first_row)
-                .map(|row| {
-                    row.iter()
-                        .map(|cell| {
-                            if cell.flags.wide_continuation() {
-                                '\u{fffd}'
-                            } else {
-                                cell.character
-                            }
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let row_chars = unified_row_chars(grid, entry.span.first_row);
+            let badge_right_edge = quick_actions
+                .map_or(content_rect.right() - BADGE_RIGHT_MARGIN, |layout| {
+                    layout.cluster_left - ACTION_GAP
+                });
             let badge_fill = Color32::from_rgba_unmultiplied(
                 ((u16::from(panel_bg[0]) * 4 + u16::from(status.r())) / 5) as u8,
                 ((u16::from(panel_bg[1]) * 4 + u16::from(status.g())) / 5) as u8,
@@ -5800,7 +6048,7 @@ impl TerminalRenderer {
                     }
                     let bg_rect = egui::Rect::from_min_size(
                         egui::pos2(
-                            content_rect.right() - BADGE_RIGHT_MARGIN - bg_size.x,
+                            badge_right_edge - bg_size.x,
                             top_y + ((line_height - bg_size.y).max(0.0)) / 2.0,
                         ),
                         bg_size,
@@ -5874,6 +6122,44 @@ impl TerminalRenderer {
                 )
             })
             .filter_map(|(_, record)| {
+                crate::block_mode::scrollbar_marker_fraction(
+                    crate::block_mode::prompt_row_line_id(
+                        record.prompt_start.line_id,
+                        record.prompt_start.column,
+                        cols,
+                    ),
+                    oldest_line_id,
+                    newest_line_id,
+                )
+            })
+            .collect()
+    }
+
+    /// Fractions (0 = track top/oldest retained line, 1 = bottom/newest grid
+    /// line) of every BOOKMARKED completed block's first row, for the scrollbar
+    /// bookmark markers. Mirrors `failed_block_marker_fractions`.
+    fn bookmarked_block_marker_fractions(
+        terminal: &TerminalState,
+        bookmarked_sequences: &std::collections::HashSet<u64>,
+    ) -> Vec<f32> {
+        if bookmarked_sequences.is_empty() {
+            return Vec::new();
+        }
+        let records = terminal.command_records();
+        if records.is_empty() {
+            return Vec::new();
+        }
+        let cols = terminal.vt.screen.grid.row_len();
+        let oldest_line_id = terminal
+            .total_lines_scrolled
+            .saturating_sub(terminal.scrollback.len() as u64);
+        let newest_line_id = terminal
+            .total_lines_scrolled
+            .saturating_add(terminal.vt.screen.grid.rows().saturating_sub(1) as u64);
+        records
+            .iter()
+            .filter(|record| record.complete && bookmarked_sequences.contains(&record.sequence))
+            .filter_map(|record| {
                 crate::block_mode::scrollbar_marker_fraction(
                     crate::block_mode::prompt_row_line_id(
                         record.prompt_start.line_id,
@@ -6091,6 +6377,8 @@ impl TerminalRenderer {
             self.block_menu_action = None;
             self.block_primary_press = None;
             self.summary_primary_press = None;
+            self.unified_quick_action_press = None;
+            self.unified_context_menu_anchor = None;
             self.requested_block_context_menu = None;
             self.context_block_id = None;
             self.cursor_move_input.clear();
@@ -6147,6 +6435,7 @@ impl TerminalRenderer {
             self.projected_scroll_request = None;
             self.block_primary_press = None;
             self.summary_primary_press = None;
+            self.unified_quick_action_press = None;
             self.click_tracker.cancel();
             self.click_tracker_terminal = None;
             self.cursor_move_input.clear();
@@ -6368,6 +6657,7 @@ impl TerminalRenderer {
                 egui::Popup::close_id(ui.ctx(), id);
                 self.context_block_id = None;
             }
+            self.unified_context_menu_anchor = None;
         }
         let pointer_hover = ui.ctx().input(|input| input.pointer.hover_pos());
         if let Some(entries) = block_chrome.as_deref_mut() {
@@ -6666,7 +6956,30 @@ impl TerminalRenderer {
                 )
                 .map(|entry| entry.id.clone())
             });
-        if interaction_enabled
+        let hovered_unified_quick_action = (interaction_enabled && pointer_hover.is_some())
+            .then(|| {
+                let pos = pointer_hover?;
+                self.unified_quick_action_at_position(
+                    unified_chrome.as_deref()?,
+                    terminal,
+                    &grid,
+                    pos,
+                    content_rect,
+                    char_width,
+                    line_height,
+                )
+            })
+            .flatten();
+        if let Some((_, kind, _)) = hovered_unified_quick_action {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            let tip = match kind {
+                UnifiedQuickActionKind::CopyCommand => "Copy command",
+                UnifiedQuickActionKind::ActionsMenu => {
+                    "Block actions · Copy, rerun, collapse or bookmark"
+                }
+            };
+            response.clone().on_hover_text(tip);
+        } else if interaction_enabled
             && ui
                 .input(|input| input.pointer.hover_pos())
                 .is_some_and(|pos| {
@@ -6717,24 +7030,71 @@ impl TerminalRenderer {
                 rows,
             )
         });
-        let modifiers = ui.input(|input| input.modifiers);
-        let primary_block_gesture =
+        let unified_quick_action_hit =
             (interaction_enabled && primary_pressed && summary_hit.is_none())
-                .then_some(())
-                .and_then(|()| {
-                    block_hit
-                        .as_ref()
-                        .and_then(|(record_id, header)| {
-                            let gesture = block_press_gesture(modifiers, *header)?;
-                            Some((record_id.clone(), gesture))
-                        })
-                        .or_else(|| {
-                            unified_rail_hit.as_ref().and_then(|record_id| {
-                                let gesture = block_press_gesture(modifiers, true)?;
-                                Some((record_id.clone(), gesture))
-                            })
-                        })
-                });
+                .then(|| {
+                    let pos = click_pos?;
+                    self.unified_quick_action_at_position(
+                        unified_chrome.as_deref()?,
+                        terminal,
+                        &grid,
+                        pos,
+                        content_rect,
+                        char_width,
+                        line_height,
+                    )
+                })
+                .flatten();
+        let mut unified_quick_action_menu_opened = false;
+        if let Some((record_id, kind, btn_rect)) = unified_quick_action_hit.as_ref() {
+            self.unified_quick_action_press = Some(rendered_terminal);
+            self.block_primary_press = None;
+            match kind {
+                UnifiedQuickActionKind::CopyCommand => {
+                    self.block_menu_action = Some(crate::block_mode::BlockMenuRequest {
+                        record_id: record_id.clone(),
+                        action: crate::block_mode::BlockMenuAction::CopyCommands,
+                    });
+                }
+                UnifiedQuickActionKind::ActionsMenu => {
+                    if let Some(previous) = self.context_action_popup.take() {
+                        egui::Popup::close_id(ctx, previous);
+                    }
+                    self.context_block_id = Some(record_id.clone());
+                    self.context_block_terminal = Some(rendered_terminal);
+                    self.keyboard_context_menu = false;
+                    self.focus_keyboard_context_menu = false;
+                    self.unified_context_menu_anchor =
+                        Some(egui::pos2(btn_rect.left(), btn_rect.bottom() + 2.0));
+                    self.block_click = Some(crate::block_mode::BlockClick::Select {
+                        record_id: record_id.clone(),
+                        gesture: crate::block_mode::BlockSelectionGesture::Activate,
+                    });
+                    egui::Popup::open_id(ctx, egui::Popup::default_response_id(&response));
+                    unified_quick_action_menu_opened = true;
+                }
+            }
+        }
+        let modifiers = ui.input(|input| input.modifiers);
+        let primary_block_gesture = (interaction_enabled
+            && primary_pressed
+            && summary_hit.is_none()
+            && unified_quick_action_hit.is_none())
+        .then_some(())
+        .and_then(|()| {
+            block_hit
+                .as_ref()
+                .and_then(|(record_id, header)| {
+                    let gesture = block_press_gesture(modifiers, *header)?;
+                    Some((record_id.clone(), gesture))
+                })
+                .or_else(|| {
+                    unified_rail_hit.as_ref().and_then(|record_id| {
+                        let gesture = block_press_gesture(modifiers, true)?;
+                        Some((record_id.clone(), gesture))
+                    })
+                })
+        });
         if let Some((record_id, gesture)) = primary_block_gesture.as_ref() {
             self.block_primary_press = Some(BlockPrimaryPress {
                 terminal: rendered_terminal,
@@ -6777,6 +7137,7 @@ impl TerminalRenderer {
         let primary_released =
             ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary));
         let mut summary_release_claimed = false;
+        let mut unified_quick_action_release_claimed = false;
         if interaction_enabled && primary_released {
             if let Some(press) = self.summary_primary_press.take() {
                 summary_release_claimed = true;
@@ -6792,9 +7153,17 @@ impl TerminalRenderer {
                     });
                 }
             }
+            if self.unified_quick_action_press.take() == Some(rendered_terminal) {
+                unified_quick_action_release_claimed = true;
+            }
+        } else if !ui.input(|input| input.pointer.button_down(egui::PointerButton::Primary)) {
+            self.unified_quick_action_press = None;
         }
 
         let block_press_claimed = summary_release_claimed
+            || unified_quick_action_release_claimed
+            || unified_quick_action_hit.is_some()
+            || self.unified_quick_action_press == Some(rendered_terminal)
             || self.summary_primary_press.is_some()
             || self.block_primary_press.as_ref().is_some_and(|press| {
                 press.terminal == rendered_terminal
@@ -6830,6 +7199,7 @@ impl TerminalRenderer {
                 self.context_block_terminal = Some(rendered_terminal);
                 self.keyboard_context_menu = true;
                 self.focus_keyboard_context_menu = true;
+                self.unified_context_menu_anchor = None;
                 egui::Popup::open_id(ctx, egui::Popup::default_response_id(&response));
             }
         }
@@ -6841,6 +7211,7 @@ impl TerminalRenderer {
             }
             self.keyboard_context_menu = false;
             self.focus_keyboard_context_menu = false;
+            self.unified_context_menu_anchor = None;
             let unified_context_hit = click_pos.and_then(|pos| {
                 self.unified_block_at_position(
                     unified_chrome.as_deref()?,
@@ -6869,7 +7240,13 @@ impl TerminalRenderer {
                 egui::Popup::close_id(ctx, egui::Popup::default_response_id(&response));
             }
         }
-        self.show_block_context_menu(&response, terminal, rendered_terminal, false);
+        self.show_block_context_menu(
+            &response,
+            terminal,
+            rendered_terminal,
+            false,
+            unified_quick_action_menu_opened || unified_quick_action_release_claimed,
+        );
 
         // Click-to-place-cursor is press/drag/release, not toolkit `clicked()`.
         // A press is ambiguous until the pointer either leaves the cell
@@ -6930,7 +7307,7 @@ impl TerminalRenderer {
                 self.dragging_scrollbar,
                 modifiers,
                 mouse_enabled && press_app_mouse_eligible,
-                primary_block_gesture.is_some(),
+                primary_block_gesture.is_some() || unified_quick_action_hit.is_some(),
                 self.summary_primary_press.is_some(),
             );
             if let Some(cell) = press_cell {
@@ -7027,6 +7404,7 @@ impl TerminalRenderer {
         // Triple-click: select the whole visual line, like VTE terminals.
         if interaction_enabled
             && local_selection_enabled
+            && !block_press_claimed
             && response.triple_clicked()
             && !self.dragging_scrollbar
         {
@@ -7048,6 +7426,7 @@ impl TerminalRenderer {
         // Double-click: select word at cursor position
         } else if interaction_enabled
             && local_selection_enabled
+            && !block_press_claimed
             && response.double_clicked()
             && !self.dragging_scrollbar
         {
@@ -7487,11 +7866,14 @@ impl TerminalRenderer {
         } else if let Some(entries) = &unified_chrome {
             self.draw_unified_chrome(
                 &history_painter,
+                terminal,
                 entries,
                 &grid,
                 content_rect,
                 char_width,
                 line_height,
+                interaction_enabled,
+                pointer_hover,
             );
         }
         let hovered_summary_row = interaction_enabled
@@ -7829,6 +8211,56 @@ impl TerminalRenderer {
                         0.0,
                         marker_color,
                     );
+                }
+                if !self.bookmarked_block_sequences.is_empty() {
+                    let bookmark_color =
+                        crate::theme::Theme::rgb_to_color32(self.theme.terminal.ansi_colors[3]);
+                    let bookmark_fractions = if viewport.is_transformed() {
+                        terminal
+                            .command_records()
+                            .iter()
+                            .filter(|record| {
+                                record.complete
+                                    && self.bookmarked_block_sequences.contains(&record.sequence)
+                            })
+                            .filter_map(|record| {
+                                let (line_id, column) = normalized_block_anchor(
+                                    record.prompt_start.line_id,
+                                    record.prompt_start.column,
+                                    cols,
+                                );
+                                terminal
+                                    .projected_document_row(
+                                        &viewport,
+                                        crate::terminal::BufferAnchor { line_id, column },
+                                    )
+                                    .map(|row| {
+                                        row as f32
+                                            / viewport.document_rows().saturating_sub(1).max(1)
+                                                as f32
+                                    })
+                            })
+                            .collect()
+                    } else {
+                        Self::bookmarked_block_marker_fractions(
+                            terminal,
+                            &self.bookmarked_block_sequences,
+                        )
+                    };
+                    let bookmark_x = scrollbar_x + 1.0;
+                    let bookmark_w = (scrollbar_width - 2.0).max(2.0);
+                    for fraction in bookmark_fractions {
+                        let marker_y = scrollbar_rect.top()
+                            + fraction * (scrollbar_rect.height() - marker_height);
+                        painter.rect_filled(
+                            egui::Rect::from_min_size(
+                                egui::pos2(bookmark_x, marker_y),
+                                egui::vec2(bookmark_w, marker_height),
+                            ),
+                            egui::CornerRadius::same(1),
+                            bookmark_color,
+                        );
+                    }
                 }
             }
         }
@@ -15985,6 +16417,182 @@ mod transcript_canvas_tests {
             )
             .expect("right-click inside Unified completed zone should resolve target");
         assert_eq!(target.id, finished.id);
+    }
+
+    #[test]
+    fn unified_inline_quick_actions_respect_blank_tail_and_hit_targets() {
+        let (mut renderer, mut terminal, mut policy) = fixture(false);
+        renderer.select_presentation(crate::config::TerminalMode::Unified);
+        policy.set_block_chrome(false, 0);
+        policy.set_block_spacing(false);
+        policy.set_retain_identity_canvas(true);
+        let ctx = egui::Context::default();
+        let mut state = ProjectionViewState::new();
+        let mut canvas = TranscriptCanvas::default();
+        let retained =
+            renderer.canvas_viewport(&mut terminal, &policy, &mut state, &mut canvas, &ctx);
+        assert!(renderer
+            .block_chrome_snapshot(&terminal, &retained, retained.rows())
+            .is_none());
+        let mut entries = renderer
+            .unified_chrome_snapshot(&terminal, &retained, retained.rows())
+            .expect("Unified mode should produce lightweight chrome entries");
+        let finished_idx = entries
+            .iter()
+            .position(|entry| !entry.live)
+            .expect("completed command should be visible in Unified chrome");
+        let content = egui::Rect::from_min_size(egui::pos2(20.0, 10.0), egui::vec2(360.0, 320.0));
+        let mut grid = retained.cells().to_vec();
+        let row_idx = entries[finished_idx].span.first_row;
+
+        // Unhovered entries do not show inline quick-actions.
+        assert!(renderer
+            .unified_quick_actions_for_entry(
+                &entries[finished_idx],
+                true,
+                &grid,
+                content,
+                renderer.char_width,
+                renderer.line_height,
+            )
+            .is_none());
+
+        // Hovering a completed zone exposes Copy and ⋮ on verified blank trailing cells.
+        entries[finished_idx].hovered = true;
+        let layout = renderer
+            .unified_quick_actions_for_entry(
+                &entries[finished_idx],
+                true,
+                &grid,
+                content,
+                renderer.char_width,
+                renderer.line_height,
+            )
+            .expect("hovered completed entry with blank tail should expose quick actions");
+        let copy_rect = layout
+            .copy_rect
+            .expect("command with text should include Copy quick action");
+        assert!(content.contains_rect(copy_rect));
+        assert!(content.contains_rect(layout.menu_rect));
+        assert!(copy_rect.right() < layout.menu_rect.left());
+        assert_eq!(layout.cluster_left, copy_rect.left());
+
+        let expected_id = entries[finished_idx].id.clone();
+        assert_eq!(
+            renderer.unified_quick_action_at_position(
+                &entries,
+                &terminal,
+                &grid,
+                copy_rect.center(),
+                content,
+                renderer.char_width,
+                renderer.line_height,
+            ),
+            Some((
+                expected_id.clone(),
+                UnifiedQuickActionKind::CopyCommand,
+                copy_rect,
+            ))
+        );
+        assert_eq!(
+            renderer.unified_quick_action_at_position(
+                &entries,
+                &terminal,
+                &grid,
+                layout.menu_rect.center(),
+                content,
+                renderer.char_width,
+                renderer.line_height,
+            ),
+            Some((
+                expected_id,
+                UnifiedQuickActionKind::ActionsMenu,
+                layout.menu_rect,
+            ))
+        );
+        // Non-blank command cells on the left must never be claimed by quick actions.
+        assert!(renderer
+            .unified_quick_action_at_position(
+                &entries,
+                &terminal,
+                &grid,
+                egui::pos2(content.left() + 4.0, copy_rect.center().y),
+                content,
+                renderer.char_width,
+                renderer.line_height,
+            )
+            .is_none());
+
+        // A glyph overlapping Copy's column drops Copy while keeping ⋮ on blank tail.
+        let copy_col = ((copy_rect.left() - content.left()) / renderer.char_width).floor() as usize;
+        grid[row_idx][copy_col].character = 'X';
+        let menu_only = renderer
+            .unified_quick_actions_for_entry(
+                &entries[finished_idx],
+                true,
+                &grid,
+                content,
+                renderer.char_width,
+                renderer.line_height,
+            )
+            .expect("⋮ should remain when its own trailing cells stay blank");
+        assert!(menu_only.copy_rect.is_none());
+        assert_eq!(menu_only.cluster_left, menu_only.menu_rect.left());
+
+        // A glyph overlapping ⋮'s column suppresses quick actions completely.
+        let menu_col =
+            ((layout.menu_rect.left() - content.left()) / renderer.char_width).floor() as usize;
+        grid[row_idx][menu_col].character = 'Z';
+        assert!(renderer
+            .unified_quick_actions_for_entry(
+                &entries[finished_idx],
+                true,
+                &grid,
+                content,
+                renderer.char_width,
+                renderer.line_height,
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn bookmarked_block_marker_fractions_tracks_only_bookmarked_completed_records() {
+        let (_renderer, terminal, _policy) = fixture(false);
+        let empty = std::collections::HashSet::new();
+        assert!(TerminalRenderer::bookmarked_block_marker_fractions(&terminal, &empty).is_empty());
+
+        let completed: Vec<u64> = terminal
+            .command_records()
+            .iter()
+            .filter(|record| record.complete)
+            .map(|record| record.sequence)
+            .collect();
+        assert!(
+            completed.len() >= 2,
+            "fixture should contain at least two completed commands"
+        );
+        let live_seq = terminal
+            .command_records()
+            .iter()
+            .find(|record| !record.complete)
+            .map(|record| record.sequence);
+
+        let mut single = std::collections::HashSet::new();
+        single.insert(completed[0]);
+        if let Some(seq) = live_seq {
+            single.insert(seq);
+        }
+        let one = TerminalRenderer::bookmarked_block_marker_fractions(&terminal, &single);
+        assert_eq!(one.len(), 1);
+        assert!((0.0..=1.0).contains(&one[0]));
+
+        let mut two_set = std::collections::HashSet::new();
+        two_set.insert(completed[0]);
+        two_set.insert(*completed.last().unwrap());
+        let two = TerminalRenderer::bookmarked_block_marker_fractions(&terminal, &two_set);
+        assert_eq!(two.len(), 2);
+        assert!(two[0] < two[1]);
+        assert!((0.0..=1.0).contains(&two[1]));
     }
 
     #[test]
