@@ -5228,7 +5228,7 @@ impl TerminalApp {
                         if let Some((owner, target, cwd)) = view.show(ui) {
                             let _ = self
                                 .local_preview_panel
-                                .open_reference(owner, &target, &cwd, None);
+                                .open_codex_reference(owner, &target, &cwd);
                         }
                     }
                     copy_retained_terminal_selection(
@@ -5576,7 +5576,7 @@ impl TerminalApp {
                     if let Some((owner, target, cwd)) = view.show(ui) {
                         let _ = self
                             .local_preview_panel
-                            .open_reference(owner, &target, &cwd, None);
+                            .open_codex_reference(owner, &target, &cwd);
                     }
                 }
                 if let Some(area) = self.renderer.entry_area {

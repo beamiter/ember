@@ -17,6 +17,7 @@ mod codex_gui;
 #[cfg(unix)]
 mod codex_ide_panel;
 use jterm_core::codex_preview;
+mod codex_document;
 mod codex_scroll;
 mod color;
 mod command_correction;
@@ -10229,7 +10230,11 @@ impl eframe::App for TerminalApp {
                         {
                             Err(std::io::Error::other("Codex session is no longer active").into())
                         } else {
-                            crate::codex_preview::sandbox::open(&link.text)
+                            crate::codex_document::artifact(&link.text)
+                                .map(|path| {
+                                    self.local_preview_panel
+                                        .open_codex_file(pending.session_id, path);
+                                })
                                 .map_err(|e| std::io::Error::other(e).into())
                         }
                     } else if link.link_type == link::LinkType::FilePath {
@@ -10254,7 +10259,9 @@ impl eframe::App for TerminalApp {
                     };
                     let (msg, dur) = match result {
                         Ok(_) => (
-                            if link.link_type == link::LinkType::FilePath {
+                            if link.link_type == link::LinkType::FilePath
+                                || link.text.starts_with("sandbox:")
+                            {
                                 ctx.request_repaint();
                                 "Review the local file in the inspector".to_string()
                             } else {

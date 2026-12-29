@@ -16,6 +16,10 @@ The projection reads at most 256 recent rows and 96 KiB within the active CLI sc
 
 File and image references use the existing read-only local preview panel after a click. The view uses the session's native working directory and does not open references automatically. Unsupported or unrecognized output remains visible as text.
 
+After confirmation, Codex references can show the [native document preview](codex-native-preview.md).
+Use **Previous** and **Next** for multi-page files, or select **Open in default app** to open the original file.
+Remote previews and unconfirmed paths never offer the local opener.
+
 The adapter tests cover a real decoded terminal history, the raw switch, the native composer reservation and an approval in the last visible rows. The shared projection tests cover the activity parser and link handling.
 
 ## Native Codex IDE

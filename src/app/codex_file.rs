@@ -100,6 +100,7 @@ struct Pending {
     foreground: i32,
     preview: Preview,
     request: Request,
+    native_open: bool,
     queue: Queue,
     overflow: bool,
 }
@@ -429,6 +430,7 @@ pub(crate) fn route(
             foreground: prior.foreground,
             preview: prior.panel,
             request: Request::ClearAfterRedraw,
+            native_open: false,
             queue: tail,
             overflow,
         });
@@ -509,6 +511,7 @@ pub(crate) fn route(
         foreground,
         preview,
         request,
+        native_open: crate::codex_document::native_open(action),
         queue: tail,
         overflow,
     });
@@ -667,6 +670,16 @@ impl TerminalApp {
             }
             Request::Local(feedback) => Some(feedback),
             Request::Restoring(target) => Some(match target {
+                // The pinned reader classifies some previewable files as Vim
+                // targets. Only explicit open gestures use the inspector. Keep
+                // editing, gutter jumps, folder actions and HTML unchanged.
+                Some(Target::Vim(path, _) | Target::System(path))
+                    if pending.native_open && !crate::codex_document::is_html(&path) =>
+                {
+                    self.local_preview_panel
+                        .open_codex_file(session.metadata.session_id.clone(), path);
+                    return;
+                }
                 Some(Target::Vim(path, start)) => {
                     return self.open_vim9_from_terminal(
                         jterm_core::vim9::Vim9EntryRequest::user_action(path),

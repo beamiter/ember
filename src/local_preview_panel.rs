@@ -1,4 +1,5 @@
 //! Read-only source-bound previews, with one worker and one current inspector page.
+use crate::codex_document;
 use crate::preview_navigation::{match_background_themed, ImageZoom, SourceMatches};
 use crate::preview_syntax::{
     extract_outline, format_byte_size, parse_markdown_blocks, parse_markdown_inlines,
@@ -104,20 +105,24 @@ impl ReadTarget {
         }
     }
 
-    fn read_local(mut self, project: Option<&Path>) -> PreviewResult {
+    fn inside_project(&self, root: &Path) -> bool {
+        use std::path::Component;
+        root.is_absolute()
+            && self.path.strip_prefix(root).is_ok_and(|relative| {
+                !relative.as_os_str().is_empty()
+                    && relative
+                        .components()
+                        .all(|c| matches!(c, Component::Normal(name) if name != ".git"))
+            })
+    }
+
+    fn read_local(mut self, project: Option<&Path>, document_page: Option<usize>) -> PreviewResult {
         let display = self.path.clone();
         #[cfg(target_os = "linux")]
         let directory;
         if let Some(root) = project {
-            use std::path::Component;
             let invalid = "Preview requires a file inside the selected project";
-            let relative = self.path.strip_prefix(root).map_err(|_| invalid)?;
-            if !root.is_absolute()
-                || relative.as_os_str().is_empty()
-                || !relative
-                    .components()
-                    .all(|c| matches!(c, Component::Normal(name) if name != ".git"))
-            {
+            if !self.inside_project(root) {
                 return Err(invalid.into());
             }
             let parent = self.path.parent().ok_or(invalid)?;
@@ -132,6 +137,7 @@ impl ReadTarget {
             {
                 use std::os::fd::AsRawFd;
                 use std::os::unix::fs::OpenOptionsExt;
+                use std::path::Component;
                 // Pin each directory without following symlinks. Keep the last
                 // descriptor alive for both the exact and line-suffix lookups.
                 let mut options = std::fs::OpenOptions::new();
@@ -162,25 +168,80 @@ impl ReadTarget {
             }
         }
         let (path, location) = self.resolve()?;
-        let content = crate::local_preview::load(&path)?;
+        let display = if project.is_some() {
+            display.with_file_name(path.file_name().ok_or("Missing preview filename")?)
+        } else {
+            path.clone()
+        };
+        // A line link refers to unmodified source. For a document link,
+        // keep the original bounded text and raster reader as a fallback
+        // when optional codecs are unavailable on this machine.
+        let content = if let Some(index) = document_page
+            .filter(|_| location.is_none() && codex_document::prefers_document(&display))
+        {
+            match LoadedPreview::document(display.clone(), index) {
+                Err(error) if index == 0 => crate::local_preview::load(&path).map_err(|_| error)?,
+                result => return result,
+            }
+        } else {
+            crate::local_preview::load(&path)?
+        };
         Ok(LoadedPreview {
-            path: if project.is_some() {
-                display.with_file_name(path.file_name().ok_or("Missing preview filename")?)
-            } else {
-                path
-            },
+            path: display,
             location,
             content,
+            page: None,
             remote: None,
         })
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Standard,
+    CodexReference,
+    VerifiedCodexFile,
+}
+
+struct DocumentPage {
+    index: usize,
+    count: usize,
+    label: String,
+}
+
 struct LoadedPreview {
+    page: Option<DocumentPage>,
     path: PathBuf,
     location: Option<SourceLocation>,
     content: crate::local_preview::PreviewContent,
     remote: Option<RemoteRead>,
+}
+
+impl LoadedPreview {
+    fn document(path: PathBuf, index: usize) -> PreviewResult {
+        let document = codex_document::load(&path, index)?;
+        let content = match document.content {
+            codex_document::Content::Text(text) => crate::local_preview::PreviewContent::Text(text),
+            codex_document::Content::Image {
+                width,
+                height,
+                rgba,
+            } => crate::local_preview::PreviewContent::Image(
+                egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba),
+            ),
+        };
+        Ok(Self {
+            path,
+            location: None,
+            content,
+            page: Some(DocumentPage {
+                index,
+                count: document.pages,
+                label: document.label,
+            }),
+            remote: None,
+        })
+    }
 }
 
 struct PreviewText {
@@ -325,12 +386,15 @@ enum PreviewShortcut {
     Find,
     GoToLine,
     Reload,
+    OpenDefault,
     Step { previous: bool },
 }
 
 pub struct LocalPreviewPanel {
     session_id: String,
     project_root: Option<PathBuf>,
+    origin: Origin,
+    page: Option<DocumentPage>,
     path: PathBuf,
     visible: bool,
     owns_escape: bool,
@@ -370,6 +434,8 @@ impl Default for LocalPreviewPanel {
         Self {
             session_id: String::new(),
             project_root: None,
+            origin: Origin::Standard,
+            page: None,
             path: PathBuf::new(),
             visible: false,
             owns_escape: false,
@@ -437,16 +503,39 @@ impl LocalPreviewPanel {
         target: &str,
         root: &Path,
     ) -> Result<(), String> {
-        self.open_reference(session_id, target, root, None)?;
+        self.open_codex_reference(session_id, target, root)?;
         self.project_root = Some(root.to_owned());
         Ok(())
     }
 
+    pub(crate) fn open_codex_reference(
+        &mut self,
+        session_id: String,
+        target: &str,
+        cwd: &Path,
+    ) -> Result<(), String> {
+        self.open_reference(session_id, target, cwd, None)?;
+        self.origin = Origin::CodexReference;
+        Ok(())
+    }
+
+    /// Only after the foreground reader has restored the same file, or a
+    /// local sandbox artifact click has passed the session and path checks.
+    #[cfg_attr(not(test), allow(dead_code, reason = "Native Codex CLI entry point"))]
+    pub(crate) fn open_codex_file(&mut self, session_id: String, path: PathBuf) {
+        self.open_local_file(session_id, path, Origin::VerifiedCodexFile);
+    }
+
     pub fn open_tree_file(&mut self, session_id: String, path: PathBuf) {
+        self.open_local_file(session_id, path, Origin::Standard);
+    }
+
+    fn open_local_file(&mut self, session_id: String, path: PathBuf, origin: Origin) {
         if !path.is_absolute() {
             return;
         }
         self.present(session_id, &path);
+        self.origin = origin;
         self.last_request = Some(ReadTarget::exact(path));
         self.start_read();
     }
@@ -500,6 +589,10 @@ impl LocalPreviewPanel {
     }
 
     fn start_read(&mut self) {
+        self.read_page(self.page.as_ref().map_or(0, |page| page.index));
+    }
+
+    fn read_page(&mut self, index: usize) {
         if self.pending.is_some() {
             self.error = Some("Another preview is still reading. Try again shortly.".into());
             return;
@@ -515,6 +608,12 @@ impl LocalPreviewPanel {
         let (tx, rx) = mpsc::sync_channel(1);
         let worker_target = target.clone();
         let project_root = self.project_root.clone();
+        // Once a source reference has resolved, reload its exact file as
+        // source even after clearing the original line selection.
+        let origin = self.origin;
+        let document_page = (origin == Origin::CodexReference
+            && (self.page.is_some() || self.text.is_none()))
+        .then_some(index);
         if std::thread::Builder::new()
             .name("local-file-preview".into())
             .spawn(move || {
@@ -528,13 +627,18 @@ impl LocalPreviewPanel {
                     .map_err(|error| error.to_string())
                     .and_then(crate::local_preview::decode_bytes)
                     .map(|content| LoadedPreview {
+                        page: None,
                         path,
                         location: None,
                         content,
                         remote: Some(remote),
                     })
+                } else if origin == Origin::VerifiedCodexFile {
+                    // No suffix fallback or alternate reader for verified
+                    // CLI paths. Pin every path component before reading.
+                    LoadedPreview::document(worker_target.path, index)
                 } else {
-                    worker_target.read_local(project_root.as_deref())
+                    worker_target.read_local(project_root.as_deref(), document_page)
                 };
                 let _ = tx.send(result);
             })
@@ -595,22 +699,38 @@ impl LocalPreviewPanel {
         dead_code,
         reason = "Native application routes preview shortcuts before PTY input"
     )]
-    pub(crate) fn route_shortcut(&mut self, event: &egui::Event, frame: u64) -> bool {
+    pub(crate) fn route_shortcut(
+        &mut self,
+        event: &egui::Event,
+        frame: u64,
+        control_focused: bool,
+    ) -> bool {
         let egui::Event::Key {
             key,
             modifiers,
             pressed: true,
+            repeat,
             ..
         } = event
         else {
             return false;
         };
-        if self.reading_current_content() {
-            return false;
-        }
         let text = self.text.is_some();
         let command = (modifiers.ctrl || modifiers.command) && !modifiers.alt && !modifiers.shift;
         let shortcut = match key {
+            // Image previews and clicked egui buttons may have no focused
+            // widget. Keep Ctrl+O with the same owner as Escape until the
+            // user returns to the terminal. Other shortcuts still require
+            // a focused preview control.
+            egui::Key::O
+                if command && (control_focused || self.owns_escape) && self.can_open_default() =>
+            {
+                if *repeat || self.reading_current_content() {
+                    return true;
+                }
+                PreviewShortcut::OpenDefault
+            }
+            _ if !control_focused || self.reading_current_content() => return false,
             egui::Key::F if command && text => PreviewShortcut::Find,
             egui::Key::G if command && text => PreviewShortcut::GoToLine,
             egui::Key::R if command && (text || self.texture.is_some()) => PreviewShortcut::Reload,
@@ -628,6 +748,22 @@ impl LocalPreviewPanel {
             self.pending_shortcut = Some((frame, shortcut));
         }
         true
+    }
+
+    // A project reference may point outside its project or carry an
+    // unresolved line suffix until the worker validates it. Never hand
+    // that candidate (or any remote preview) to the system opener.
+    fn can_open_default(&self) -> bool {
+        self.origin != Origin::Standard
+            && self.candidate.is_none()
+            && self.last_request.as_ref().is_some_and(|request| {
+                request.remote.is_none()
+                    && matches!(request.location, ReadLocation::None)
+                    && self
+                        .project_root
+                        .as_deref()
+                        .is_none_or(|root| request.inside_project(root))
+            })
     }
 
     fn reading_current_content(&self) -> bool {
@@ -654,6 +790,8 @@ impl LocalPreviewPanel {
         self.pending_shortcut = None;
         self.path.clear();
         self.project_root = None;
+        self.origin = Origin::Standard;
+        self.page = None;
         self.candidate = None;
         self.last_request = None;
         self.text = None;
@@ -697,6 +835,17 @@ impl LocalPreviewPanel {
         }
         match result {
             Ok(loaded) => {
+                if self.page.as_ref().map(|page| page.index)
+                    != loaded.page.as_ref().map(|page| page.index)
+                {
+                    // Update the visible page and its viewport only on success.
+                    self.content_revision = self.content_revision.wrapping_add(1);
+                    self.selected_line = None;
+                    self.line_input.clear();
+                    self.line_error = None;
+                    self.seek_pending = false;
+                }
+                self.page = loaded.page;
                 self.path = loaded.path;
                 self.last_request = Some(ReadTarget {
                     path: self.path.clone(),
@@ -709,6 +858,12 @@ impl LocalPreviewPanel {
                 }
                 match loaded.content {
                     crate::local_preview::PreviewContent::Text(text) => {
+                        if self.origin != Origin::Standard
+                            && self.text.is_none()
+                            && self.location.is_none()
+                        {
+                            self.markdown_rendered = Language::detect(&self.path).is_markdown();
+                        }
                         if self.text.is_none() {
                             if let Some(line) = self.selected_line {
                                 self.line_input = line.to_string();
@@ -786,8 +941,7 @@ impl LocalPreviewPanel {
         let filename = self
             .path
             .file_name()
-            .and_then(|s| s.to_str())
-            .map(str::to_owned)
+            .map(|name| display_path(Path::new(name)))
             .unwrap_or_else(|| {
                 if remote.is_some() {
                     "Remote file preview".into()
@@ -796,47 +950,40 @@ impl LocalPreviewPanel {
                 }
             });
 
-        // Header row: filename + source pill + right-aligned Close button.
+        // Reserve Close and the source badge first, even for a long filename
+        // in a narrow inspector.
         let close = ui
-            .horizontal(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(&filename)
-                            .strong()
-                            .size(12.5)
-                            .color(pal.heading),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(&path);
-                let pill_text = remote
-                    .as_ref()
-                    .map(|r| {
-                        format!(
-                            "Remote · {}",
-                            crate::review_text::visible_bounded(&r.label, 18)
-                        )
-                    })
-                    .unwrap_or_else(|| "Local".into());
-                egui::Frame::new()
-                    .fill(pal.chip_accent_bg)
-                    .stroke(egui::Stroke::new(1.0, pal.chip_accent_border))
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(6, 1))
-                    .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new(pill_text)
-                                .size(9.5)
-                                .color(pal.chip_accent_fg),
-                        );
-                    });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            .allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
                     let close = ui.button("Close").on_hover_text("Close preview (Esc)");
                     crate::ui::remember_inspector_control(ui, &close);
+                    let source = remote
+                        .as_ref()
+                        .map(|r| {
+                            format!(
+                                "Remote · {}",
+                                crate::review_text::visible_bounded(&r.label, 18)
+                            )
+                        })
+                        .unwrap_or_else(|| "Local".into());
+                    draw_meta_chip(ui, &pal, &source, true);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&filename)
+                                    .strong()
+                                    .size(12.5)
+                                    .color(pal.heading),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&path);
+                    });
                     close.clicked()
-                })
-                .inner
-            })
+                },
+            )
             .inner;
         if close {
             self.close();
@@ -861,10 +1008,22 @@ impl LocalPreviewPanel {
         let ready = ready_text || ready_image;
         if ready {
             ui.horizontal_wrapped(|ui| {
+                let label = self.page.as_ref().map(|page| page.label.as_str());
                 if let Some(text) = &self.text {
-                    draw_meta_chip(ui, &pal, lang.label(&self.path), true);
+                    draw_meta_chip(
+                        ui,
+                        &pal,
+                        label
+                            .filter(|name| *name != "Source")
+                            .unwrap_or_else(|| lang.label(&self.path)),
+                        true,
+                    );
                     draw_meta_chip(ui, &pal, &format_byte_size(text.source.len()), false);
-                    draw_meta_chip(ui, &pal, &format!("{} lines", text.starts.len()), false);
+                    let lines = match text.starts.len() {
+                        1 => "1 line".into(),
+                        count => format!("{count} lines"),
+                    };
+                    draw_meta_chip(ui, &pal, &lines, false);
                 } else if let Some(texture) = &self.texture {
                     let ext = self
                         .path
@@ -873,7 +1032,7 @@ impl LocalPreviewPanel {
                         .map(|s| s.to_ascii_uppercase())
                         .unwrap_or_else(|| "IMAGE".into());
                     let size = texture.size();
-                    draw_meta_chip(ui, &pal, &ext, true);
+                    draw_meta_chip(ui, &pal, label.unwrap_or(&ext), true);
                     draw_meta_chip(ui, &pal, &format!("{} × {} px", size[0], size[1]), false);
                 }
             });
@@ -943,6 +1102,20 @@ impl LocalPreviewPanel {
             self.find_open = true;
         }
 
+        if let Some(page) = self.page.as_ref().filter(|page| page.count > 1) {
+            let (index, count) = (page.index, page.count);
+            ui.horizontal_wrapped(|ui| {
+                let prev = ui.add_enabled(!reading && index > 0, egui::Button::new("Previous"));
+                crate::ui::remember_inspector_control(ui, &prev);
+                ui.label(format!("Page {} / {}", index + 1, count));
+                let next = ui.add_enabled(!reading && index + 1 < count, egui::Button::new("Next"));
+                crate::ui::remember_inspector_control(ui, &next);
+                if prev.clicked() || next.clicked() {
+                    self.read_page(if prev.clicked() { index - 1 } else { index + 1 });
+                    ui.ctx().request_repaint();
+                }
+            });
+        }
         {
             let mut copy_clicked: Option<(&'static str, String)> = None;
             let copied_path = self.is_copied_active("path");
@@ -957,6 +1130,19 @@ impl LocalPreviewPanel {
                 if reload.clicked() || trigger_reload {
                     self.start_read();
                     ui.ctx().request_repaint();
+                }
+                if self.can_open_default() {
+                    let open = ui
+                        .add_enabled(!reading, egui::Button::new("Open in default app"))
+                        .on_hover_text(
+                            "Open the original file with the system default application (Ctrl+O)",
+                        );
+                    crate::ui::remember_inspector_control(ui, &open);
+                    if open.clicked() || matches!(shortcut, Some(PreviewShortcut::OpenDefault)) {
+                        if let Err(error) = codex_document::open_default(&self.path) {
+                            self.error = Some(error);
+                        }
+                    }
                 }
                 if ready {
                     if let Some(text) = &self.text {
@@ -1059,7 +1245,13 @@ impl LocalPreviewPanel {
         }
         if let Some(texture) = self.texture.clone() {
             let size = texture.size();
-            let avail = ui.available_size().max(egui::Vec2::splat(1.0));
+            let frame = egui::Frame::new()
+                .fill(pal.code_bg)
+                .stroke(egui::Stroke::new(1.0, pal.border))
+                .corner_radius(egui::CornerRadius::same(7))
+                .inner_margin(egui::Margin::same(4));
+            let avail =
+                (ui.available_size() - frame.total_margin().sum()).max(egui::Vec2::splat(1.0));
             let native = texture.size_vec2() / ui.ctx().pixels_per_point();
             let fit_pct = ((avail.x / native.x)
                 .min((avail.y - 36.0).max(40.0) / native.y)
@@ -1119,7 +1311,7 @@ impl LocalPreviewPanel {
             } else {
                 texture
             };
-            self.show_image(ui, &pal, &active_tex);
+            frame.show(ui, |ui| self.show_image(ui, &pal, &active_tex));
         }
         false
     }
@@ -1497,16 +1689,11 @@ impl LocalPreviewPanel {
         if let Some(error) = &self.line_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         } else if self.selected_line.is_some() && target.is_none() {
-            ui.label(format!(
-                "Requested line is outside this file · {count} lines"
-            ));
+            ui.label("Requested line is outside this file");
         } else if let Some(location) = &self.location {
-            ui.label(format!("{} · {count} lines", location_label(location)));
-        } else {
-            ui.label(match target {
-                Some(line) => format!("Line {line} · {count} lines"),
-                None => format!("{count} lines"),
-            });
+            ui.label(location_label(location));
+        } else if let Some(line) = target {
+            ui.label(format!("Line {line}"));
         }
         let font = egui::FontId::monospace(
             ui.style().text_styles[&egui::TextStyle::Monospace]
@@ -1696,8 +1883,14 @@ impl LocalPreviewPanel {
         texture: &egui::TextureHandle,
     ) {
         let size = texture.size_vec2();
-        let available = ui.available_size().max(egui::Vec2::splat(1.0));
-        let native = size / ui.ctx().pixels_per_point();
+        // The image origin snaps to a physical pixel, even when a wrapped
+        // toolbar leaves a fractional height above the frame.
+        let pixels_per_point = ui.ctx().pixels_per_point();
+        let available = (ui.available_size() * pixels_per_point)
+            .floor()
+            .max(egui::Vec2::splat(1.0))
+            / pixels_per_point;
+        let native = size / pixels_per_point;
         let scale = self.zoom.scale().unwrap_or_else(|| {
             (available.x / native.x)
                 .min(available.y / native.y)
@@ -1705,43 +1898,36 @@ impl LocalPreviewPanel {
         });
         let display = native * scale;
         let mut next_zoom = self.zoom;
-        egui::Frame::new()
-            .fill(pal.code_bg)
-            .stroke(egui::Stroke::new(1.0, pal.border))
-            .corner_radius(egui::CornerRadius::same(7))
-            .inner_margin(egui::Margin::same(4))
+        egui::ScrollArea::both()
+            .id_salt(("local_preview_image", self.content_revision))
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                egui::ScrollArea::both()
-                    .id_salt(("local_preview_image", self.content_revision))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let avail = ui.available_size();
-                        let desired = egui::vec2(display.x.max(avail.x), display.y.max(avail.y));
-                        let (outer, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
-                        let offset = ((outer.size() - display) * 0.5).max(egui::Vec2::ZERO);
-                        let img_rect = egui::Rect::from_min_size(outer.min + offset, display);
-                        if self.checkerboard {
-                            paint_checkerboard(ui.painter(), img_rect, ui.clip_rect(), pal);
-                        }
-                        ui.put(img_rect, egui::Image::new((texture.id(), display)));
-                        if resp.double_clicked() {
-                            next_zoom = next_zoom.toggle_fit_actual();
-                        }
-                        if resp.hovered() {
-                            let wheel = ui.input(|i| {
-                                if i.modifiers.ctrl || i.modifiers.command {
-                                    i.smooth_scroll_delta.y
-                                } else {
-                                    0.0
-                                }
-                            });
-                            if wheel > 0.0 {
-                                next_zoom = next_zoom.zoom_in();
-                            } else if wheel < 0.0 {
-                                next_zoom = next_zoom.zoom_out();
-                            }
+                let avail = ui.available_size();
+                let desired = egui::vec2(display.x.max(avail.x), display.y.max(avail.y));
+                let (outer, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+                let offset = ((outer.size() - display) * 0.5).max(egui::Vec2::ZERO);
+                let img_rect = egui::Rect::from_min_size(outer.min + offset, display);
+                if self.checkerboard {
+                    paint_checkerboard(ui.painter(), img_rect, ui.clip_rect(), pal);
+                }
+                ui.put(img_rect, egui::Image::new((texture.id(), display)));
+                if resp.double_clicked() {
+                    next_zoom = next_zoom.toggle_fit_actual();
+                }
+                if resp.hovered() {
+                    let wheel = ui.input(|i| {
+                        if i.modifiers.ctrl || i.modifiers.command {
+                            i.smooth_scroll_delta.y
+                        } else {
+                            0.0
                         }
                     });
+                    if wheel > 0.0 {
+                        next_zoom = next_zoom.zoom_in();
+                    } else if wheel < 0.0 {
+                        next_zoom = next_zoom.zoom_out();
+                    }
+                }
             });
         self.zoom = next_zoom;
     }
@@ -1956,14 +2142,22 @@ fn draw_meta_chip(ui: &mut egui::Ui, pal: &PreviewPalette, text: &str, accent: b
     } else {
         (pal.chip_bg, pal.chip_border, pal.chip_fg)
     };
-    egui::Frame::new()
+    // Reserve the complete badge in a wrapped toolbar. A frame created in
+    // the remaining space can otherwise split "5 lines" across three rows.
+    let label = egui::WidgetText::from(egui::RichText::new(text).size(9.5).color(fg)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Body,
+    );
+    let frame = egui::Frame::new()
         .fill(fill)
         .stroke(egui::Stroke::new(1.0, stroke))
         .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::symmetric(6, 1))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(9.5).color(fg));
-        });
+        .inner_margin(egui::Margin::symmetric(6, 1));
+    ui.allocate_ui(label.size() + frame.total_margin().sum(), |ui| {
+        frame.show(ui, |ui| ui.label(label));
+    });
 }
 
 fn copy_action_button(
@@ -2156,33 +2350,212 @@ mod tests {
             .open_project_reference("demo".into(), "src/demo.rs:10:2", &root)
             .unwrap();
         assert!(panel.pending.is_none());
+        assert!(!panel.can_open_default());
         let requested = panel.candidate.as_ref().unwrap().clone();
         let loaded = requested
             .clone()
-            .read_local(panel.project_root.as_deref())
+            .read_local(panel.project_root.as_deref(), Some(0))
             .unwrap();
         assert_eq!(loaded.location.unwrap().line, 10);
         assert_eq!(loaded.path, source.join("demo.rs"));
         let outside = base.join("outside");
         std::fs::rename(&source, &outside).unwrap();
         std::os::unix::fs::symlink(&outside, &source).unwrap();
-        assert!(requested.read_local(panel.project_root.as_deref()).is_err());
+        assert!(requested
+            .read_local(panel.project_root.as_deref(), Some(0))
+            .is_err());
         assert!(ReadTarget::exact(loaded.path)
-            .read_local(Some(&root))
+            .read_local(Some(&root), Some(0))
             .is_err());
         assert!(ReadTarget::exact(outside.join("demo.rs"))
-            .read_local(Some(&root))
+            .read_local(Some(&root), Some(0))
             .is_err());
         std::fs::remove_file(&source).unwrap();
         std::fs::rename(&outside, &source).unwrap();
         std::fs::rename(&root, &outside).unwrap();
         std::os::unix::fs::symlink(&outside, &root).unwrap();
         assert!(ReadTarget::exact(source.join("demo.rs"))
-            .read_local(Some(&root))
+            .read_local(Some(&root), Some(0))
             .is_err());
         panel.close();
         assert!(panel.project_root.is_none());
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn codex_default_app_requires_a_confirmed_and_unambiguous_local_target() {
+        let mut panel = LocalPreviewPanel::default();
+        let root = Path::new("/tmp/ember-project");
+        for target in ["../out.txt", ".git/config", "/outside.txt", "file.tsx:4"] {
+            panel
+                .open_project_reference("owner".into(), target, root)
+                .unwrap();
+            assert!(!panel.can_open_default());
+            panel.last_request = panel.candidate.take();
+            assert!(!panel.can_open_default(), "{target}");
+        }
+        panel
+            .open_project_reference("owner".into(), "reports/summary.pdf", root)
+            .unwrap();
+        assert!(!panel.can_open_default());
+        panel.last_request = panel.candidate.take();
+        panel.error = Some("Decoder unavailable".into());
+        assert!(panel.can_open_default());
+        let ctx = egui::Context::default();
+        assert!(labels(&frame(&mut panel, &ctx, "owner", vec![]))
+            .iter()
+            .any(|(label, _)| label == "Open in default app"));
+        let repeat = egui::Event::Key {
+            key: egui::Key::O,
+            physical_key: None,
+            modifiers: egui::Modifiers::CTRL,
+            pressed: true,
+            repeat: true,
+        };
+        assert!(panel.route_shortcut(&repeat, 1, false));
+        assert!(
+            panel.pending_shortcut.is_none(),
+            "holding Ctrl+O must not relaunch"
+        );
+        let mut press = repeat;
+        if let egui::Event::Key { repeat, .. } = &mut press {
+            *repeat = false;
+        }
+        panel.set_escape_owner(false);
+        assert!(!panel.route_shortcut(&press, 2, false));
+        panel.set_escape_owner(true);
+        assert!(panel.route_shortcut(&press, 3, false));
+        assert!(matches!(
+            panel.pending_shortcut,
+            Some((3, PreviewShortcut::OpenDefault))
+        ));
+        panel.close();
+        assert!(!panel.can_open_default());
+        panel.open_codex_file("owner".into(), PathBuf::from("relative.txt"));
+        assert!(!panel.visible && panel.pending.is_none());
+    }
+
+    #[test]
+    fn narrow_toolbar_wraps_the_whole_line_count_badge() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let palette = PreviewPalette::for_ui(ui);
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(ui.available_width() - 25.0);
+                draw_meta_chip(ui, &palette, "5 lines", false);
+            });
+        });
+        output.textures_delta.clear();
+        let label = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "5 lines" => Some(text),
+                _ => None,
+            })
+            .expect("line count is visible");
+        assert_eq!(label.galley.rows.len(), 1);
+    }
+
+    #[test]
+    fn fitted_page_stays_inside_the_image_frame() {
+        for size in [[1024, 200], [256, 1024]] {
+            let ctx = egui::Context::default();
+            let texture = ctx.load_texture(
+                "page",
+                egui::ColorImage::filled(size, egui::Color32::WHITE),
+                egui::TextureOptions::LINEAR,
+            );
+            let mut panel = LocalPreviewPanel {
+                visible: true,
+                session_id: "owner".into(),
+                path: PathBuf::from("/tmp/report.pdf"),
+                texture: Some(texture),
+                ..Default::default()
+            };
+            let output = frame(&mut panel, &ctx, "owner", vec![]);
+            let (clip, page) = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect) if rect.brush.is_some() => {
+                        Some((shape.clip_rect, rect.rect))
+                    }
+                    _ => None,
+                })
+                .expect("image is painted");
+            assert!(clip.contains_rect(page), "{page:?} clipped by {clip:?}");
+        }
+    }
+
+    #[test]
+    fn codex_worker_opens_verified_markdown_in_the_originating_inspector() {
+        let path = std::env::temp_dir().join(format!("ember-{}.md", uuid::Uuid::new_v4()));
+        std::fs::write(&path, "# Native preview\n\nReview me").unwrap();
+        let ctx = egui::Context::default();
+        let mut panel = LocalPreviewPanel::default();
+        panel.open_codex_file("owner".into(), path.clone());
+        assert!(panel.pending.is_some() && panel.candidate.is_none());
+        for _ in 0..400 {
+            panel.poll(&ctx);
+            if panel.pending.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            panel.pending.is_none() && panel.error.is_none(),
+            "{:?}",
+            panel.error
+        );
+        assert!(panel.markdown_rendered && panel.can_open_default());
+        assert!(labels(&frame(&mut panel, &ctx, "other", vec![])).is_empty());
+        let labels = labels(&frame(&mut panel, &ctx, "owner", vec![]));
+        assert!(labels.iter().any(|(text, _)| text.contains("Review me")));
+        assert!(labels.iter().any(|(text, _)| text == "Open in default app"));
+    }
+
+    #[test]
+    fn paged_document_keeps_last_successful_page_when_navigation_fails() {
+        let ctx = egui::Context::default();
+        let path = PathBuf::from("/tmp/preview.pdf");
+        let mut panel = LocalPreviewPanel::default();
+        panel.present("owner".into(), &path);
+        panel.origin = Origin::VerifiedCodexFile;
+        let (tx, rx) = mpsc::sync_channel(1);
+        panel.pending = Some((panel.content_revision, rx));
+        tx.send(Ok(LoadedPreview {
+            page: Some(DocumentPage {
+                index: 1,
+                count: 3,
+                label: "PDF".into(),
+            }),
+            path,
+            location: None,
+            remote: None,
+            content: crate::local_preview::PreviewContent::Image(egui::ColorImage::filled(
+                [2, 2],
+                egui::Color32::RED,
+            )),
+        }))
+        .unwrap();
+        let output = frame(&mut panel, &ctx, "owner", vec![]);
+        let visible = labels(&output);
+        for expected in ["Page 2 / 3", "Previous", "Next", "Open in default app"] {
+            assert!(
+                visible.iter().any(|(label, _)| label == expected),
+                "{visible:?}"
+            );
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        panel.pending = Some((panel.content_revision, rx));
+        tx.send(Err("Cannot decode next page".into())).unwrap();
+        panel.poll(&ctx);
+        assert_eq!(panel.page.as_ref().unwrap().index, 1);
+        assert!(panel.texture.is_some() && panel.error.is_some());
+        panel.close();
+        assert!(panel.page.is_none() && !panel.can_open_default());
     }
 
     #[test]
@@ -2477,6 +2850,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(1);
         panel.pending = Some((panel.content_revision, rx));
         tx.send(Ok(LoadedPreview {
+            page: None,
             path: PathBuf::from("/same-name.txt"),
             location: None,
             content: crate::local_preview::PreviewContent::Text("remote only".into()),
@@ -2495,6 +2869,7 @@ mod tests {
                 .host,
             host
         );
+        assert!(!panel.can_open_default());
         panel.validate_files_source(&crate::sidebar::Sidebar::new());
         assert!(!panel.visible && panel.last_request.is_none() && panel.text.is_none());
     }
@@ -2513,6 +2888,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(1);
         panel.pending = Some((panel.content_revision, rx));
         tx.send(Ok(LoadedPreview {
+            page: None,
             remote: None,
             path: PathBuf::from("/tmp/view.tsx"),
             location: Some(SourceLocation {
@@ -2598,6 +2974,7 @@ mod tests {
             "busy reader must keep the new confirmation"
         );
         tx.send(Ok(LoadedPreview {
+            page: None,
             remote: None,
             path: PathBuf::from("/tmp/view.md"),
             location: None,

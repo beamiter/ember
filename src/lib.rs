@@ -13,6 +13,11 @@ pub mod block_mode;
 pub mod bottom_bar;
 pub mod clipboard;
 use jterm_core::codex_preview;
+#[allow(
+    dead_code,
+    reason = "Gesture routing belongs to the native application"
+)]
+mod codex_document;
 mod codex_scroll;
 pub mod color;
 pub mod command_palette;

@@ -5030,9 +5030,10 @@ impl TerminalApp {
                 preview_closed = true;
             }
             if preview_can_route
-                && preview_focused
+                && preview_rect.is_some()
+                && (preview_focused || !ui_input_blocked)
                 && !preview_closed
-                && preview.route_shortcut(event, ctx.cumulative_frame_nr())
+                && preview.route_shortcut(event, ctx.cumulative_frame_nr(), preview_focused)
             {
                 preview_shortcuts.push(event.clone());
                 return false;
