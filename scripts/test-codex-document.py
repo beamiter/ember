@@ -574,10 +574,53 @@ class Documents(unittest.TestCase):
         self.assertEqual(last.splitlines()[-3:], ["68", "68", "2026-04-03"])
         self.assertIn("sheet 2/2", decode("office", "ods", ods, 3)[1])
 
+    def test_excel_row_gaps_survive_column_projection_and_page_boundaries(self):
+        sheet = """<sheet>
+          <row r="1"><c r="A1"><v>Key</v></c><c r="Q1"><v>Cost</v></c></row>
+          <row><c><v>first</v></c></row>
+          <row r="150" s="1"/>
+          <row r="201"><c><v>last</v></c></row>
+          <row><c r="Q202"><v>603</v></c></row>
+          <row><c><v>next</v></c></row>
+          <row r="1048576"><c r="XFD1048576" s="1"/></row>
+        </sheet>"""
+        book = archive(**{"xl/worksheets/sheet1.xml": sheet})
+        pages, label, body = decode("office", "xlsx", book, 1)
+        self.assertEqual(pages, 4)
+        self.assertIn("1–200 / 202", label)
+        lines = body.splitlines()[2:]
+        self.assertTrue(lines[0].startswith("first"))
+        self.assertEqual(lines[1:-1], [""] * 198)
+        self.assertTrue(lines[-1].startswith("last"))
+        left = decode("office", "xlsm", book, 2)[2]
+        self.assertNotIn("603", left)
+        self.assertIn("next", left)
+        _, label, right = decode("office", "xlsx", book, 3)
+        self.assertIn("201–202 / 202", label)
+        self.assertIn("cols 17–17 / 17 + col 1", label)
+        cells = [[s.strip() for s in line.split("│")] for line in right.splitlines()]
+        self.assertEqual(cells[0], ["Key", "Cost"])
+        self.assertEqual(cells[2:], [["", "603"], ["next", ""]])
+
+    def test_excel_sparse_rows_use_the_first_populated_row_as_header(self):
+        sheet = """<sheet>
+          <row r="1" s="1"/>
+          <row r="3"><c><v>Header</v></c></row>
+          <row><c r="A1048576"><v>Bottom</v></c></row>
+        </sheet>"""
+        book = archive(**{"xl/worksheets/sheet1.xml": sheet})
+        pages, label, body = decode("office", "xlsx", book, 5242)
+        self.assertEqual(pages, 5243)
+        self.assertIn("1048401–1048573 / 1048573", label)
+        self.assertEqual(body.splitlines(), ["Header", "──────"] + [""] * 172 + ["Bottom"])
+
     def test_invalid_sheet_data_does_not_trigger_stale_page_retry(self):
         for ext, parts in (
             ("ods", {"content.xml": '<table><table-row number-rows-repeated="-1"/></table>'}),
             ("xlsx", {"xl/worksheets/sheet1.xml": "<sheet/>", "xl/worksheets/sheet2.xml": "<broken>"}),
+            ("xlsx", {"xl/worksheets/sheet1.xml": '<sheet><row r="4"/><row r="3"/></sheet>'}),
+            ("xlsx", {"xl/worksheets/sheet1.xml": '<row r="1"><c r="A2"/></row>'}),
+            ("xlsx", {"xl/worksheets/sheet1.xml": '<row r="1048577"/>'}),
         ):
             with self.assertRaises(subprocess.CalledProcessError) as invalid:
                 decode("office", ext, archive(**parts), 9)

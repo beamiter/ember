@@ -610,18 +610,32 @@ def office(file_type=ext):
     def text(el):
         return "".join(t.text or "" for t in el.iter() if tag(t) == "t")
 
-    def sheet_cells(row):
+    def excel_number(row, previous):
+        # A row may omit its own reference. Look for a cell reference
+        # before assuming the row follows its predecessor immediately.
+        if "r" in row.attrib:
+            return int(row.attrib["r"])
+        for cell in row:
+            if tag(cell) == "c" and cell.get("r"):
+                return int(cell.get("r").lstrip("ABCDEFGHIJKLMNOPQRSTUVWXYZ"))
+        return previous + 1
+
+    def excel_row(row, number, positions):
         # Excel omits empty cells. Use references when present, otherwise
         # continue after the preceding column. Skip style-only trailing cells.
+        cells = [""] * len(positions)
+        width = 0
         col = -1
         for cell in row:
             if tag(cell) != "c":
                 continue
             ref = cell.get("r")
             if ref:
-                match = re.fullmatch(r"([A-Z]{1,3})[0-9]+", ref)
+                match = re.fullmatch(r"([A-Z]{1,3})([0-9]+)", ref)
                 if not match:
                     raise ValueError("invalid cell reference")
+                if number != int(match[2]):
+                    raise ValueError("inconsistent row references")
                 col = 0
                 for letter in match[1]:
                     col = col * 26 + ord(letter) - 64
@@ -638,29 +652,36 @@ def office(file_type=ext):
             elif cell.get("t") == "inlineStr":
                 value = text(cell)
             if value or any(tag(item) == "f" for item in cell):
-                yield col, value
-
-    def sheet_shape(root):
-        count = width = 0
-        for row in root.iter():
-            if tag(row) == "row":
-                count += 1
-                for col, _ in sheet_cells(row):
-                    width = max(width, col + 1)
-        return max(0, count - 1), width
-
-    def sheet_rows(root, columns, offset):
-        positions = {col: i for i, col in enumerate(columns)}
-        rows = (row for row in root.iter() if tag(row) == "row")
-        header = next(rows, None)
-        if header is None:
-            return
-        for row in itertools.chain([header], itertools.islice(rows, offset, offset + 200)):
-            cells = [""] * len(columns)
-            for col, value in sheet_cells(row):
+                width = max(width, col + 1)
                 if col in positions:
                     cells[positions[col]] = value
-            yield cells
+        return width, cells
+
+    def excel_runs(root, columns, offset):
+        positions = {col: i for i, col in enumerate(columns)}
+        previous = last_used = skip_through = 0
+        for row in root.iter():
+            if tag(row) != "row":
+                continue
+            number = excel_number(row, previous)
+            if not previous < number <= 1048576:
+                raise ValueError("invalid row number")
+            previous = number
+            # The shape pass already checked every cell. On a later page
+            # skip decoding earlier records again, but retain their space.
+            if number <= skip_through:
+                continue
+            width, cells = excel_row(row, number, positions)
+            if not width:
+                continue
+            # The first populated row is the header. Keep gaps only between
+            # populated rows, as runs, even if Excel omitted their XML.
+            if not last_used:
+                skip_through = number + offset
+            elif number > last_used + 1:
+                yield number - last_used - 1, 0, [""]
+            yield 1, width, cells
+            last_used = number
 
     # Package filenames can be unrelated to the displayed order after a
     # slide or sheet move. Resolve only internal members of this same ZIP.
@@ -703,7 +724,7 @@ def office(file_type=ext):
         members = set(parts)
         return [links[key] for key in refs if links.get(key) in members] or parts
 
-    def ods_runs(root, columns=()):
+    def ods_runs(root, columns):
         def attr(el, name, default=""):
             return next((v for k, v in el.items() if k.rsplit("}", 1)[-1] == name), default)
 
@@ -742,9 +763,12 @@ def office(file_type=ext):
                 blank = 0
             yield repeat, width, cells
 
-    def ods_shape(sheet):
+    def sheet_runs(part, columns=(), offset=0):
+        return excel_runs(xml(part), columns, offset) if ext == "xlsx" else ods_runs(part, columns)
+
+    def sheet_shape(part):
         count = width = 0
-        for repeat, end, _ in ods_runs(sheet):
+        for repeat, end, _ in sheet_runs(part):
             count += repeat
             width = max(width, end)
         return max(0, count - 1), width
@@ -757,28 +781,24 @@ def office(file_type=ext):
             # Bound aggregate inflation and reject duplicate relationships.
             if len(set(parts)) != len(parts) or sum(z.getinfo(p).file_size for p in parts) > 32 * MIB:
                 raise ValueError("invalid or oversized workbook")
-            shapes = [sheet_shape(xml(p)) for p in parts]
-        else:
-            shapes = [ods_shape(sheet) for sheet in parts]
+        shapes = [sheet_shape(part) for part in parts]
         index, offset, columns, pages, span = table_page(shapes)
         part = parts[index]
         if ext == "xlsx":
             name = sheet_names.get(part)
-            data = sheet_rows(xml(part), columns, offset)
-            heading = next(data, [])
         else:
             name = next((v for k, v in part.items() if k.rsplit("}", 1)[-1] == "name"), "")
-            heading, data = [], []
-            pos = 0
-            for n, _, cells in ods_runs(part, columns):
-                if pos == 0:
-                    heading = cells
-                lo, hi = max(pos, offset + 1), min(pos + n, offset + 201)
-                if lo < hi:
-                    data.extend([cells] * (hi - lo))
-                pos += n
-                if pos >= offset + 201:
-                    break
+        heading, data = [], []
+        pos = 0
+        for n, _, cells in sheet_runs(part, columns, offset):
+            if pos == 0:
+                heading = cells
+            lo, hi = max(pos, offset + 1), min(pos + n, offset + 201)
+            if lo < hi:
+                data.extend([cells] * (hi - lo))
+            pos += n
+            if pos >= offset + 201:
+                break
         body = table(itertools.chain([heading], data), limit=201)
         if name:
             body = f"{name[:128]!r}\n\n{body}"

@@ -1375,7 +1375,10 @@ fn ordered_key_presses_with_native_keys(
                 // Some layouts report AltGr as Ctrl+Alt. A paired character
                 // belongs to the current editor or terminal, not a tab switch.
                 let command = command.filter(|command| {
-                    !(*command == keybindings::Command::SessionRecent
+                    !(matches!(
+                        command,
+                        keybindings::Command::SessionRecent | keybindings::Command::SessionSwitcher
+                    )
                         && modifiers.ctrl
                         && modifiers.alt
                         && matches!(events.get(event_index + 1), Some(egui::Event::Text(text)) if !text.is_empty()))
@@ -2532,10 +2535,14 @@ fn recent_tab_key_blocked(
     matches!(event, egui::Event::Key { repeat: true, .. })
         || terminal_ime.has_visible_preedit()
         || ctx.input(|input| {
-            input
-                .events
-                .iter()
-                .any(|event| matches!(event, egui::Event::Ime(_)))
+            // Returning from a text field can put IME Disabled/Enabled
+            // before the next shortcut. As in route_opening_edits, permit
+            // only that passive prefix, never an edit or a later handoff.
+            let press = input.events.iter().position(|e| e == event).unwrap_or(0);
+            input.events.iter().enumerate().any(|(index, e)| {
+                matches!(e, egui::Event::Ime(_))
+                    && (index >= press || !crate::command_palette::ime_lifecycle(e))
+            })
         })
         || find_query.is_some_and(|id| find_ime_owns_navigation(ctx, id))
 }
@@ -6102,6 +6109,96 @@ mod tests {
         ];
         remove_handled_frame_events(&mut events, vec![0], vec![1]);
         assert_eq!(events, [Event::Text("雪".into())]);
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn tab_switcher_reopens_after_ime_lifecycle_without_stealing_composition() {
+        use crate::terminal_ime::{Owner, Ownership};
+        use egui::{Event, ImeEvent, Key, Modifiers};
+
+        let mut ime = Ownership::default();
+        ime.sync(Some(Owner {
+            epoch: 1,
+            instance: 1,
+        }));
+        let modifiers = Modifiers::CTRL | Modifiers::SHIFT;
+        let press = key_press(Key::L, modifiers);
+        let disabled = Event::Ime(ImeEvent::Disabled);
+        let enabled = Event::Ime(ImeEvent::Enabled);
+        let check = |events: Vec<Event>, state: &Ownership, blocked: bool| {
+            let batch = ordered_key_presses(&events, &keybindings::KeyBindings::default());
+            let binding = &batch.presses[0];
+            assert_eq!(binding.command, Some(keybindings::Command::SessionSwitcher));
+            let ctx = egui::Context::default();
+            ctx.run_ui(
+                egui::RawInput {
+                    events: events.clone(),
+                    ..Default::default()
+                },
+                |ui| {
+                    assert_eq!(
+                        recent_tab_key_blocked(ui.ctx(), &binding.event, state, None),
+                        blocked,
+                        "{events:?}"
+                    );
+                },
+            )
+            .drop_without_applying_deltas();
+        };
+        check(
+            vec![
+                disabled.clone(),
+                enabled.clone(),
+                press.clone(),
+                Event::Text("work".into()),
+            ],
+            &ime,
+            false,
+        );
+        check(
+            vec![enabled.clone(), key_repeat(Key::L, modifiers)],
+            &ime,
+            true,
+        );
+        check(vec![press.clone(), disabled.clone()], &ime, true);
+        for edit in [
+            Event::Ime(ImeEvent::Preedit {
+                text: "ni".into(),
+                active_range_chars: None,
+            }),
+            Event::Ime(ImeEvent::Commit("你".into())),
+            Event::Ime(ImeEvent::DeleteSurrounding {
+                before_chars: 1,
+                after_chars: 0,
+            }),
+        ] {
+            check(
+                vec![edit.clone(), disabled.clone(), press.clone()],
+                &ime,
+                true,
+            );
+            check(vec![enabled.clone(), press.clone(), edit], &ime, true);
+        }
+        assert!(ime.admit(crate::terminal_ime::Event::Preedit { empty: false }));
+        check(vec![enabled, press], &ime, true);
+    }
+
+    #[test]
+    fn tab_switcher_rebinding_respects_altgr_text() {
+        use egui::{Event, Key, Modifiers};
+        let mut bindings = keybindings::KeyBindings::default();
+        bindings
+            .bindings
+            .insert("ctrl+alt+q".into(), "session:switcher".into());
+        let press = key_press(Key::Q, Modifiers::CTRL | Modifiers::ALT);
+        let batch =
+            ordered_key_presses(&[press.clone(), press, Event::Text("@".into())], &bindings);
+        assert_eq!(
+            batch.presses[0].command,
+            Some(keybindings::Command::SessionSwitcher)
+        );
+        assert_eq!(batch.presses[1].command, None);
     }
 
     #[test]

@@ -19,7 +19,7 @@
     {
       "source": "src/config_panel.rs",
       "marker": "pub struct ConfigPanel {",
-      "sha256": "cf53596b988298eba0160e9ef7f515c44a1904be39dff81111e81c21afabb33a"
+      "sha256": "ad76999b5a11c05acca392886df4c991bf732477ce1d59ee1a8357a2d55ac3a3"
     },
     {
       "source": "vendor/companion-host/src/lib.rs",
@@ -34,7 +34,7 @@
     {
       "source": "src/config_panel.rs",
       "marker": "    pub fn new() -> Self {",
-      "sha256": "1895fed3a7f20ed8db3d62f27c11fa09f03d55e473cec7352b0fbbb752af33a3"
+      "sha256": "8ca74140d6dab5e6203583df73fa7980232eb4c1056b778a763ba5f890e7063e"
     },
     {
       "source": "src/config_panel.rs",
@@ -44,7 +44,7 @@
     {
       "source": "src/config_panel.rs",
       "marker": "    pub fn sync_from_config(",
-      "sha256": "ff518c40e6012730595fd3a28a31c4452c2b347b91c55ef83c6e041ba61179fd"
+      "sha256": "1ca8f1ff39b2bbe285a2d7ca65a693fcf5eb0a48e5b023247a5abdd05b22214d"
     },
     {
       "source": "src/config_panel.rs",
@@ -54,7 +54,7 @@
     {
       "source": "src/config_panel.rs",
       "marker": "    pub fn apply_to_config(",
-      "sha256": "688f32e6bad6d595bc5894dad1d5af7a3ce99f0c2eeba84789e0aab932ae23a0"
+      "sha256": "5d999552de350ecbd7a65944c5bb08468d04d11e81bbaec373193404f8404be6"
     },
     {
       "source": "src/config_panel.rs",
@@ -84,17 +84,17 @@
     {
       "source": "src/glass_shell.rs",
       "marker": "panel width bounds",
-      "sha256": "045dc9dd990e63c339b846e857ffa5919c03e3b1522abbdf342055b1739305d3"
+      "sha256": "fbf84f583b7a073401d0a426365c2a506539445837a7495584d25b2561ebb909"
     },
     {
       "source": "src/config.rs",
       "included_whole": true,
-      "sha256": "d1367d781d78f76ab660ffc5d1294eeec21fb9de23f419cb1ba813f761984f88"
+      "sha256": "91a3025915d116b97cc300d81cdd51e16a98ad1b6a6ad8dd6cb0b1a53dbee33b"
     },
     {
       "source": "src/persistence_file.rs",
       "included_whole": true,
-      "sha256": "93382273582d36747a0b785ef57584554ee9b59a051be4d5667aaa5d3a9c81d1"
+      "sha256": "14a74131526cdc8d31efc29b7036236299f9e0c761b2648c986ff5f7b3013b8f"
     },
     {
       "source": "src/app/input.rs",

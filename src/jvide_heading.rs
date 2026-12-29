@@ -87,7 +87,12 @@ impl<'a> Heading<'a> {
         let tight = mark.trim_end();
         let symbol = tight.trim_matches(['[', ']']);
         let markers = [mark, tight, symbol];
-        for marker in markers {
+        let markers = if mark.is_empty() {
+            &markers[..1]
+        } else {
+            &markers[..]
+        };
+        for &marker in markers {
             let short = format!("{marker}{file}");
             if fits(&short) {
                 return short;
@@ -105,18 +110,24 @@ impl<'a> Heading<'a> {
             let extension = name
                 .rfind('.')
                 .filter(|&dot| dot >= first && dot + 1 < name.len());
-            for suffix in extension.map(|dot| &name[dot..]).into_iter().chain([""]) {
+            // Keep report-001.ts distinct from report-002.ts. Prefer the
+            // entire number or none of it, never a misleading last digit.
+            let stem = &name[..extension.unwrap_or(name.len())];
+            let digits = stem.trim_end_matches(char::is_numeric).len();
+            let numbered =
+                (digits > first && digits < stem.len() && ends.contains(&digits)).then_some(digits);
+            for start in numbered.into_iter().chain(extension).chain([name.len()]) {
+                let suffix = &name[start..];
                 let Some(marker) = markers
-                    .into_iter()
+                    .iter()
+                    .copied()
                     .find(|m| fits(&format!("{m}{}…{suffix}", &name[..first])))
                 else {
                     continue;
                 };
                 let candidate = |end: usize| format!("{marker}{}…{suffix}", &name[..end]);
                 // Measure the actual proportional font, including CJK fallback.
-                let count = ends.partition_point(|&end| {
-                    end < name.len() - suffix.len() && fits(&candidate(end))
-                });
+                let count = ends.partition_point(|&end| end < start && fits(&candidate(end)));
                 if count > 0 {
                     return candidate(ends[count - 1]);
                 }
@@ -220,6 +231,24 @@ mod tests {
         assert_eq!(fit(readonly, 0).unwrap(), "");
         assert_eq!(fit("JVide · Cafe\u{301}.rs", 4).unwrap(), "Caf…");
         assert_eq!(fit("JVide · Cafe\u{301}.rs", 5).unwrap(), "C….rs");
+    }
+
+    #[test]
+    fn compact_numbered_files_keep_their_distinguishing_digits() {
+        for id in ["001", "002"] {
+            let file = format!("report-{id}.ts");
+            let title = format!("JVide [E+] · {file}");
+            assert_eq!(fit(&title, 10).unwrap(), format!("E+r…{id}.ts"));
+            assert_eq!(fit(&title, 13).unwrap(), format!("[E+] r…{id}.ts"));
+            assert_eq!(fit(&title, 9).unwrap(), "[E+]r….ts");
+            assert_eq!(fit(&title, title.len()).unwrap(), title);
+            assert_eq!(fit(&title, 15).unwrap(), format!("E+{file}"));
+        }
+        assert_eq!(fit("JVide · 订单明细１２.tsx", 11).unwrap(), "订…１２.tsx");
+        assert_eq!(
+            fit("JVide [*] · e\u{301}tape-23", 5).unwrap(),
+            "*e\u{301}…23"
+        );
     }
 
     #[test]

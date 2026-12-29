@@ -13,7 +13,22 @@ use std::sync::{Arc, OnceLock};
 const TEXT_LIMIT: usize = 192 * 1024;
 const PIXELS: usize = 4 * 1024 * 1024;
 
+/// Only an initial read can substitute source for a failed renderer. Once
+/// a document has rendered, a transient error must keep that page on screen.
+#[derive(Clone, Copy)]
+pub(crate) enum PageRequest {
+    Open,
+    Rendered(usize),
+}
+
+impl PageRequest {
+    pub(crate) fn allows_source(self, path: &Path) -> bool {
+        matches!(self, Self::Open) && extension(path) != "ipynb"
+    }
+}
+
 pub(crate) struct Document {
+    pub rendered: bool,
     pub label: String,
     pub pages: usize,
     pub content: Content,
@@ -276,13 +291,11 @@ fn utf16_source(bytes: &[u8], truncated: bool) -> Option<String> {
         [0xfe, 0xff] => u16::from_be_bytes,
         _ => return None,
     };
-    if bytes.len() % 2 != 0 {
+    let (pairs, trailing) = bytes[2..].as_chunks::<2>();
+    if !trailing.is_empty() {
         return None;
     }
-    let mut units: Vec<_> = bytes[2..]
-        .chunks_exact(2)
-        .map(|b| convert([b[0], b[1]]))
-        .collect();
+    let mut units: Vec<_> = pairs.iter().copied().map(convert).collect();
     if truncated && matches!(units.last(), Some(0xd800..=0xdbff)) {
         units.pop();
     }
@@ -299,6 +312,7 @@ fn source(file: File, size: u64) -> io::Result<Document> {
     bytes.truncate(TEXT_LIMIT);
     if let Some(text) = utf16_source(&bytes, truncated) {
         return Ok(Document {
+            rendered: false,
             label: if truncated {
                 "UTF-16 · partial"
             } else {
@@ -336,12 +350,14 @@ fn source(file: File, size: u64) -> io::Result<Document> {
             out.push('\n');
         }
         return Ok(Document {
+            rendered: false,
             label: format!("Hex · {size} B · first 4 KiB"),
             pages: 1,
             content: Content::Text(out),
         });
     };
     Ok(Document {
+        rendered: false,
         label: label.into(),
         pages: 1,
         content: Content::Text(text),
@@ -374,7 +390,11 @@ fn decode(bytes: &[u8], page: usize) -> Option<Document> {
         }
         _ => return None,
     };
+    // The helper can decode GB18030 even when a JSON edit is incomplete.
+    // This protocol label is specific to its whole-file source fallback.
+    // JSONL has its own intentionally unformatted *pages*.
     Some(Document {
+        rendered: label != "Source · unformatted",
         label,
         pages,
         content,
@@ -384,16 +404,22 @@ fn decode(bytes: &[u8], page: usize) -> Option<Document> {
 /// A valid document has fewer pages now. Only this error permits a retry on page one.
 pub(crate) const PAGE_MISSING: &str = "The requested page no longer exists.";
 
-pub(crate) fn load_current(path: &Path, page: usize) -> Result<(usize, Document), String> {
-    match load(path, page) {
-        Err(error) if page > 0 && error == PAGE_MISSING => load(path, 0).map(|doc| (0, doc)),
-        result => result.map(|doc| (page, doc)),
+pub(crate) fn load_current(path: &Path, request: PageRequest) -> Result<(usize, Document), String> {
+    let index = match request {
+        PageRequest::Open => 0,
+        PageRequest::Rendered(index) => index,
+    };
+    match load(path, index, request.allows_source(path)) {
+        Err(error) if index > 0 && error == PAGE_MISSING => {
+            load(path, 0, false).map(|doc| (0, doc))
+        }
+        result => result.map(|doc| (index, doc)),
     }
 }
 
 /// Worker thread only. The helper receives stdin, never the path. Keep both
 /// input size and the protocol bounded even for corrupt files or codecs.
-pub(crate) fn load(path: &Path, page: usize) -> Result<Document, String> {
+fn load(path: &Path, page: usize, allow_source: bool) -> Result<Document, String> {
     let file = regular(path).map_err(|e| e.to_string())?;
     let size = file.metadata().map_err(|e| e.to_string())?.len();
     let ext = extension(path);
@@ -404,8 +430,7 @@ pub(crate) fn load(path: &Path, page: usize) -> Result<Document, String> {
         return source(file, size).map_err(|e| e.to_string());
     };
     // Notebook source previews must never fall back to serialized outputs.
-    if page == 0
-        && ext != "ipynb"
+    if allow_source
         && (matches!(kind, "data" | "records" | "database" | "message" | "map") || ext == "svg")
     {
         // Preserve a useful source preview if the optional renderer is
@@ -417,7 +442,11 @@ pub(crate) fn load(path: &Path, page: usize) -> Result<Document, String> {
             source(original, size).map_err(|e| e.to_string())
         });
     }
-    render(file, size, kind, &ext, page)
+    let document = render(file, size, kind, &ext, page)?;
+    if !document.rendered {
+        return Err("Incomplete or invalid document".into());
+    }
+    Ok(document)
 }
 
 fn render(file: File, size: u64, kind: &str, ext: &str, page: usize) -> Result<Document, String> {
@@ -577,13 +606,13 @@ mod tests {
             format!("{first}BEGIN:VEVENT\nSUMMARY:Two\nEND:VEVENT\nEND:VCALENDAR"),
         )
         .unwrap();
-        let (page, doc) = load_current(&file, 1).unwrap();
+        let (page, doc) = load_current(&file, PageRequest::Rendered(1)).unwrap();
         assert_eq!((page, doc.pages), (1, 2));
         assert!(matches!(doc.content, Content::Text(body) if body.contains("Two")));
         fs::write(&file, format!("{first}END:VCALENDAR")).unwrap();
-        assert_eq!(load_current(&file, 1).unwrap().0, 0);
+        assert_eq!(load_current(&file, PageRequest::Rendered(1)).unwrap().0, 0);
         fs::write(&file, first).unwrap();
-        assert!(load_current(&file, 1).is_err());
+        assert!(load_current(&file, PageRequest::Rendered(1)).is_err());
         for ext in [
             "gpx", "kml", "obj", "stl", "ply", "npz", "npy", "ics", "ifb", "vcf", "vcard",
         ] {
@@ -602,23 +631,43 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let file = dir.join("events.csv");
         fs::write(&file, "id,name\n1,changed\n").unwrap();
-        let (index, doc) = load_current(&file, 2).unwrap();
+        let (index, doc) = load_current(&file, PageRequest::Rendered(2)).unwrap();
         assert_eq!((index, doc.pages), (0, 1));
         assert!(matches!(doc.content, Content::Text(body) if body.contains("changed")));
         let damaged = dir.join("broken.zip");
         fs::write(&damaged, b"PK not a directory").unwrap();
-        assert!(load_current(&damaged, 1).is_err());
+        assert!(load_current(&damaged, PageRequest::Rendered(1)).is_err());
         fs::write(&file, "id,label\n1,\"unfinished\n2,more\n").unwrap();
-        assert!(load_current(&file, 2).is_err());
+        assert!(load_current(&file, PageRequest::Rendered(2)).is_err());
+        assert!(load_current(&file, PageRequest::Rendered(0)).is_err());
+        // A new preview may still use the bounded source reader.
+        let (_, raw) = load_current(&file, PageRequest::Open).unwrap();
+        assert!(!raw.rendered);
+        assert!(matches!(raw.content, Content::Text(text) if text.contains("unfinished")));
         let notebook = dir.join("broken.ipynb");
         fs::write(
             &notebook,
             r#"{"cells":[{"cell_type":"code","outputs":["private"]}]}"#,
         )
         .unwrap();
-        assert!(load_current(&notebook, 0).is_err());
-        assert!(load_current(&notebook, 1).is_err());
+        assert!(load_current(&notebook, PageRequest::Open).is_err());
+        assert!(load_current(&notebook, PageRequest::Rendered(1)).is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn incomplete_json_source_is_available_only_until_the_document_renders() {
+        let file = std::env::temp_dir().join(format!("{}.json", uuid::Uuid::new_v4()));
+        // Incomplete GB18030 text still opens with readable Chinese.
+        fs::write(&file, b"{\"name\":\"\xd6\xd0").unwrap();
+        let (_, source) = load_current(&file, PageRequest::Open).unwrap();
+        assert!(!source.rendered);
+        assert!(matches!(source.content, Content::Text(text) if text.ends_with('中')));
+        fs::write(&file, r#"{"name":"中"}"#).unwrap();
+        assert!(load_current(&file, PageRequest::Open).unwrap().1.rendered);
+        fs::write(&file, r#"{"name":"#).unwrap();
+        assert!(load_current(&file, PageRequest::Rendered(0)).is_err());
+        fs::remove_file(file).unwrap();
     }
 
     #[test]
@@ -667,7 +716,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let file = root.join("asset.txt");
         fs::write(&file, "line\r\n\u{202e}\x1b").unwrap();
-        let doc = load(&file, 0).unwrap();
+        let doc = load_current(&file, PageRequest::Open).unwrap().1;
         let Content::Text(text) = doc.content else {
             panic!()
         };
@@ -688,10 +737,14 @@ mod tests {
         fs::write(&launcher, "").unwrap();
         assert!(open_default(&launcher).is_err());
         fs::write(&file, vec![b'a'; TEXT_LIMIT + 1]).unwrap();
-        let doc = load(&file, 0).unwrap();
+        let doc = load_current(&file, PageRequest::Open).unwrap().1;
         assert_eq!(doc.label, "Source · partial");
         fs::write(&file, [0, 1, 2]).unwrap();
-        assert!(load(&file, 0).unwrap().label.starts_with("Hex"));
+        assert!(load_current(&file, PageRequest::Open)
+            .unwrap()
+            .1
+            .label
+            .starts_with("Hex"));
         fs::remove_dir_all(&root).unwrap();
     }
 }

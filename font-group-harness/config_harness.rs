@@ -74,8 +74,7 @@ pub(crate) fn workspace_font_size(ui: &egui::Ui) -> f32 {
 // Configuration normalization uses the exact production layout bounds.
 mod glass_shell { pub const NAVIGATION_MIN_WIDTH: f32 = 240.0;
 pub const NAVIGATION_MAX_WIDTH: f32 = 360.0;
-pub const INSPECTOR_MIN_WIDTH: f32 = 260.0;
-pub const INSPECTOR_MAX_WIDTH: f32 = 520.0; }
+pub const INSPECTOR_MIN_WIDTH: f32 = 96.0; }
 mod organism_ui { #[derive(Default)] pub struct PreviewUi; }
 #[path = "../src/persistence_file.rs"] mod persistence_file;
 #[path = "../src/config.rs"] mod config;
@@ -224,6 +223,9 @@ pub struct ConfigPanel {
     edit_terminal_mode: Option<crate::config::TerminalMode>,
     edit_block_compact: bool,
     edit_show_welcome_on_startup: bool,
+    edit_workspace_wallpaper: bool,
+    edit_wallpaper_animation: bool,
+    edit_welcome_theme: crate::config::WelcomeTheme,
     edit_ai_enabled: bool,
     edit_ai_provider: String,
     edit_ai_model: String,
@@ -307,6 +309,9 @@ impl ConfigPanel {
             edit_terminal_mode: None,
             edit_block_compact: false,
             edit_show_welcome_on_startup: true,
+            edit_workspace_wallpaper: true,
+            edit_wallpaper_animation: true,
+            edit_welcome_theme: crate::config::WelcomeTheme::default(),
             edit_ai_enabled: false,
             edit_ai_provider: "anthropic".to_string(),
             edit_ai_model: String::new(),
@@ -383,6 +388,9 @@ impl ConfigPanel {
         self.edit_terminal_mode = config.terminal_mode;
         self.edit_block_compact = config.block_compact;
         self.edit_show_welcome_on_startup = config.show_welcome_on_startup;
+        self.edit_workspace_wallpaper = config.workspace_wallpaper;
+        self.edit_wallpaper_animation = config.wallpaper_animation;
+        self.edit_welcome_theme = config.welcome_theme;
         self.edit_ai_enabled = config.ai_enabled;
         self.edit_ai_provider = config.ai_provider.clone();
         self.edit_ai_model = config.ai_model.clone();
@@ -454,6 +462,9 @@ impl ConfigPanel {
         config.terminal_mode = self.edit_terminal_mode;
         config.block_compact = self.edit_block_compact;
         config.show_welcome_on_startup = self.edit_show_welcome_on_startup;
+        config.workspace_wallpaper = self.edit_workspace_wallpaper;
+        config.wallpaper_animation = self.edit_wallpaper_animation;
+        config.welcome_theme = self.edit_welcome_theme;
         config.ai_enabled = self.edit_ai_enabled;
         config.ai_provider = self.edit_ai_provider.clone();
         config.ai_model = self.edit_ai_model.trim().to_string();

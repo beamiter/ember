@@ -57,11 +57,13 @@ manifest.append({'source': 'src/config_panel.rs', 'marker': 'font group regressi
 sidebar_type = '#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]\n#[serde(rename_all = "snake_case")]\n' + block(sidebar, 'pub enum SidebarView {', source='src/sidebar.rs')
 terminal_clamp = block(terminal, 'pub fn clamp_terminal_dimensions(', source='src/terminal/mod.rs')
 terminal_constants = '\n'.join(line for line in terminal.splitlines() if line.startswith(('pub const MAX_TERMINAL_COLS:', 'pub const MAX_TERMINAL_ROWS:', 'pub use jterm_engine::MAX_TERMINAL_COLS;')))
-panel_width_names = ('NAVIGATION_MIN_WIDTH', 'NAVIGATION_MAX_WIDTH',
-                     'INSPECTOR_MIN_WIDTH', 'INSPECTOR_MAX_WIDTH')
-panel_width_lines = [line for line in glass_source.splitlines()
-                     if any(line.startswith(f'pub const {name}:') for name in panel_width_names)]
-assert len(panel_width_lines) == len(panel_width_names), 'All production panel width bounds required'
+# Config keeps the requested inspector width. Its upper bound depends on
+# the window at layout time, so only navigation has a fixed maximum.
+panel_width_lines = []
+for name in ('NAVIGATION_MIN_WIDTH', 'NAVIGATION_MAX_WIDTH', 'INSPECTOR_MIN_WIDTH'):
+    matches = [line for line in glass_source.splitlines() if line.startswith(f'pub const {name}:')]
+    assert len(matches) == 1, f'Expected one production panel width bound for {name}'
+    panel_width_lines.append(matches[0])
 panel_widths = '\n'.join(panel_width_lines)
 manifest.append({'source': 'src/glass_shell.rs', 'marker': 'panel width bounds',
                  'sha256': hashlib.sha256(panel_widths.encode()).hexdigest()})

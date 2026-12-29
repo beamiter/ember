@@ -5943,9 +5943,7 @@ impl TerminalRenderer {
             } else {
                 status
             };
-            let rail_width = if entry.active {
-                3.5
-            } else if rail_hovered {
+            let rail_width = if entry.active || rail_hovered {
                 3.5
             } else if entry.selected || entry.live {
                 3.0

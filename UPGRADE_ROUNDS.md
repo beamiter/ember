@@ -1207,3 +1207,18 @@ query answers, control handling and resize.
 228. **Native Vim checks** — the GUI fixture can read both full render
      frames and metadata stored separately from row updates. It still
      checks the rendered colors and fails on truncated full frames.
+
+229. **Preview refresh** — incomplete CSV and JSON writes leave the
+     last rendered page and selection in place. Opening a malformed
+     notebook as a document no longer shows serialized cell outputs.
+
+230. **Excel pagination** — internal gaps keep their row positions
+     across column groups. Formatting alone at the end of the sheet
+     no longer creates extra pages.
+
+231. **Switch Tab** — input method activation or deactivation before
+     the shortcut no longer blocks it. A Ctrl+Alt binding leaves paired
+     AltGr text with the current editor.
+
+232. **JVide tabs** — compact titles retain the complete trailing
+     number when it fits alongside the status and file extension.

@@ -1,5 +1,5 @@
 //! Read-only source-bound previews, with one worker and one current inspector page.
-use crate::codex_document;
+use crate::codex_document::{self, PageRequest};
 use crate::preview_navigation::{match_background_themed, ImageZoom, SourceMatches};
 use crate::preview_syntax::{
     extract_outline, format_byte_size, parse_markdown_blocks, parse_markdown_inlines,
@@ -116,7 +116,11 @@ impl ReadTarget {
             })
     }
 
-    fn read_local(mut self, project: Option<&Path>, document_page: Option<usize>) -> PreviewResult {
+    fn read_local(
+        mut self,
+        project: Option<&Path>,
+        document_page: Option<PageRequest>,
+    ) -> PreviewResult {
         let display = self.path.clone();
         #[cfg(target_os = "linux")]
         let directory;
@@ -176,11 +180,13 @@ impl ReadTarget {
         // A line link refers to unmodified source. For a document link,
         // keep the original bounded text and raster reader as a fallback
         // when optional codecs are unavailable on this machine.
-        let content = if let Some(index) = document_page
+        let content = if let Some(request) = document_page
             .filter(|_| location.is_none() && codex_document::prefers_document(&display))
         {
-            match LoadedPreview::document(display.clone(), index) {
-                Err(error) if index == 0 => crate::local_preview::load(&path).map_err(|_| error)?,
+            match LoadedPreview::document(display.clone(), request) {
+                Err(error) if request.allows_source(&display) => {
+                    crate::local_preview::load(&path).map_err(|_| error)?
+                }
                 result => return result,
             }
         } else {
@@ -204,6 +210,7 @@ enum Origin {
 }
 
 struct DocumentPage {
+    rendered: bool,
     index: usize,
     count: usize,
     label: String,
@@ -218,8 +225,8 @@ struct LoadedPreview {
 }
 
 impl LoadedPreview {
-    fn document(path: PathBuf, index: usize) -> PreviewResult {
-        let (index, document) = codex_document::load_current(&path, index)?;
+    fn document(path: PathBuf, request: PageRequest) -> PreviewResult {
+        let (index, document) = codex_document::load_current(&path, request)?;
         let content = match document.content {
             codex_document::Content::Text(text) => crate::local_preview::PreviewContent::Text(text),
             codex_document::Content::Image {
@@ -235,6 +242,7 @@ impl LoadedPreview {
             location: None,
             content,
             page: Some(DocumentPage {
+                rendered: document.rendered,
                 index,
                 count: document.pages,
                 label: document.label,
@@ -624,9 +632,14 @@ impl LocalPreviewPanel {
         // Once a source reference has resolved, reload its exact file as
         // source even after clearing the original line selection.
         let origin = self.origin;
+        let request = if self.page.as_ref().is_some_and(|page| page.rendered) {
+            PageRequest::Rendered(index)
+        } else {
+            PageRequest::Open
+        };
         let document_page = (origin == Origin::CodexReference
             && (self.page.is_some() || self.text.is_none()))
-        .then_some(index);
+        .then_some(request);
         if std::thread::Builder::new()
             .name("local-file-preview".into())
             .spawn(move || {
@@ -649,7 +662,7 @@ impl LocalPreviewPanel {
                 } else if origin == Origin::VerifiedCodexFile {
                     // No suffix fallback or alternate reader for verified
                     // CLI paths. Pin every path component before reading.
-                    LoadedPreview::document(worker_target.path, index)
+                    LoadedPreview::document(worker_target.path, request)
                 } else {
                     worker_target.read_local(project_root.as_deref(), document_page)
                 };
@@ -2490,7 +2503,7 @@ mod tests {
         let requested = panel.candidate.as_ref().unwrap().clone();
         let loaded = requested
             .clone()
-            .read_local(panel.project_root.as_deref(), Some(0))
+            .read_local(panel.project_root.as_deref(), Some(PageRequest::Open))
             .unwrap();
         assert_eq!(loaded.location.unwrap().line, 10);
         assert_eq!(loaded.path, source.join("demo.rs"));
@@ -2498,20 +2511,20 @@ mod tests {
         std::fs::rename(&source, &outside).unwrap();
         std::os::unix::fs::symlink(&outside, &source).unwrap();
         assert!(requested
-            .read_local(panel.project_root.as_deref(), Some(0))
+            .read_local(panel.project_root.as_deref(), Some(PageRequest::Open))
             .is_err());
         assert!(ReadTarget::exact(loaded.path)
-            .read_local(Some(&root), Some(0))
+            .read_local(Some(&root), Some(PageRequest::Open))
             .is_err());
         assert!(ReadTarget::exact(outside.join("demo.rs"))
-            .read_local(Some(&root), Some(0))
+            .read_local(Some(&root), Some(PageRequest::Open))
             .is_err());
         std::fs::remove_file(&source).unwrap();
         std::fs::rename(&outside, &source).unwrap();
         std::fs::rename(&root, &outside).unwrap();
         std::os::unix::fs::symlink(&outside, &root).unwrap();
         assert!(ReadTarget::exact(source.join("demo.rs"))
-            .read_local(Some(&root), Some(0))
+            .read_local(Some(&root), Some(PageRequest::Open))
             .is_err());
         panel.close();
         assert!(panel.project_root.is_none());
@@ -2672,6 +2685,7 @@ mod tests {
         assert!(!panel.route_shortcut(&next, 0, false));
         assert!(!panel.route_shortcut(&jump, 0, true));
         panel.page = Some(DocumentPage {
+            rendered: true,
             index: 2,
             count: 5,
             label: "PDF".into(),
@@ -2740,6 +2754,7 @@ mod tests {
         let mut panel = LocalPreviewPanel::default();
         panel.present("owner".into(), Path::new("/tmp/preview.cbz"));
         panel.page = Some(DocumentPage {
+            rendered: true,
             index: 0,
             count: 9,
             label: "CBZ".into(),
@@ -2765,6 +2780,7 @@ mod tests {
         let revision = panel.content_revision;
         tx.send(Ok(LoadedPreview {
             page: Some(DocumentPage {
+                rendered: true,
                 index: 2,
                 count: 9,
                 label: "CBZ".into(),
@@ -2789,6 +2805,7 @@ mod tests {
         let mut panel = LocalPreviewPanel::default();
         panel.present("owner".into(), Path::new("/tmp/preview.cbz"));
         panel.page = Some(DocumentPage {
+            rendered: true,
             index: 0,
             count: 9,
             label: "CBZ".into(),
@@ -2861,6 +2878,7 @@ mod tests {
         let mut panel = LocalPreviewPanel::default();
         panel.present("owner".into(), Path::new("/tmp/preview.csv"));
         panel.page = Some(DocumentPage {
+            rendered: true,
             index: 11,
             count: 321,
             label: "CSV".into(),
@@ -2892,6 +2910,58 @@ mod tests {
     }
 
     #[test]
+    fn codex_reference_never_displays_serialized_notebook_outputs_on_decode_failure() {
+        let path = std::env::temp_dir().join(format!("{}.IPYNB", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &path,
+            r#"{"cells":[{"cell_type":"code","outputs":["hidden"]}]}"#,
+        )
+        .unwrap();
+        let loaded = ReadTarget::exact(path.clone()).read_local(None, Some(PageRequest::Open));
+        std::fs::remove_file(path).unwrap();
+        assert!(loaded.is_err(), "malformed notebook opened as raw text");
+    }
+
+    #[test]
+    fn preview_keeps_rendered_csv_when_the_first_page_is_being_written() {
+        let ctx = egui::Context::default();
+        let wait = |panel: &mut LocalPreviewPanel| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while panel.pending.is_some() {
+                panel.poll(&ctx);
+                assert!(Instant::now() < deadline, "preview read timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let path = std::env::temp_dir().join(format!("{}.csv", uuid::Uuid::new_v4()));
+        let mut panel = LocalPreviewPanel::default();
+        let rows = "id,label\n".to_owned() + &"1,saved\n".repeat(201);
+        std::fs::write(&path, &rows).unwrap();
+        panel.open_codex_file("owner".into(), path.clone());
+        wait(&mut panel);
+        assert_eq!(panel.page.as_ref().unwrap().count, 2);
+        let original = panel.text.as_ref().unwrap().source.clone();
+        panel.selected_line = Some(2);
+        std::fs::write(&path, "id,label\n1,\"unfinished\n").unwrap();
+        panel.start_read();
+        wait(&mut panel);
+        assert!(
+            panel.error.is_some(),
+            "incomplete write replaced a valid table"
+        );
+        assert_eq!(panel.page.as_ref().unwrap().count, 2);
+        assert_eq!(panel.text.as_ref().unwrap().source, original);
+        assert_eq!(panel.selected_line, Some(2));
+        std::fs::write(&path, rows.replace("saved", "ready")).unwrap();
+        panel.read_page(1);
+        wait(&mut panel);
+        std::fs::remove_file(path).unwrap();
+        assert!(panel.error.is_none() && panel.selected_line.is_none());
+        assert_eq!(panel.page.as_ref().unwrap().index, 1);
+        assert!(panel.text.as_ref().unwrap().source.contains("ready"));
+    }
+
+    #[test]
     fn first_page_after_shrink_replaces_the_old_page_and_clears_its_selection() {
         let ctx = egui::Context::default();
         let path = std::env::temp_dir().join(format!("ember-{}.txt", uuid::Uuid::new_v4()));
@@ -2901,6 +2971,7 @@ mod tests {
         panel.origin = Origin::VerifiedCodexFile;
         panel.last_request = Some(ReadTarget::exact(path.clone()));
         panel.page = Some(DocumentPage {
+            rendered: true,
             index: 3,
             count: 4,
             label: "Source".into(),
@@ -2975,6 +3046,7 @@ mod tests {
         panel.pending = Some((panel.content_revision, rx));
         tx.send(Ok(LoadedPreview {
             page: Some(DocumentPage {
+                rendered: true,
                 index: 0,
                 count: 2,
                 label: "CBZ".into(),
@@ -3009,6 +3081,7 @@ mod tests {
         panel.pending = Some((panel.content_revision, rx));
         tx.send(Ok(LoadedPreview {
             page: Some(DocumentPage {
+                rendered: true,
                 index: 1,
                 count: 3,
                 label: "PDF".into(),

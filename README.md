@@ -46,6 +46,7 @@ jwm-remote terminal serve --apps ember --allow-lan
 在本地交互式 shell 里执行 `jvide --tui 文件名`，兼容的 JVide 会把文件名与状态标记显示在标签页和窗口标题中。
 工作区标题、顶部标签和侧栏会按实际字体宽度保留状态标记和文件名开头。
 窄标签先收起 `JVide` 前缀。比如 `JVide [E+] · 订单明细.tsx` 可以缩为 `[E+] 订….tsx` 或 `E+订….tsx`。
+文件名末尾带编号时，只要宽度允许，标签会保留完整编号和扩展名。例如，两个文件都带有 `[E+]` 标记时，`report-001.ts` 和 `report-002.ts` 可分别显示为 `E+r…001.ts` 和 `E+r…002.ts`。
 再窄时优先显示文件名开头，方便区分多个同类型文件。悬停可查看完整文件名和标记含义。
 带有 `[+]`、`[*]` 或 `[SH*]` 的标题用主题强调色提示未保存的修改。`[SH]` 使用普通文字色。
 文字颜色会随背景调整。
@@ -127,6 +128,7 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 按 `Ctrl+Shift+L` 打开 **Switch Tab**，也可在命令面板搜索 `Switch Tab`、`切换标签` 或 `切换标签页`。输入已打开标签的显示标题进行模糊搜索，↑/↓ 或 Page Up/Down 选择，`Enter` 切换到目标标签原来聚焦的窗格，`Esc` 取消。此入口只列出标签，不启动命令或进入 AI 模式。默认绑定可在快捷键配置中通过 `session:switcher` 改绑或取消。
 
 遇到同名标签时，可以按 `Tab` 逐条移动焦点，再按 `Enter` 打开当前聚焦的那一项。若标签列表恰好发生变化，请核对结果后再确认。
+如果把切换标签改绑到 `Ctrl+Alt` 组合键，当系统紧接着发送 AltGr 字符时，该字符会留给当前输入框或终端。
 
 可以在标题前加状态条件，例如 `is:pinned`、`is:marked`、`is:split`、`is:private` 或 `is:active`（也可用 `is:current`），前导 `-` 表示排除。`panes:2`、`panes:2+`、`panes:2-4` 匹配完整分屏窗格数量，包含缩放后暂时隐藏的窗格。中文可用 `状态：置顶`、`状态：标记`、`状态：分屏`、`状态：私密`、`状态：当前`、`窗格数：2+` 和 `标题：项目`。以 `title:` 或 `标题：` 开始后，剩余内容全部作为标题文字。
 
@@ -1885,6 +1887,8 @@ target tab's focused pane, or Esc to cancel. The command ID is `session:switcher
 When several tabs have the same title, press Tab to focus each result in
 turn and Enter to open the focused tab. If the list changes while you
 confirm, check the results and press Enter again.
+If you bind Switch Tab to a Ctrl+Alt shortcut, an AltGr character delivered
+with that key stays in the active editor or terminal.
 
 Press `Ctrl+Shift+Space` to open **Quick Select**. You can also press
 `Ctrl+Shift+P`, search for `Quick Select` and press `Enter`. The picker freezes
