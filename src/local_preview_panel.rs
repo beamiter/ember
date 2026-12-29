@@ -387,6 +387,7 @@ enum PreviewShortcut {
     GoToLine,
     Reload,
     OpenDefault,
+    Page(usize),
     Step { previous: bool },
 }
 
@@ -402,6 +403,8 @@ pub struct LocalPreviewPanel {
     escape_key: CancelKeyLease,
     pending_shortcut: Option<(u64, PreviewShortcut)>,
     pending: Option<(u64, Receiver<PreviewResult>)>,
+    pending_open: Option<codex_document::OpenRequest>,
+    open_error: Option<String>,
     text: Option<PreviewText>,
     wrapped_source_rows: Option<WrappedSourceRows>,
     texture: Option<egui::TextureHandle>,
@@ -442,6 +445,8 @@ impl Default for LocalPreviewPanel {
             escape_key: CancelKeyLease::default(),
             pending_shortcut: None,
             pending: None,
+            pending_open: None,
+            open_error: None,
             text: None,
             wrapped_source_rows: None,
             texture: None,
@@ -715,25 +720,42 @@ impl LocalPreviewPanel {
         else {
             return false;
         };
+        if !self.visible || !(control_focused || self.owns_escape) {
+            return false;
+        }
         let text = self.text.is_some();
         let command = (modifiers.ctrl || modifiers.command) && !modifiers.alt && !modifiers.shift;
         let shortcut = match key {
-            // Image previews and clicked egui buttons may have no focused
-            // widget. Keep Ctrl+O with the same owner as Escape until the
-            // user returns to the terminal. Other shortcuts still require
-            // a focused preview control.
-            egui::Key::O
-                if command && (control_focused || self.owns_escape) && self.can_open_default() =>
+            // A clicked page button and an image have no focused text widget.
+            // The inspector retains these actions until a terminal click.
+            egui::Key::O if command && self.can_open_default() => PreviewShortcut::OpenDefault,
+            egui::Key::R
+                if command
+                    && (self.can_open_default()
+                        || control_focused && (text || self.texture.is_some())) =>
             {
-                if *repeat || self.reading_current_content() {
+                PreviewShortcut::Reload
+            }
+            egui::Key::Home | egui::Key::End | egui::Key::PageUp | egui::Key::PageDown
+                if *modifiers == egui::Modifiers::ALT =>
+            {
+                let Some(page) = self.page.as_ref().filter(|page| page.count > 1) else {
+                    return false;
+                };
+                let target = match key {
+                    egui::Key::Home => 0,
+                    egui::Key::End => page.count - 1,
+                    egui::Key::PageUp => page.index.saturating_sub(1),
+                    _ => (page.index + 1).min(page.count - 1),
+                };
+                if target == page.index {
                     return true;
                 }
-                PreviewShortcut::OpenDefault
+                PreviewShortcut::Page(target)
             }
             _ if !control_focused || self.reading_current_content() => return false,
             egui::Key::F if command && text => PreviewShortcut::Find,
             egui::Key::G if command && text => PreviewShortcut::GoToLine,
-            egui::Key::R if command && (text || self.texture.is_some()) => PreviewShortcut::Reload,
             egui::Key::F3 if self.find_open && (modifiers.is_none() || modifiers.shift_only()) => {
                 PreviewShortcut::Step {
                     previous: modifiers.shift,
@@ -741,6 +763,15 @@ impl LocalPreviewPanel {
             }
             _ => return false,
         };
+        if self.reading_current_content()
+            || (*repeat
+                && matches!(
+                    shortcut,
+                    PreviewShortcut::OpenDefault | PreviewShortcut::Reload
+                ))
+        {
+            return true;
+        }
         if self
             .pending_shortcut
             .is_none_or(|(pending, _)| pending != frame)
@@ -788,6 +819,8 @@ impl LocalPreviewPanel {
         self.visible = false;
         self.owns_escape = false;
         self.pending_shortcut = None;
+        self.pending_open = None;
+        self.open_error = None;
         self.path.clear();
         self.project_root = None;
         self.origin = Origin::Standard;
@@ -817,6 +850,17 @@ impl LocalPreviewPanel {
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
+        // Some desktop handlers stay alive for the lifetime of their window.
+        // Observe only the latest launch for this preview, independently of
+        // page reads. Closing or replacing the preview discards the handle.
+        if let Some(request) = &self.pending_open {
+            if let Some(result) = request.poll() {
+                self.pending_open = None;
+                self.open_error = result.err();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(350));
+            }
+        }
         let Some((revision, receiver)) = &self.pending else {
             return;
         };
@@ -1104,14 +1148,42 @@ impl LocalPreviewPanel {
 
         if let Some(page) = self.page.as_ref().filter(|page| page.count > 1) {
             let (index, count) = (page.index, page.count);
+            let mut number = index + 1;
             ui.horizontal_wrapped(|ui| {
-                let prev = ui.add_enabled(!reading && index > 0, egui::Button::new("Previous"));
+                let prev = ui
+                    .add_enabled(!reading && index > 0, egui::Button::new("Previous"))
+                    .on_hover_text("Previous page (Alt+PageUp)");
                 crate::ui::remember_inspector_control(ui, &prev);
-                ui.label(format!("Page {} / {}", index + 1, count));
-                let next = ui.add_enabled(!reading && index + 1 < count, egui::Button::new("Next"));
+                ui.push_id(("preview-page", self.content_revision), |ui| {
+                    let page = ui
+                        .add_enabled(
+                            !reading,
+                            egui::DragValue::new(&mut number)
+                                .range(1..=count)
+                                .prefix("Page ")
+                                .suffix(format!(" / {count}"))
+                                .update_while_editing(false),
+                        )
+                        .on_hover_text(
+                            "Click and enter a page number. First (Alt+Home) · Last (Alt+End)",
+                        );
+                    crate::ui::remember_inspector_control(ui, &page);
+                });
+                let next = ui
+                    .add_enabled(!reading && index + 1 < count, egui::Button::new("Next"))
+                    .on_hover_text("Next page (Alt+PageDown)");
                 crate::ui::remember_inspector_control(ui, &next);
-                if prev.clicked() || next.clicked() {
-                    self.read_page(if prev.clicked() { index - 1 } else { index + 1 });
+                let target = if prev.clicked() {
+                    index - 1
+                } else if next.clicked() {
+                    index + 1
+                } else if let Some(PreviewShortcut::Page(target)) = shortcut {
+                    target
+                } else {
+                    number.saturating_sub(1)
+                };
+                if !reading && target != index && target < count {
+                    self.read_page(target);
                     ui.ctx().request_repaint();
                 }
             });
@@ -1139,8 +1211,14 @@ impl LocalPreviewPanel {
                         );
                     crate::ui::remember_inspector_control(ui, &open);
                     if open.clicked() || matches!(shortcut, Some(PreviewShortcut::OpenDefault)) {
-                        if let Err(error) = codex_document::open_default(&self.path) {
-                            self.error = Some(error);
+                        self.pending_open = None;
+                        self.open_error = None;
+                        match codex_document::open_default(&self.path) {
+                            Ok(request) => {
+                                self.pending_open = Some(request);
+                                ui.ctx().request_repaint_after(Duration::from_millis(100));
+                            }
+                            Err(error) => self.open_error = Some(error),
                         }
                     }
                 }
@@ -1209,7 +1287,7 @@ impl LocalPreviewPanel {
                 });
             });
         }
-        if let Some(error) = &self.error {
+        for error in self.error.iter().chain(self.open_error.iter()) {
             egui::Frame::new()
                 .fill(pal.error_bg)
                 .stroke(egui::Stroke::new(1.0, pal.error_border))
@@ -2517,6 +2595,104 @@ mod tests {
     }
 
     #[test]
+    fn document_navigation_requires_focus_and_keeps_shortcuts_out_of_the_terminal() {
+        use egui::{Key, Modifiers};
+        let mut panel = LocalPreviewPanel::default();
+        let file = PathBuf::from("/tmp/preview.pdf");
+        panel.present("owner".into(), &file);
+        panel.origin = Origin::VerifiedCodexFile;
+        panel.last_request = Some(ReadTarget::exact(file));
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            modifiers,
+            pressed: true,
+            repeat: false,
+        };
+        let next = key(Key::PageDown, Modifiers::ALT);
+        assert!(!panel.route_shortcut(&next, 0, false));
+        panel.page = Some(DocumentPage {
+            index: 2,
+            count: 5,
+            label: "PDF".into(),
+        });
+        for (button, target) in [
+            (Key::PageUp, 1),
+            (Key::PageDown, 3),
+            (Key::Home, 0),
+            (Key::End, 4),
+        ] {
+            let event = key(button, Modifiers::ALT);
+            panel.set_escape_owner(false);
+            assert!(!panel.route_shortcut(&event, 1, false));
+            panel.set_escape_owner(true);
+            assert!(!panel.route_shortcut(&key(button, Modifiers::NONE), 1, false));
+            assert!(!panel.route_shortcut(
+                &key(button, Modifiers::ALT | Modifiers::SHIFT),
+                1,
+                false
+            ));
+            assert!(panel.route_shortcut(&event, 1, false));
+            assert!(
+                matches!(panel.pending_shortcut.take(), Some((1, PreviewShortcut::Page(page))) if page == target)
+            );
+        }
+        let reload = key(Key::R, Modifiers::CTRL);
+        panel.set_escape_owner(false);
+        assert!(!panel.route_shortcut(&reload, 2, false));
+        panel.set_escape_owner(true);
+        assert!(panel.route_shortcut(&reload, 2, false));
+        assert!(matches!(
+            panel.pending_shortcut.take(),
+            Some((2, PreviewShortcut::Reload))
+        ));
+        panel.page.as_mut().unwrap().index = 4;
+        assert!(panel.route_shortcut(&next, 3, false));
+        assert!(panel.pending_shortcut.is_none());
+        let (_tx, rx) = mpsc::sync_channel(1);
+        panel.pending = Some((panel.content_revision, rx));
+        assert!(panel.route_shortcut(&key(Key::Home, Modifiers::ALT), 4, false));
+        assert!(panel.pending_shortcut.is_none());
+        panel.close();
+        assert!(!panel.route_shortcut(&next, 5, true));
+    }
+
+    #[test]
+    fn opener_failure_is_scoped_to_the_visible_document_and_preserves_read_errors() {
+        let ctx = egui::Context::default();
+        let path = std::env::temp_dir().join(format!("missing-{}.pdf", uuid::Uuid::new_v4()));
+        let mut panel = LocalPreviewPanel::default();
+        panel.present("owner".into(), &path);
+        panel.origin = Origin::VerifiedCodexFile;
+        panel.last_request = Some(ReadTarget::exact(path.clone()));
+        panel.error = Some("Decoder unavailable".into());
+        // A missing path fails in the worker before launching a desktop app.
+        panel.pending_open = Some(codex_document::open_default(&path).unwrap());
+        for _ in 0..100 {
+            panel.poll(&ctx);
+            if panel.pending_open.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(panel.pending_open.is_none());
+        let error = panel
+            .open_error
+            .as_deref()
+            .expect("open failure")
+            .to_owned();
+        let visible = labels(&frame(&mut panel, &ctx, "owner", vec![]));
+        assert!(visible.iter().any(|(text, _)| text == &error));
+        assert!(visible
+            .iter()
+            .any(|(text, _)| text == "Decoder unavailable"));
+        panel.pending_open = Some(codex_document::open_default(&path).unwrap());
+        panel.present("other".into(), Path::new("/tmp/other.pdf"));
+        panel.poll(&ctx);
+        assert!(panel.pending_open.is_none() && panel.open_error.is_none());
+    }
+
+    #[test]
     fn paged_document_keeps_last_successful_page_when_navigation_fails() {
         let ctx = egui::Context::default();
         let path = PathBuf::from("/tmp/preview.pdf");
@@ -2542,7 +2718,11 @@ mod tests {
         .unwrap();
         let output = frame(&mut panel, &ctx, "owner", vec![]);
         let visible = labels(&output);
-        for expected in ["Page 2 / 3", "Previous", "Next", "Open in default app"] {
+        // The editable page number is drawn separately from its prefix and suffix.
+        assert!(visible
+            .windows(3)
+            .any(|items| items[0].0 == "Page " && items[1].0 == "2" && items[2].0 == " / 3"));
+        for expected in ["Previous", "Next", "Open in default app"] {
             assert!(
                 visible.iter().any(|(label, _)| label == expected),
                 "{visible:?}"

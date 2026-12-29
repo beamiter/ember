@@ -2842,7 +2842,18 @@ Agent and Tasks surfaces remain available.
 在本地全屏 Codex 中，单击文件链接即可预览。按 `Ctrl+X` 再按 `s` 聚焦侧栏。当底栏同时显示 `c copy path` 和 `p show path` 时，可以使用下表中的快捷键。
 按 `Ctrl+X` 再按 `z` 放大预览。在 Codex CLI 0.179.0 中，即使窗口仅有 20–24 列，只要放大后底部两行分别显示 `esc close` 和 `c copy path …`，快捷键仍可用。窗口更窄时请先加宽。没有路径视图的旧版（如 0.172.0-alpha.2）保留原生按键。
 
-**Ember 原生侧栏**　在 Codex 的文件预览中按 `o`、双击文件标签，或点击底部的 **open with…**。右侧可查找和复制文本、切换 Markdown 源码与排版、缩放图片，并用 **Previous** 和 **Next** 翻页或切换工作表。点击 **Open in default app** 可用系统默认应用打开原文件，预览仍保留。控件获得焦点后也可按 `Ctrl+O`。解析失败时可以重试，或直接选择系统应用。按 `Esc` 或点 **Close** 返回原会话。[支持的格式、可选依赖和读取限制](docs/codex-native-preview.md)
+**Ember 原生侧栏**　在 Codex 的文件预览中按 `o`、双击文件标签，或点击底部的 **open with…**。右侧可查找和复制文本、切换 Markdown 源码与排版、缩放图片。点击终端后，快捷键交还终端。再次单击预览区即可继续操作。
+
+| 在原生侧栏中操作 | 快捷键或按钮 |
+| --- | --- |
+| 翻页或切换工作表、幻灯片、图像帧 | `Alt+PageUp`、`Alt+PageDown` 或 **Previous**、**Next** |
+| 跳到第一页或最后一页 | `Alt+Home`、`Alt+End` |
+| 跳到指定页 | 单击页码，输入数字并按 `Enter` |
+| 重新读取当前页 | `Ctrl+R` 或 **Reload** |
+| 用系统默认应用打开原文件 | `Ctrl+O` 或 **Open in default app** |
+| 关闭预览，返回原会话 | `Esc` 或 **Close** |
+
+即使预览解析失败，仍可重试或选择系统应用。等待系统应用启动时可以继续翻页。若系统报告打开失败，预览区会显示提示，原文件预览仍保留。[支持的格式、可选依赖和读取限制](docs/codex-native-preview.md)
 
 **HTML 网页预览**　在源码侧栏按 `o` 或双击标签上的文件名，在独立的 WebKitGTK 窗口中渲染本地 `.html`、`.htm` 或 `.xhtml`。单击文件链接只看源码，不运行脚本。按 `Ctrl+R` 或 `F5` 刷新。按 `Esc` 依次收起查找栏和预览窗口，`Ctrl+W` 可直接关闭窗口。原会话和源码仍保留。
 
