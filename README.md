@@ -129,6 +129,8 @@ Shell、Block、Unified 和 Chat 使用同一套终端配色。双击可选取�
 
 搜索外文标签时可用小写字母。例如，输入 `öfn` 可找到 `Öffnen`，输入 `title:проект` 可找到 `ПРОЕКТ`。
 
+**组合字符的查找**　切换标签时的搜索、快速提取的筛选和命令历史的模糊查找都能识别 `Café` 的两种写法。最后一个字母可以是 `é`，也可以是 `e` 加组合重音符。重音仍有意义。用 `dir:Café` 筛选时，两种写法的路径都能找到，复制时保留各自的原文。命令历史的精确目录筛选和去重仍按原始记录判断。
+
 遇到同名标签时，可以按 `Tab` 逐条移动焦点，再按 `Enter` 打开当前聚焦的那一项。若标签列表恰好发生变化，请核对结果后再确认。
 如果把切换标签改绑到 `Ctrl+Alt` 组合键，当系统紧接着发送 AltGr 字符时，该字符会留给当前输入框或终端。
 
@@ -1893,6 +1895,13 @@ turn and Enter to open the focused tab. If the list changes while you
 confirm, check the results and press Enter again.
 If you bind Switch Tab to a Ctrl+Alt shortcut, an AltGr character delivered
 with that key stays in the active editor or terminal.
+
+Switch Tab, Quick Select and fuzzy command history searches recognize
+both spellings of `Café`, whether the last letter is a single `é` or an `e`
+followed by a combining acute accent. Accents still matter. For example,
+`dir:Café` matches both spellings in Quick Select. Copying a path keeps its
+original spelling. Exact history filters and grouping still distinguish the
+original records.
 
 Press `Ctrl+Shift+Space` to open **Quick Select**. You can also press
 `Ctrl+Shift+P`, search for `Quick Select` and press `Enter`. The picker freezes

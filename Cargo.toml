@@ -37,6 +37,7 @@ wgpu = "=30.0.1"
 bytemuck = { version = "1", features = ["derive"] }
 ab_glyph = "0.2"
 fontdue = "0.9.4"
+unicode-normalization = "=0.1.26"
 unicode-segmentation = "1.13"
 unicode-width = "0.2"
 serde = { version = "1.0", features = ["derive"] }
@@ -66,8 +67,6 @@ harfrust = "0.14.0"
 [dev-dependencies]
 # Run the optional native GPU texture test without starting a desktop app.
 pollster = "1"
-# Frozen pre-migration NFC bodies stay independent of shared screen composition.
-unicode-normalization = "=0.1.26"
 # Test-only lossless original-production oracle transport.
 flate2 = "=1.1.9"
 jterm_core = { version = "0.2.0", features = ["session-parity-tests", "terminal-session-actor-test-hooks"], git = "https://github.com/beamiter/jterm_core.git", rev = "147ff80852e0f980259fd6b7aeeaee34ef7e8389" }

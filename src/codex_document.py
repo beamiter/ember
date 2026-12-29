@@ -13,6 +13,7 @@ import subprocess
 import sys
 
 MIB = 1024 * 1024
+TEXT_LIMIT = 180 * 1024
 source = sys.stdin.buffer
 kind, ext, number = sys.argv[1:]
 page = int(number)
@@ -50,8 +51,8 @@ def emit(label, data, pages=1, width=0, height=0):
     check_page(pages)
     if isinstance(data, str):
         data = data.encode("utf-8", "replace")
-        if len(data) > 180 * 1024:
-            data = data[:180 * 1024].decode("utf-8", "ignore").encode() + b"\n... [preview truncated]"
+        if len(data) > TEXT_LIMIT:
+            data = data[:TEXT_LIMIT].decode("utf-8", "ignore").encode() + b"\n... [preview truncated]"
     elif len(data) != width * height * 4 or len(data) > 16 * MIB:
         raise ValueError("pixels")
     header = f"{pages} {width} {height} {label}\n"
@@ -217,6 +218,52 @@ def table(rows, limit=200):
     raise ValueError("oversized table page")
 
 
+def json_preview(rows, *, as_array):
+    import json
+    # Validate each record independently. Never round-trip through dicts or
+    # machine numbers: duplicate names, long integers and exponents matter.
+    for row in rows:
+        json.loads(row, parse_int=str, parse_float=str)
+    text = "[" + ",".join(row.strip() for row in rows) + "]" if as_array else rows[0].strip()
+    if len(text) > TEXT_LIMIT or len(text.encode()) > TEXT_LIMIT:
+        # A large gap between fields can hide a later key or record. Skip
+        # whitespace outside strings, stopping once even compact JSON is too big.
+        compact = io.StringIO()
+        part = re.compile(r'"|[^"\s]+')
+        end = 0
+        while match := part.search(text, end):
+            end = match.end()
+            if text[match.start()] == '"':
+                _, end = json.decoder.scanstring(text, end)
+            if compact.tell() + end - match.start() > TEXT_LIMIT:
+                return text
+            compact.write(text[match.start():end])
+        text = compact.getvalue()
+
+    # Copy validated tokens verbatim, including escapes inside strings.
+    # Prefer the original text if indentation would push it over budget.
+    out = io.StringIO()
+    depth, previous = 0, None
+    for match in re.finditer(r'"(?:[^"\\]|\\.)*"|[^\s"\[\]{},:]+|\S', text):
+        token = match[0]
+        if token in ("]", "}"):
+            depth -= 1
+            if previous not in ("[", "{"):
+                out.write("\n" + "  " * depth)
+        elif previous in ("[", "{", ","):
+            out.write("\n" + "  " * depth)
+        elif previous == ":":
+            out.write(" ")
+        out.write(token)
+        if out.tell() > TEXT_LIMIT:
+            return text
+        if token in ("[", "{"):
+            depth += 1
+        previous = token
+    body = out.getvalue()
+    return body if len(body.encode()) <= TEXT_LIMIT else text
+
+
 def data_file():
     import csv
     import json
@@ -296,11 +343,10 @@ def data_file():
         lines, pages, span = window(io.StringIO(raw, newline=""), 300)
         return emit(ext.upper() + span, "".join(lines), pages)
     if ext in ("jsonl", "ndjson"):
-        lines = (line for line in io.StringIO(raw) if line.strip())
+        lines = (line for line in io.StringIO(raw, newline="") if line.strip())
         rows, pages, span = window(lines, 100)
         try:
-            value = [json.loads(line) for line in rows]
-            body = json.dumps(value, ensure_ascii=False, indent=2)
+            body = json_preview(rows, as_array=True)
         except (ValueError, RecursionError):
             return emit(ext.upper() + span + " · unformatted", "".join(rows), pages)
         return emit(ext.upper() + span, body, pages)
@@ -320,8 +366,7 @@ def data_file():
         parts, pages, span = window(sources(), 20)
         return emit("Notebook · source cells" + span, "\n\n".join(parts), pages)
     try:
-        value = json.loads(raw)
-        emit(ext.upper(), json.dumps(value, ensure_ascii=False, indent=2))
+        emit(ext.upper(), json_preview([raw], as_array=False))
     except (ValueError, KeyError, TypeError, RecursionError):
         if page:
             raise

@@ -1238,3 +1238,18 @@ query answers, control handling and resize.
 236. **CSV previews** — a leading Excel separator declaration can
      select a comma, semicolon, tab or vertical bar. The next record
      becomes the header when it has multiple fields in that format.
+
+237. **Switch Tab** — search titles with either composed or decomposed
+     accents. Canonically equivalent tabs remain individually selectable.
+
+238. **Quick Select** — filename, directory and text filters recognize
+     equivalent Unicode spellings. Marks and clipboard exports keep the
+     original paths, including line and column numbers when requested.
+
+239. **Command history** — lowercase fuzzy queries find non-ASCII
+     capitals. Adding a combining mark to the query refreshes the
+     candidate list without merging distinct commands or directories.
+
+240. **JSON previews** — keep original number tokens, repeated keys and
+     string escapes. JSON Lines recognizes CR, LF and CRLF within one
+     file. Large gaps between fields can shrink to fit the preview.

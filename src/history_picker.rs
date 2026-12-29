@@ -4,7 +4,9 @@
 //! （与 anvil/forge/frost 同名配置键、同文件格式），因此几个兄弟终端可以
 //! 指向同一份历史文件。Enter 只把选中的命令回填到活动 pane 的提示符，
 //! 从不执行。
-use crate::review_text::{bound_input_line, contains_spoofing_or_replacement};
+use crate::review_text::{
+    bound_input_line, canonical_text, contains_spoofing_or_replacement, lowercase_key,
+};
 #[path = "../vendor/history_age.rs"]
 #[allow(
     dead_code,
@@ -14,6 +16,7 @@ pub(crate) mod history_age;
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use jterm_core::command_history::{self, CommandHistoryRecord};
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -1029,15 +1032,16 @@ impl HistoryPickerState {
             }
             self.filters = Ok(filters);
         }
+        // Only the fuzzy suffix is canonicalized. Appending a combining
+        // mark can rewrite its last letter, so test the NFC prefix for reuse.
+        let fuzzy = canonical_text(fuzzy);
         if self.fuzzy_query == fuzzy {
             self.apply_filter();
             return;
         }
-        // Both Skim scorers require a subsequence. Only appending to the
-        // fuzzy suffix itself guarantees a subset of the current candidates.
         let extending = !self.fuzzy_query.is_empty() && fuzzy.starts_with(&self.fuzzy_query);
         self.fuzzy_query.clear();
-        self.fuzzy_query.push_str(fuzzy);
+        self.fuzzy_query.push_str(&fuzzy);
         self.rebuild_results(extending);
     }
 
@@ -1063,6 +1067,16 @@ impl HistoryPickerState {
         }
 
         self.groups.ensure_ids(&self.entries);
+        let query = self.fuzzy_query.as_str();
+        let folded_query = (!query.chars().any(char::is_uppercase)).then(|| lowercase_key(query));
+        let score = |text: &str, pattern: &str| {
+            let matcher = if use_linear_history_match(text, pattern) {
+                &self.linear_matcher
+            } else {
+                &self.matcher
+            };
+            matcher.fuzzy_match(text, pattern)
+        };
         // Reuse one join buffer per edit. Preserve the literal space between
         // command and cwd so a query can still match across the boundary.
         let mut joined = String::new();
@@ -1082,12 +1096,17 @@ impl HistoryPickerState {
             } else {
                 record.command.as_str()
             };
-            let matcher = if use_linear_history_match(haystack, &self.fuzzy_query) {
-                &self.linear_matcher
-            } else {
-                &self.matcher
-            };
-            matcher.fuzzy_match(haystack, &self.fuzzy_query)
+            let text = canonical_text(haystack);
+            // Preserve Skim's case bonuses. Retry misses only when Unicode
+            // lowercasing changes a key, charging the actual transformed size.
+            score(&text, query).or_else(|| {
+                let pattern = folded_query.as_ref()?;
+                let lower = lowercase_key(&text);
+                if matches!(lower, Cow::Borrowed(_)) && matches!(pattern, Cow::Borrowed(_)) {
+                    return None;
+                }
+                score(&lower, pattern)
+            })
         };
         // Once indexed, reuse hits and misses within this edit only. Retain
         // every matching run so changing exit/age filters never needs a rescore.
@@ -1858,6 +1877,61 @@ mod tests {
         // 相同 haystack 得分相同；稳定排序保持较新的记录在前。
         assert_eq!(filtered[0].exit_code, 0);
         assert_eq!(filtered[1].exit_code, 1);
+    }
+
+    #[test]
+    fn history_unicode_fuzzy_search_preserves_literals_directories_and_groups() {
+        let dir = "/工程/CAFE\u{301}";
+        let command = "РЫБА ΣΙΣΥΦΟΣ";
+        let mut picker = HistoryPickerState::new(vec![
+            record(command, Some(dir), 0),
+            record(command, Some("/工程/CAFÉ"), 1),
+            record(command, Some(dir), 2),
+        ])
+        .with_current_directory(Some(dir.into()));
+        picker.toggle_unique();
+        picker.set_query("рыба σισυφος café");
+        assert_eq!(picker.results, [0, 1]);
+        assert_eq!(picker.selected_command().as_deref(), Some(command));
+        assert_eq!(picker.selected_directory(), Some(dir));
+        picker.toggle_directory();
+        assert_eq!(picker.results, [0]);
+        picker.toggle_directory();
+        picker.set_query("cwd:CAFÉ рыба");
+        assert_eq!(picker.results, [1]);
+        for miss in ["cafe", "Рыба", "рыба\u{202e}"] {
+            picker.set_query(miss);
+            assert!(picker.filtered().is_empty(), "{miss:?}");
+        }
+    }
+
+    #[test]
+    fn history_unicode_incremental_search_matches_a_fresh_query_after_composition() {
+        let rows = vec![
+            record("café", None, 0),
+            record("cafe\u{301}", None, 1),
+            record("cafe", None, 0),
+            record(
+                &format!("{}CAFÉ", "x".repeat(MAX_HISTORY_FUZZY_WORK)),
+                None,
+                0,
+            ),
+        ];
+        let mut picker = HistoryPickerState::new(rows.clone());
+        for (query, count) in [
+            ("caf", 4),
+            ("cafe", 1),
+            ("cafe\u{301}", 3),
+            ("exit:1 café", 1),
+        ] {
+            picker.set_query(query);
+            let mut fresh = HistoryPickerState::new(rows.clone());
+            fresh.set_query(query);
+            assert_eq!(picker.candidates, fresh.candidates, "{query:?}");
+            assert_eq!(picker.results, fresh.results, "{query:?}");
+            assert_eq!(picker.match_count(), count, "{query:?}");
+        }
+        assert_eq!(picker.selected_command().as_deref(), Some("cafe\u{301}"));
     }
 
     #[test]

@@ -332,6 +332,53 @@ class Documents(unittest.TestCase):
         pages, _, body = decode("data", "ipynb", json.dumps({"cells": cells}).encode(), 1)
         self.assertEqual((pages, body), (2, "[code]\nprint(20)"))
 
+    def test_json_previews_preserve_numeric_tokens_duplicate_keys_and_escapes(self):
+        raw = (r'{"k":-0,"k":0.12345678901234567890,"big":1e400,"id":' + "9" * 5000 +
+               r',"s":"中文 , ]  \" \\ \ud800","a":[{},[],true,null]}')
+
+        def tokens(text):
+            def number(value):
+                return ("number", value)
+
+            return json.loads(text, object_pairs_hook=tuple, parse_int=number, parse_float=number)
+
+        for ext in ("json", "ndjson", "jsonl"):
+            records = ext != "json"
+            _, label, body = decode("records" if records else "data", ext, raw.encode())
+            self.assertEqual(label, ext.upper())
+            self.assertIn('\n  ', body)
+            self.assertIn(r'\ud800', body)
+            self.assertNotIn("Infinity", body)
+            self.assertEqual(tokens(body), [tokens(raw)] if records else tokens(raw))
+
+    def test_json_lines_use_physical_record_boundaries_and_page_local_fallback(self):
+        for ext, newline in (("jsonl", "\r"), ("ndjson", "\r\n"), ("jsonl", "\n")):
+            raw = ('{"n":1}' + newline * 2) * 100 + '"中\u2028文"' + newline
+            pages, label, body = decode("records", ext, raw.encode("utf-16"), 1)
+            self.assertEqual((pages, json.loads(body)), (2, ["中\u2028文"]))
+            self.assertIn("101–101 / 101", label)
+            broken = raw + "1,2"
+            _, label, body = decode("records", ext, broken.encode(), 1)
+            self.assertIn("unformatted", label)
+            self.assertEqual(body, '"中\u2028文"' + newline + "1,2")
+
+    def test_json_excess_spacing_does_not_hide_later_keys_or_records(self):
+        for pad, value in ((190000, "one  two"), (120000, "界" * 24000)):
+            obj = '{"k":' + json.dumps(value, ensure_ascii=False) + ',' + " " * pad + r'"s":"a \"  b","tail":-0}'
+            for kind, ext, payload in (("data", "json", obj), ("records", "ndjson", obj + '\r{"last":2}')):
+                _, label, body = decode(kind, ext, payload.encode())
+                self.assertNotIn("truncated", body)
+                self.assertIn(r'"a \"  b"', body)
+                self.assertIn("-0", body)
+                self.assertEqual(json.loads(body), json.loads(obj) if ext == "json" else [json.loads(obj), {"last": 2}])
+
+    def test_json_indentation_does_not_truncate_a_fitting_source(self):
+        for raw in ("[" * 360 + "1" + "]" * 360, '["' + "界" * 61438 + '"]'):
+            _, label, body = decode("data", "json", raw.encode())
+            self.assertEqual((label, body), ("JSON", raw))
+        self.assertEqual(decode("data", "json", b'{"half":')[1:],
+                         ("Source · unformatted", '{"half":'))
+
     def test_malformed_notebooks_never_fall_back_to_outputs(self):
         cell = {"cell_type": "code", "outputs": ["private"]}
         data = json.dumps({"cells": [cell]}).encode()

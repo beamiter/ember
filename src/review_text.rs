@@ -2,13 +2,14 @@
 //! `jterm_core::review_input` boundary.
 //!
 //! The visual-spoofing character class itself lives in core; this module keeps
-//! only ember's per-surface byte budgets, the parameterized strict validator,
+//! Ember's display search keys, per-surface byte budgets, strict validator,
 //! and the prompt/history sanitizers whose multiline semantics are
 //! app-specific.
 
-use std::fmt;
+use std::{borrow::Cow, fmt};
 
 use jterm_core::review_input::{contains_visual_spoofing, is_visual_spoofing_character};
+use unicode_normalization::{is_nfc, UnicodeNormalization};
 
 /// Pinned jagent's existing command budget; the compatibility layer may only
 /// tighten validation, never enlarge its accepted protocol surface.
@@ -54,6 +55,34 @@ impl fmt::Display for ReviewTextError {
                 .write_str("the command contains invisible or bidirectional formatting characters"),
         }
     }
+}
+
+/// Normalize lookup keys only. Preserve the original spelling for display,
+/// grouping, identity checks and clipboard operations.
+pub(crate) fn canonical_text(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() || is_nfc(text) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.nfc().collect())
+    }
+}
+
+/// Skim already matches ASCII case. Also fold non-ASCII letters and both
+/// spellings of Greek sigma without relying on their position in the text.
+pub(crate) fn lowercase_key(text: &str) -> Cow<'_, str> {
+    if text.is_ascii()
+        || !text
+            .chars()
+            .any(|c| !c.is_ascii() && (c == 'ς' || c.to_lowercase().next() != Some(c)))
+    {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        text.chars()
+            .flat_map(char::to_lowercase)
+            .map(|ch| if ch == 'ς' { 'σ' } else { ch })
+            .collect(),
+    )
 }
 
 /// Filter editable text before it enters the UI. Charge the UTF-8 bytes
@@ -280,6 +309,19 @@ pub(crate) fn bound_toast_text(text: impl Into<String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_keys_borrow_unchanged_text_and_preserve_accents() {
+        for original in ["git status", "東京", "café", "한글", "i\u{307}"] {
+            assert!(matches!(canonical_text(original), Cow::Borrowed(_)));
+            assert!(matches!(lowercase_key(original), Cow::Borrowed(_)));
+        }
+        assert_eq!(canonical_text("cafe\u{301}"), "café");
+        assert_ne!(canonical_text("café"), "cafe");
+        assert_eq!(lowercase_key("ΣΟΣ"), "σοσ");
+        assert_eq!(lowercase_key("σος"), "σοσ");
+        assert_eq!(lowercase_key("İ"), "i\u{307}");
+    }
 
     #[test]
     fn truncation_keeps_escapes_and_multibyte_characters_whole() {

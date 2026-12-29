@@ -10,7 +10,7 @@ use jterm_core::quick_select::{
     matches_location, path_text, unsafe_path_text, windows_path, Candidate, FileReference,
     GridLine, PathText, PositionGroup, Scanner, SourceSpan, MAX_ITEMS,
 };
-use std::{net::IpAddr, sync::Arc};
+use std::{borrow::Cow, net::IpAddr, sync::Arc};
 
 const _: () = assert!(MAX_ITEMS <= u128::BITS as usize);
 
@@ -260,6 +260,19 @@ fn directory_matches(kind: &str, parent: &str, pattern: &WildcardPattern<'_>) ->
         .any(|part| !matches!(part, "" | "." | "..") && pattern.matches(part))
 }
 
+// The scanner and query parser lowercase whole strings. Normalize only
+// their search keys, so a final sigma at the end of a query also matches
+// the same letter inside a filename. FileParts offsets address this key.
+fn lookup_key(mut lowercase: String) -> String {
+    if let Cow::Owned(key) = crate::review_text::canonical_text(&lowercase) {
+        lowercase = key;
+    }
+    if let Cow::Owned(key) = crate::review_text::lowercase_key(&lowercase) {
+        return key;
+    }
+    lowercase
+}
+
 // Both standalone phrases and name:"two words" consume one entire term.
 fn quoted_term(text: &str) -> Option<(&str, &str)> {
     let first = text.chars().next()?;
@@ -324,7 +337,7 @@ impl QuickSelect {
     fn capture(&mut self, origin: Origin) -> (&mut Scanner, impl FnMut(Candidate) + '_) {
         let (items, visible) = (&mut self.items, &mut self.visible);
         (&mut self.scanner, move |candidate: Candidate| {
-            let search = candidate.search_key();
+            let search = lookup_key(candidate.search_key());
             let Candidate { kind, value } = candidate;
             visible.push(items.len());
             items.push(Item {
@@ -406,7 +419,7 @@ impl QuickSelect {
         let query = if query.is_ascii() && !query.bytes().any(|b| b.is_ascii_uppercase()) {
             query
         } else {
-            lowercase = query.to_lowercase();
+            lowercase = lookup_key(query.to_lowercase());
             &lowercase
         };
         // Each term narrows the current set, including exclusions. Parse all
@@ -2556,6 +2569,60 @@ mod tests {
         );
         picker.filter("ext:rs");
         assert_eq!(picker.copy_all().as_deref(), Some("./x.rs#L2-L5"));
+    }
+
+    #[test]
+    fn canonical_search_keeps_distinct_path_bytes_marks_and_locations() {
+        let mut picker = QuickSelect::new();
+        let first = "./Café/Ångström.rs:7:2";
+        let second = "./Cafe\u{301}/A\u{30a}ngstro\u{308}m.rs:9:4";
+        let plain = "./Cafe/Angstrom.rs:8";
+        picker.scan(&format!("{first} {second} {plain}"));
+        assert_eq!(picker.len(), 3);
+        assert!(picker.toggle_mark(1));
+        for query in [
+            "cafe\u{301}",
+            "dir:Café",
+            "name:ång*.rs",
+            "parent:./Cafe\u{301}",
+            "tree:./Café",
+            "\"CAFÉ/Ångström\"",
+            "type:path -dir:Cafe",
+        ] {
+            picker.filter(query);
+            assert_eq!(
+                picker.copy_all(),
+                Some(format!("{first}\n{second}")),
+                "{query}"
+            );
+            assert_eq!(picker.copy_marked().as_deref(), Some(second));
+            assert_eq!(
+                picker.copy_paths().as_deref(),
+                Some("./Café/Ångström.rs\n./Cafe\u{301}/A\u{30a}ngstro\u{308}m.rs")
+            );
+        }
+        picker.filter("name:Ångström.rs line:9 col:4");
+        assert_eq!(picker.copy_all().as_deref(), Some(second));
+        picker.filter("-dir:Cafe\u{301}");
+        assert_eq!(picker.copy_all().as_deref(), Some(plain));
+        assert!(picker.copy_marked().is_none());
+    }
+
+    #[test]
+    fn quick_select_folds_sigma_and_canonical_names_without_compatibility_folding() {
+        let mut picker = QuickSelect::new();
+        picker.scan("./ΣΟΣ.txt ./한글.txt ./ｆｕｌｌ.txt ./cafe.e\u{301}");
+        for (query, expected) in [
+            ("name:σοσ.txt", "./ΣΟΣ.txt"),
+            ("name:σος.txt", "./ΣΟΣ.txt"),
+            ("name:한글.txt", "./한글.txt"),
+            ("ext:é", "./cafe.e\u{301}"),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.copy_all().as_deref(), Some(expected), "{query}");
+        }
+        picker.filter("full");
+        assert_eq!(picker.copy_all(), None);
     }
 
     #[test]

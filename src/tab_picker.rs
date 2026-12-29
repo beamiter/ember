@@ -5,6 +5,7 @@
     reason = "Shared tab predicates also serve GTK title filters"
 )]
 mod tab_scope;
+use crate::review_text::{canonical_text, lowercase_key};
 use fuzzy_matcher::{skim::SkimMatcherV2, FuzzyMatcher};
 use std::borrow::Cow;
 
@@ -88,7 +89,7 @@ impl TabPicker {
                 .enumerate()
                 .filter_map(|(index, row)| search.score(row).map(|score| (index, score))),
         );
-        if !search.scope.title.is_empty() {
+        if !search.query.is_empty() {
             self.results
                 .sort_unstable_by_key(|&(index, score)| (std::cmp::Reverse(score), index));
         }
@@ -118,30 +119,11 @@ impl TabPicker {
 }
 
 struct TabSearch<'a> {
-    scope: tab_scope::TabScope<'a>,
+    scope: tab_scope::TabScope<'static>,
     fuzzy: SkimMatcherV2,
-    folded: Cow<'a, str>,
+    query: Cow<'a, str>,
+    folded: Option<String>,
     smart_case: bool,
-}
-
-// Fold per scalar so the same letter matches at any position, including
-// both forms of Greek sigma. Neither the displayed title nor its id changes.
-fn lowercase(text: &str) -> Cow<'_, str> {
-    // ASCII case is already handled by Skim. Avoid an allocation for
-    // uncased text (for example, Chinese titles) and unchanged queries.
-    if text.is_ascii()
-        || !text
-            .chars()
-            .any(|c| !c.is_ascii() && (c == 'ς' || c.to_lowercase().next() != Some(c)))
-    {
-        return Cow::Borrowed(text);
-    }
-    Cow::Owned(
-        text.chars()
-            .flat_map(char::to_lowercase)
-            .map(|ch| if ch == 'ς' { 'σ' } else { ch })
-            .collect(),
-    )
 }
 
 impl<'a> TabSearch<'a> {
@@ -150,15 +132,20 @@ impl<'a> TabSearch<'a> {
             return Err("Remove unsupported characters from the tab search");
         }
         let scope = tab_scope::TabScope::parse(query)?;
-        let query = scope.title;
+        // Parse and bound the original input. Only the title is a search key.
+        let query = canonical_text(scope.title);
         // Bound fuzzy work while retaining full-title membership on long queries.
         Ok(Self {
-            scope,
+            scope: scope.state_only(),
             fuzzy: SkimMatcherV2::default()
                 .smart_case()
                 .element_limit((64 * 1024 / query.len().max(1)).max(1) * 2),
-            folded: lowercase(query),
+            folded: match lowercase_key(&query) {
+                Cow::Owned(key) => Some(key),
+                Cow::Borrowed(_) => None,
+            },
             smart_case: query.chars().any(char::is_uppercase),
+            query,
         })
     }
 
@@ -172,31 +159,34 @@ impl<'a> TabSearch<'a> {
         ) {
             return None;
         }
-        let title = &row.title;
-        let query = self.scope.title;
+        let query = self.query.as_ref();
         if query.is_empty() {
             return Some(0);
         }
+        // Normalize before scoring so fuzzy matching cannot skip the
+        // combining accent in a decomposed title such as "Cafe\u{301}".
+        let title = canonical_text(&row.title);
         if title.eq_ignore_ascii_case(query) {
             return Some(i64::MAX);
         }
         // Preserve Skim's existing camel-case scores. Skim only folds
         // ASCII, so retry Unicode misses on a lowercase search key.
-        let score = self.fuzzy.fuzzy_match(title, query);
+        let score = self.fuzzy.fuzzy_match(&title, query);
         if score.is_some() || (title.is_ascii() && query.is_ascii()) {
             return score;
         }
-        let folded = lowercase(title);
-        if matches!(folded, Cow::Borrowed(_)) && matches!(self.folded, Cow::Borrowed(_)) {
+        let folded = lowercase_key(&title);
+        if matches!(folded, Cow::Borrowed(_)) && self.folded.is_none() {
             return None;
         }
-        if folded.eq_ignore_ascii_case(&self.folded) {
+        let folded_query = self.folded.as_deref().unwrap_or(query);
+        if folded.eq_ignore_ascii_case(folded_query) {
             return Some(i64::MAX);
         }
         if self.smart_case {
             return None;
         }
-        self.fuzzy.fuzzy_match(&folded, &self.folded)
+        self.fuzzy.fuzzy_match(&folded, folded_query)
     }
 }
 
@@ -353,5 +343,60 @@ mod tests {
                 matched
             );
         }
+    }
+
+    #[test]
+    fn canonical_title_matches_keep_original_order_display_and_targets() {
+        let mut first = choice("first", "Cafe\u{301}", false, true, false, false);
+        first.index = 1;
+        let mut second = choice("second", "Café", false, true, false, false);
+        second.index = 2;
+        let entries = vec![
+            choice("partial", "Café log", false, true, false, false),
+            first.clone(),
+            second.clone(),
+            choice("hidden", "Cafe\u{301}", true, true, false, false),
+        ];
+        let mut picker = TabPicker::new(entries.clone());
+        for query in ["is:pinned café", "状态：置顶 标题：cafe\u{301}"] {
+            picker.filter(query);
+            assert_eq!(picker.len(), 3);
+            assert_eq!(picker.selected(0), Some(&first));
+            assert_eq!(picker.selected(1), Some(&second));
+            assert_eq!(resolve_target(&first.target, query, &entries), Some(1));
+            assert_eq!(resolve_target(&second.target, query, &entries), Some(2));
+            assert_eq!(resolve_target(&first.target, query, &entries[2..]), None);
+        }
+    }
+
+    #[test]
+    fn canonical_spelling_respects_accents_case_and_raw_query_budget() {
+        for (title, query, expected) in [
+            ("한글", "\u{1112}\u{1161}\u{11ab}글", true),
+            ("か\u{3099}", "が", true),
+            ("O\u{308}ffnen", "öfn", true),
+            ("Öffnen", "o\u{308}fn", true),
+            ("öster", "O\u{308}s", false),
+            ("Cafe\u{301}", "Cafe", false),
+            ("Café", "Cafe\u{300}", false),
+        ] {
+            let tab = choice("one", title, false, false, false, false);
+            let mut picker = TabPicker::new(vec![tab.clone()]);
+            picker.filter(query);
+            assert_eq!(picker.selected(0), expected.then_some(&tab), "{query}");
+            assert_eq!(
+                resolve_target(&tab.target, query, std::slice::from_ref(&tab)).is_some(),
+                expected
+            );
+        }
+        let tab = choice("one", &"é".repeat(1366), false, false, false, false);
+        let query = "e\u{301}".repeat(1366);
+        let mut picker = TabPicker::new(vec![tab.clone()]);
+        picker.filter(&query);
+        assert!(picker.error.is_some());
+        assert_eq!(
+            resolve_target(&tab.target, &query, std::slice::from_ref(&tab)),
+            None
+        );
     }
 }
