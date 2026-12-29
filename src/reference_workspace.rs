@@ -2602,12 +2602,15 @@ impl TerminalApp {
             let title_rect =
                 egui::Rect::from_min_size(origin, egui::vec2(title_width, 18.0 * scale));
             let font = FontId::proportional(shell::type_size::PAGE_TITLE * scale);
-            let compact = crate::jvide_heading::compact(&title, |label| {
-                ui.painter()
-                    .layout_no_wrap(label.to_owned(), font.clone(), rgb(color::CANVAS_TEXT))
-                    .size()
-                    .x
-                    <= title_width
+            let editor = self.tab_editor_heading(self.tabs.active_index(), &title);
+            let compact = editor.map(|h| {
+                h.compact(|label| {
+                    ui.painter()
+                        .layout_no_wrap(label.to_owned(), font.clone(), rgb(color::CANVAS_TEXT))
+                        .size()
+                        .x
+                        <= title_width
+                })
             });
             let mut heading = ui.new_child(
                 egui::UiBuilder::new()
@@ -2624,7 +2627,10 @@ impl TerminalApp {
                     .truncate()
                     .halign(egui::Align::Min),
                 )
-                .on_hover_text(&full_title);
+                .on_hover_text(editor.map_or_else(
+                    || full_title.clone(),
+                    |h| format!("Workspace / {}", h.tooltip()),
+                ));
             let subtitle = egui::Rect::from_min_size(
                 origin + egui::vec2(0.0, 18.0 * scale),
                 egui::vec2(title_width, 13.0 * scale),

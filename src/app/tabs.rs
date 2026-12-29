@@ -543,6 +543,26 @@ impl TerminalApp {
         self.tab_real_title(tab_idx)
     }
 
+    pub(crate) fn tab_editor_heading<'a>(
+        &self,
+        index: usize,
+        title: &'a str,
+    ) -> Option<crate::jvide_heading::Heading<'a>> {
+        if !title.starts_with("JVide ") || self.tabs.flags(index).private_title {
+            return None;
+        }
+        let session = self
+            .session_manager
+            .sessions()
+            .get(self.tab_display_session(index)?)?;
+        let automatic = session
+            .metadata
+            .custom_name
+            .as_deref()
+            .is_none_or(str::is_empty);
+        crate::jvide_heading::Heading::new(title, automatic)
+    }
+
     /// The title behind the privacy mask, used only for explicit rename UI.
     fn tab_real_title(&self, tab_idx: usize) -> String {
         self.tab_display_session(tab_idx)
@@ -1025,16 +1045,19 @@ impl TerminalApp {
                                 let dim = is_dragging_this && is_actually_dragging;
                                 let room =
                                     ui.available_width() - 2.0 * ui.spacing().button_padding.x;
-                                let compact = crate::jvide_heading::compact(title, |label| {
-                                    ui.painter()
-                                        .layout_no_wrap(
-                                            format!("{marker}{pin}{mark} {label}"),
-                                            egui::TextStyle::Button.resolve(ui.style()),
-                                            ui.visuals().text_color(),
-                                        )
-                                        .size()
-                                        .x
-                                        <= room
+                                let editor = self.tab_editor_heading(*i, title);
+                                let compact = editor.map(|heading| {
+                                    heading.compact(|label| {
+                                        ui.painter()
+                                            .layout_no_wrap(
+                                                format!("{marker}{pin}{mark} {label}"),
+                                                egui::TextStyle::Button.resolve(ui.style()),
+                                                ui.visuals().text_color(),
+                                            )
+                                            .size()
+                                            .x
+                                            <= room
+                                    })
                                 });
                                 let display = compact.as_deref().unwrap_or(title);
                                 let btn = egui::Button::selectable(
@@ -1063,7 +1086,7 @@ impl TerminalApp {
                                     .inner
                                     .on_hover_text(format!(
                                         "{}\n{}",
-                                        title,
+                                        editor.map_or_else(|| title.clone(), |h| h.tooltip()),
                                         Self::sidebar_tab_tooltip(*flags)
                                     ));
 
@@ -2006,7 +2029,7 @@ impl TerminalApp {
                 };
                 // Keep editor filenames intact until the strip has distributed
                 // available width between active and inactive tabs.
-                let display_text = if crate::jvide_heading::is_editor_label(&tab_title) {
+                let display_text = if self.tab_editor_heading(idx, &tab_title).is_some() {
                     tab_title
                 } else {
                     abbreviate_path(&tab_title, max_text_w)
@@ -2472,16 +2495,20 @@ impl TerminalApp {
             // menu as sidebar tabs.
             let hit_rect = tab_rect_item.intersect(tab_clip_rect);
             if hit_rect.is_positive() && menu_rows_current {
+                let title = self.tab_title(i);
+                let tooltip = self
+                    .tab_editor_heading(i, &title)
+                    .map_or_else(|| title.clone(), |h| h.tooltip());
                 let response = ui
                     .interact(
                         hit_rect,
                         egui::Id::new(("top_tab_context_menu", i)),
                         egui::Sense::click(),
                     )
-                    .on_hover_text(self.tab_title(i));
+                    .on_hover_text(tooltip);
                 let info = SidebarTabInfo {
                     index: i,
-                    title: self.tab_title(i),
+                    title,
                     unseen: tab_unseen.get(i).copied().unwrap_or(false),
                     flags: self.tabs.flags(i),
                 };
@@ -2605,7 +2632,9 @@ impl TerminalApp {
                 );
                 let text_painter = painter.with_clip_rect(text_clip.intersect(tab_clip_rect));
                 let room = text_clip.right() - text_left_x;
-                let compact = crate::jvide_heading::compact(display_text, |s| measure(s) <= room);
+                let compact = self
+                    .tab_editor_heading(i, display_text)
+                    .map(|h| h.compact(|s| measure(s) <= room));
                 text_painter.text(
                     egui::pos2(text_left_x, tab_rect_item.center().y),
                     egui::Align2::LEFT_CENTER,

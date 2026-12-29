@@ -36,7 +36,13 @@ jwm-remote terminal serve --apps ember --allow-lan
 
 运行 `ember --terminal` 在当前目录直接进入 Shell，也可用 `ember --terminal "$HOME/项目"` 指定已有目录。目录名以 `-` 开头时用 `ember --terminal -- -demo`。这个窗口跳过欢迎页，不恢复或覆盖上次的会话布局。窗口里的本地 shell 运行 `vim` 时使用终端显示，仍会加载自己的 vimrc 和插件。随时可手动打开 Vim9 IDE。该选项单独使用，不改变已保存的设置。
 
-在本地交互式 shell 里执行 `jvide --tui 文件名`，兼容的 JVide 会把文件名与状态标记显示在标签页和窗口标题中。工作区标题和终端标签按实际字体宽度排版。窗口变窄时优先保留状态标记、文件名末尾和扩展名，悬停可看完整标题。退出 Vim 后恢复原来的标题，手动重命名和隐藏标题仍优先。宿主通过 `JTERM_JVIDE_TUI=title-v1` 告知 JVide 可以保存和恢复窗口标题。该标记不会传给原生 IDE、远程连接启动器和一次性命令。要关闭标题同步，可在 `~/.vimrc.before` 中添加 `let g:jvide_terminal_title = 0`。
+在本地交互式 shell 里执行 `jvide --tui 文件名`，兼容的 JVide 会把文件名与状态标记显示在标签页和窗口标题中。
+工作区标题、顶部标签和侧栏会按实际字体宽度保留状态标记和文件名末尾。
+空间不足时先收起 `JVide` 前缀。为了保留扩展名，窄标签可将 `JVide [RO] · 订单明细.tsx`
+缩为 `[RO]….tsx` 或 `RO….tsx`。
+悬停可查看完整文件名和标记含义。
+
+退出 Vim 后恢复原来的标题，手动重命名和隐藏标题仍优先。宿主通过 `JTERM_JVIDE_TUI=title-v1` 告知 JVide 可以保存和恢复窗口标题。该标记不会传给原生 IDE、远程连接启动器和一次性命令。要关闭标题同步，可在 `~/.vimrc.before` 中添加 `let g:jvide_terminal_title = 0`。
 
 从 tmux、screen、Zellij 或编辑器内嵌终端直接运行 `ember --terminal`，
 新开的本地交互式 shell 会移除外层终端的会话标记。JVide 可以直接同步新窗标题和明暗。
