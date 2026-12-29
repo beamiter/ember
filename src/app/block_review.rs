@@ -600,6 +600,9 @@ struct ReviewView {
     command: Arc<str>,
     cwd: Arc<str>,
     status: String,
+    failed: bool,
+    bookmarked: bool,
+    active_sequence: Option<u64>,
     provenance: String,
     output: Arc<str>,
     notice: String,
@@ -700,6 +703,9 @@ fn review_view(
         command: Arc::clone(&text_cache.shown_command),
         cwd: Arc::clone(&text_cache.shown_cwd),
         status: super::rendering::block_workspace_status(record, false).0,
+        failed: super::rendering::block_workspace_status(record, false).1,
+        bookmarked: false,
+        active_sequence: Some(record.sequence),
         provenance: format!(
             "{}\n{}\nStable block #{}",
             exact,
@@ -726,6 +732,16 @@ fn review_view(
         comparison_issue: comparison_issue(&records).map(str::to_owned),
         comparison_stale: review.comparison.is_some() && comparison.is_none(),
         export_busy: false,
+    }
+}
+
+fn review_status_color(status: &str, failed: bool) -> egui::Color32 {
+    if failed {
+        egui::Color32::from_rgb(245, 118, 128)
+    } else if status.starts_with("Status unknown") || status.starts_with("Interrupted") {
+        egui::Color32::from_rgb(245, 194, 108)
+    } else {
+        egui::Color32::from_rgb(88, 214, 152)
     }
 }
 
@@ -852,7 +868,7 @@ fn draw_review(
                         ui.label(
                             egui::RichText::new(format!("{} selected", review.sequences.len()))
                                 .size(11.0)
-                                .color(egui::Color32::from_rgb(192, 214, 255)),
+                                .color(ui.visuals().strong_text_color()),
                         );
                     });
             });
@@ -895,7 +911,38 @@ fn draw_review(
                             });
                     });
                     ui.add_space(4.0);
-                    ui.label(&view.status);
+                    ui.horizontal_wrapped(|ui| {
+                        let status_color = review_status_color(&view.status, view.failed);
+                        egui::Frame::new()
+                            .fill(status_color.gamma_multiply(0.16))
+                            .stroke(egui::Stroke::new(1.0, status_color.gamma_multiply(0.45)))
+                            .corner_radius(egui::CornerRadius::same(99))
+                            .inner_margin(egui::Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(&view.status)
+                                        .small()
+                                        .strong()
+                                        .color(status_color),
+                                );
+                            });
+                        if view.bookmarked {
+                            let amber = egui::Color32::from_rgb(245, 194, 108);
+                            egui::Frame::new()
+                                .fill(amber.gamma_multiply(0.16))
+                                .stroke(egui::Stroke::new(1.0, amber.gamma_multiply(0.48)))
+                                .corner_radius(egui::CornerRadius::same(99))
+                                .inner_margin(egui::Margin::symmetric(8, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new("★ Bookmarked")
+                                            .small()
+                                            .strong()
+                                            .color(amber),
+                                    );
+                                });
+                        }
+                    });
                     egui::Frame::new()
                         .fill(code_bg)
                         .stroke(egui::Stroke::new(1.0, border_col))
@@ -1246,6 +1293,11 @@ impl TerminalApp {
             &session.projection_policy,
         );
         view.export_busy = self.pending_session_export.is_some();
+        view.bookmarked = view.active_sequence.is_some_and(|seq| {
+            self.block_bookmarks
+                .get(&review.session_id)
+                .is_some_and(|bookmarks| bookmarks.contains(&seq))
+        });
         let draw_action = draw_review(ctx, &mut review, &view);
         match draw_action {
             Some(ReviewAction::Close) => {
@@ -2489,5 +2541,25 @@ mod tests {
                 "a new review never inherits its predecessor's armed state"
             );
         }
+    }
+
+    #[test]
+    fn review_status_color_distinguishes_ok_failed_and_unknown() {
+        assert_eq!(
+            review_status_color("OK · 12ms", false),
+            egui::Color32::from_rgb(88, 214, 152)
+        );
+        assert_eq!(
+            review_status_color("Exit 2 · 45ms", true),
+            egui::Color32::from_rgb(245, 118, 128)
+        );
+        assert_eq!(
+            review_status_color("Status unknown · 5ms", false),
+            egui::Color32::from_rgb(245, 194, 108)
+        );
+        assert_eq!(
+            review_status_color("Interrupted · 5ms", false),
+            egui::Color32::from_rgb(245, 194, 108)
+        );
     }
 }

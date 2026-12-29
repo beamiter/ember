@@ -3248,7 +3248,7 @@ fn draw_block_workspace(
     let search_width = block_workspace_control_width(row, "Search");
     let guidance = if snapshot.unified_mode {
         format!(
-            "{} retained blocks in Unified mode. Right-click a command for actions, or use Previous/Next, Search, Ctrl+↑ and Shift+F10.",
+            "{} retained blocks in Unified mode. Click the left rail to select a command, hover a completed row for Copy / ⋮ actions, right-click for menu, or use Previous/Next, Search, Ctrl+↑ and Shift+F10.",
             snapshot.completed_count
         )
     } else {
@@ -3304,33 +3304,67 @@ fn draw_block_workspace(
         {
             action = Some(BlockWorkspaceAction::Target(Target::CopyBlocks));
         }
-        if inner.width() >= 560.0
-            && fits(
-                row,
-                if snapshot.bookmarked {
-                    "★ Saved"
-                } else {
-                    "☆ Save"
-                },
-            )
-            && block_workspace_control(
-                row,
-                focus,
-                if snapshot.bookmarked {
-                    "★ Saved"
-                } else {
-                    "☆ Save"
-                },
-                valid,
-                if snapshot.bookmarked {
-                    "Remove bookmark from active block (Ctrl+Shift+B)"
-                } else {
-                    "Bookmark active block (Ctrl+Shift+B)"
-                },
-            )
-            .clicked()
-        {
-            action = Some(BlockWorkspaceAction::Target(Target::ToggleBookmark));
+        let bookmark_label = if inner.width() >= 540.0 {
+            if snapshot.bookmarked {
+                "★ Saved"
+            } else {
+                "☆ Save"
+            }
+        } else if snapshot.bookmarked {
+            "★"
+        } else {
+            "☆"
+        };
+        let bookmark_tip = if snapshot.bookmarked {
+            "Remove bookmark from active block (Ctrl+Shift+B)"
+        } else {
+            "Bookmark active block (Ctrl+Shift+B)"
+        };
+        if fits(row, bookmark_label) {
+            let bookmark_response = if snapshot.bookmarked && valid {
+                let amber = egui::Color32::from_rgb(245, 194, 108);
+                let btn =
+                    egui::Button::new(egui::RichText::new(bookmark_label).strong().color(amber))
+                        .truncate()
+                        .fill(amber.gamma_multiply(0.16))
+                        .stroke(egui::Stroke::new(1.0, amber.gamma_multiply(0.55)))
+                        .min_size(egui::vec2(0.0, BLOCK_WORKSPACE_ROW_HEIGHT));
+                let response = row
+                    .push_id("block-workspace-bookmark", |ui| ui.add_enabled(true, btn))
+                    .inner;
+                row.ctx().accesskit_node_builder(response.id, |node| {
+                    node.set_label("Remove bookmark");
+                });
+                focus.controls.push(response.id);
+                if response.enabled() {
+                    focus.control_rects.push(response.rect);
+                }
+                response.on_hover_text(bookmark_tip)
+            } else {
+                let response = row
+                    .push_id("block-workspace-bookmark", |ui| {
+                        let btn = egui::Button::new(bookmark_label)
+                            .truncate()
+                            .min_size(egui::vec2(0.0, BLOCK_WORKSPACE_ROW_HEIGHT));
+                        ui.add_enabled(valid, btn)
+                    })
+                    .inner;
+                row.ctx().accesskit_node_builder(response.id, |node| {
+                    node.set_label(if snapshot.bookmarked {
+                        "Remove bookmark"
+                    } else {
+                        "Bookmark block"
+                    });
+                });
+                focus.controls.push(response.id);
+                if response.enabled() {
+                    focus.control_rects.push(response.rect);
+                }
+                response.on_hover_text(bookmark_tip)
+            };
+            if bookmark_response.clicked() {
+                action = Some(BlockWorkspaceAction::Target(Target::ToggleBookmark));
+            }
         }
         if inner.width() >= 650.0
             && fits(row, "Deselect")
@@ -3339,7 +3373,7 @@ fn draw_block_workspace(
                 focus,
                 "Deselect",
                 true,
-                "Clear block selection and return keyboard control to the terminal",
+                "Clear block selection and return keyboard control to the terminal (Esc)",
             )
             .clicked()
         {
@@ -3363,11 +3397,26 @@ fn draw_block_workspace(
             }
         }
     }
-    if (snapshot.in_history || selected) && inner.width() >= 480.0 {
-        let live_label = if snapshot.unseen_completed > 0 {
-            format!("Go live · {} new", snapshot.unseen_completed)
+    if snapshot.in_history || selected {
+        let live_label = if inner.width() >= 480.0 {
+            if snapshot.unseen_completed > 0 {
+                format!("↓ Go live · {} new", snapshot.unseen_completed)
+            } else {
+                "↓ Go live".to_owned()
+            }
+        } else if snapshot.unseen_completed > 0 {
+            format!("↓ {} new", snapshot.unseen_completed)
         } else {
-            "Go live".to_owned()
+            "↓ Live".to_owned()
+        };
+        let live_tip = if snapshot.unseen_completed > 0 {
+            format!(
+                "Jump to the newest output ({} new completions) and clear block selection. No command is run.",
+                snapshot.unseen_completed
+            )
+        } else {
+            "Return to the newest output and clear block selection (Esc). No command is run."
+                .to_owned()
         };
         if fits(row, &live_label) {
             let live_response = if snapshot.unseen_completed > 0 {
@@ -3394,17 +3443,22 @@ fn draw_block_workspace(
                 if response.enabled() {
                     focus.control_rects.push(response.rect);
                 }
-                response.on_hover_text(
-                    "Return to the newest output and clear block selection. No command is run.",
-                )
+                response.on_hover_text(&live_tip)
             } else {
-                block_workspace_control(
-                    row,
-                    focus,
-                    &live_label,
-                    true,
-                    "Return to the newest output and clear block selection. No command is run.",
-                )
+                let btn = egui::Button::new(egui::RichText::new(&live_label).color(accent))
+                    .truncate()
+                    .fill(accent.gamma_multiply(0.12))
+                    .stroke(egui::Stroke::new(1.0, accent.gamma_multiply(0.45)))
+                    .min_size(egui::vec2(0.0, BLOCK_WORKSPACE_ROW_HEIGHT));
+                let response = row.push_id("Go live", |ui| ui.add_enabled(true, btn)).inner;
+                row.ctx().accesskit_node_builder(response.id, |node| {
+                    node.set_label("Go live");
+                });
+                focus.controls.push(response.id);
+                if response.enabled() {
+                    focus.control_rects.push(response.rect);
+                }
+                response.on_hover_text(&live_tip)
             };
             if live_response.clicked() {
                 action = Some(BlockWorkspaceAction::Live);
@@ -3856,12 +3910,21 @@ fn block_search_bookmark_button(
 ) -> egui::Response {
     let response = ui.interact(rect, id, egui::Sense::click());
     let visuals = ui.style().interact_selectable(&response, bookmarked);
+    let star_color = if bookmarked {
+        egui::Color32::from_rgb(245, 194, 108)
+    } else {
+        visuals.text_color()
+    };
+    if bookmarked && response.hovered() {
+        ui.painter()
+            .rect_filled(rect, 3.0, star_color.gamma_multiply(0.16));
+    }
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         if bookmarked { "★" } else { "☆" },
         egui::TextStyle::Button.resolve(ui.style()),
-        visuals.text_color(),
+        star_color,
     );
     if response.has_focus() {
         ui.painter()
@@ -12172,6 +12235,73 @@ mod tests {
             block_workspace_status_tone(&waiting),
             BlockWorkspaceStatusTone::PausedWaiting
         );
+    }
+
+    #[test]
+    fn block_workspace_compact_bookmark_and_go_live_fit_narrow_and_wide_panes() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let bindings = crate::keybindings::KeyBindings::default_bindings();
+        let accent = egui::Color32::from_rgb(120, 180, 255);
+        for (width, bookmarked, unseen) in [
+            (420.0_f32, true, 2usize),
+            (420.0_f32, false, 0usize),
+            (900.0_f32, true, 3usize),
+        ] {
+            let mut focus = BlockWorkspaceFocus::default();
+            let snapshot = BlockWorkspaceSnapshot {
+                completed_count: 5,
+                selected_count: 1,
+                active_record_id: Some("cmd-5".to_owned()),
+                status: "OK · 12ms".to_owned(),
+                bookmarked,
+                in_history: true,
+                unseen_completed: unseen,
+                has_prompt_marks: true,
+                unified_mode: true,
+                ..Default::default()
+            };
+            let output = run_frame(&ctx, egui::RawInput::default(), |ui| {
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(width, BLOCK_WORKSPACE_HEIGHT),
+                    egui::Sense::hover(),
+                );
+                let _ = draw_block_workspace(
+                    ui,
+                    rect,
+                    &snapshot,
+                    &mut focus,
+                    &bindings,
+                    accent,
+                    crate::config::DEFAULT_FONT_SIZE,
+                );
+                for control_rect in &focus.control_rects {
+                    assert!(
+                        control_rect.right() <= rect.right() + 0.5,
+                        "control {control_rect:?} overflowed bar {rect:?} at width {width}"
+                    );
+                }
+            });
+            let tree = output.platform_output.accesskit_update.unwrap();
+            let expected_bookmark_label = if bookmarked {
+                "Remove bookmark"
+            } else {
+                "Bookmark block"
+            };
+            assert!(
+                tree.nodes.iter().any(|(_, node)| {
+                    node.role() == egui::accesskit::Role::Button
+                        && node.label() == Some(expected_bookmark_label)
+                }),
+                "bookmark button ({expected_bookmark_label}) should remain accessible at width {width}"
+            );
+            assert!(
+                tree.nodes.iter().any(|(_, node)| {
+                    node.role() == egui::accesskit::Role::Button && node.label() == Some("Go live")
+                }),
+                "Go live button should remain accessible at width {width}"
+            );
+        }
     }
 
     #[test]

@@ -1277,6 +1277,76 @@ fn unified_bookmark_y(rect: egui::Rect, preferred: f32) -> Option<f32> {
     (min <= max).then(|| preferred.clamp(min, max))
 }
 
+/// Compute `(center, dot_radius, halo_radius)` for a Unified left-rail
+/// bookmark indicator so neither the dot nor its halo ever intrudes into
+/// column-0 terminal cells (`content_left`).
+fn unified_rail_bookmark_indicator(
+    rail_rect: egui::Rect,
+    content_left: f32,
+    y: f32,
+) -> Option<(egui::Pos2, f32, f32)> {
+    let max_right = content_left - 0.5;
+    let rail_left = rail_rect.left().max(0.0);
+    let available = max_right - rail_left;
+    if !available.is_finite() || available < 2.0 {
+        return None;
+    }
+    let dot_radius = (available * 0.42).clamp(1.25, 2.25);
+    let cx = rail_rect
+        .center()
+        .x
+        .clamp(rail_left + dot_radius, max_right - dot_radius);
+    let clearance = (max_right - cx).min(cx).max(dot_radius);
+    let halo_radius = (dot_radius + 1.0).min(clearance);
+    Some((egui::pos2(cx, y), dot_radius, halo_radius))
+}
+
+/// Guard Unified left-rail click-to-select and hover cues strictly to the
+/// left-gutter lane (`x < content_rect.left()`), never competing with column-0
+/// native text selection, drag selection, alt-screen, or app mouse reporting.
+fn unified_rail_hit_allowed(
+    interaction_enabled: bool,
+    mouse_enabled: bool,
+    alt_screen: bool,
+    dragging: bool,
+    pos: egui::Pos2,
+    content_rect: egui::Rect,
+) -> bool {
+    interaction_enabled
+        && !mouse_enabled
+        && !alt_screen
+        && !dragging
+        && pos.x >= (content_rect.left() - 6.0).max(0.0)
+        && pos.x < content_rect.left()
+        && pos.y >= content_rect.top()
+        && pos.y <= content_rect.bottom()
+}
+
+/// Keep semantic outcome badges legible on Ember's dark glass context-menu
+/// surface even when a light terminal theme uses dark ANSI ink colors.
+fn popup_readable_outcome_color(
+    color: Color32,
+    outcome: crate::block_mode::BlockOutcome,
+) -> Color32 {
+    let luminance = 0.2126 * f32::from(color.r())
+        + 0.7152 * f32::from(color.g())
+        + 0.0722 * f32::from(color.b());
+    if luminance >= 115.0 {
+        color
+    } else {
+        match outcome {
+            crate::block_mode::BlockOutcome::Success => Color32::from_rgb(88, 214, 152),
+            crate::block_mode::BlockOutcome::Failed(_) => Color32::from_rgb(245, 118, 128),
+            crate::block_mode::BlockOutcome::Unknown => Color32::from_rgb(245, 194, 108),
+            crate::block_mode::BlockOutcome::Prompt
+            | crate::block_mode::BlockOutcome::Running
+            | crate::block_mode::BlockOutcome::Background => {
+                crate::glass_shell::rgba(crate::glass_shell::token::ACCENT_TOP)
+            }
+        }
+    }
+}
+
 fn projected_span_edge_flags(
     prompt: Option<DisplayPoint>,
     next_prompt: Option<DisplayPoint>,
@@ -4981,10 +5051,44 @@ impl TerminalRenderer {
                         clicked.start_mark_seen,
                         clicked.completion_provenance,
                     ) {
-                        ui.colored_label(
+                        let badge_color = popup_readable_outcome_color(
                             self.block_outcome_color(clicked_outcome),
-                            block_badge_display_text(&badge),
+                            clicked_outcome,
                         );
+                        ui.horizontal_wrapped(|ui| {
+                            egui::Frame::new()
+                                .fill(badge_color.gamma_multiply(0.16))
+                                .stroke(egui::Stroke::new(1.0, badge_color.gamma_multiply(0.45)))
+                                .corner_radius(egui::CornerRadius::same(99))
+                                .inner_margin(egui::Margin::symmetric(7, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(block_badge_display_text(&badge))
+                                            .small()
+                                            .strong()
+                                            .color(badge_color),
+                                    );
+                                });
+                            if bookmarked {
+                                let amber = Color32::from_rgb(245, 194, 108);
+                                egui::Frame::new()
+                                    .fill(amber.gamma_multiply(0.16))
+                                    .stroke(egui::Stroke::new(1.0, amber.gamma_multiply(0.48)))
+                                    .corner_radius(egui::CornerRadius::same(99))
+                                    .inner_margin(egui::Margin::symmetric(7, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new("★ Bookmarked")
+                                                .small()
+                                                .strong()
+                                                .color(amber),
+                                        );
+                                    });
+                            }
+                        });
+                    } else if bookmarked {
+                        let amber = Color32::from_rgb(245, 194, 108);
+                        ui.colored_label(amber, "★ Bookmarked");
                     }
                     if let Some(cwd) = clicked.cwd.as_deref() {
                         ui.label(egui::RichText::new(cwd).small().weak());
@@ -5001,10 +5105,11 @@ impl TerminalRenderer {
                     ui.separator();
                     ui.label(egui::RichText::new("COPY & SHARE").small().weak());
                     if let Some(detail) = lifecycle_warning {
-                        ui.colored_label(
+                        let warn_color = popup_readable_outcome_color(
                             self.block_outcome_color(crate::block_mode::BlockOutcome::Unknown),
-                            detail,
+                            crate::block_mode::BlockOutcome::Unknown,
                         );
+                        ui.colored_label(warn_color, detail);
                         ui.separator();
                     }
                     if crate::block_mode::eva_failure_record(clicked)
@@ -5802,6 +5907,7 @@ impl TerminalRenderer {
         char_width: f32,
         line_height: f32,
         interaction_enabled: bool,
+        rail_interactive: bool,
         pointer_hover: Option<egui::Pos2>,
     ) {
         use crate::block_mode::{self, BlockOutcome};
@@ -5813,6 +5919,7 @@ impl TerminalRenderer {
         let viewport_rows = grid.len();
         let fg = self.theme.terminal_foreground();
         let accent = self.block_accent_color();
+        let amber = crate::theme::Theme::rgb_to_color32(self.theme.terminal.ansi_colors[3]);
         let panel_bg = self.theme.ui.panel_bg;
 
         for entry in entries {
@@ -5823,19 +5930,29 @@ impl TerminalRenderer {
             };
             let (top_y, _) = self.canvas_row_span(content_rect, entry.span.first_row, line_height);
             let status = self.block_outcome_color(entry.outcome);
-            let rail_color = if entry.active || entry.selected {
+            let rail_hovered = rail_interactive
+                && !entry.live
+                && pointer_hover.is_some_and(|pos| {
+                    pos.x >= (content_rect.left() - 6.0).max(0.0)
+                        && pos.x < content_rect.left()
+                        && pos.y >= rect.top()
+                        && pos.y <= rect.bottom()
+                });
+            let rail_color = if entry.active || entry.selected || rail_hovered {
                 accent
             } else {
                 status
             };
             let rail_width = if entry.active {
                 3.5
+            } else if rail_hovered {
+                3.5
             } else if entry.selected || entry.live {
                 3.0
             } else {
                 2.5
             };
-            let rail_alpha = if entry.active || entry.live {
+            let rail_alpha = if entry.active || entry.live || rail_hovered {
                 255
             } else if entry.selected {
                 235
@@ -5847,13 +5964,30 @@ impl TerminalRenderer {
                 165
             };
             let rail_left = (content_rect.left() - rail_width - 1.5).max(content_rect.left() - 6.0);
+            let rail_right = (rail_left + rail_width).min(content_rect.left() - 0.5);
             let rail_rect = egui::Rect::from_min_max(
                 egui::pos2(rail_left, rect.top() + 1.0),
                 egui::pos2(
-                    rail_left + rail_width,
+                    rail_right.max(rail_left + 1.0),
                     (rect.bottom() - 1.0).max(rect.top() + 2.0),
                 ),
             );
+            if rail_hovered {
+                let glow_rect = egui::Rect::from_min_max(
+                    egui::pos2((rail_rect.left() - 1.0).max(0.0), rail_rect.top()),
+                    egui::pos2(
+                        (rail_rect.right() + 0.5).min(content_rect.left() - 0.5),
+                        rail_rect.bottom(),
+                    ),
+                );
+                if glow_rect.width() > 0.0 {
+                    painter.rect_filled(
+                        glow_rect,
+                        egui::CornerRadius::same(2),
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 64),
+                    );
+                }
+            }
             painter.rect_filled(
                 rail_rect,
                 egui::CornerRadius::same(2),
@@ -5866,27 +6000,34 @@ impl TerminalRenderer {
             );
 
             if entry.active && matches!(entry.outcome, BlockOutcome::Failed(_)) {
-                let inner_err = egui::Rect::from_min_max(
-                    egui::pos2(rail_rect.right(), rect.top() + 1.0),
-                    egui::pos2(
-                        rail_rect.right() + 1.5,
-                        (rect.bottom() - 1.0).max(rect.top() + 2.0),
-                    ),
-                );
-                painter.rect_filled(
-                    inner_err,
-                    0.0,
-                    Color32::from_rgba_unmultiplied(status.r(), status.g(), status.b(), 230),
-                );
+                let err_right = (rail_rect.right() + 1.5).min(content_rect.left() - 0.25);
+                if err_right > rail_rect.right() {
+                    let inner_err = egui::Rect::from_min_max(
+                        egui::pos2(rail_rect.right(), rect.top() + 1.0),
+                        egui::pos2(err_right, (rect.bottom() - 1.0).max(rect.top() + 2.0)),
+                    );
+                    painter.rect_filled(
+                        inner_err,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(status.r(), status.g(), status.b(), 230),
+                    );
+                }
             }
 
-            if entry.span.starts_in_viewport && entry.span.first_row > 0 {
+            let show_top_hairline = entry.span.starts_in_viewport
+                && (entry.span.first_row > 0
+                    || entry.active
+                    || entry.selected
+                    || (entry.hovered && !entry.live));
+            if show_top_hairline {
                 let divider_color = if entry.active {
-                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 140)
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 145)
                 } else if entry.selected {
                     Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 95)
                 } else if matches!(entry.outcome, BlockOutcome::Failed(_)) {
                     Color32::from_rgba_unmultiplied(status.r(), status.g(), status.b(), 90)
+                } else if entry.hovered && !entry.live {
+                    Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 64)
                 } else {
                     Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 34)
                 };
@@ -5897,28 +6038,50 @@ impl TerminalRenderer {
                 );
             }
 
-            if entry.active || entry.selected {
-                let edge_alpha = if entry.active { 125 } else { 70 };
+            let show_bottom_hairline = entry.span.ends_in_viewport
+                && (entry.active || entry.selected || (entry.hovered && !entry.live));
+            if show_bottom_hairline {
+                let bottom_color = if entry.active {
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 125)
+                } else if entry.selected {
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 70)
+                } else {
+                    Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 54)
+                };
                 painter.hline(
                     rect.left()..=rect.right(),
                     rect.bottom(),
-                    egui::Stroke::new(
-                        1.0,
-                        Color32::from_rgba_unmultiplied(
-                            accent.r(),
-                            accent.g(),
-                            accent.b(),
-                            edge_alpha,
-                        ),
-                    ),
+                    egui::Stroke::new(1.0, bottom_color),
                 );
             }
 
             if entry.bookmarked && entry.span.starts_in_viewport {
                 if let Some(y) = unified_bookmark_y(rect, top_y + line_height * 0.5) {
-                    let center = egui::pos2(rail_rect.center().x, y);
-                    painter.circle_filled(center, 2.5, accent);
-                    painter.circle_stroke(center, 2.5, egui::Stroke::new(0.8, fg));
+                    if let Some((center, dot_radius, halo_radius)) =
+                        unified_rail_bookmark_indicator(rail_rect, content_rect.left(), y)
+                    {
+                        if halo_radius > dot_radius {
+                            painter.circle_filled(
+                                center,
+                                halo_radius,
+                                Color32::from_rgba_unmultiplied(
+                                    amber.r(),
+                                    amber.g(),
+                                    amber.b(),
+                                    64,
+                                ),
+                            );
+                        }
+                        painter.circle_filled(center, dot_radius, amber);
+                        painter.circle_stroke(
+                            center,
+                            dot_radius,
+                            egui::Stroke::new(
+                                0.75,
+                                Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 185),
+                            ),
+                        );
+                    }
                 }
             }
 
@@ -6945,7 +7108,16 @@ impl TerminalRenderer {
             .map(|(entry, header)| (entry.id.clone(), header))
         });
         let unified_rail_hit = click_pos
-            .filter(|pos| pos.x < content_rect.left())
+            .filter(|pos| {
+                unified_rail_hit_allowed(
+                    interaction_enabled,
+                    mouse_enabled,
+                    terminal.is_alt_buffer_active(),
+                    response.dragged(),
+                    *pos,
+                    content_rect,
+                )
+            })
             .and_then(|pos| {
                 self.unified_block_at_position(
                     unified_chrome.as_deref()?,
@@ -7000,22 +7172,19 @@ impl TerminalRenderer {
             response.clone().on_hover_text(
                 "Select block to show Actions above · Right-click for menu · Ctrl+↑ selects the previous block · Shift+F10 opens its full menu",
             );
-        } else if interaction_enabled
-            && pointer_hover.is_some_and(|pos| {
-                pos.x >= (content_rect.left() - 6.0).max(0.0)
-                    && pos.x < content_rect.left()
-                    && unified_chrome.as_deref().is_some_and(|entries| {
-                        self.unified_block_at_position(
-                            entries,
-                            pos,
-                            content_rect,
-                            line_height,
-                            rows,
-                        )
-                        .is_some()
-                    })
+        } else if pointer_hover.is_some_and(|pos| {
+            unified_rail_hit_allowed(
+                interaction_enabled,
+                mouse_enabled,
+                terminal.is_alt_buffer_active(),
+                response.dragged(),
+                pos,
+                content_rect,
+            ) && unified_chrome.as_deref().is_some_and(|entries| {
+                self.unified_block_at_position(entries, pos, content_rect, line_height, rows)
+                    .is_some()
             })
-        {
+        }) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             response.clone().on_hover_text(
                 "Click rail to select block (Shift-click extends) · Right-click anywhere in command for actions · Shift+F10 opens menu",
@@ -7923,6 +8092,10 @@ impl TerminalRenderer {
                 );
             }
         } else if let Some(entries) = &unified_chrome {
+            let rail_interactive = interaction_enabled
+                && !mouse_enabled
+                && !terminal.is_alt_buffer_active()
+                && !response.dragged();
             self.draw_unified_chrome(
                 &history_painter,
                 terminal,
@@ -7932,6 +8105,7 @@ impl TerminalRenderer {
                 char_width,
                 line_height,
                 interaction_enabled,
+                rail_interactive,
                 pointer_hover,
             );
         }
@@ -16652,6 +16826,102 @@ mod transcript_canvas_tests {
         assert_eq!(two.len(), 2);
         assert!(two[0] < two[1]);
         assert!((0.0..=1.0).contains(&two[1]));
+    }
+
+    #[test]
+    fn unified_left_rail_bookmark_indicator_stays_strictly_clear_of_column_zero() {
+        for content_left in [4.0_f32, 6.0, 8.0, 16.0] {
+            for rail_width in [2.5_f32, 3.0, 3.5] {
+                let rail_left = (content_left - rail_width - 1.5).max(content_left - 6.0);
+                let rail_right = (rail_left + rail_width).min(content_left - 0.5);
+                let rail_rect = egui::Rect::from_min_max(
+                    egui::pos2(rail_left, 10.0),
+                    egui::pos2(rail_right.max(rail_left + 1.0), 40.0),
+                );
+                let (center, dot_radius, halo_radius) =
+                    unified_rail_bookmark_indicator(rail_rect, content_left, 20.0)
+                        .expect("rail with >= 4px left padding should fit bookmark indicator");
+                assert!(
+                    center.x + dot_radius <= content_left - 0.5 + 1e-4,
+                    "dot must never cross column 0: center={center:?} dot={dot_radius} content_left={content_left}"
+                );
+                assert!(
+                    center.x + halo_radius <= content_left - 0.5 + 1e-4,
+                    "halo must never cross column 0: center={center:?} halo={halo_radius} content_left={content_left}"
+                );
+                assert!(center.x - dot_radius >= 0.0);
+            }
+        }
+        // Zero/tiny padding leaves no room left of column 0: fail closed.
+        let tight_rail = egui::Rect::from_min_max(egui::pos2(0.0, 10.0), egui::pos2(1.0, 40.0));
+        assert!(unified_rail_bookmark_indicator(tight_rail, 1.0, 20.0).is_none());
+
+        // Verify content_size() columns never change when toggling continuous_block.
+        let (mut renderer, _, _) = fixture(false);
+        let available = egui::vec2(640.0, 400.0);
+        renderer.block_mode = true;
+        renderer.continuous_block = false;
+        let block_dims = renderer.grid_dimensions(available);
+        renderer.continuous_block = true;
+        let unified_dims = renderer.grid_dimensions(available);
+        assert_eq!(block_dims, unified_dims);
+    }
+
+    #[test]
+    fn unified_rail_hit_guard_blocks_col0_mouse_reporting_alt_screen_and_drag() {
+        let content = egui::Rect::from_min_size(egui::pos2(20.0, 10.0), egui::vec2(360.0, 320.0));
+        let rail_pos = egui::pos2(16.0, 40.0);
+        let col0_pos = egui::pos2(20.0, 40.0);
+        let far_left = egui::pos2(10.0, 40.0);
+
+        assert!(unified_rail_hit_allowed(
+            true, false, false, false, rail_pos, content
+        ));
+        // Column 0 and interior cells belong to native text selection, never the rail.
+        assert!(!unified_rail_hit_allowed(
+            true, false, false, false, col0_pos, content
+        ));
+        assert!(!unified_rail_hit_allowed(
+            true, false, false, false, far_left, content
+        ));
+        // App mouse reporting, alt-screen, active drag, and disabled interaction all fail closed.
+        assert!(!unified_rail_hit_allowed(
+            true, true, false, false, rail_pos, content
+        ));
+        assert!(!unified_rail_hit_allowed(
+            true, false, true, false, rail_pos, content
+        ));
+        assert!(!unified_rail_hit_allowed(
+            true, false, false, true, rail_pos, content
+        ));
+        assert!(!unified_rail_hit_allowed(
+            false, false, false, false, rail_pos, content
+        ));
+    }
+
+    #[test]
+    fn popup_readable_outcome_color_lifts_dark_light_theme_inks_and_keeps_bright_hues() {
+        use crate::block_mode::BlockOutcome;
+        // Dark ANSI inks from light terminal themes are lifted for dark glass popup legibility.
+        let dark_green = Color32::from_rgb(0, 96, 32);
+        let dark_red = Color32::from_rgb(130, 16, 16);
+        let dark_amber = Color32::from_rgb(120, 75, 0);
+        let lifted_green = popup_readable_outcome_color(dark_green, BlockOutcome::Success);
+        let lifted_red = popup_readable_outcome_color(dark_red, BlockOutcome::Failed(1));
+        let lifted_amber = popup_readable_outcome_color(dark_amber, BlockOutcome::Unknown);
+        assert_ne!(lifted_green, dark_green);
+        assert_ne!(lifted_red, dark_red);
+        assert_ne!(lifted_amber, dark_amber);
+        assert!(f32::from(lifted_green.g()) > 180.0);
+        assert!(f32::from(lifted_red.r()) > 200.0);
+        assert!(f32::from(lifted_amber.r()) > 200.0);
+
+        // Already-bright dark-theme ANSI hues are preserved verbatim.
+        let bright_green = Color32::from_rgb(120, 230, 150);
+        assert_eq!(
+            popup_readable_outcome_color(bright_green, BlockOutcome::Success),
+            bright_green
+        );
     }
 
     #[test]
