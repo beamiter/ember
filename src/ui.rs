@@ -7840,6 +7840,65 @@ impl TerminalRenderer {
             );
         }
 
+        // Paint on the live grid after both CPU/GPU paths, outside the
+        // translated scroll slices. Never add the hints to a PTY snapshot.
+        if interaction_enabled
+            && focus_enabled
+            && terminal.is_alt_buffer_active()
+            && !terminal.is_cursor_visible()
+            && !terminal.vt.sync_output.active
+            && terminal.preedit_text.is_empty()
+            && !terminal.has_text_selection()
+            && !search_state.is_open
+            && !viewport.is_transformed()
+            && viewport.scroll_offset() == 0
+            && self.chat_native_owner.is_some()
+            && grid
+                .first()
+                .is_some_and(|row| row.iter().any(|cell| cell.character == '×'))
+        {
+            let additions = crate::codex_hints::hints(cols, rows, |row| {
+                grid[row]
+                    .iter()
+                    .map(|cell| {
+                        if cell.flags.concealed() || cell.flags.wide_continuation() {
+                            '�'
+                        } else {
+                            cell.character
+                        }
+                    })
+                    .collect()
+            });
+            if !additions.is_empty()
+                && self.chat_native_owner.is_some_and(|(pid, job)| {
+                    crate::codex_preview::foreground_codex(pid) == Some(job)
+                })
+            {
+                let ink = terminal
+                    .colors
+                    .foreground_override()
+                    .map(|(r, g, b)| Color32::from_rgb(r, g, b))
+                    .unwrap_or_else(|| self.theme.terminal_foreground());
+                let painter = painter.with_clip_rect(painter.clip_rect().intersect(content_rect));
+                for hint in additions {
+                    let (y, height) = self.canvas_row_span(content_rect, hint.row, line_height);
+                    for (offset, ch) in hint.text.chars().enumerate() {
+                        if ch != ' ' {
+                            let (x, width) =
+                                snapped_span(content_rect.left(), hint.col + offset, char_width);
+                            painter.text(
+                                egui::pos2(x + width * 0.5, y + height * 0.5),
+                                egui::Align2::CENTER_CENTER,
+                                ch,
+                                FontId::monospace(self.font_size),
+                                ink,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         // Foreground card chrome follows terminal text. Badge placement was
         // verified against blank cells; the stripe lives wholly in the
         // layout-owned gutter, so neither path covers a glyph.
@@ -10084,7 +10143,7 @@ mod tests {
                                     header_ui.allocate_exact_size(egui::vec2(header.width() + 400.0, header.height()), egui::Sense::hover());
                                 });
                                 assert_eq!(ui.available_width(), allocated.width(), "header intrinsic minima cannot widen the following native pane");
-                                let terminal_outer = shell::terminal_content_rect(allocated, layout.header.height);
+                                let terminal_outer = shell::terminal_content_rect(allocated, layout.header.height, layout.inspector.is_some());
                                 actual_native = Some(reference_terminal_rects_with_height(terminal_outer, true, true, layout.composer.height).0);
                             });
                     });
@@ -10094,7 +10153,7 @@ mod tests {
                         native.right(),
                         layout.inspector.unwrap().x
                             - shell::token::INSPECTOR_GAP
-                            - shell::token::TOOLBAR_INSET_RIGHT
+                            - shell::token::DOCKED_TERMINAL_INSET_RIGHT
                     );
                     let renderer = TerminalRenderer::new(
                         14.0,

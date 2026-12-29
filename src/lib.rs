@@ -18,6 +18,7 @@ use jterm_core::codex_preview;
     reason = "Gesture routing belongs to the native application"
 )]
 mod codex_document;
+mod codex_hints;
 mod codex_scroll;
 pub mod color;
 pub mod command_palette;

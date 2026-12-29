@@ -353,7 +353,8 @@ moving its text or covering Vim's separator/status rows.
 - Drag either sidebar's inner edge to resize navigation or the Agent/Context/Files
   inspector. Widths are saved after release and restored after window resize,
   hiding/showing panels, and restart. Double-click a grip to restore its adaptive
-  default; the terminal keeps a protected minimum reading width.
+  default. The inspector can shrink to 96 logical pixels or expand until the
+  terminal area reaches 128 logical pixels when docked.
 - Bounded PTY channels, parser-work adaptive budgets, viewport-only historical
   reflow and dirty-row GPU uploads
 - Crash-safe atomic state writes, bounded session restore, corrupt-snapshot

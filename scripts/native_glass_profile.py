@@ -85,7 +85,7 @@ def registration():
     names = ('TOPBAR_HEIGHT', 'MAIN_TOP', 'OUTER_LEFT', 'OUTER_RIGHT',
              'RAIL_WIDTH', 'NAVIGATION_WIDTH', 'RAIL_CENTER_GAP', 'INSPECTOR_WIDTH',
              'INSPECTOR_GAP', 'MAIN_BOTTOM_GAP', 'HEADER_HEIGHT',
-             'TERMINAL_INSET_LEFT', 'TERMINAL_INSET_RIGHT', 'TERMINAL_TOP_GAP',
+             'TERMINAL_INSET_LEFT', 'TERMINAL_INSET_RIGHT', 'DOCKED_TERMINAL_INSET_RIGHT', 'TERMINAL_TOP_GAP',
              'TERMINAL_FOOTER_GAP', 'TOOLBAR_HEIGHT', 'INSPECTOR_DRAWER_BREAKPOINT',
              'SHORT_HEIGHT', 'SHORT_HEADER_HEIGHT', 'SHORT_BOTTOM_GAP',
              'TOOL_BUTTON_HEIGHT')
@@ -93,7 +93,7 @@ def registration():
     adapter_tokens = {name: float(value) for name, value in re.findall(
         r'^pub const (\w+): f32 = ([0-9.]+);$', adapter, re.M)}
     adapter_names = ('NAVIGATION_MIN_WIDTH', 'INSPECTOR_MIN_WIDTH',
-                     'CENTER_MIN_WIDTH', 'MODE_CONTROL_MIN_WIDTH', 'COMPOSER_CONTROL_BOTTOM',
+                     'CENTER_MIN_WIDTH', 'DOCKED_CENTER_MIN_WIDTH', 'MODE_CONTROL_MIN_WIDTH', 'COMPOSER_CONTROL_BOTTOM',
                      'EVA_CONTROL_RESERVE')
     for name in adapter_names:
         if name not in adapter_tokens:
@@ -126,7 +126,8 @@ def layout(owned):
     rail, nav = t['RAIL_WIDTH'], t['NAVIGATION_WIDTH']
     docked = width >= t['INSPECTOR_DRAWER_BREAKPOINT']
     available = max(0, width - t['OUTER_LEFT'] - rail
-                    - t['OUTER_RIGHT'] - t['CENTER_MIN_WIDTH'] - (t['INSPECTOR_GAP'] if docked else 0))
+                    - t['OUTER_RIGHT'] - t['DOCKED_CENTER_MIN_WIDTH' if docked else 'CENTER_MIN_WIDTH']
+                    - (t['INSPECTOR_GAP'] if docked else 0))
     if available < t['NAVIGATION_MIN_WIDTH'] + (t['INSPECTOR_MIN_WIDTH'] if docked else 0):
         nav = 0
     else:
@@ -152,7 +153,7 @@ def layout(owned):
     # This fixed input+output domain never follows an OCR word.
     body_y = t['MAIN_TOP'] + header + t['TERMINAL_TOP_GAP']
     body = rect(x + t['TERMINAL_INSET_LEFT'], body_y,
-                right - x - t['TERMINAL_INSET_LEFT'] - t['TERMINAL_INSET_RIGHT'],
+                right - x - t['TERMINAL_INSET_LEFT'] - t['DOCKED_TERMINAL_INSET_RIGHT' if docked else 'TERMINAL_INSET_RIGHT'],
                 bottom - t['COMPOSER_CONTROL_BOTTOM'] - t['TOOL_BUTTON_HEIGHT'] - body_y)
     terminal = dict(body, height=bottom - t['TOOLBAR_HEIGHT'] - t['TERMINAL_FOOTER_GAP'] - body_y)
     if terminal['height'] <= 0:

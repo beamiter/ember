@@ -1106,7 +1106,7 @@ impl Config {
                 "inspector_width",
                 &mut self.inspector_width,
                 crate::glass_shell::INSPECTOR_MIN_WIDTH,
-                crate::glass_shell::INSPECTOR_MAX_WIDTH,
+                f32::MAX,
             ),
         ] {
             if let Some(value) = *preference {
@@ -1649,10 +1649,8 @@ mod tests {
         config.inspector_width = Some(9999.0);
         assert!(!config.normalize().is_empty());
         assert_eq!(config.sidebar_width, None);
-        assert_eq!(
-            config.inspector_width,
-            Some(crate::glass_shell::INSPECTOR_MAX_WIDTH)
-        );
+        // The window clamps the actual allocation without rewriting the preference.
+        assert_eq!(config.inspector_width, Some(9999.0));
     }
 
     #[test]

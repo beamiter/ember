@@ -177,14 +177,23 @@ pub fn center_panel_margin(layout: &Layout) -> egui::Margin {
 }
 
 /// The native pane consumes the center after the header and profile insets.
-pub fn terminal_content_rect(center: EguiRect, header_height: f32) -> EguiRect {
+pub fn terminal_content_rect(
+    center: EguiRect,
+    header_height: f32,
+    inspector_open: bool,
+) -> EguiRect {
+    let right = if inspector_open {
+        token::DOCKED_TERMINAL_INSET_RIGHT
+    } else {
+        token::TERMINAL_INSET_RIGHT
+    };
     EguiRect::from_min_max(
         center.min
             + egui::vec2(
-                token::TOOLBAR_INSET_LEFT,
+                token::TERMINAL_INSET_LEFT,
                 header_height + token::TERMINAL_TOP_GAP,
             ),
-        center.max - egui::vec2(token::TOOLBAR_INSET_RIGHT, 0.0),
+        center.max - egui::vec2(right, 0.0),
     )
 }
 
@@ -293,9 +302,11 @@ pub fn chrome_control_height(font_size: f32) -> f32 {
 
 pub const NAVIGATION_MIN_WIDTH: f32 = 240.0;
 pub const NAVIGATION_MAX_WIDTH: f32 = 360.0;
-pub const INSPECTOR_MIN_WIDTH: f32 = 260.0;
-pub const INSPECTOR_MAX_WIDTH: f32 = 520.0;
+pub const INSPECTOR_MIN_WIDTH: f32 = 96.0;
 pub const CENTER_MIN_WIDTH: f32 = 300.0;
+// Allow the reader to take most of a wide window without changing when the
+// left navigation collapses in a narrow window.
+pub const DOCKED_CENTER_MIN_WIDTH: f32 = 128.0;
 const NAVIGATION_RESIZE_HANDLE_WIDTH: f32 = 2.0;
 
 /// Requested widths remain independent of responsive effective allocation.
@@ -316,7 +327,7 @@ impl SidebarWidths {
         self.inspector
             .filter(|value| value.is_finite())
             .unwrap_or(INSPECTOR_WIDTH)
-            .clamp(INSPECTOR_MIN_WIDTH, INSPECTOR_MAX_WIDTH)
+            .max(INSPECTOR_MIN_WIDTH)
     }
 }
 
@@ -371,11 +382,10 @@ impl Layout {
             - token::OUTER_LEFT
             - rail
             - token::OUTER_RIGHT
-            - CENTER_MIN_WIDTH
             - if docked_inspector {
-                token::INSPECTOR_GAP
+                DOCKED_CENTER_MIN_WIDTH + token::INSPECTOR_GAP
             } else {
-                0.0
+                CENTER_MIN_WIDTH
             })
         .max(0.0);
         let navigation_visible = navigation_open
@@ -588,13 +598,10 @@ pub fn sidebar_resize_handles(
         }
     }
     if let Some(inspector) = layout.inspector {
-        let x = inspector.x - token::INSPECTOR_GAP / 2.0;
+        let left = inspector.x - token::INSPECTOR_GAP;
         let rect = EguiRect::from_min_max(
-            egui::pos2(x - token::INSPECTOR_GAP.min(8.0) / 2.0, inspector.y + 18.0),
-            egui::pos2(
-                x + token::INSPECTOR_GAP.min(8.0) / 2.0,
-                inspector.y + inspector.height - 18.0,
-            ),
+            egui::pos2(left, inspector.y + 18.0),
+            egui::pos2(left + 8.0, inspector.y + inspector.height - 18.0),
         );
         if rect.is_positive() {
             handles.push((SidebarEdge::Inspector, rect, inspector.width));
@@ -632,11 +639,22 @@ impl SidebarResizeState {
             edited_edge: None,
         };
         let (down, released, focused, position, press_origin) = ctx.input(|input| {
+            // A later hover move may arrive in the same frame as the release.
+            // Commit the width at mouse-up, before the pointer moved away.
+            let release = input.events.iter().rev().find_map(|event| match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } => Some(*pos),
+                _ => None,
+            });
             (
                 input.pointer.primary_down(),
-                input.pointer.button_released(egui::PointerButton::Primary),
+                release.is_some(),
                 input.viewport().focused.unwrap_or(true),
-                input.pointer.latest_pos(),
+                release.or_else(|| input.pointer.latest_pos()),
                 input.pointer.press_origin(),
             )
         });
@@ -706,7 +724,12 @@ impl SidebarResizeState {
                                     - token::OUTER_RIGHT)
                                     .max(0.0)
                             } else {
-                                effective_width + (layout.center.width - CENTER_MIN_WIDTH).max(0.0)
+                                let reserve = if layout.inspector.is_some() {
+                                    DOCKED_CENTER_MIN_WIDTH
+                                } else {
+                                    CENTER_MIN_WIDTH
+                                };
+                                effective_width + (layout.center.width - reserve).max(0.0)
                             },
                             original: *widths,
                         });
@@ -754,7 +777,7 @@ impl SidebarResizeState {
                         ),
                         SidebarEdge::Inspector => (gesture.effective_width - delta).clamp(
                             INSPECTOR_MIN_WIDTH.min(gesture.available_width),
-                            INSPECTOR_MAX_WIDTH.min(gesture.available_width),
+                            gesture.available_width,
                         ),
                     };
                     match gesture.edge {
@@ -788,6 +811,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inspector_width_follows_window_budget_beyond_the_previous_cap() {
+        for requested in [96.0, 180.0, 900.0, 1600.0] {
+            let widths = SidebarWidths {
+                navigation: None,
+                inspector: Some(requested),
+            };
+            let wide = Layout::with_sidebar_widths(2400.0, 850.0, widths);
+            assert_eq!(wide.inspector.unwrap().width, requested);
+            let narrow = Layout::with_sidebar_widths(1180.0, 850.0, widths);
+            assert!(narrow.center.width >= DOCKED_CENTER_MIN_WIDTH);
+            assert!(narrow.inspector.unwrap().width <= requested);
+            assert_eq!(
+                Layout::with_sidebar_widths(2400.0, 850.0, widths)
+                    .inspector
+                    .unwrap()
+                    .width,
+                requested
+            );
+        }
+    }
+
+    #[test]
     fn narrow_alternate_screen_recovers_navigation_width_and_restores_the_dock() {
         let layout = |width, alternate, requested| {
             let dock = Layout::for_size(width, 615.0);
@@ -804,6 +849,7 @@ mod tests {
                     egui::vec2(layout.center.width, layout.center.height),
                 ),
                 layout.header.height,
+                layout.inspector.is_some(),
             )
         };
         let main = layout(775.0, false, true);
@@ -859,14 +905,14 @@ mod tests {
         };
         for width in [1612.0, 1180.0, 1000.0, 800.0, 1612.0] {
             let layout = Layout::with_sidebar_widths(width, 850.0, requested);
-            assert!(layout.center.width >= CENTER_MIN_WIDTH - 0.01);
+            assert!(layout.center.width >= DOCKED_CENTER_MIN_WIDTH - 0.01);
             if let Some(nav) = layout.navigation {
                 assert!((NAVIGATION_MIN_WIDTH..=NAVIGATION_MAX_WIDTH).contains(&nav.width));
                 assert_eq!(nav.x, layout.rail.x + layout.rail.width);
                 assert_eq!(nav.x + nav.width, layout.center.x);
             }
             if let Some(inspector) = layout.inspector {
-                assert!((INSPECTOR_MIN_WIDTH..=INSPECTOR_MAX_WIDTH).contains(&inspector.width));
+                assert!(inspector.width >= INSPECTOR_MIN_WIDTH && inspector.width <= width);
                 assert!(layout.center.x + layout.center.width < inspector.x);
             }
             for (_, grip, _) in sidebar_resize_handles(layout, None) {
@@ -956,7 +1002,15 @@ mod tests {
                 &mut state,
                 &mut widths,
                 size,
-                vec![pointer_button(end, false)],
+                // Fast pointer movement after release can share its frame.
+                vec![pointer_button(end, false), egui::Event::PointerMoved(start)],
+            );
+            assert_eq!(
+                match edge {
+                    SidebarEdge::Navigation => widths.navigation,
+                    SidebarEdge::Inspector => widths.inspector,
+                },
+                Some(chosen)
             );
             assert!(released.pointer_claimed && released.persist);
             assert_eq!(released.edited_edge, Some(edge));

@@ -16,6 +16,7 @@ pub const NAVIGATION_BOTTOM_GAP: f32 = 0.0;
 pub const HEADER_HEIGHT: f32 = 49.0;
 pub const TERMINAL_INSET_LEFT: f32 = 10.0;
 pub const TERMINAL_INSET_RIGHT: f32 = 10.0;
+pub const DOCKED_TERMINAL_INSET_RIGHT: f32 = 2.0;
 pub const TERMINAL_TOP_GAP: f32 = 10.0;
 pub const TERMINAL_FOOTER_GAP: f32 = 8.0;
 pub const TOOLBAR_INSET_LEFT: f32 = 10.0;

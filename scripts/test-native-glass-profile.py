@@ -38,16 +38,16 @@ class GlassProfileTests(unittest.TestCase):
         p = g.layout(dict(x=0,y=0,width=1612,height=976))
         self.assertEqual(p['header'], dict(x=0,y=0,width=1612,height=42))
         self.assertEqual(p['center'], dict(x=328,y=91,width=994,height=875))
-        self.assertEqual(p['terminal'], dict(x=338,y=101,width=974,height=821))
-        self.assertEqual(p['native_body'], dict(x=338,y=101,width=974,height=834))
+        self.assertEqual(p['terminal'], dict(x=338,y=101,width=982,height=821))
+        self.assertEqual(p['native_body'], dict(x=338,y=101,width=982,height=834))
         self.assertEqual(p['native_body']['y']+p['native_body']['height'],935)
 
     def test_revision3_domains_register_native_rows_and_columns_at_the_same_cell_size(self):
         current = g.layout(dict(x=0,y=0,width=1612,height=976))['terminal']
         previous = dict(width=859,height=648)
         # Compare real observation space at unchanged 8px columns/18px rows.
-        self.assertEqual((current['width']//8, current['height']//18), (121, 45))
-        self.assertEqual(current['width']//8 - previous['width']//8, 14)
+        self.assertEqual((current['width']//8, current['height']//18), (122, 45))
+        self.assertEqual(current['width']//8 - previous['width']//8, 15)
         self.assertEqual(current['height']//18 - previous['height']//18, 9)
 
     def test_compact_mode_slots_keep_touch_targets_inside_the_topbar(self):

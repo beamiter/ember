@@ -491,6 +491,7 @@ impl TerminalApp {
                 egui::vec2(layout.center.width, layout.center.height),
             ),
             layout.header.height,
+            layout.inspector.is_some(),
         );
         let (columns, _) = self.renderer.grid_dimensions(content.size());
         (inspector.width >= 320.0 && columns >= 80).then_some(layout)
@@ -1888,7 +1889,7 @@ impl TerminalApp {
             return;
         }
         let frame = egui::Frame::NONE.inner_margin(egui::Margin {
-            left: 10 + shell::token::INSPECTOR_GAP as i8,
+            left: 2 + shell::token::INSPECTOR_GAP as i8,
             right: 10 + shell::token::OUTER_RIGHT as i8,
             top: 10,
             bottom: shell::token::MAIN_BOTTOM_GAP as i8,

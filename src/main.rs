@@ -18,6 +18,7 @@ mod codex_gui;
 mod codex_ide_panel;
 use jterm_core::codex_preview;
 mod codex_document;
+mod codex_hints;
 mod codex_scroll;
 mod color;
 mod command_correction;
@@ -4780,7 +4781,7 @@ impl TerminalApp {
         };
         let frame = egui::Frame::NONE.inner_margin(if files_inspector {
             egui::Margin {
-                left: 10 + crate::glass_shell::token::INSPECTOR_GAP as i8,
+                left: 2 + crate::glass_shell::token::INSPECTOR_GAP as i8,
                 right: 10 + crate::glass_shell::token::OUTER_RIGHT as i8,
                 top: 10,
                 bottom: bottom as i8,
@@ -7032,8 +7033,11 @@ impl TerminalApp {
                 // report an intrinsic minimum larger than its fixed surface.
                 let bounds = ui.available_rect_before_wrap();
                 self.render_reference_canvas_header(ui);
-                let content =
-                    crate::glass_shell::terminal_content_rect(bounds, layout.header.height);
+                let content = crate::glass_shell::terminal_content_rect(
+                    bounds,
+                    layout.header.height,
+                    layout.inspector.is_some(),
+                );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
                     ui.set_clip_rect(content.intersect(ui.clip_rect()));
                     theme::configure_workspace_text(ui.style_mut(), self.config.font_size);
