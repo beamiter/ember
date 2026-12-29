@@ -123,6 +123,21 @@ class Documents(unittest.TestCase):
             self.assertLess(pixels[0], 10)
 
     @unittest.skipUnless(os.path.exists("/usr/bin/ffmpeg"), "FFmpeg unavailable")
+    def test_silent_audio_has_a_visible_baseline(self):
+        import wave
+        sample = io.BytesIO()
+        with wave.open(sample, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(8000)
+            wav.writeframes(bytes(16000))
+        _, label, pixels = decode("audio", "wav", sample.getvalue())
+        self.assertIn("waveform", label)
+        alpha = pixels[3::4]
+        self.assertTrue(any(alpha[119 * 960:121 * 960]))
+        self.assertFalse(any(alpha[:100 * 960]))
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/ffmpeg"), "FFmpeg unavailable")
     def test_audio_and_video(self):
         for name, ext, args in [("audio", "wav", ["-i", "sine=frequency=300", "-f", "wav"]),
                                 ("video", "mkv", ["-i", "color=c=blue:s=32x32", "-c:v", "ffv1", "-f", "matroska"])]:

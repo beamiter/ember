@@ -117,6 +117,13 @@ def media():
         label = "Audio · waveform · up to 60 s"
     rgba = run(*args, "-an", "-sn", "-frames:v", "1", "-threads", "1",
                "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1")
+    # showwavespic returns a fully transparent frame for digital silence
+    # and signals below its drawing resolution. Keep a visible zero line.
+    if kind == "audio" and len(rgba) == width * height * 4 and not any(rgba[3::4]):
+        start = (height // 2 - 1) * width * 4
+        line = bytes((34, 153, 221, 255)) * width * 2
+        rgba = rgba[:start] + line + rgba[start + len(line):]
+        label = "Audio · flat waveform · up to 60 s"
     emit(label, rgba, 1, width, height)
 
 
