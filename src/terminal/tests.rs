@@ -3288,6 +3288,10 @@ fn jvide_tui_title_and_focus_survive_shell_handoff() {
     for title in [
         "JVide [W] · 测试.rs",
         "JVide [E] · 测试.rs",
+        "JVide [E+] · 测试.rs",
+        "JVide [E*] · 测试.rs",
+        "JVide [W+] · 测试.rs",
+        "JVide [W*] · 测试.rs",
         "JVide [SH]",
         "JVide [SH*]",
     ] {

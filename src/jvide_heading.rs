@@ -41,8 +41,8 @@ impl<'a> Heading<'a> {
         match self.mark {
             "[+] " | "[*] " | "[SH*]" => Some(Emphasis::Unsaved),
             "[SH]" => Some(Emphasis::Shell),
-            "[E] " => Some(Emphasis::Error),
-            "[W] " => Some(Emphasis::Warning),
+            "[E] " | "[E+] " | "[E*] " => Some(Emphasis::Error),
+            "[W] " | "[W+] " | "[W*] " => Some(Emphasis::Warning),
             _ => None,
         }
     }
@@ -54,6 +54,10 @@ impl<'a> Heading<'a> {
             "[RO] " => "Read-only file",
             "[E] " => "Terminal error in this file",
             "[W] " => "Terminal warning in this file",
+            "[E+] " => "Terminal error in this file · Unsaved changes here",
+            "[W+] " => "Terminal warning in this file · Unsaved changes here",
+            "[E*] " => "Terminal error in this file · Unsaved changes in another file",
+            "[W*] " => "Terminal warning in this file · Unsaved changes in another file",
             "[SH]" => "Embedded shell",
             "[SH*]" => "Embedded shell · Unsaved changes in a file",
             _ => return self.title.to_owned(),
@@ -100,7 +104,14 @@ impl<'a> Heading<'a> {
             .unwrap_or(mark);
         let prefix = format!("{marker}…");
         if !fits(&prefix) {
-            return [tight, symbol, if symbol == "RO" { "R" } else { "" }]
+            // Severity remains visible in the color when only one glyph fits.
+            let single = match symbol {
+                "E+" | "W+" => "+",
+                "E*" | "W*" => "*",
+                "RO" => "R",
+                _ => "",
+            };
+            return [tight, symbol, single]
                 .into_iter()
                 .find(|s| fits(s))
                 .unwrap_or("")
@@ -275,6 +286,36 @@ mod tests {
     }
 
     #[test]
+    fn combined_markers_keep_severity_and_an_unsaved_cue() {
+        for (letter, severity, description) in [
+            ("E", Emphasis::Error, "error"),
+            ("W", Emphasis::Warning, "warning"),
+        ] {
+            for (edit, where_) in [("+", "here"), ("*", "in another file")] {
+                let mark = format!("{letter}{edit}");
+                let title = format!("JVide [{mark}] · 订单明细.tsx");
+                let heading = Heading::new(&title, true).unwrap();
+                assert_eq!(heading.emphasis(), Some(severity));
+                assert_eq!(
+                    heading.tooltip(),
+                    format!(
+                        "{title}\nTerminal {description} in this file · Unsaved changes {where_}"
+                    )
+                );
+                assert_eq!(fit(&title, 7).unwrap(), format!("{mark}….tsx"));
+                assert_eq!(fit(&title, 4).unwrap(), format!("[{mark}]"));
+                assert_eq!(fit(&title, 2).unwrap(), mark);
+                assert_eq!(fit(&title, 1).unwrap(), edit);
+                assert_eq!(fit(&title, 0).unwrap(), "");
+                assert!(Heading::new(&title, false).is_none());
+                assert!(Heading::new(&format!("JVide [{mark}] · .env"), true).is_none());
+                let filename = format!("JVide · [{mark}] · 订单明细.tsx");
+                assert_eq!(Heading::new(&filename, true).unwrap().emphasis(), None);
+            }
+        }
+    }
+
+    #[test]
     fn jvide_heading_prefers_a_complete_extension_in_tight_spaces() {
         for (mark, symbol) in [
             ("[+]", "+"),
@@ -282,6 +323,10 @@ mod tests {
             ("[RO]", "RO"),
             ("[E]", "E"),
             ("[W]", "W"),
+            ("[E+]", "E+"),
+            ("[E*]", "E*"),
+            ("[W+]", "W+"),
+            ("[W*]", "W*"),
         ] {
             let title = format!("JVide {mark} · 订单明细.tsx");
             let width = mark.len() + 5;

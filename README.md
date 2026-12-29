@@ -49,12 +49,13 @@ jwm-remote terminal serve --apps ember --allow-lan
 新开的本地交互式 shell 会移除外层终端的会话标记。JVide 可以直接同步新窗标题和明暗。
 SSH 会话、显式命令和为子进程单独指定的环境变量保持原样。
 
-在 JVide 中按 `Space vT`，再按 `s` 打开本地内嵌终端，标题变为 `JVide [SH]`。有可公开显示的普通文件尚未保存时，
+在 JVide 文件栏点「终端」再选「内嵌」，也可按 `Space vT s`。标题变为 `JVide [SH]`。有可公开显示的普通文件尚未保存时，
 标题为 `JVide [SH*]`。这两种标题都不含文件名、目录或命令。窄标签可缩为 `SH`、`SH*`，
 极窄时优先保留星号。悬停可查看含义。按 `F8` 隐藏终端后恢复编辑标题。
 要关闭这两种标记，在 `~/.vimrc.before` 中设置 `let g:jvide_terminal_title_shell = 0`。
 
-在从内嵌终端导入的诊断列表中按 `s`，可以回到产生这批报错的原终端。按 `F8` 返回列表中的同一行。
+运行测试或构建后，点内嵌终端标题里的「导入报错」。在诊断栏点「原终端」或按 `s` 可回到同一进程，按 `F8` 返回列表。
+点「刷新」重新读取输出，点「清除」收起这批诊断。旧结果仍保留在列表历史里。
 从源码窗口按 `Space vj` 回到 quickfix 对应的终端，按 `Space vg` 刷新报错，按 `Space vx` 清除这批报错。
 操作当前窗口的位置列表时，分别使用 `Space vJ`、`Space vG`、`Space vX`。
 
@@ -63,13 +64,13 @@ SSH 会话、显式命令和为子进程单独指定的环境变量保持原样�
 这两种标记都未显示时，`JVide [RO] · main.rs` 表示 Vim 为当前文件设置了
 `readonly` 或 `nomodifiable`。在 `~/.vimrc.before` 中设置
 `let g:jvide_terminal_title_readonly = 0` 可隐藏 `[RO]`，设置
-`let g:jvide_terminal_title_others = 0` 可隐藏 `[*]` 和内嵌终端标记中的星号。
+`let g:jvide_terminal_title_others = 0` 可隐藏所有标记中的星号。
 
-当 `[+]`、`[*]`、`[RO]` 都未显示时，`JVide [E] · main.rs` 表示当前文件有终端报错，
-`[W]` 表示有警告。JVide 只检查当前 quickfix 列表和当前窗口位置列表中的终端诊断。
-同一文件既有错误又有警告时优先显示 `[E]`，标题不会包含诊断正文。
-窄标签可将标记缩为 `E` 或 `W`，悬停可查看含义。
-在 `~/.vimrc.before` 中设置 `let g:jvide_terminal_title_diagnostics = 0` 可隐藏这两种标记。
+`JVide [E] · main.rs` 表示当前文件有终端报错，`[W]` 表示有警告。JVide 只检查当前 quickfix 列表和当前窗口位置列表中已导入的终端诊断。
+同一文件有多条诊断时，错误优先。标题不含诊断正文。
+编辑后仍会显示诊断，`[E+]`、`[W+]` 表示当前文件未保存，`[E*]`、`[W*]` 表示另一个文件未保存。
+窄标签可缩为 `E+` 或 `W*`，只够一个字符时保留 `+` 或 `*`，颜色仍表示诊断级别。悬停可同时查看两种状态。
+在 `~/.vimrc.before` 中设置 `let g:jvide_terminal_title_diagnostics = 0` 可隐藏诊断字母，保留未保存标记。
 
 Ember 会复核 JVide 自动标题。收到以点开头的文件名、`id_ed25519` 等凭据名或 `client.pem` 等密钥文件名时，只显示 `JVide`。如果传来的文件名带有目录、不可见格式字符或超过 48 个 Unicode 字符，也会隐藏文件名和状态标记。普通 Shell 标题和手动命名保持原样。
 
