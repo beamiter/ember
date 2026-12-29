@@ -3498,12 +3498,21 @@ impl TerminalApp {
                 }
             }
             command @ (keybindings::Command::WallpaperToggle
+            | keybindings::Command::WallpaperShow
+            | keybindings::Command::WallpaperHide
+            | keybindings::Command::WallpaperSet(_)
             | keybindings::Command::WallpaperMotion
             | keybindings::Command::WallpaperNext
             | keybindings::Command::WallpaperPrevious) => {
                 match command {
                     keybindings::Command::WallpaperToggle => {
                         self.config.workspace_wallpaper = !self.config.workspace_wallpaper
+                    }
+                    keybindings::Command::WallpaperShow => self.config.workspace_wallpaper = true,
+                    keybindings::Command::WallpaperHide => self.config.workspace_wallpaper = false,
+                    keybindings::Command::WallpaperSet(theme) => {
+                        self.config.welcome_theme = theme;
+                        self.config.workspace_wallpaper = true;
                     }
                     keybindings::Command::WallpaperMotion => {
                         self.config.wallpaper_animation = !self.config.wallpaper_animation;
@@ -3523,8 +3532,9 @@ impl TerminalApp {
                     self.set_status(format!("Wallpaper changed, but saving failed: {error}"));
                 } else {
                     self.set_status(format!(
-                        "{} wallpaper {} · animation {}",
+                        "{} · {} wallpaper {} · animation {}",
                         self.config.welcome_theme.label(),
+                        self.config.welcome_theme.chinese_name(),
                         if self.config.workspace_wallpaper {
                             "enabled"
                         } else {

@@ -331,6 +331,8 @@ const CHINESE_COMMANDS: &[(crate::keybindings::Command, &[&str])] = {
         (SidebarToggle, &["切换侧栏", "切换侧边栏"]),
         (CopyDirectory, &["复制当前目录", "复制工作目录", "复制目录"]),
         (WallpaperToggle, &["切换壁纸", "切换工作区壁纸"]),
+        (WallpaperShow, &["显示壁纸"]),
+        (WallpaperHide, &["隐藏壁纸"]),
         (WallpaperMotion, &["切换壁纸动画", "壁纸动画"]),
         (WallpaperNext, &["下一张壁纸", "下一个壁纸"]),
         (WallpaperPrevious, &["上一张壁纸", "上一个壁纸"]),
@@ -344,6 +346,9 @@ const CHINESE_COMMANDS: &[(crate::keybindings::Command, &[&str])] = {
 };
 
 pub fn chinese_aliases(command: &crate::keybindings::Command) -> &'static [&'static str] {
+    if let crate::keybindings::Command::WallpaperSet(theme) = command {
+        return theme.command_aliases();
+    }
     CHINESE_COMMANDS
         .iter()
         .find(|(candidate, _)| candidate == command)
@@ -365,6 +370,13 @@ fn chinese_term(query: &str) -> Option<String> {
 }
 
 fn chinese_terminal_action(query: &str) -> Option<crate::keybindings::Command> {
+    if let Some(show) = crate::config::WelcomeTheme::visibility_query(query) {
+        return Some(if show {
+            crate::keybindings::Command::WallpaperShow
+        } else {
+            crate::keybindings::Command::WallpaperHide
+        });
+    }
     let text = chinese_term(query)?;
     CHINESE_COMMANDS
         .iter()
@@ -404,7 +416,10 @@ fn terminal_query(query: &str) -> String {
     if query.len() <= MAX_PALETTE_QUERY_BYTES && query.contains('　') {
         let normalized = query.replace('　', " ");
         let (category, term) = split_category(&normalized);
-        if matches!(category, CategoryFilter::Only(_)) || chinese_terminal_action(term).is_some() {
+        if matches!(category, CategoryFilter::Only(_))
+            || chinese_terminal_action(term).is_some()
+            || crate::config::WelcomeTheme::palette_query(&normalized).is_some()
+        {
             return crate::review_text::bounded_picker_filter(&normalized);
         }
     }
@@ -414,7 +429,11 @@ fn terminal_query(query: &str) -> String {
     if query != bounded
         && ((query.trim_ascii() != bounded.trim_ascii() && id_query(&bounded).is_some())
             || split_category(&bounded).0 != CategoryFilter::All
-            || chinese_term(&bounded).is_some())
+            || chinese_term(&bounded).is_some()
+            || crate::config::WelcomeTheme::palette_query(query).is_some()
+            || crate::config::WelcomeTheme::palette_query(&bounded).is_some()
+            || crate::config::WelcomeTheme::visibility_query(query).is_some()
+            || crate::config::WelcomeTheme::visibility_query(&bounded).is_some())
     {
         bounded = bound_input_line(&format!("\u{fffd}{bounded}"), MAX_PALETTE_QUERY_BYTES);
     }
@@ -1093,6 +1112,18 @@ impl CommandPalette {
                 crate::keybindings::Command::WallpaperToggle,
             ),
             CommandInfo::new(
+                "Show wallpaper",
+                CommandCategory::Window,
+                "Show the workspace wallpaper without changing the scene or motion preference",
+                crate::keybindings::Command::WallpaperShow,
+            ),
+            CommandInfo::new(
+                "Hide wallpaper",
+                CommandCategory::Window,
+                "Hide the workspace wallpaper without changing the scene or motion preference",
+                crate::keybindings::Command::WallpaperHide,
+            ),
+            CommandInfo::new(
                 "Toggle wallpaper animation",
                 CommandCategory::Window,
                 "Pause or resume wallpaper motion while keeping the background visible",
@@ -1335,6 +1366,10 @@ impl CommandPalette {
                 description,
                 command,
             ));
+        }
+
+        for theme in crate::config::WelcomeTheme::ALL {
+            commands.push(CommandInfo::new(theme.command_label(), CommandCategory::Window, "Choose this scene and show the workspace wallpaper; retain the animation preference", crate::keybindings::Command::WallpaperSet(theme)));
         }
 
         for index in 0..8 {
@@ -2165,6 +2200,26 @@ impl CommandPalette {
             return;
         }
 
+        if let Some(needle) = crate::config::WelcomeTheme::palette_query(&self.search_query) {
+            if contains_spoofing_or_replacement(&self.search_query) {
+                return;
+            }
+            self.search_results
+                .extend(
+                    self.all_commands
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, item)| match item.command {
+                            crate::keybindings::Command::WallpaperSet(theme)
+                                if theme.matches_query(needle) =>
+                            {
+                                Some((i, 0))
+                            }
+                            _ => None,
+                        }),
+                );
+            return;
+        }
         if self.search_query.is_empty() {
             for recent in self.recent_commands.iter().take(5) {
                 if let Some(index) = self.all_commands.iter().position(|c| c.command == *recent) {
@@ -2442,6 +2497,95 @@ impl Default for CommandPalette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wallpaper_visibility_queries_have_explicit_show_and_hide_actions() {
+        use crate::keybindings::Command;
+        let mut p = CommandPalette::new();
+        p.open();
+        for (query, expected) in [
+            ("显示壁纸", Command::WallpaperShow),
+            ("Show wallpaper", Command::WallpaperShow),
+            ("wallpaper:show", Command::WallpaperShow),
+            ("隐藏壁纸", Command::WallpaperHide),
+            ("Hide wallpaper", Command::WallpaperHide),
+            ("wallpaper:hide", Command::WallpaperHide),
+        ] {
+            p.set_query(query);
+            assert_eq!(p.get_selected_command(), Some(expected), "{query}");
+        }
+    }
+
+    #[test]
+    fn wallpaper_scene_queries_are_a_separate_exact_catalog_scope() {
+        use crate::config::WelcomeTheme;
+        use crate::keybindings::Command;
+        let mut p = CommandPalette::new();
+        p.open();
+        for prefix in ["wallpaper:", "壁纸："] {
+            p.set_query(prefix);
+            assert_eq!(p.ranked_commands().len(), 12);
+            assert!(p
+                .ranked_commands()
+                .all(|(item, _)| matches!(item.command, Command::WallpaperSet(_))));
+        }
+        for theme in WelcomeTheme::ALL {
+            for query in [
+                theme.command_id().to_owned(),
+                format!("壁纸：{}", theme.chinese_name()),
+                theme.as_str().to_owned(),
+                theme.chinese_name().to_owned(),
+            ] {
+                p.set_query(&query);
+                assert_eq!(p.ranked_commands().len(), 1, "{query}");
+                assert_eq!(
+                    p.get_selected_command(),
+                    Some(Command::WallpaperSet(theme)),
+                    "{query}"
+                );
+            }
+        }
+        for invalid in [
+            "wallpaper:unknown",
+            "壁纸：不存在",
+            "wallpaper:aurora extra",
+        ] {
+            p.set_query(invalid);
+            assert_eq!(p.get_selected_command(), None, "{invalid}");
+        }
+        for oversized in [
+            format!(
+                "wallpaper:aurora{}suffix",
+                " ".repeat(MAX_PALETTE_QUERY_BYTES)
+            ),
+            format!("Aurora{}", " ".repeat(MAX_PALETTE_QUERY_BYTES)),
+        ] {
+            p.set_query(oversized);
+            p.request_confirm();
+            assert_eq!(p.take_confirm_action(), None);
+        }
+        for (query, command) in [
+            ("wallpaper:toggle", Command::WallpaperToggle),
+            ("wallpaper:motion", Command::WallpaperMotion),
+            ("wallpaper:next", Command::WallpaperNext),
+            ("wallpaper:previous", Command::WallpaperPrevious),
+            ("Show wallpaper", Command::WallpaperShow),
+            ("显示壁纸", Command::WallpaperShow),
+            ("Hide wallpaper", Command::WallpaperHide),
+            ("隐藏壁纸", Command::WallpaperHide),
+        ] {
+            p.set_query(query);
+            assert_eq!(p.get_selected_command(), Some(command), "{query}");
+        }
+        p.set_query("? wallpaper:aurora");
+        assert!(p.ask_ai_mode());
+        assert_eq!(p.ask_ai_request().as_deref(), Some("wallpaper:aurora"));
+        let mut picker = crate::quick_select::QuickSelect::new();
+        picker.scan("./wallpaper:aurora.rs");
+        p.set_quick_select(3, picker);
+        p.set_query("wallpaper:aurora");
+        assert_eq!(p.get_selected_command(), None);
+    }
 
     #[test]
     fn page_navigation_follows_the_rendered_viewport_and_wrapped_rows() {

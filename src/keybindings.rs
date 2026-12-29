@@ -182,6 +182,9 @@ pub enum Command {
     SidebarToggle,
     CopyDirectory,
     WallpaperToggle,
+    WallpaperShow,
+    WallpaperHide,
+    WallpaperSet(crate::config::WelcomeTheme),
     WallpaperMotion,
     WallpaperNext,
     WallpaperPrevious,
@@ -347,6 +350,9 @@ impl std::fmt::Display for Command {
             Command::SidebarToggle => write!(f, "sidebar:toggle"),
             Command::CopyDirectory => write!(f, "edit:copy_directory"),
             Command::WallpaperToggle => write!(f, "wallpaper:toggle"),
+            Command::WallpaperShow => write!(f, "wallpaper:show"),
+            Command::WallpaperHide => write!(f, "wallpaper:hide"),
+            Command::WallpaperSet(theme) => write!(f, "{}", theme.command_id()),
             Command::WallpaperMotion => write!(f, "wallpaper:motion"),
             Command::WallpaperNext => write!(f, "wallpaper:next"),
             Command::WallpaperPrevious => write!(f, "wallpaper:previous"),
@@ -488,6 +494,8 @@ impl std::str::FromStr for Command {
             "sidebar:toggle" => Ok(Command::SidebarToggle),
             "edit:copy_directory" => Ok(Command::CopyDirectory),
             "wallpaper:toggle" => Ok(Command::WallpaperToggle),
+            "wallpaper:show" => Ok(Command::WallpaperShow),
+            "wallpaper:hide" => Ok(Command::WallpaperHide),
             "wallpaper:motion" => Ok(Command::WallpaperMotion),
             "wallpaper:next" => Ok(Command::WallpaperNext),
             "wallpaper:previous" => Ok(Command::WallpaperPrevious),
@@ -517,6 +525,11 @@ impl std::str::FromStr for Command {
                     Err(format!("Session number out of range: {}", num))
                 }
             }
+            s if s.starts_with("wallpaper:") => crate::config::WelcomeTheme::ALL
+                .into_iter()
+                .find(|theme| theme.command_id() == s)
+                .map(Command::WallpaperSet)
+                .ok_or_else(|| format!("Unknown wallpaper command: {s}")),
             _ => Err(format!("Unknown command: {}", s)),
         }
     }
@@ -975,11 +988,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wallpaper_scene_bindings_round_trip_only_canonical_ids() {
+        for theme in crate::config::WelcomeTheme::ALL {
+            let command = Command::WallpaperSet(theme);
+            assert_eq!(command.to_string(), theme.command_id());
+            assert_eq!(theme.command_id().parse::<Command>().unwrap(), command);
+        }
+        for bad in [
+            "wallpaper:unknown",
+            "wallpaper:AURORA",
+            "wallpaper:极光",
+            "wallpaper: aurora",
+            "wallpaper:aurora extra",
+        ] {
+            assert!(bad.parse::<Command>().is_err(), "{bad}");
+        }
+        assert_eq!(
+            "wallpaper:show".parse::<Command>().unwrap(),
+            Command::WallpaperShow
+        );
+        assert_eq!(
+            "wallpaper:hide".parse::<Command>().unwrap(),
+            Command::WallpaperHide
+        );
+    }
+
+    #[test]
     fn workspace_productivity_commands_are_opt_in_bindings() {
         let defaults = KeyBindings::default_bindings();
         for (id, expected) in [
             ("edit:copy_directory", Command::CopyDirectory),
             ("wallpaper:toggle", Command::WallpaperToggle),
+            ("wallpaper:show", Command::WallpaperShow),
+            ("wallpaper:hide", Command::WallpaperHide),
             ("wallpaper:motion", Command::WallpaperMotion),
             ("wallpaper:next", Command::WallpaperNext),
             ("wallpaper:previous", Command::WallpaperPrevious),

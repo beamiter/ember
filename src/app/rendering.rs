@@ -6281,7 +6281,10 @@ impl TerminalApp {
                                         .expect("ranked command has a catalog ID");
                                     let row_id =
                                         self.command_palette.command_row_id(&cmd_info.command);
+                                    let current_wallpaper = matches!(cmd_info.command, crate::keybindings::Command::WallpaperSet(theme) if theme==self.config.welcome_theme);
                                     let name = match self.command_palette.ranked_chinese_name(idx) {
+                                        _ if current_wallpaper => egui::RichText::new(format!("{} · Current / 当前", cmd_info.name)),
+                                        Some(_) if matches!(cmd_info.command,crate::keybindings::Command::WallpaperSet(_))=>egui::RichText::new(&cmd_info.name),
                                         Some(title) if localized => {
                                             egui::RichText::new(format!("{title} · {}", cmd_info.name))
                                         }
