@@ -324,6 +324,7 @@ fn native_span_scan_matches_point_lookups_across_scrollback_and_reflow() {
         }
         let mut expected_mapped = 0;
         for (row, cells) in view.cells().iter().enumerate() {
+            let mut paint = t.native_grapheme_paint_row(&view, row, 0).unwrap();
             for (col, cell) in cells.iter().enumerate() {
                 let anchor = view.raw_anchor_at(DisplayPoint::new(row, col));
                 expected_mapped += usize::from(anchor.is_some());
@@ -335,10 +336,54 @@ fn native_span_scan_matches_point_lookups_across_scrollback_and_reflow() {
                         t.native_cluster_at(absolute, a.column)
                     });
                 assert_eq!(view.native_rich_cluster(row, col), expected);
+                assert_eq!(paint(col), expected);
             }
         }
         assert_eq!(mapped, expected_mapped);
     }
+}
+
+#[test]
+fn native_paint_row_matches_point_lookups_across_clips_and_skipped_heads() {
+    let mut t = terminal();
+    assert!(t.enable_native_grapheme_model());
+    t.process_input("e\u{301}👍🏽 \u{301}A👩‍💻中Z\r\n \u{308}e\u{301}".as_bytes());
+    let view = t.projected_viewport(HistoryProjection::identity(), false);
+    assert_eq!(view.native_rich_cluster(0, 3), Some(" \u{301}"));
+    for (row, cells) in view.cells().iter().enumerate() {
+        for start in 0..cells.len() {
+            for step in 1..=4 {
+                let mut paint = t.native_grapheme_paint_row(&view, row, start).unwrap();
+                for col in (start..cells.len()).step_by(step) {
+                    assert_eq!(
+                        paint(col),
+                        t.native_grapheme_paint_text(&view, row, col).unwrap()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn native_paint_row_preserves_scalar_mode_and_rejects_foreign_or_unavailable_frames() {
+    let mut t = terminal();
+    assert!(t.enable_native_grapheme_model());
+    t.process_input(b"ordinary output");
+    let scalar = t.projected_viewport(HistoryProjection::identity(), false);
+    assert!(scalar.scalar_only_frame());
+    let mut paint = t.native_grapheme_paint_row(&scalar, 0, 0).unwrap();
+    assert!((0..32).all(|col| paint(col).is_none()));
+
+    t.process_input("\re\u{301}".as_bytes());
+    let rich = t.projected_viewport(HistoryProjection::identity(), false);
+    assert_eq!(rich.native_rich_cluster(0, 0), Some("e\u{301}"));
+    let mut other = terminal();
+    assert!(other.native_grapheme_paint_row(&rich, 0, 0).unwrap()(0).is_none());
+    assert!(other.enable_native_grapheme_model());
+    assert!(other.native_grapheme_paint_row(&rich, 0, 0).is_err());
+    let unavailable = rich.native_rich_unavailable();
+    assert!(t.native_grapheme_paint_row(&unavailable, 0, 0).is_err());
 }
 
 #[test]

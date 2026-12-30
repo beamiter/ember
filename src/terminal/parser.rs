@@ -240,6 +240,13 @@ impl super::TerminalState {
     }
     /// Bind original paint text to the retained physical source, never an
     /// already-shifted grid or a synthetic/transformed row.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "Point lookups for links and quick selection in the binary"
+        )
+    )]
     pub(crate) fn native_grapheme_paint_text<'a>(
         &self,
         viewport: &'a ProjectedViewport,
@@ -253,6 +260,38 @@ impl super::TerminalState {
             return Err(());
         }
         Ok(viewport.native_rich_cluster(row, column))
+    }
+
+    /// The CPU painter holds the terminal and viewport for a whole row and
+    /// visits columns in increasing order. Check the source once, then walk
+    /// only the sparse cluster heads, including past wide or covered cells.
+    pub(crate) fn native_grapheme_paint_row<'a>(
+        &self,
+        viewport: &'a ProjectedViewport,
+        row: usize,
+        start: usize,
+    ) -> Result<impl FnMut(usize) -> Option<&'a str> + 'a, ()> {
+        if self.native_rich_enabled && !self.native_grapheme_frame_available(viewport) {
+            return Err(());
+        }
+        let mut heads = viewport.native_rich_row(row, start);
+        let mut next = if self.native_rich_enabled && !viewport.scalar_only_frame() {
+            heads.next()
+        } else {
+            None
+        };
+        Ok(move |column| {
+            while let Some((at, text)) = next {
+                if at > column {
+                    break;
+                }
+                next = heads.next();
+                if at == column {
+                    return Some(text);
+                }
+            }
+            None
+        })
     }
 
     #[cfg_attr(

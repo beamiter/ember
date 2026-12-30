@@ -2034,6 +2034,16 @@ impl ProjectedViewport {
             .get(&(row, column))
             .map(AsRef::as_ref)
     }
+    pub(super) fn native_rich_row(
+        &self,
+        row: usize,
+        start: usize,
+    ) -> impl Iterator<Item = (usize, &str)> {
+        self.native_rich_heads
+            .iter()
+            .flat_map(move |snapshot| snapshot.heads.range((row, start)..=(row, usize::MAX)))
+            .map(|(&(_, column), text)| (column, text.as_ref()))
+    }
     pub(crate) fn scalar_only_frame(&self) -> bool {
         self.native_rich_heads
             .as_ref()

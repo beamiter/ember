@@ -9474,9 +9474,7 @@ impl TerminalRenderer {
                 }
 
                 let (x, snapped_width) = snapped_span(content_rect.left(), col_idx, char_width);
-                let (base_y, snapped_height) =
-                    snapped_span(content_rect.top(), row_idx, line_height);
-                let y = base_y - row_offset;
+                let y = row_y - row_offset;
                 let cell_w = if cell.flags.wide() {
                     let (_, next_width) =
                         snapped_span(content_rect.left(), col_idx + 1, char_width);
@@ -9485,7 +9483,7 @@ impl TerminalRenderer {
                     snapped_width
                 };
                 let cell_rect =
-                    egui::Rect::from_min_size(egui::pos2(x, y), Vec2::new(cell_w, snapped_height));
+                    egui::Rect::from_min_size(egui::pos2(x, y), Vec2::new(cell_w, row_height));
                 painter.rect_filled(cell_rect, egui::CornerRadius::ZERO, bg_color);
             }
         }
@@ -9503,6 +9501,7 @@ impl TerminalRenderer {
 
         // Phase 2: Render characters
         let mut galleys = cell_galleys::CellGalleys::new(ui.painter(), self.font_size);
+        let scalar_only = !terminal.native_grapheme_model_enabled() || viewport.scalar_only_frame();
         for (row_idx, row) in grid.iter().enumerate().take(rows) {
             let hint = hints.get(row_idx);
             let mut highlights = row_highlights(row_idx);
@@ -9518,12 +9517,21 @@ impl TerminalRenderer {
                 continue;
             }
 
+            let end = cpu_text_end(row, &visible_columns, scalar_only, hint);
+            if end <= visible_columns.start {
+                continue;
+            }
             let sel_cols = terminal.row_selection_cols_projected(viewport, row_idx);
-            let (_, snapped_height) = snapped_span(content_rect.top(), row_idx, line_height);
-            let y = snapped_span(content_rect.top(), row_idx, line_height).0 - row_offset;
+            let Ok(mut cluster_at) =
+                terminal.native_grapheme_paint_row(viewport, row_idx, visible_columns.start)
+            else {
+                continue;
+            };
+            let snapped_height = row_height;
+            let y = row_y - row_offset;
 
             let mut col_idx = visible_columns.start;
-            while col_idx < visible_columns.end {
+            while col_idx < end {
                 if native_buffer
                     .is_some_and(|frame| crate::vim9_buffer::covers(frame, row_idx, col_idx))
                 {
@@ -9531,27 +9539,17 @@ impl TerminalRenderer {
                     continue;
                 }
                 let cell = &row[col_idx];
-                let rich_text = if terminal.native_grapheme_model_enabled()
-                    && !cell.flags.wide_continuation()
-                {
-                    match terminal.native_grapheme_paint_text(viewport, row_idx, col_idx) {
-                        Ok(text) => text,
-                        Err(()) => {
-                            col_idx += 1;
-                            continue;
-                        }
-                    }
-                } else {
-                    None
-                };
+                if cell.flags.wide_continuation() || cell.flags.concealed() {
+                    col_idx += 1;
+                    continue;
+                }
+                let rich_text = cluster_at(col_idx);
                 let hinted = hint.is_some_and(|span| span.contains(&col_idx));
-                if cell.flags.wide_continuation()
-                    || cell.flags.concealed()
-                    || (cell.character == ' '
-                        && !hinted
-                        && cell.flags.underline() == crate::terminal::UnderlineStyle::None
-                        && !cell.flags.overline()
-                        && rich_text.is_none())
+                if cell.character == ' '
+                    && !hinted
+                    && cell.flags.underline() == crate::terminal::UnderlineStyle::None
+                    && !cell.flags.overline()
+                    && rich_text.is_none()
                 {
                     col_idx += 1;
                     continue;
@@ -18049,6 +18047,68 @@ mod alternate_scroll_encoder_tests {
 #[cfg(test)]
 mod native_rich_render_gate {
     use super::*;
+
+    #[test]
+    fn cpu_colored_spaces_keep_background_when_all_text_is_padding() {
+        let mut terminal = TerminalState::new_with_host_context(
+            120,
+            40,
+            crate::terminal::TerminalHostContext::new(None, "isolated paint gate"),
+        );
+        assert!(terminal.enable_native_grapheme_model());
+        terminal.process_input(b"\x1b[?25l\x1b[2J");
+        for row in 3..8 {
+            terminal.process_input(
+                format!("\x1b[{row};4H\x1b[48;2;67;233;143m{}", " ".repeat(18)).as_bytes(),
+            );
+        }
+        let view = terminal.projected_viewport(HistoryProjection::identity(), false);
+        assert!(view.scalar_only_frame());
+        assert!(view
+            .cells()
+            .iter()
+            .all(|row| cpu_text_end(row, &(0..120), true, None) == 0));
+        let mut renderer = TerminalRenderer::new(
+            12.0,
+            0.0,
+            1.0,
+            crate::config::ScrollbarVisibility::Auto,
+            crate::theme::Theme::default(),
+        );
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 800.0));
+        let mut output = egui::Context::default().run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| {
+                let painter = ui.painter().clone();
+                renderer.render_grid_cpu(
+                    ui,
+                    &painter,
+                    &terminal,
+                    &view,
+                    &crate::search::SearchState::new(),
+                    &[],
+                    view.cells(),
+                    40,
+                    120,
+                    rect,
+                    8.0,
+                    20.0,
+                    None,
+                );
+            },
+        );
+        output.textures_delta.clear();
+        let color = Color32::from_rgb(67, 233, 143);
+        let backgrounds = output
+            .shapes
+            .iter()
+            .filter(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill == color));
+        assert_eq!(backgrounds.count(), 5 * 18);
+    }
+
     #[test]
     fn production_cpu_paint_jobs_and_local_hits_preserve_all_six_original_clusters() {
         for text in [
@@ -18194,6 +18254,27 @@ fn cpu_visible_columns(
     first..last.max(first)
 }
 
+// Only trim undecorated foreground padding. Background, selection and image
+// layers have already painted. A space can still carry a cluster or a hint.
+fn cpu_text_end(
+    row: &[crate::terminal::TerminalCell],
+    visible: &std::ops::Range<usize>,
+    scalar_only: bool,
+    hint: Option<&std::ops::Range<usize>>,
+) -> usize {
+    let mut end = visible.end.min(row.len());
+    if scalar_only && hint.is_none_or(|span| span.is_empty()) {
+        while end > visible.start {
+            let cell = &row[end - 1];
+            if cell.character != ' ' || !cell.flags.is_plain_text() {
+                break;
+            }
+            end -= 1;
+        }
+    }
+    end
+}
+
 // Keep one line of overscan for fallback-font ascenders, descenders and
 // decorations. Row positions include dock offsets and animation translation.
 fn cpu_row_visible(clip: egui::Rect, top: f32, height: f32, overscan: f32) -> bool {
@@ -18202,7 +18283,28 @@ fn cpu_row_visible(clip: egui::Rect, top: f32, height: f32, overscan: f32) -> bo
 
 #[cfg(test)]
 mod codex_cpu_clip_tests {
-    use super::{cpu_row_visible, cpu_visible_columns};
+    use super::{cpu_row_visible, cpu_text_end, cpu_visible_columns};
+
+    #[test]
+    fn cpu_text_end_preserves_decorations_clusters_and_link_hints() {
+        use crate::terminal::{TerminalCell, UnderlineStyle};
+        let mut row = [TerminalCell::default(); 16];
+        let clip = 2..12;
+        row[1].character = 'A';
+        row[12].character = 'B';
+        assert_eq!(cpu_text_end(&row, &clip, true, None), 2);
+        assert_eq!(cpu_text_end(&row, &clip, false, None), 12);
+        assert_eq!(cpu_text_end(&row, &clip, true, Some(&(5..9))), 12);
+        row[4].character = '中';
+        row[4].flags.set_wide(true);
+        row[5].flags.set_wide_continuation(true);
+        assert_eq!(cpu_text_end(&row, &clip, true, Some(&(0..0))), 6);
+        row[7].flags.set_underline(UnderlineStyle::Single);
+        assert_eq!(cpu_text_end(&row, &clip, true, None), 8);
+        row[9].flags.set_overline(true);
+        assert_eq!(cpu_text_end(&row, &clip, true, None), 10);
+    }
+
     #[test]
     fn three_pane_scissors_visit_one_grid_with_bounded_overscan() {
         let ranges = [0..36, 37..146, 147..204];
