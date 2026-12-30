@@ -673,6 +673,19 @@ impl jterm_engine::native_terminal::NativeTerminalHost for TerminalState {
         self.permits_grapheme_ascii_batch()
     }
 
+    fn permits_frost_edge_growth(&self, row: RawRowId) -> bool {
+        // The shared engine checks this permission on both sides of a
+        // reversible wide wrap. Don't retract host-owned output or clips.
+        self.native_rich_enabled
+            && !self.vt.screen.use_alt_buffer
+            && self.vt.screen.grid.raw_row_id(self.vt.screen.cursor_row) == Some(row)
+            && self.active_output_provenance.is_none()
+            && self.finished_output_owners.is_empty()
+            && self.finished_output_provenance.is_empty()
+            && self.resize_clips.is_empty()
+            && self.kitty_graphics.get_placements().is_empty()
+    }
+
     fn native_terminal(&mut self) -> &mut jterm_engine::native_terminal::NativeTerminal {
         &mut self.vt
     }
