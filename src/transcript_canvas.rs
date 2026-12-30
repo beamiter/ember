@@ -24,6 +24,7 @@ pub struct TranscriptCanvas {
     live_history_press: bool,
     last_time: Option<f64>,
     wheel_started: bool,
+    wheel_travel: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -60,6 +61,7 @@ impl TranscriptCanvas {
         self.resume_input.clear();
         self.keyboard_pages.clear();
         self.wheel_started = false;
+        self.wheel_travel = None;
         self.motion.cancel();
         self.last_time = None;
     }
@@ -70,6 +72,7 @@ impl TranscriptCanvas {
             return;
         }
         self.wheel_started = false;
+        self.wheel_travel = None;
         self.motion.cancel();
     }
 
@@ -79,6 +82,7 @@ impl TranscriptCanvas {
             return;
         }
         self.wheel_started = false;
+        self.wheel_travel = None;
         self.motion.cancel();
         self.follows_live = false;
         self.expected_follow = false;
@@ -113,10 +117,15 @@ impl TranscriptCanvas {
         }
         if precision {
             self.wheel_started = false;
+            self.wheel_travel = None;
             self.motion.jump_to(self.motion.position() + pixels);
         } else {
             let idle = !self.motion.is_animating();
             self.motion.scroll_by(pixels);
+            self.wheel_travel = self
+                .motion
+                .is_animating()
+                .then(|| (self.motion.target() - self.motion.position()).abs());
             if idle && self.motion.is_animating() {
                 self.wheel_started = true;
             }
@@ -136,6 +145,7 @@ impl TranscriptCanvas {
             return true;
         }
         self.wheel_started = false;
+        self.wheel_travel = None;
         self.motion.jump_to(pixels);
         self.follows_live = self.motion.position() <= 0.0;
         true
@@ -209,6 +219,7 @@ impl TranscriptCanvas {
             self.motion.set_bounds(0.0, max);
             self.motion.jump_to(position * height);
             self.follows_live = follows_live;
+            self.wheel_travel = None;
             self.initialized = true;
             self.resume_pending = false;
         } else if follows_live != self.expected_follow {
@@ -231,6 +242,7 @@ impl TranscriptCanvas {
                     .max(max),
             );
             if self.follows_live && follows_live {
+                self.wheel_travel = None;
                 let appended = document_rows.saturating_sub(self.document_rows) as f64 * height;
                 // Preserve the old writing position, then move towards the
                 // newest output. Retargeting never restarts the spring clock.
@@ -270,6 +282,7 @@ impl TranscriptCanvas {
         }
         let pages = std::mem::take(&mut self.keyboard_pages);
         if !pages.is_empty() {
+            self.wheel_travel = None;
             // An easing live tail can still be painting older pixels while
             // its logical viewport is at zero. Page from the rebased row,
             // not from that transient paint position.
@@ -295,13 +308,22 @@ impl TranscriptCanvas {
         self.last_time = time.is_finite().then_some(time);
         // On an idle pane the last paint can predate this input by minutes.
         // Do not spend that time advancing the new gesture. Account for at
-        // most one initial 120 Hz step, then use actual elapsed frame times.
+        // most one initial 120 Hz step. A late frame can otherwise consume
+        // the whole spring in one jump. Pace the first two thirds of a wheel
+        // at up to one 24 Hz step per paint, discarding excess elapsed time.
+        // Treat gaps of at least 750 ms as suspension and settle immediately.
+        let remaining = (self.motion.target() - self.motion.position()).abs();
         let dt = if std::mem::take(&mut self.wheel_started) {
             dt.min(1.0 / 120.0)
+        } else if dt < 0.75 && self.wheel_travel.is_some_and(|d| remaining > d / 3.0) {
+            dt.min(1.0 / 24.0)
         } else {
             dt
         };
         let position = self.motion.advance(dt).clamp(0.0, max);
+        if !self.motion.is_animating() {
+            self.wheel_travel = None;
+        }
         let rows = position / height;
         let rounded = rows.ceil() as usize;
         let translation = (rounded as f64 * height - position) as f32;
@@ -533,6 +555,34 @@ mod tests {
         let live = present(&mut canvas, 10, 200, false, 0.048);
         assert_eq!(live.offset_rows, 0);
         assert!(live.follows_live);
+    }
+
+    #[test]
+    fn late_frames_do_not_skip_the_middle_of_a_discrete_wheel() {
+        for interval in [0.075, 0.25, 0.57] {
+            let mut canvas = TranscriptCanvas::default();
+            present(&mut canvas, 10, 200, false, 0.0);
+            canvas.scroll(60.0, false);
+            let mut offset = 10;
+            let mut positions = Vec::new();
+            for tick in 0..8 {
+                let frame = present(
+                    &mut canvas,
+                    offset,
+                    200,
+                    false,
+                    3.0 + interval * tick as f64,
+                );
+                offset = frame.offset_rows;
+                let value = (offset as f32 * 20.0 - frame.translation).round() as i32;
+                positions.push(value);
+            }
+            assert!(positions.windows(2).all(|p| p[0] <= p[1]));
+            positions.dedup();
+            assert!(positions.len() >= 3, "interval {interval}, {positions:?}");
+            assert_eq!(positions.last(), Some(&260));
+            assert!(!canvas.motion.is_animating());
+        }
     }
 
     #[test]
