@@ -177,6 +177,38 @@ def reference_header_health(smoke, label, image, rectangle):
             'tty': terminal.decode(), 'sentinel_transcript_sha256': hashlib.sha256(transcript).hexdigest()}
 
 
+def record_empty_native_canvas(smoke, label, image, rectangle, canvas, crop_digest, psm):
+    """Failure-only evidence from the original pixels; never an absence oracle."""
+    result = dict(status='failed-ocr', acceptance=False, ocr_psm=psm,
+                  canvas=canvas, canvas_crop_sha256=crop_digest,
+                  image_sha256=hashlib.sha256(image.read_bytes()).hexdigest())
+    try:
+        from PIL import Image
+        with Image.open(image) as pixels:
+            result['header_paint'] = glass_profile.header_paint(
+                pixels, rectangle['rect'], glass_profile.fixture_mode(smoke))
+        result['header_status'] = 'observed'
+    except Exception as error:
+        result['header_status'] = 'unavailable'
+        result['header_error_type'] = type(error).__name__
+    try:
+        contract = inline_body_fixture_contract(smoke.config)
+        native_canvas, planes, digest = reference_native_plane_witnesses(
+            smoke, image, rectangle, contract)
+        if native_canvas != canvas:
+            raise RuntimeError('Diagnostic canvas changed')
+        result['planes_status'] = 'observed'
+        result['plane_count'] = len(planes)
+        result['planes'] = planes[:4]
+        result['canvas_rgb_sha256'] = digest
+    except Exception as error:
+        result['planes_status'] = 'unavailable'
+        result['planes_error_type'] = type(error).__name__
+    result['image_unchanged'] = (hashlib.sha256(image.read_bytes()).hexdigest() ==
+                                  result['image_sha256'])
+    (smoke.out / (label + '-empty-native-canvas.json')).write_text(json.dumps(result, indent=2))
+
+
 def reference_token_rows(smoke, label, image, rectangle, psm):
     """Exact token OCR in the entire native center, with unchanged pixels.
 
@@ -195,6 +227,15 @@ def reference_token_rows(smoke, label, image, rectangle, psm):
     smoke.run(['convert',str(image),'-crop',f"{region['width']}x{region['height']}+{region['x']}+{region['y']}",'+repage',str(target)])
     digest=hashlib.sha256(target.read_bytes()).hexdigest()
     rows=smoke.words(name,psm=psm,capture=False)
+    if not rows and REFERENCE_INLINE_BODY and glass_profile.selected(smoke):
+        # Observe independently registered header and chip geometry on this
+        # same failed PNG. Keep the original nonempty OCR gate: recording
+        # zero painted chips cannot turn the failure into a passing absence.
+        try:
+            record_empty_native_canvas(smoke,label,image,rectangle,region,digest,psm)
+        except Exception:
+            # A diagnostic exception must not replace the original failure.
+            pass
     validate_rows(rows)
     local=dict(region,x=0,y=0)
     mapped=[]
