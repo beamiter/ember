@@ -358,6 +358,23 @@ impl super::TerminalState {
             && std::env::var_os("EMBER_EXPERIMENTAL_NATIVE_GRAPHEMES").is_none()
         {
             terminal.enable_native_grapheme_model();
+            if std::env::var_os("JTERM_UNICODE_PROFILE").as_deref() == Some("vte".as_ref()) {
+                use jterm_engine::native_graphemes::NativeGraphemeInput;
+
+                // Remove this fallback when the release pin includes the
+                // inherent constructor. Keep older locked builds usable.
+                #[allow(dead_code)]
+                trait LegacyWidths: Default {
+                    fn vte_widths() -> Self {
+                        log::warn!("VTE widths require a newer jterm_engine");
+                        Self::default()
+                    }
+                }
+                impl LegacyWidths for NativeGraphemeInput {}
+                if let Some(rich) = terminal.native_rich.as_mut() {
+                    rich.input = NativeGraphemeInput::vte_widths();
+                }
+            }
         }
         terminal
     }
