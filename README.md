@@ -895,6 +895,14 @@ On Linux the default build preserves grapheme clusters and uses Pango and
 skin tones and flags. The installed font determines glyph coverage. Restart
 Ember after installing fonts. `EMBER_EXPERIMENTAL_NATIVE_GRAPHEMES=0` opts
 out of cluster capture for compatibility.
+
+With a local engine that supports scalar widths, start a fresh Linux
+process with `JTERM_UNICODE_PROFILE=vte` to give each spacing scalar its
+own cells. The native renderer retains combining text. This setting does
+not change history or clearing. Explicit `EMBER_EXPERIMENTAL_NATIVE_GRAPHEMES`
+values take precedence. Older pinned engines log a warning and retain the
+default layout.
+
 Both the GPU and CPU grids support single, double, curly, dotted and dashed
 underlines (SGR `4:1` through `4:5`).
 
