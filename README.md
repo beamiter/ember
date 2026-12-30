@@ -2038,6 +2038,8 @@ unfinished phrases display `Invalid phrase` and disable copying.
 
 Quick Select 支持按完整目录筛选。用 `parent:src` 只看直接位于 `src` 的文件，用 `tree:src -tree:src/build ext:rs` 检索整棵子树并排除构建目录。也可输入 `目录树：“项目 甲” -父目录：“项目 甲”` 只看下级目录。匹配忽略大小写，保留 `src`、`./src`、`/src` 的区别，不访问磁盘，不改写复制内容。
 
+例如，终端中出现 `./Café\ 新\ 图/main.rs:7:2` 时，可用 `parent:"./Café 新 图"` 筛选。也可以把复制到的目录原样粘贴到引号里，写成 `父目录：「./Café\ 新\ 图」`。`-tree:"./Café 新 图"` 会连同子目录一起排除。复制结果仍保留原有的反斜杠和行列号。相对路径中，反斜杠紧接空格按 Unix 转义处理。若 Windows 目录名以空格开头，请使用带盘符的绝对路径或 UNC 路径。
+
 Use `ext:rs,md` or `后缀：rs、md` to filter paths and URLs by filename.
 For example, `type:path ext:rs -ext:test.rs` excludes files ending in
 `.test.rs`. An initial dot is optional. Compound extensions such as `tar.gz`
@@ -2053,6 +2055,13 @@ order, use `*` within a name or quote spaces as in `目录：“My Project”`.
 Only directory names count. A filename, URL host or query containing `src`
 does not satisfy `dir:src`. Empty patterns, `?`, path separators and invisible
 formatting marks disable copying until corrected, even in exclusions.
+
+For a Unix path such as `./src\ generated/main.rs:8`, both
+`parent:"./src generated"` and `parent:"./src\ generated"` find the file.
+Use `tree:"./src generated"` to include its subdirectories. In relative paths,
+a backslash followed by a space represents an escaped space. Use a drive-rooted
+or UNC path for Windows names that start with a space. For a UNC path like `//server/share/src/main.rs`, `dir:share`
+and `dir:src` match. The server name is excluded from `dir:` matches.
 
 For compiler output such as `Program.cs(8,3): error`, filter by
 `name:program.cs` or `ext:cs` to copy `Program.cs(8,3)` with its coordinates.

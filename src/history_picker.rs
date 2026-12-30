@@ -42,22 +42,26 @@ const HISTORY_LINE_BYTES: usize = 1024 * 1024;
 // Skim's linear fallback preserves full-input membership and smart case; only
 // expensive long-input ranking changes. Bytes conservatively bound scalars.
 const MAX_HISTORY_FUZZY_WORK: usize = 64 * 1024;
+// A single short scoring window per edit, separate from the snapshot keys.
+const MAX_HISTORY_WINDOW_BYTES: usize = 256;
 
 fn use_linear_history_match(haystack: &str, query: &str) -> bool {
     haystack.len().saturating_mul(query.len()) > MAX_HISTORY_FUZZY_WORK
 }
 
-// In fuzzy-matcher 0.3.7 Skim's two-row matrix can retain a bonus
-// at a column matching the first pattern character. It can affect a
-// later consecutive match only if the pattern matches that character
-// again. For example, scoring "_aab" before "aab" for "aab" can raise
-// the second score from 71 to 74. Isolate such patterns on every row.
+// Skim 0.3.7 resets row 0 of its two-row scratch matrix. A stale
+// consecutive bonus in row 1 can survive the first pass only in a
+// column matching the first pattern character. It can affect a later
+// score only when we read that column in row 1 after a match in row 0:
+// an even-numbered pattern character followed by another character.
+// E.g. scoring "_aab" before "aab" for "aab" can raise 71 to 74.
 fn history_can_share_scores(pattern: &str, sensitive: bool) -> bool {
     let mut chars = pattern.chars();
     let Some(first) = chars.next() else {
         return false;
     };
-    !chars.any(|c| {
+    let _ = chars.next_back(); // The final match cannot feed a later score.
+    !chars.step_by(2).any(|c| {
         if sensitive {
             c == first
         } else {
@@ -1142,7 +1146,9 @@ impl HistoryPickerState {
         let folded_reuse = folded_query
             .as_ref()
             .is_some_and(|key| history_can_share_scores(key, false));
-        let score = |text: &str, pattern: &str, share: bool| {
+        let mut previous = String::new();
+        let mut previous_score = None;
+        let mut score = |text: &str, pattern: &str, share: bool| {
             if use_linear_history_match(text, pattern) {
                 return linear_matcher.fuzzy_match(text, pattern);
             }
@@ -1157,10 +1163,34 @@ impl HistoryPickerState {
             };
             let text = &text[..offset + last.len_utf8()];
             if share {
-                shared.fuzzy_match(text, pattern)
-            } else {
-                matcher().fuzzy_match(text, pattern)
+                return shared.fuzzy_match(text, pattern);
             }
+
+            // No leading gap penalty. Retain one scalar of context for
+            // word boundaries, camel case and the first-column bonus.
+            let first = pattern.chars().next()?;
+            let start = if sensitive || !first.is_ascii_alphabetic() {
+                text.find(first)?
+            } else {
+                text.find(|ch: char| ch.eq_ignore_ascii_case(&first))?
+            };
+            let start = text[..start]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(i, _)| i);
+            let text = &text[start..];
+            // Repeated options or paths can produce identical score windows
+            // even for different commands. Remember one short window per
+            // query, never reusing its score for a different folded pattern.
+            if text.len() > MAX_HISTORY_WINDOW_BYTES || pattern != query {
+                return matcher().fuzzy_match(text, pattern);
+            }
+            if previous != text {
+                previous.clear();
+                previous.push_str(text);
+                previous_score = matcher().fuzzy_match(text, pattern);
+            }
+            previous_score
         };
         // Reuse one join buffer per edit. Preserve the literal space between
         // command and cwd so a query can still match across the boundary.
@@ -2104,10 +2134,59 @@ mod tests {
     fn history_skim_reuse_checks_the_actual_pattern_and_case_mode() {
         assert!(history_can_share_scores("cargo", false));
         assert!(!history_can_share_scores("aab", false));
-        assert!(history_can_share_scores("Aa", true));
-        assert!(!history_can_share_scores("Aa", false));
+        assert!(history_can_share_scores("Aa", false));
+        assert!(history_can_share_scores("Aab", true));
+        assert!(!history_can_share_scores("Aab", false));
+        assert!(history_can_share_scores("test", false));
+        assert!(history_can_share_scores("cacao", false));
+        assert!(!history_can_share_scores("abcat", false));
         assert!(history_can_share_scores("ςσb", false));
         assert!(!history_can_share_scores(&lowercase_key("ςσb"), false));
+    }
+
+    #[test]
+    fn repeated_history_patterns_preserve_fresh_scores_in_both_orders() {
+        let mut rows = vec![
+            record("aab", None, 0),
+            record("_aab", None, 0),
+            record("one/aab", None, 0),
+            record("two/aab end", None, 0),
+            record("three/Aab", None, 0),
+            record("four/ab", None, 0),
+            record("five/ab end", None, 0),
+            record("🦊aab", None, 0),
+            record("one/ééb", None, 0),
+            record("two/ééb", None, 0),
+            record("cacao", Some("/test"), 0),
+            record("test", Some("/cacao"), 0),
+            record("a", Some("ab"), 0),
+        ];
+        for size in [MAX_HISTORY_WINDOW_BYTES - 3, MAX_HISTORY_WINDOW_BYTES - 2] {
+            rows.push(record(&format!("a{}ab", "x".repeat(size)), None, 0));
+        }
+        for _ in 0..2 {
+            rows.reverse();
+            let mut picker = HistoryPickerState::new(rows.clone());
+            for query in ["a", "aa", "aab", "a ab", "test", "cacao", "ééb", "aab"] {
+                picker.set_query(query);
+                let expected: Vec<_> = picker
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, row)| {
+                        let text = match &row.cwd {
+                            Some(cwd) => format!("{} {cwd}", row.command),
+                            None => row.command.clone(),
+                        };
+                        SkimMatcherV2::default()
+                            .ignore_case()
+                            .fuzzy_match(&text, query)
+                            .map(|s| (s, i))
+                    })
+                    .collect();
+                assert_eq!(picker.candidates, expected, "{query}");
+            }
+        }
     }
 
     #[test]

@@ -649,6 +649,88 @@ class Documents(unittest.TestCase):
             decode("office", "xlsx", book, 4)
         self.assertEqual(stale.exception.returncode, 42)
 
+    def test_workbook_uses_linked_parts_instead_of_numbered_orphans(self):
+        book = archive(**{
+            "xl/workbook.xml": '<workbook xmlns:r="rel"><sheets><sheet name="订单" r:id="first"/>'
+                               '<sheet name="Chart" r:id="chart"/><sheet name="Last" r:id="second"/>'
+                               '<sheet r:id="external"/></sheets></workbook>',
+            "xl/_rels/workbook.xml.rels": """<rels>
+              <r Id="second" Type="rel/worksheet" Target="/xl/worksheets/last%20one.xml"/>
+              <r Id="chart" Type="rel/chartsheet" Target="worksheets/sheet2.xml"/>
+              <r Id="external" Type="rel/worksheet" TargetMode="External" Target="worksheets/sheet3.xml"/>
+              <r Id="first" Type="rel/worksheet" Target="data/orders.xml"/>
+              <r Id="strings" Type="rel/sharedStrings" Target="data/words.xml"/>
+            </rels>""",
+            "xl/worksheets/sheet1.xml": "<broken>",
+            "xl/worksheets/sheet2.xml": "<broken>",
+            "xl/worksheets/sheet3.xml": "<broken>",
+            "xl/sharedStrings.xml": "<broken>",
+            "xl/data/words.xml": "<sst><si><t>Key</t></si><si><r><t>大</t></r><r><t>阪</t></r></si></sst>",
+            "xl/data/orders.xml": """<worksheet><sheetData>
+              <row r="3"><c t="s"><v>0</v></c><c r="Q3"><v>City</v></c></row>
+              <row r="204"><c><v>k201</v></c><c r="Q204" t="s"><v>1</v></c></row>
+            </sheetData><extLst><row><c><v>metadata</v></c></row></extLst></worksheet>""",
+            "xl/worksheets/last one.xml": "<sheet><row><c><v>Summary</v></c></row></sheet>",
+        })
+        for ext in ("xlsx", "xlsm", "xltx", "xltm"):
+            n, label, body = decode("office", ext, book, 3)
+            self.assertEqual(n, 5)
+            self.assertIn("sheet 1/2 · 201–201 / 201 · cols 17–17 / 17", label)
+            self.assertTrue(body.startswith("'订单'\n\nKey"))
+            self.assertTrue(body.endswith("k201 │ 大阪"))
+        self.assertEqual(decode("office", "xlsx", book, 4)[2], "'Last'\n\nSummary")
+        with self.assertRaises(subprocess.CalledProcessError) as stale:
+            decode("office", "xlsx", book, 5)
+        self.assertEqual(stale.exception.returncode, 42)
+
+    def test_excel_escaped_part_name_preserves_literal_member(self):
+        book = archive(**{
+            "xl/workbook.xml": '<book xmlns:r="rel"><sheet r:id="s"/></book>',
+            "xl/_rels/workbook.xml.rels": '<rels><r Id="s" Target="worksheets/A%20B.xml"/></rels>',
+            "xl/worksheets/A%20B.xml": "<sheet><row><c><v>Correct</v></c></row></sheet>",
+            "xl/worksheets/A B.xml": "<broken>",
+        })
+        self.assertEqual(decode("office", "xlsx", book)[2], "Correct")
+
+    def test_excel_missing_or_duplicate_links_never_substitute_an_orphan(self):
+        book = {
+            "xl/workbook.xml": '<book xmlns:r="rel"><sheet r:id="a"/></book>',
+            "xl/worksheets/sheet1.xml": "<sheet><row><c><v>Orphan</v></c></row></sheet>",
+            "xl/worksheets/actual.xml": "<sheet/>",
+        }
+        for links in (
+            '<r Id="a" Target="worksheets/missing.xml"/>',
+            '<r Id="a" Target="worksheets/actual.xml"/><r Id="a" Target="worksheets/sheet1.xml"/>',
+            '<r Id="b" Target="worksheets/actual.xml"/>',
+            '<r Id="a" TargetMode="External" Target="worksheets/sheet1.xml"/>',
+        ):
+            book["xl/_rels/workbook.xml.rels"] = f"<rels>{links}</rels>"
+            with self.assertRaises(subprocess.CalledProcessError) as invalid:
+                decode("office", "xlsx", archive(**book), 2)
+            self.assertNotEqual(invalid.exception.returncode, 42)
+
+    def test_ods_groups_keep_sheet_rows_separate_from_embedded_tables(self):
+        book = archive(**{"content.xml": """<doc><body><spreadsheet>
+          <table name="Main">
+            <table-header-rows><table-row><cell>Key</cell></table-row></table-header-rows>
+            <table-row-group><table-rows>
+              <table-row number-rows-repeated="199"><cell>Data</cell></table-row>
+              <table-row><cell><p>E<frame><table name="Embedded">
+                <table-row number-rows-repeated="201"><cell>Unrelated</cell></table-row>
+              </table></frame>nd</p></cell></table-row>
+            </table-rows><table-row-group>
+              <table-row><cell>Last</cell></table-row>
+            </table-row-group></table-row-group>
+          </table>
+          <table name="Second"><table-row><cell>Notes</cell></table-row></table>
+        </spreadsheet></body></doc>"""})
+        pages, label, text = decode("office", "ods", book)
+        self.assertEqual(pages, 3)
+        self.assertIn("sheet 1/2 · 1–200 / 201", label)
+        self.assertEqual(text.splitlines()[4:], ["Data"] * 199 + ["End"])
+        self.assertEqual(decode("office", "ods", book, 1)[2], "'Main'\n\nKey\n────\nLast")
+        self.assertEqual(decode("office", "ods", book, 2)[2], "'Second'\n\nNotes")
+
     def test_ods_repeated_rows_cross_pages_and_skip_empty_tail(self):
         ods = archive(**{"content.xml": """
         <doc xmlns:t="table" xmlns:o="office"><table t:name="Sales">
@@ -785,6 +867,8 @@ class Documents(unittest.TestCase):
             ("xlsx", {"xl/worksheets/sheet1.xml": '<sheet><row r="4"/><row r="3"/></sheet>'}),
             ("xlsx", {"xl/worksheets/sheet1.xml": '<row r="1"><c r="A2"/></row>'}),
             ("xlsx", {"xl/worksheets/sheet1.xml": '<row r="1048577"/>'}),
+            ("xlsx", {"xl/sharedStrings.xml": "<sst><si><t>Wrong</t></si></sst>",
+                      "xl/worksheets/sheet1.xml": '<row><c t="s"><v>-1</v></c></row>'}),
         ):
             with self.assertRaises(subprocess.CalledProcessError) as invalid:
                 decode("office", ext, archive(**parts), 9)

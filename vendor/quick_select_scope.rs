@@ -1,9 +1,7 @@
 //! Path and source-position filters on a frozen Quick Select snapshot. No I/O,
 //! expansion of dot components or interpretation of URL authorities.
-use super::quoted_term;
-use jterm_core::quick_select::{
-    copy_path, local_root, path_components, unsafe_path_text, windows_path, SourceSpan,
-};
+use super::{path_components, quoted_term, unescape_spaces};
+use jterm_core::quick_select::{copy_path, local_root, unsafe_path_text, windows_path, SourceSpan};
 use std::cell::OnceCell;
 
 #[derive(Default)]
@@ -136,7 +134,10 @@ impl ParentKey {
                 if path.contains(' ') {
                     bits |= Presence::SPACE;
                 }
-                if (path.starts_with('/') && local_root(path)) || windows_path(path) {
+                if (path.starts_with('/') && local_root(path))
+                    || windows_path(path)
+                    || (path.starts_with(r"\\") && windows_path(&path.replace('/', r"\")))
+                {
                     bits |= Presence::ABSOLUTE;
                 }
                 bits
@@ -154,8 +155,8 @@ impl ParentKey {
             copy_path(kind, folded)
                 .and_then(path_components)
                 .and_then(|parts| parts.parent)
+                .map(directory_key)
                 .unwrap_or_default()
-                .replace('\\', "/")
                 .into_boxed_str()
         });
         if parent.is_empty() {
@@ -168,8 +169,13 @@ impl ParentKey {
 
 // Unlike dir:, these compare the complete parent from Copy directories.
 // Keep roots distinct and leave literal "." and ".." components untouched.
+fn directory_key(path: &str) -> String {
+    let unescaped = unescape_spaces(path);
+    unescaped.as_deref().unwrap_or(path).replace('\\', "/")
+}
+
 fn directory_path(pattern: &str) -> Option<String> {
-    let mut path = pattern.replace('\\', "/");
+    let mut path = directory_key(pattern);
     if path == "/" || matches!(path.as_bytes(), [b'a'..=b'z', b':', b'/']) {
         return Some(path);
     }

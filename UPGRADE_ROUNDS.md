@@ -1255,9 +1255,8 @@ query answers, control handling and resize.
      file. Large gaps between fields can shrink to fit the preview.
 
 241. **Command history** — cache up to 256 KiB of changed Unicode search
-     text per picker. Skip impossible suffixes. When the first character
-     repeats in a search term, score rows independently so a preceding
-     row cannot affect the next score.
+     text per picker. Skip impossible suffixes and isolate scores that
+     could otherwise depend on the preceding row.
 
 242. **Switch Tab and history** — uppercase letters in any script now
      trigger case-sensitive fuzzy matching. Switch Tab still prioritizes
@@ -1275,3 +1274,18 @@ query answers, control handling and resize.
 245. **Workbook previews** — skip leading empty ODS rows, preserve rich
      text and list content, and keep comments and Excel phonetic guides
      separate from the displayed cell value.
+
+246. **Linux desktop** — use zbus 6.11.0 for accessibility and desktop
+     preferences. Verify the adapter manifests alongside the lockfile.
+
+247. **Command history** — narrow the text scored for repeated characters
+     while retaining word boundaries. During a query, reuse the last short
+     scoring window when the same text and pattern recur.
+
+248. **Quick Select** — parent and subtree filters accept shell-escaped
+     spaces in Unix paths. Directory filters distinguish a UNC server
+     from its share and preserve leading spaces in drive-rooted and UNC paths.
+
+249. **Workbook previews** — follow Excel worksheet and string-table
+     relationships even for custom filenames. Count ODS row groups
+     without duplicating embedded tables.

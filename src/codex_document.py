@@ -711,7 +711,10 @@ def office(file_type=ext):
             # formatted but empty XFD cell must not add 1024 column groups.
             value = next((v.text or "" for v in cell if tag(v) == "v"), "")
             if cell.get("t") == "s" and value:
-                value = shared[int(value)]
+                index = int(value)
+                if not 0 <= index < len(shared):
+                    raise ValueError("invalid shared string index")
+                value = shared[index]
             elif cell.get("t") == "inlineStr":
                 value = next((excel_text(v) for v in cell if tag(v) == "is"), "")
             if value or any(tag(item) == "f" for item in cell):
@@ -723,7 +726,9 @@ def office(file_type=ext):
     def excel_runs(root, columns, offset):
         positions = {col: i for i, col in enumerate(columns)}
         previous = last_used = skip_through = 0
-        for row in root.iter():
+        # Extension metadata may contain rows outside the worksheet grid.
+        rows = next((el for el in root if tag(el) == "sheetData"), root.iter())
+        for row in rows:
             if tag(row) != "row":
                 continue
             number = excel_number(row, previous)
@@ -748,15 +753,64 @@ def office(file_type=ext):
 
     # Package filenames can be unrelated to the displayed order after a
     # slide or sheet move. Resolve only internal members of this same ZIP.
-    sheet_names = {}
-
-    def ordered_parts(parts):
+    def relative(base, target, members=()):
         from posixpath import dirname, join, normpath
         from urllib.parse import unquote
 
-        def relative(base, part):
-            return normpath(join(dirname(base), unquote(part))).lstrip("/")
+        # Some ZIP writers keep URI escapes in the member name.
+        if "%" in target:
+            member = normpath(join(dirname(base), target)).lstrip("/")
+            if member in members:
+                return member
+        return normpath(join(dirname(base), unquote(target))).lstrip("/")
 
+    def excel_parts():
+        book = "xl/workbook.xml"
+        rels = "xl/_rels/workbook.xml.rels"
+        members = set(z.namelist())
+        if book not in members or rels not in members:
+            # Preserve previews for minimal packages without a workbook map.
+            strings = "xl/sharedStrings.xml" if "xl/sharedStrings.xml" in members else None
+            stem = "xl/worksheets/sheet"
+            parts = [s for s in z.namelist() if re.fullmatch(stem + r"\d+\.xml", s)]
+            return sorted(parts, key=lambda s: int(s[len(stem):-4])), {}, strings
+
+        # A worksheet's part name need not be sheetN.xml. Only the workbook
+        # determines membership: a numbered file can also be an orphan.
+        links = {}
+        strings = None
+        for rel in xml(rels):
+            key = rel.get("Id")
+            if not key or key in links:
+                raise ValueError("invalid workbook relationship")
+            links[key] = None
+            if rel.get("TargetMode", "Internal") != "Internal":
+                continue
+            role = rel.get("Type", "").rsplit("/", 1)[-1]
+            part = relative(book, rel.get("Target", ""), members)
+            if role == "sharedStrings" or (not role and part == "xl/sharedStrings.xml"):
+                if strings is not None:
+                    raise ValueError("duplicate shared string table")
+                strings = part
+            elif role == "worksheet" or (not role and re.fullmatch(r"xl/worksheets/[^/]+\.xml", part)):
+                links[key] = part
+
+        parts, names = [], {}
+        root = xml(book)
+        sheets = next((el for el in root if tag(el) == "sheets"), root)
+        for sheet in sheets:
+            if tag(sheet) != "sheet":
+                continue
+            ref = next((v for k, v in sheet.items() if k.endswith("}id")), None)
+            if ref not in links:
+                raise ValueError("missing worksheet relationship")
+            part = links[ref]
+            if part is not None:
+                parts.append(part)
+                names[part] = sheet.get("name", "")
+        return parts, names, strings
+
+    def ordered_parts(parts):
         if ext == "epub":
             container = "META-INF/container.xml"
             if container not in z.namelist():
@@ -767,25 +821,25 @@ def office(file_type=ext):
                      for el in package.iter() if tag(el) == "item"}
             refs = [el.get("idref") for el in package.iter() if tag(el) == "itemref"]
         else:
-            base, name, item = (("xl", "workbook.xml", "sheet") if ext == "xlsx"
-                                else ("ppt", "presentation.xml", "sldId"))
-            book = join(base, name)
-            rels = join(base, "_rels", name + ".rels")
+            book = "ppt/presentation.xml"
+            rels = "ppt/_rels/presentation.xml.rels"
             if book not in z.namelist() or rels not in z.namelist():
                 return parts
             links = {el.get("Id"): relative(book, el.get("Target", ""))
                      for el in xml(rels) if el.get("TargetMode") != "External"}
-            refs = []
-            for el in xml(book).iter():
-                if tag(el) != item:
-                    continue
-                for key, val in el.items():
-                    if key.endswith("}id"):
-                        refs.append(val)
-                        if ext == "xlsx" and val in links:
-                            sheet_names[links[val]] = el.get("name", "")
+            refs = [v for el in xml(book).iter() if tag(el) == "sldId"
+                    for k, v in el.items() if k.endswith("}id")]
         members = set(parts)
         return [links[key] for key in refs if links.get(key) in members] or parts
+
+    def ods_rows(table):
+        # Traverse row groups, not unrelated tables embedded in a cell or drawing.
+        for child in table:
+            kind = tag(child)
+            if kind == "table-row":
+                yield child
+            elif kind in ("table-header-rows", "table-rows", "table-row-group"):
+                yield from ods_rows(child)
 
     def ods_runs(root, columns):
         def attr(el, name, default=""):
@@ -806,7 +860,7 @@ def office(file_type=ext):
                     yield "\n"
                 elif kind == "tab":
                     yield "\t"
-                elif kind != "annotation":
+                elif kind not in ("annotation", "table"):
                     yield from inline(child)
                 yield child.tail or ""
 
@@ -823,9 +877,7 @@ def office(file_type=ext):
         # Office suites often encode the unused tail as a million empty
         # rows. Start counting gaps only after the first populated row.
         blank = None
-        for row in root.iter():
-            if tag(row) != "table-row":
-                continue
+        for row in ods_rows(root):
             repeat = int(attr(row, "number-rows-repeated", "1"))
             if not 1 <= repeat <= 1048576:
                 raise ValueError("invalid row count")
@@ -899,16 +951,15 @@ def office(file_type=ext):
              body, pages)
 
     with zipfile.ZipFile(source) as z:
-        if ext in ("pptx", "xlsx"):
-            stem = "ppt/slides/slide" if ext == "pptx" else "xl/worksheets/sheet"
+        if ext == "xlsx":
+            parts, sheet_names, strings = excel_parts()
+            shared = [excel_text(si) for si in xml(strings) if tag(si) == "si"] if strings else []
+            return spreadsheet(parts)
+        if ext == "pptx":
+            stem = "ppt/slides/slide"
             parts = sorted((s for s in z.namelist() if re.fullmatch(stem + r"\d+\.xml", s)),
                            key=lambda s: int(s[len(stem):-4]))
             parts = ordered_parts(parts)
-            if ext == "xlsx":
-                shared = []
-                if "xl/sharedStrings.xml" in z.namelist():
-                    shared = [excel_text(si) for si in xml("xl/sharedStrings.xml") if tag(si) == "si"]
-                return spreadsheet(parts)
             check_page(len(parts))
             root = xml(parts[page])
             return emit(file_type.upper() + " · slide text", "\n".join(text(p) for p in root.iter() if tag(p) == "p"), len(parts))
@@ -922,11 +973,14 @@ def office(file_type=ext):
             root = xml(parts[page])
         else:
             root = xml("content.xml")
+            if ext == "ods":
+                for wrapper in ("body", "spreadsheet"):
+                    root = next((el for el in root if tag(el) == wrapper), root)
+                parts = [root] if tag(root) == "table" else [el for el in root if tag(el) == "table"]
+                return spreadsheet(parts)
             parts = [root]
-            if ext in ("ods", "odp"):
-                parts = [el for el in root.iter() if tag(el) == ("table" if ext == "ods" else "page")]
-                if ext == "ods":
-                    return spreadsheet(parts)
+            if ext == "odp":
+                parts = [el for el in root.iter() if tag(el) == "page"]
                 check_page(len(parts))
                 root = parts[page]
         tags = {"p", "h", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote"}

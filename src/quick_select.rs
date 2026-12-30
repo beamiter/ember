@@ -2,7 +2,7 @@
 //! a command, an OSC 8 target, a path to resolve, or a request to a provider.
 #[path = "../vendor/quick_select_scope.rs"]
 mod directory_scope;
-use jterm_core::quick_select::{copy_path, path_components, unique_lines, WildcardPattern};
+use jterm_core::quick_select::{copy_path, unique_lines, PathComponents, WildcardPattern};
 use jterm_core::quick_select::{explicit_port, PortGroup, SchemeFilter};
 #[cfg(test)]
 use jterm_core::quick_select::{grep_location, MAX_BYTES, MAX_VALUE};
@@ -231,14 +231,46 @@ struct FileParts {
     unescaped: Option<Box<str>>,
 }
 
+// As in the shared path projection, either slash can delimit the host
+// and share. Even a share root without a filename must skip its host.
+fn unc_tail(path: &str) -> Option<&str> {
+    let unc = path
+        .strip_prefix(r"\\")
+        .or_else(|| path.strip_prefix("//"))?;
+    Some(unc.split_once(['/', '\\']).map_or("", |(_, tail)| tail))
+}
+
+// A backslash escaping a space is part of a Unix display token. A Windows
+// separator followed by a space instead starts a name with a leading space.
+fn unescape_spaces(path: &str) -> Option<String> {
+    (path.contains(r"\ ")
+        && !path.starts_with(jterm_core::artifact_uri::PREFIX)
+        && !windows_path(path)
+        && unc_tail(path).is_none())
+    .then(|| path.replace(r"\ ", " "))
+}
+
+fn path_components(path: &str) -> Option<PathComponents<'_>> {
+    // The core recognizes mixed UNC separators, but its escaped-space
+    // rule only detects backslash UNC roots. Parse that ambiguous case
+    // with uniform separators and project the offsets onto the original.
+    if unc_tail(path).is_some() && !windows_path(path) && path.contains(r"\ ") {
+        let windows = path.replace('/', r"\");
+        let parts = jterm_core::quick_select::path_components(&windows)?;
+        return Some(PathComponents {
+            parent: parts.parent.map(|p| &path[..p.len()]),
+            name: &path[path.len() - parts.name.len()..],
+        });
+    }
+    jterm_core::quick_select::path_components(path)
+}
+
 fn file_parts(kind: &str, value: &str) -> FileParts {
-    // Shell-escaped spaces belong to a Unix filename, but a backslash
-    // can also be the literal directory separator on Windows.
-    let unescaped = (kind == "Path"
-        && !value.starts_with(jterm_core::artifact_uri::PREFIX)
-        && value.contains(r"\ ")
-        && !windows_path(value))
-    .then(|| value.replace(r"\ ", " ").into_boxed_str());
+    let unescaped = if kind == "Path" {
+        unescape_spaces(value).map(String::into_boxed_str)
+    } else {
+        None
+    };
     let value = unescaped.as_deref().unwrap_or(value);
     let FileReference {
         name,
@@ -260,8 +292,8 @@ fn directory_matches(kind: &str, parent: &str, pattern: &WildcardPattern<'_>) ->
             .split_once("://")
             .and_then(|(_, authority)| authority.split_once('/'))
             .map_or("", |(_, path)| path)
-    } else if let Some(unc) = parent.strip_prefix(r"\\") {
-        unc.split_once('\\').map_or("", |(_, path)| path)
+    } else if let Some(tail) = unc_tail(parent) {
+        tail
     } else {
         parent.strip_prefix("sandbox:").unwrap_or(parent)
     };
@@ -2429,6 +2461,106 @@ mod tests {
                 Some(serde_json::to_string(expected).unwrap())
             );
         }
+    }
+
+    #[test]
+    fn parent_and_tree_match_escaped_spaces_without_crossing_directory_boundaries() {
+        let escaped = "./Cafe\u{301}\\ 新\\ 图/main.rs:7:2";
+        let nested = r"./Café\ 新\ 图/sub/lib.rs:11";
+        let quoted = "./Café 新 图/README.md";
+        let separate = "./Café/ 新/ 图/other.rs";
+        let mut picker = QuickSelect::new();
+        picker.scan(&format!(r#"{escaped} {nested} "{quoted}" "{separate}""#));
+        assert_eq!(picker.len(), 4);
+        picker.mark_visible();
+        for (query, expected) in [
+            (r#"parent:"./CAFÉ 新 图""#, &[escaped, quoted][..]),
+            (r#"父目录：「./Café\ 新\ 图」"#, &[escaped, quoted]),
+            ("目录树：“./Cafe\u{301} 新 图” ext:rs", &[escaped, nested]),
+            (r#"-tree:"./Café 新 图""#, &[separate]),
+            (r#"parent:"./Café/ 新/ 图""#, &[separate]),
+            ("tree:./Café", &[separate]),
+            (r#"dir:"café 新 图" line:7 col:2"#, &[escaped]),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.copy_all(), Some(expected.join("\n")), "{query}");
+            assert_eq!(picker.copy_marked(), picker.copy_all());
+            assert_eq!(
+                picker.copy_json(),
+                Some(serde_json::to_string(expected).unwrap())
+            );
+        }
+        assert_eq!(
+            picker.copy_directories().as_deref(),
+            Some("./Cafe\u{301}\\ 新\\ 图")
+        );
+        assert_eq!(
+            picker.copy_paths().as_deref(),
+            Some("./Cafe\u{301}\\ 新\\ 图/main.rs")
+        );
+        assert_eq!(picker.copy_file_names().as_deref(), Some("main.rs"));
+        picker.filter(r#"-tree:"./Café\ 新\ 图"#);
+        assert_eq!(picker.filter_error(), Some("Invalid directory path"));
+        assert!(picker.copy_marked().is_none());
+        assert!(picker.copy_args().is_none());
+        picker.filter(r#"parent:"./Café 新 图" line:7"#);
+        assert_eq!(picker.copy_marked().as_deref(), Some(escaped));
+    }
+
+    #[test]
+    fn unc_patterns_skip_the_host_and_keep_spaces_after_windows_separators() {
+        let values = [
+            r"\\srv\共享\Café\a.rs:4",
+            "//srv/共享/Cafe\u{301}/b.rs:5",
+            r"\\srv/共享\Café/c.rs:6",
+            r"//srv\共享/Café\d.rs:7",
+            r"\\srv\共享\ leading\e.rs:8",
+            r"//srv/共享\ leading/f.rs:9",
+            r"C:\src\ leading\g.rs:10",
+            r"./srv/ordinary.rs",
+        ];
+        let mut picker = QuickSelect::new();
+        picker.scan(
+            &values
+                .iter()
+                .map(|s| format!(r#""{s}""#))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        assert_eq!(picker.copy_all(), Some(values.join("\n")));
+        for (query, expected) in [
+            ("dir:srv", &values[7..]),
+            ("-dir:srv has:absolute", &values[..7]),
+            ("目录：共享", &values[..6]),
+            ("tree://srv/共享 dir:CAFÉ", &values[..4]),
+            (r#"parent:"\\srv\共享\ leading""#, &values[4..6]),
+            (r#"dir:" leading" has:space"#, &values[4..7]),
+            (r#"parent:"C:/src/ leading""#, &values[6..7]),
+        ] {
+            picker.filter(query);
+            assert_eq!(picker.copy_all(), Some(expected.join("\n")), "{query}");
+        }
+    }
+
+    #[test]
+    fn unc_export_keeps_leading_spaces_and_original_separators() {
+        let mut picker = QuickSelect::new();
+        picker.scan(
+            r#""\\主机/共享\ 报告.rs:8" "//主机/共享\ 报告.rs:9" "\\主机\共享" "//主机/共享""#,
+        );
+        assert_eq!(picker.len(), 4);
+        picker.filter("dir:主机");
+        assert!(picker.copy_all().is_none());
+        picker.filter(r#"parent://主机/共享 name:" 报告.rs" has:absolute"#);
+        assert_eq!(
+            picker.copy_all().as_deref(),
+            Some("\\\\主机/共享\\ 报告.rs:8\n//主机/共享\\ 报告.rs:9")
+        );
+        assert_eq!(
+            picker.copy_directories().as_deref(),
+            Some("\\\\主机/共享\n//主机/共享")
+        );
+        assert_eq!(picker.copy_file_names().as_deref(), Some(" 报告.rs"));
     }
 
     #[test]
