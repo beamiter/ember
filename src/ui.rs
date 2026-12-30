@@ -1,4 +1,5 @@
 mod body_accessibility;
+mod cell_galleys;
 pub(crate) mod chat;
 mod kitty_textures;
 pub(crate) mod wallpaper;
@@ -9501,6 +9502,7 @@ impl TerminalRenderer {
         );
 
         // Phase 2: Render characters
+        let mut galleys = cell_galleys::CellGalleys::new(ui.painter(), self.font_size);
         for (row_idx, row) in grid.iter().enumerate().take(rows) {
             let hint = hints.get(row_idx);
             let mut highlights = row_highlights(row_idx);
@@ -9638,17 +9640,7 @@ impl TerminalRenderer {
                         }
                     }
                     if !complex_painted {
-                        let mut font_id = FontId::monospace(self.font_size);
-                        if bold {
-                            font_id.size *= 1.1;
-                        }
-                        let galley = ui.painter().layout_no_wrap(
-                            rich_text
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| cell.character.to_string()),
-                            font_id,
-                            fg_color,
-                        );
+                        let galley = galleys.layout(cell.character, rich_text, bold, fg_color);
                         let text_y = y + (snapped_height - galley.size().y) / 2.0;
                         let glyph_x = cx + (cell_w - galley.size().x) / 2.0;
                         if rich_text.is_some() {
