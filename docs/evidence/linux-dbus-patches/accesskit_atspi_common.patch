@@ -21,7 +21,7 @@
 -[dependencies.zvariant]
 -version = "5.4"
 +[dependencies.zbus]
-+version = "=6.9.0"
++version = "=6.11.0"
  default-features = false
 --- /dev/null
 +++ b/vendor/accesskit_atspi_common/LICENSE-APACHE

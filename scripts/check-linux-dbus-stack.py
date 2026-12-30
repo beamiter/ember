@@ -6,8 +6,11 @@ from pathlib import Path
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-# Keep the runtime and its macros aligned with the RUSTSEC-2026-0724 fix.
-ZBUS_VERSION = '6.9.0'
+if not __debug__:
+    raise SystemExit("Run the D-Bus checks with Python assertions enabled.")
+
+# Keep the runtime and its macros aligned with the RUSTSEC-2026-0740 fix.
+ZBUS_VERSION = '6.11.0'
 lock = tomllib.loads((ROOT / 'Cargo.lock').read_text())
 packages = lock['package']
 by_name = {}
@@ -29,6 +32,17 @@ for crate in provenance:
     name = crate['name']
     directory = ROOT / 'vendor' / name
     assert f'vendor/{name}' in workspace['members'], f'{name} test graph is not audited'
+    # A current lockfile can mask a stale minimum in an adapter manifest.
+    manifest = tomllib.loads((directory / 'Cargo.toml').read_text())
+    if name == 'mundy':
+        manifest = manifest['target']['cfg(target_os = "linux")']
+    for section in ('dependencies', 'dev-dependencies'):
+        dependency = manifest.get(section, {}).get('zbus')
+        if section == 'dev-dependencies' and dependency is None:
+            continue
+        assert dependency and dependency['version'].removeprefix('=') == ZBUS_VERSION, (
+            name, section, dependency
+        )
     package, = by_name[name]
     assert package['version'] == crate['version'] and 'source' not in package
     original = (directory / 'Cargo.toml.orig').read_bytes()

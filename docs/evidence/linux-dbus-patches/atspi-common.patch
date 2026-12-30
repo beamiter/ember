@@ -43,7 +43,7 @@
 -
 -[dependencies.zvariant]
 -version = "5.2"
-+version = "=6.9.0"
++version = "=6.11.0"
 +features = []
  default-features = false
  
@@ -54,7 +54,7 @@
  [dev-dependencies.zbus]
 -version = "5.5"
 -features = ["async-io"]
-+version = "=6.9.0"
++version = "=6.11.0"
 +features = ["comms"]
  default-features = false
  

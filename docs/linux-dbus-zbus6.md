@@ -1,11 +1,15 @@
 # Linux D-Bus compatibility candidate
 
-The active workspace now uses **zbus 6.9.0** and **zbus_macros 6.9.0** for
-[RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724).
-The five adapters share this version in the root lockfile. The protocol tests
-still use `zbus_xml 6.0.0`.
+The Linux adapters use **zbus 6.11.0** and **zbus_macros 6.11.0**. This
+release includes the fixes for
+[RUSTSEC-2026-0740](https://rustsec.org/advisories/RUSTSEC-2026-0740)
+and [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724).
+The root lockfile resolves one version of each crate, including a single
+`zocket 0.3.0` for the runtime and D-Bus. The protocol tests still use
+`zbus_xml 6.0.0`. Run `python3 scripts/check-linux-dbus-stack.py` to verify
+the resolved graph and the zbus versions declared by all five adapters.
 
-zbus 6.9 preserves the argument list around a signal containing one structure.
+Since 6.9, zbus preserves the argument list around a signal containing one structure.
 The AT-SPI event reader checks the complete signature before reading the
 shared fields. It accepts the standard `siiva{sv}` arguments and the Qt
 `siiv(so)` fields, either as separate Qt arguments or as one `(siiv(so))`
@@ -14,9 +18,9 @@ The tests verify the decoded modifier values and reject incorrect property
 types, extra arguments and repeated nesting. Registry and cache events retain
 their own body types.
 
-Local Linux validation for 6.9.0 passed 1,163 unit tests and 12 doctests
+Local Linux validation for 6.11.0 passed 1,163 unit tests and 12 doctests
 across the five adapters. The 31 upstream ignored doctests remain ignored.
-The three new AT-SPI tests cover typed and generic event decoding,
+Three AT-SPI tests cover typed and generic event decoding,
 the separate registry signature and malformed arguments.
 
 ## Original migration

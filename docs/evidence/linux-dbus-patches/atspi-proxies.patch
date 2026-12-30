@@ -20,7 +20,7 @@
  [dependencies.zbus]
 -version = "5.5"
 -features = ["async-io"]
-+version = "=6.9.0"
++version = "=6.11.0"
 +features = ["proxy"]
  default-features = false
  
