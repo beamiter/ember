@@ -25,6 +25,16 @@ use crate::{
 /// See <https://github.com/emilk/egui/issues/7776>.
 const INVISIBLE_WINDOW_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
 
+#[cfg(target_os = "linux")]
+impl epi::Frame {
+    /// Request normal winit shutdown from a native logic callback, even if
+    /// the compositor will not deliver another frame. The application must
+    /// finish its own close checks first. LoopExiting still saves and drops it.
+    pub fn exit_native_loop(&self) -> bool {
+        event_loop_context::with_current_event_loop(ActiveEventLoop::exit).is_some()
+    }
+}
+
 // ----------------------------------------------------------------------------
 fn create_event_loop(native_options: &mut epi::NativeOptions) -> Result<EventLoop<UserEvent>> {
     #[cfg(target_os = "android")]

@@ -6,7 +6,9 @@
     "src/lib.rs",
     "src/native/epi_integration.rs",
     "src/native/glow_integration.rs",
-    "src/native/wgpu_integration.rs"
+    "src/native/run.rs",
+    "src/native/wgpu_integration.rs",
+    "src/native/winit_integration.rs"
   ],
   "files": {
     ".cargo_vcs_info.json": {
@@ -35,7 +37,7 @@
     },
     "src/epi.rs": {
       "upstream_sha256": "32e1f847a7a8871b09209caece45de79614d2149d629d62c6540f4992681ac0f",
-      "local_sha256": "1163b08c99ab042ca169e9301c26465888e1ef7ba3ec811290b3a3f9a3210607"
+      "local_sha256": "b195af5c19322b86ea19bb94cecda413ae56da3d8c2a7fc26b7ff0f3ded4184c"
     },
     "src/icon_data.rs": {
       "upstream_sha256": "73f4e8c114c45e5da3906446a3018caad6bdf2fbc2a02b823f6df135eaf1f8e9",
@@ -51,7 +53,7 @@
     },
     "src/native/epi_integration.rs": {
       "upstream_sha256": "794960b1bace5b9d3c191510138e914503b721b01d4cbfa8432c241bb1544af8",
-      "local_sha256": "cdd1e761dd140acf3cc1d549c5beb866295b56e898e530ddeb2b524d56ad15cf"
+      "local_sha256": "9ac350bee2bba81028158eec905a599c204100a45b9197fd0bdb78531d48df5c"
     },
     "src/native/event_loop_context.rs": {
       "upstream_sha256": "ee6bc38a7f019b09ff166349a7273407f7beb72e010532f9427507d55592bdef",
@@ -63,7 +65,7 @@
     },
     "src/native/glow_integration.rs": {
       "upstream_sha256": "779dd92da38cf0e7702765348b4eacd3d42d6664c9280dfdb58190984371bc28",
-      "local_sha256": "4cae8c190d92c031151600ec386df60adcfa82a178aa0c58274ab5ce3b708479"
+      "local_sha256": "5e7421cc431473703142d8aeb45a84bec2179d4713fb29f1360ef07c8483511f"
     },
     "src/native/macos.rs": {
       "upstream_sha256": "c8b100d27402d152e4a1bdfd235f73328ec9b99b9c67155707de9a4c5bf451cc",
@@ -75,15 +77,15 @@
     },
     "src/native/run.rs": {
       "upstream_sha256": "9a02f304277811fb8071cb1caeed3aace45ac53654938b10d0823525d888d987",
-      "local_sha256": "9a02f304277811fb8071cb1caeed3aace45ac53654938b10d0823525d888d987"
+      "local_sha256": "a7e5b520fe2c1d529f9cbfc75dabc81a8719c4c916247ac240d2f4016e72724a"
     },
     "src/native/wgpu_integration.rs": {
       "upstream_sha256": "e4b1f49d2c6be50847627e8b4dccfe34b32e22fc75e13f41669a6924babec719",
-      "local_sha256": "91044b673c0cc3b9682475923a6277e719056d0180e71bb3d149b0d89ad8d332"
+      "local_sha256": "cb969020eb401269b83e42dde3fb91c1c055538e4d149ea77338c05146c6e9f1"
     },
     "src/native/winit_integration.rs": {
       "upstream_sha256": "8b789a850fdc5c420d1491d5cb951610d356639fbb4cf4003a64c081a78cf763",
-      "local_sha256": "8b789a850fdc5c420d1491d5cb951610d356639fbb4cf4003a64c081a78cf763"
+      "local_sha256": "59920023de83f2b00587530d829edd33258997ee20bff27b7be7ff4e093fa3ec"
     },
     "src/stopwatch.rs": {
       "upstream_sha256": "aacdfb9a90e7198cf669a317fde5e0136629a3ad6aa3b5b75afec71d512607f7",

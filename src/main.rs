@@ -975,6 +975,12 @@ fn main() -> Result<(), eframe::Error> {
                     });
                 #[cfg(target_os = "linux")]
                 {
+                    if cc
+                        .window_handle()
+                        .is_ok_and(|h| matches!(h.as_raw(), RawWindowHandle::Wayland(_)))
+                    {
+                        app.last_wayland_frame = Some(Instant::now());
+                    }
                     app.organism
                         .eva
                         .configure_native_x11_owner(native, cc.winit_window());
@@ -3221,8 +3227,9 @@ fn focus_files_name_field(ui: &egui::Ui, id: egui::Id, pending: &mut bool, name:
 
 impl TerminalApp {
     #[cfg(target_os = "linux")]
-    fn service_phone(&mut self, ctx: &egui::Context) {
+    fn service_phone(&mut self, ctx: &egui::Context) -> bool {
         use terminal_remote::{App, Portal, Reply};
+        let mut handled = false;
         let mouse = self
             .terminal_mouse_capture
             .as_ref()
@@ -3237,6 +3244,7 @@ impl TerminalApp {
                 })
             });
             let Some(job) = portal.take() else { continue };
+            handled = true;
             let Some(responses) = self.session_manager.protocol_response_sender(index) else {
                 job.reject(Reply::Gone);
                 continue;
@@ -3280,6 +3288,59 @@ impl TerminalApp {
                 ))
             });
         }
+        handled
+    }
+
+    // Wayland may withhold frame callbacks indefinitely from a covered surface.
+    // Keep a native logic deadline even if sharing starts after the last paint.
+    // Only an actual phone request advances the PTYs on this fallback path.
+    #[cfg(target_os = "linux")]
+    fn schedule_wayland_phone(&self, frame: &mut eframe::Frame) {
+        let delay = if terminal_remote::connection().is_some() {
+            60
+        } else {
+            450
+        };
+        frame.request_logic_after(Duration::from_millis(delay));
+    }
+
+    fn pump_unpainted_sessions(&mut self, ctx: &egui::Context) -> bool {
+        // Complete already-admitted mouse controls in order, without deriving
+        // new controls from the stale last UI frame.
+        let pending_mouse_result = self
+            .terminal_mouse_capture
+            .as_mut()
+            .filter(|capture| capture.reported_to_app && !capture.pending_controls.is_empty())
+            .map(|capture| flush_mouse_controls(capture, &self.osc_paste_input_barriers));
+        let retire_mouse = pending_mouse_result.as_ref().is_some_and(|result| {
+            result
+                .as_ref()
+                .err()
+                .is_some_and(|error| !error.is_backpressure())
+        }) || self
+            .terminal_mouse_capture
+            .as_ref()
+            .is_some_and(mouse_capture_is_complete);
+        if let Some(Err(error)) = pending_mouse_result {
+            log::warn!("hidden terminal mouse report: {error}");
+        }
+        if retire_mouse {
+            self.terminal_mouse_capture = None;
+            self.last_terminal_mouse_motion = None;
+        }
+        let barrier = self
+            .terminal_mouse_capture
+            .as_ref()
+            .filter(|capture| capture.reported_to_app && !capture.pending_controls.is_empty())
+            .map(|capture| capture.session_id.clone());
+        let mut pump = self.session_manager.pump_session_events(
+            self.adaptive_frame_budget,
+            barrier.as_deref(),
+            &self.osc_paste_input_barriers,
+            SessionPumpScope::All,
+        );
+        self.dispatch_runtime_effects(ctx, &mut pump, &[], false, true);
+        pump.has_more
     }
 
     fn request_idle_repaint(&self, ctx: &egui::Context) {
@@ -3887,6 +3948,8 @@ impl TerminalApp {
 
         Ok(TerminalApp {
             session_manager,
+            #[cfg(target_os = "linux")]
+            last_wayland_frame: None,
             observers: Vec::new(),
             observer_serial: 0,
             vim9_editors,
@@ -7366,6 +7429,10 @@ impl eframe::App for TerminalApp {
         #[cfg(target_os = "linux")]
         if !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
             self.service_phone(ctx);
+            if let Some(last) = self.last_wayland_frame.as_mut() {
+                *last = Instant::now();
+                self.schedule_wayland_phone(_frame);
+            }
         }
         self.poll_shell_vim();
         self.guard_window_close(ctx);
@@ -7374,8 +7441,37 @@ impl eframe::App for TerminalApp {
     }
 
     fn background_logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        if !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) && self.poll_native_agent_runtime(ctx, frame)
-        {
+        if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+            // An explicit SIGTERM/SIGINT can arrive while the compositor is
+            // withholding frames. Do not wait for a paint to close a quiet
+            // window. Leave editor, confirmation and withdrawal gates intact.
+            #[cfg(target_os = "linux")]
+            if let Some(last) = self.last_wayland_frame {
+                if last.elapsed() >= Duration::from_millis(100)
+                    && self.vim9_editors.is_empty()
+                    && !self.terminal_close_confirmation_pending()
+                    && self.organism.eva.can_close_now()
+                    && frame.exit_native_loop()
+                {
+                    return;
+                }
+                frame.request_logic_after(Duration::from_millis(150));
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(last) = self.last_wayland_frame {
+            if last.elapsed() >= Duration::from_millis(100)
+                && terminal_remote::connection().is_some()
+                && self.service_phone(ctx)
+            {
+                self.pump_unpainted_sessions(ctx);
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            self.schedule_wayland_phone(frame);
+        }
+        if self.poll_native_agent_runtime(ctx, frame) {
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
     }
@@ -7400,47 +7496,13 @@ impl eframe::App for TerminalApp {
             return;
         }
         self.background_logic(ctx, frame);
-        // Complete already-admitted mouse controls in order, without deriving
-        // new controls from the stale last UI frame.
-        let pending_mouse_result = self
-            .terminal_mouse_capture
-            .as_mut()
-            .filter(|capture| capture.reported_to_app && !capture.pending_controls.is_empty())
-            .map(|capture| flush_mouse_controls(capture, &self.osc_paste_input_barriers));
-        let retire_mouse = pending_mouse_result.as_ref().is_some_and(|result| {
-            result
-                .as_ref()
-                .err()
-                .is_some_and(|error| !error.is_backpressure())
-        }) || self
-            .terminal_mouse_capture
-            .as_ref()
-            .is_some_and(mouse_capture_is_complete);
-        if let Some(Err(error)) = pending_mouse_result {
-            log::warn!("hidden terminal mouse report: {error}");
-        }
-        if retire_mouse {
-            self.terminal_mouse_capture = None;
-            self.last_terminal_mouse_motion = None;
-        }
-        let barrier = self
-            .terminal_mouse_capture
-            .as_ref()
-            .filter(|capture| capture.reported_to_app && !capture.pending_controls.is_empty())
-            .map(|capture| capture.session_id.clone());
         for session in self.session_manager.sessions() {
             session.terminal.lock().set_host_window_focused(false);
         }
-        let mut pump = self.session_manager.pump_session_events(
-            self.adaptive_frame_budget,
-            barrier.as_deref(),
-            &self.osc_paste_input_barriers,
-            SessionPumpScope::All,
-        );
-        self.dispatch_runtime_effects(ctx, &mut pump, &[], false, true);
+        let has_more = self.pump_unpainted_sessions(ctx);
         // PTY wakeups normally schedule us. A bounded timer also services silent
         // protocol timeouts and writer completion races without busy polling.
-        if pump.has_more {
+        if has_more {
             ctx.request_repaint();
         } else {
             ctx.request_repaint_after(Duration::from_millis(100));

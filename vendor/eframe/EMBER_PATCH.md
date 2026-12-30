@@ -39,3 +39,16 @@ include any raw input prepended by eframe. Logic-only ticks carry their
 raw input to the next UI pass. Native annotations describe the visible
 batch that produced them. Apps using the earlier keypad hook still
 receive their press annotations for the keypad.
+
+## Wayland background processing and shutdown
+
+Ember uses the native logic timer to handle phone requests on the owner
+thread when a covered surface stops receiving frame callbacks. The existing
+timer hooks span both native renderers, the integration and the winit event
+loop. The local file hashes in `UPSTREAM_INTEGRITY.json` include these hooks.
+
+On Linux, `Frame::exit_native_loop` asks the current winit event loop to
+exit from a native callback. Ember uses it for an explicit process signal on
+Wayland after checking editor state, close confirmations and companion
+withdrawal. Winit still invokes the normal save and destruction path.
+Phone requests cannot set the process shutdown flag.

@@ -214,6 +214,8 @@ pub struct TerminalApp {
     pub(crate) observers: Vec<crate::observer_window::View>,
     pub(crate) observer_serial: u64,
     pub session_manager: SessionManager,
+    #[cfg(target_os = "linux")]
+    pub(crate) last_wayland_frame: Option<std::time::Instant>,
     pub(crate) vim9_editors: std::collections::HashMap<String, crate::vim9_ide::Workbench>,
     pub(crate) vim9_window_close_pending: bool,
     pub(crate) window_close_confirmation: Option<&'static str>,
