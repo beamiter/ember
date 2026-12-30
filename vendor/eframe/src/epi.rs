@@ -272,6 +272,13 @@ pub trait App {
         // _visuals.window_fill() would also be a natural choice
     }
 
+    /// Allow the native Glow renderer to retain a single egui-only frame.
+    /// Opt in only if the app never draws directly to the window framebuffer.
+    #[cfg(feature = "glow")]
+    fn cache_glow_frame(&self) -> bool {
+        false
+    }
+
     /// Controls whether or not the egui memory (window positions etc) will be
     /// persisted (only if the "persistence" feature is enabled).
     fn persist_egui_memory(&self) -> bool {

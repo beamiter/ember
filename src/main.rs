@@ -7241,6 +7241,12 @@ impl eframe::App for TerminalApp {
             )
     }
 
+    fn cache_glow_frame(&self) -> bool {
+        cfg!(target_os = "linux")
+            && self.renderer.software_renderer()
+            && std::env::var_os("EMBER_DISABLE_GLOW_DAMAGE").is_none()
+    }
+
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // Fully transparent clear color to support window-level opacity
         [0.0, 0.0, 0.0, 0.0]

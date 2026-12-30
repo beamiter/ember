@@ -5,6 +5,7 @@
     "src/epi.rs",
     "src/lib.rs",
     "src/native/epi_integration.rs",
+    "src/native/glow_damage.rs",
     "src/native/glow_integration.rs",
     "src/native/run.rs",
     "src/native/wgpu_integration.rs",
@@ -37,7 +38,7 @@
     },
     "src/epi.rs": {
       "upstream_sha256": "32e1f847a7a8871b09209caece45de79614d2149d629d62c6540f4992681ac0f",
-      "local_sha256": "b195af5c19322b86ea19bb94cecda413ae56da3d8c2a7fc26b7ff0f3ded4184c"
+      "local_sha256": "626ff69bf52aae0e076f7b23e7bcf9cb01bac8fb536ab13576e65b9b136bb0ff"
     },
     "src/icon_data.rs": {
       "upstream_sha256": "73f4e8c114c45e5da3906446a3018caad6bdf2fbc2a02b823f6df135eaf1f8e9",
@@ -63,9 +64,13 @@
       "upstream_sha256": "36deff2fcac72047ee4e50fa6292671a4dae6a47fcb664ed5accb63d59c0e0b0",
       "local_sha256": "36deff2fcac72047ee4e50fa6292671a4dae6a47fcb664ed5accb63d59c0e0b0"
     },
+    "src/native/glow_damage.rs": {
+      "upstream_sha256": null,
+      "local_sha256": "6b95d6f41e3c2c68471aa8ff4aa8db3503db458faaedd39b2c6c0db95a6084a8"
+    },
     "src/native/glow_integration.rs": {
       "upstream_sha256": "779dd92da38cf0e7702765348b4eacd3d42d6664c9280dfdb58190984371bc28",
-      "local_sha256": "5e7421cc431473703142d8aeb45a84bec2179d4713fb29f1360ef07c8483511f"
+      "local_sha256": "dccb98286e15b4fe909337b8a86319a65a25fbc068e658ec6d37c681bc1f3dfc"
     },
     "src/native/macos.rs": {
       "upstream_sha256": "c8b100d27402d152e4a1bdfd235f73328ec9b99b9c67155707de9a4c5bf451cc",

@@ -52,3 +52,27 @@ exit from a native callback. Ember uses it for an explicit process signal on
 Wayland after checking editor state, close confirmations and companion
 withdrawal. Winit still invokes the normal save and destruction path.
 Phone requests cannot set the process shutdown flag.
+
+## Retained frame for software OpenGL
+
+The native Glow backend adds an opt-in `App::cache_glow_frame` hook.
+Ember enables it on recognized Linux software adapters. Set
+`EMBER_DISABLE_GLOW_DAMAGE=1` at launch for the original full redraw path.
+An app opting in must draw solely through egui. Each visible frame still
+runs the normal UI pass, handles platform output, presents the entire window
+and services screenshots. On an eligible pass the painter restores the
+unchanged pixels from a private RGBA8 framebuffer. It replays the entire
+stack in order within the changed triangles' bounding rectangle on the
+original back buffer, so the pixels under a removed glyph and any translucent
+layers are recomposited with the original blending precision. It copies the
+new rectangle back into the cache on the GPU before the swap. There is no
+front-buffer capture or CPU readback.
+
+The cache retains at most one surface of up to 4096 × 2160 pixels and
+16 MiB of vertex/index storage. Size changes reallocate the surface.
+Changes in scale, clear color, texture contents, callbacks, user textures,
+multiple viewports and hidden passes invalidate the previous drawing.
+Embedded GL, multisampling, unsupported color formats and allocation or
+blit failures use the original renderer. Enable
+`RUST_LOG=ember_glow_damage=trace` to inspect scissor dimensions. An empty
+scissor means the new frame reused all cached pixels before the blit.

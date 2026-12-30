@@ -2263,6 +2263,11 @@ impl TerminalRenderer {
         }
     }
 
+    #[allow(dead_code, reason = "Called by the native binary")]
+    pub(crate) fn software_renderer(&self) -> bool {
+        self.wallpaper_state.software_adapter == Some(true)
+    }
+
     #[allow(dead_code, reason = "Installed by the native workspace")]
     pub(crate) fn set_window_stream_audio(&mut self, audio: WindowStreamAudio) {
         self.texture_cache.stream_audio = Some(audio);

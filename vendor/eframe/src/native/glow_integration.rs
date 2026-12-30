@@ -47,6 +47,9 @@ use crate::{
 // ----------------------------------------------------------------------------
 // Types:
 
+#[path = "glow_damage.rs"]
+mod glow_damage;
+
 pub struct GlowWinitApp<'app> {
     repaint_proxy: Arc<egui::mutex::Mutex<EventLoopProxy<UserEvent>>>,
     app_name: String,
@@ -78,6 +81,7 @@ struct GlowWinitRunning<'app> {
 
     /// Any not yet applied deltas for this app.
     pending_deltas: TexturesDelta,
+    retained: glow_damage::Cache,
 }
 
 impl Drop for GlowWinitRunning<'_> {
@@ -397,6 +401,7 @@ impl<'app> GlowWinitApp<'app> {
             glutin,
             painter,
             pending_deltas: Default::default(),
+            retained: Default::default(),
         }))
     }
 }
@@ -450,6 +455,7 @@ impl WinitApp for GlowWinitApp<'_> {
                 Some(&running.glutin.borrow().window(ViewportId::ROOT)),
             );
             running.app.on_exit(Some(running.painter.borrow().gl()));
+            running.retained.destroy(running.painter.borrow().gl());
             running.painter.borrow_mut().destroy();
         }
     }
@@ -642,6 +648,7 @@ impl GlowWinitRunning<'_> {
         };
 
         if !show_ui {
+            self.retained.invalidate();
             // Nothing will be shown, so we run no egui pass at all.
             // That way all ui state is left untouched, and is still there
             // when this viewport becomes visible again.
@@ -750,6 +757,7 @@ impl GlowWinitRunning<'_> {
             glutin,
             painter,
             pending_deltas,
+            retained,
             ..
         } = self;
 
@@ -801,10 +809,19 @@ impl GlowWinitRunning<'_> {
                 painter.clear(screen_size_in_pixels, clear_color);
             }
 
-            painter.paint_and_update_textures(
-                screen_size_in_pixels,
-                pixels_per_point,
-                &clipped_primitives,
+            let cache = viewport_id == ViewportId::ROOT
+                && !has_many_viewports
+                && viewport_output.len() == 1
+                && app.cache_glow_frame();
+            retained.paint(
+                &mut painter,
+                cache,
+                glow_damage::Frame {
+                    size: screen_size_in_pixels,
+                    pixels_per_point,
+                    clear_color,
+                },
+                clipped_primitives,
                 pending_deltas,
             );
 
