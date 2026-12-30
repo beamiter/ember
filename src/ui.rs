@@ -7844,6 +7844,7 @@ impl TerminalRenderer {
             && !retained
             && terminal.is_alt_buffer_active()
             && terminal.application_owns_pointer()
+            && can_interpolate_grid(terminal, &viewport)
             && terminal.preedit_text.is_empty()
             && !terminal.has_text_selection()
             && terminal.kitty_graphics.get_placements().is_empty()
@@ -18049,6 +18050,27 @@ mod native_rich_render_gate {
     use super::*;
 
     #[test]
+    fn codex_motion_cannot_mix_live_clusters_with_an_outgoing_grid() {
+        let mut terminal = TerminalState::new_with_host_context(
+            20,
+            10,
+            crate::terminal::TerminalHostContext::new(None, "isolated scroll gate"),
+        );
+        assert!(terminal.enable_native_grapheme_model());
+        terminal.process_input(b"\x1b[?1049h\x1b[?1000h");
+        for (body, eligible) in [
+            ("a\r\nb\r\nc\r\nd\r\ne\r\nf", true),
+            ("x\r\na\r\nb\r\nc\r\nd\r\ne\u{301}", false),
+            ("a\r\nb\r\nc\r\nd\r\ne\r\nf", true),
+        ] {
+            terminal.process_input(format!("\x1b[H\x1b[2Jprompt\r\n{body}").as_bytes());
+            let view = terminal.projected_viewport(HistoryProjection::identity(), false);
+            assert!(terminal.native_grapheme_frame_available(&view));
+            assert_eq!(can_interpolate_grid(&terminal, &view), eligible);
+        }
+    }
+
+    #[test]
     fn cpu_colored_spaces_keep_background_when_all_text_is_padding() {
         let mut terminal = TerminalState::new_with_host_context(
             120,
@@ -18252,6 +18274,14 @@ fn cpu_visible_columns(
         .saturating_add(2)
         .min(cols);
     first..last.max(first)
+}
+
+// Motion retains only scalar cells. A live cluster at (row, col) need not
+// belong to the outgoing cell there. Reset on a rich frame so neither side
+// of a later interpolation can depend on a revoked projection.
+fn can_interpolate_grid(terminal: &TerminalState, viewport: &ProjectedViewport) -> bool {
+    !terminal.native_grapheme_model_enabled()
+        || (viewport.scalar_only_frame() && terminal.native_grapheme_frame_available(viewport))
 }
 
 // Only trim undecorated foreground padding. Background, selection and image
