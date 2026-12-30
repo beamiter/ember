@@ -2249,6 +2249,20 @@ pub struct TerminalRenderer {
 }
 
 impl TerminalRenderer {
+    /// Called once from eframe's native app creator. WGPU reports its
+    /// adapter type separately when the wallpaper is first painted.
+    #[allow(dead_code, reason = "Called by the native binary")]
+    pub(crate) fn configure_glow_wallpaper(&mut self, cc: &eframe::CreationContext<'_>) {
+        use eframe::glow::{self, HasContext};
+
+        if let Some(gl) = &cc.gl {
+            // SAFETY: eframe has made this context current on the creation
+            // thread. GL_RENDERER is a read-only string on all GL versions.
+            let renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
+            self.wallpaper_state.observe_glow_renderer(&renderer);
+        }
+    }
+
     #[allow(dead_code, reason = "Installed by the native workspace")]
     pub(crate) fn set_window_stream_audio(&mut self, audio: WindowStreamAudio) {
         self.texture_cache.stream_audio = Some(audio);

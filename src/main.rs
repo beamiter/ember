@@ -956,6 +956,7 @@ fn main() -> Result<(), eframe::Error> {
                 cc.wgpu_render_state.clone(),
             )
             .map(|mut app| {
+                app.renderer.configure_glow_wallpaper(cc);
                 if !launch.terminal_only() {
                     let wake = crate::runtime_wake::egui_wake(cc.egui_ctx.clone());
                     if let Err(error) = jterm_core::vim9::set_shell_vim_wake(wake) {

@@ -67,6 +67,23 @@ struct LayerKey {
 }
 
 impl Animation {
+    /// Glow has no adapter type. Recognize explicit software driver names,
+    /// including a backend named inside an ANGLE or Zink renderer string.
+    /// Mesa, LLVM and OpenGL alone are also common on hardware drivers.
+    pub(super) fn observe_glow_renderer(&mut self, renderer: &str) {
+        let software = renderer.trim().eq_ignore_ascii_case("software rasterizer")
+            || renderer
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|word| {
+                    ["llvmpipe", "softpipe", "swrast", "swiftshader"]
+                        .iter()
+                        .any(|name| word.eq_ignore_ascii_case(name))
+                });
+        if software {
+            self.software_adapter = Some(true);
+        }
+    }
+
     fn interval(
         &mut self,
         now: f64,
@@ -408,6 +425,42 @@ pub(crate) fn thumbnail(painter: &egui::Painter, area: Rect, theme: WelcomeTheme
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glow_pauses_only_recognized_software_drivers_during_terminal_activity() {
+        for renderer in [
+            "llvmpipe (LLVM 19.1.7, 256 bits)",
+            "softpipe",
+            "Mesa swrast",
+            "Software Rasterizer",
+            "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero)))",
+            "zink Vulkan 1.3 (LLVMpipe (LLVM 18.1.8, 256 bits))",
+        ] {
+            let mut state = Animation::default();
+            state.observe_glow_renderer(renderer);
+            state.interval(0., 1, true, false, false);
+            assert_eq!(state.resume_at, Some(0.48), "{renderer}");
+            state.interval(0.2, 2, false, false, false);
+            assert_eq!(state.resume_at, Some(0.2 + 0.48), "{renderer}");
+            state.interval(0.7, 2, false, false, false);
+            assert_eq!(state.resume_at, None, "{renderer}");
+            state.interval(0.8, 2, true, true, false);
+            assert_eq!(state.resume_at, None, "welcome: {renderer}");
+        }
+        for renderer in [
+            "Mesa Intel(R) UHD Graphics 620 (KBL GT2)",
+            "AMD Radeon RX 6800 (radeonsi, navi21, LLVM 18.1.8)",
+            "NVIDIA GeForce RTX 3080/PCIe/SSE2",
+            "UnknownSoftpipeDevice",
+            "",
+        ] {
+            let mut state = Animation::default();
+            state.observe_glow_renderer(renderer);
+            state.interval(0., 1, true, false, false);
+            assert_eq!(state.software_adapter, None, "{renderer}");
+            assert_eq!(state.resume_at, None, "{renderer}");
+        }
+    }
 
     #[test]
     fn busy_panes_throttle_then_recover() {
