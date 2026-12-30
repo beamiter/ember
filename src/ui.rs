@@ -365,7 +365,13 @@ pub fn apply_terminal_preedit_event(
             .filter(|range| range.start <= range.end && range.end <= count)
             .map_or(count, |range| range.end);
         terminal.ime_enabled = true;
-        terminal.set_preedit(text.clone(), cursor);
+        // Keep the draft's allocation as pinyin grows. A repeated draft
+        // may still move the candidate caret, so always publish the cursor.
+        let mut draft = std::mem::take(&mut terminal.preedit_text);
+        if draft != *text {
+            draft.clone_from(text);
+        }
+        terminal.set_preedit(draft, cursor);
     }
 }
 

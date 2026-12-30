@@ -30,15 +30,17 @@ sw=method((root/'src/session_manager.rs').read_text(),'pub fn switch_session(')
 ui_source=(root/'src/ui.rs').read_text()
 renderer_hit=method(ui_source,'pub(crate) fn live_content_contains(')
 preedit_handler=method(ui_source,'pub fn apply_terminal_preedit_event(')
+state_source=(root/'src/terminal/state.rs').read_text()
+preedit_methods='\n'.join(method(state_source,'pub fn '+name+'(') for name in ('set_preedit','clear_preedit'))
 fixture=r'''
 #![allow(dead_code,unused_variables)]
 #[path="ROOT/src/terminal_ime.rs"]mod terminal_ime;
 use std::cell::{RefCell,RefMut};use std::sync::Arc;
 extern crate self as winit;
 pub mod keyboard {
-#[derive(Clone,Copy,PartialEq,Eq,Hash)]pub enum KeyCode{Enter,NumpadEnter,KeyA,KeyN,Digit1,Numpad2}
+#[derive(Clone,Copy,PartialEq,Eq,Hash)]pub enum KeyCode{Enter,NumpadEnter,KeyA,KeyG,KeyN,KeyZ,Digit1,Numpad2}
 #[derive(Clone,Copy,PartialEq,Eq,Hash)]pub enum PhysicalKey{Code(KeyCode)}
-pub enum NamedKey{Enter}pub enum Key{Named(NamedKey),Character(&'static str)}
+pub enum NamedKey{Enter}pub enum Key{Named(NamedKey),Character(String)}
 }
 pub mod event {
 pub struct State(pub bool);impl State{pub fn is_pressed(&self)->bool{self.0}}
@@ -57,8 +59,8 @@ pub struct Input {pub pointer:Pointer,pub focused:bool,pub events:Vec<Event>}
 pub struct Context(pub RefCell<Input>);impl Default for Context{fn default()->Self{Self(RefCell::new(Input{pointer:Pointer{latest:None},focused:true,events:vec![]}))}}
 impl Context{pub fn input<T>(&self,f:impl FnOnce(&Input)->T)->T{f(&self.0.borrow())}pub fn input_mut<T>(&self,f:impl FnOnce(&mut Input)->T)->T{f(&mut self.0.borrow_mut())}}
 }
-#[derive(Default)]struct Terminal{ime_enabled:bool,preedit_text:String}
-impl Terminal{fn clear_preedit(&mut self){self.preedit_text.clear()}fn set_preedit(&mut self,t:String,_:usize){self.preedit_text=t}}
+#[derive(Default)]struct Terminal{ime_enabled:bool,preedit_text:String,preedit_cursor:usize}
+impl Terminal{PREEDIT_METHODS}
 mod terminal { pub(crate) type TerminalState = super::Terminal; }
 mod ui { use super::*; PREEDIT_HANDLER }
 struct Metadata{session_id:String,unseen_output:bool}impl Metadata{fn update_last_active(&mut self){}}
@@ -75,7 +77,7 @@ fn observe(&mut self,pressed:bool)->bool{self.tracker.observe(&event::KeyEvent{l
 fn production_quick_select_synthetic_release_does_not_redirect_a_held_key() {
     let mut native = Native::default();
     let mut send = |pressed, repeat, synthetic, quick| native.tracker.observe(&event::KeyEvent {
-        logical_key: keyboard::Key::Character("n"),
+        logical_key: keyboard::Key::Character("n".into()),
         physical_key: keyboard::PhysicalKey::Code(keyboard::KeyCode::KeyN),
         state: event::State(pressed), repeat,
     }, synthetic, quick);
@@ -118,6 +120,34 @@ fn app() -> App {
     }
 }
 fn preedit(t:&str)->egui::Event{egui::Event::Ime(egui::ImeEvent::Preedit{text:t.into(),active_range_chars:None})}fn commit()->egui::Event{egui::Event::Ime(egui::ImeEvent::Commit("你好".into()))}fn enter(pressed:bool)->egui::Event{egui::Event::Key{key:egui::Key::Enter,pressed,repeat:false}}
+#[test]
+fn production_pinyin_reuses_draft_and_moves_caret_without_replaying_input() {
+    let mut a = app();
+    let terminal = Arc::clone(&a.session_manager.sessions[0].terminal);
+    terminal.lock().preedit_text.reserve(24);
+    let buffer = terminal.lock().preedit_text.as_ptr();
+    for text in ["n", "ni", "nihao", "nihao", "你好"] {
+        a.frame(vec![preedit(text)]);
+        let draft = terminal.lock();
+        assert_eq!(draft.preedit_text, text);
+        assert_eq!(draft.preedit_text.as_ptr(), buffer);
+        assert_eq!(draft.preedit_cursor, text.chars().count());
+    }
+    a.frame(vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+        text: "你好".into(), active_range_chars: Some(1..1),
+    })]);
+    assert_eq!(terminal.lock().preedit_cursor, 1);
+    let out = a.frame(vec![preedit(""), enter(true), commit()]);
+    assert!(!out.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })));
+    for event in out {
+        if let egui::Event::Ime(egui::ImeEvent::Commit(text)) = event {
+            assert!(a.queue_ordered_ime_commit(&text));
+        }
+    }
+    assert_eq!(a.session_manager.sessions[0].bytes, "你好".as_bytes());
+    assert!(terminal.lock().preedit_text.is_empty());
+    assert_eq!(terminal.lock().preedit_cursor, 0);
+}
 #[test]fn production_cross_pane_cancel_clears_origin_and_drops_late_commit(){let mut a=app();a.frame(vec![preedit("nihao")]);a.switch(1);assert!(a.session_manager.sessions[0].terminal.lock().preedit_text.is_empty());assert!(a.frame(vec![commit()]).is_empty());assert!(a.session_manager.sessions.iter().all(|s|s.bytes.is_empty()));assert_eq!(a.frame(vec![commit()]).len(),1);assert!(a.queue_ordered_ime_commit("你好"));assert_eq!(a.session_manager.sessions[1].bytes,"你好".as_bytes());}
 #[test]fn production_commit_before_switch_keeps_order_and_after_switch_is_rejected(){let mut a=app();a.frame(vec![commit()]);assert!(a.queue_ordered_ime_commit("before"));a.switch(1);assert!(!a.queue_ordered_ime_commit("after"));assert_eq!(a.session_manager.sessions[0].bytes,b"before");assert!(a.session_manager.sessions[1].bytes.is_empty());}
 #[test]fn production_deferred_encoder_discards_stale_commit_even_after_return(){let mut a=app();a.frame(vec![commit()]);a.switch(1);a.switch(0);a.discard_stale_frame_ime();assert!(a.frame_events.is_empty());}
@@ -156,7 +186,7 @@ main=(root/'src/main.rs').read_text()
 raw_hook=method(main,'fn raw_input_hook(')
 preamble_end=raw_hook.index('        // Modal/search/settings')
 preamble=raw_hook[raw_hook.rindex('        for event in &raw_input.events {',0,preamble_end):preamble_end]
-source=fixture.replace('ROOT',str(root)).replace('SWITCH',sw).replace('METHODS','\n'.join(methods)).replace('PREAMBLE',preamble).replace('RENDERER_HIT',renderer_hit).replace('PREEDIT_HANDLER',preedit_handler)
+source=fixture.replace('PREEDIT_METHODS',preedit_methods).replace('ROOT',str(root)).replace('SWITCH',sw).replace('METHODS','\n'.join(methods)).replace('PREAMBLE',preamble).replace('RENDERER_HIT',renderer_hit).replace('PREEDIT_HANDLER',preedit_handler)
 main=(root/'src/main.rs').read_text()
 state=(root/'src/app/state.rs').read_text()
 raw_hook=method(main,'fn raw_input_hook(')
