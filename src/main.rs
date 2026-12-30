@@ -10484,17 +10484,16 @@ impl eframe::App for TerminalApp {
                 self.poll_native_agent_runtime(ctx, frame);
             }
 
-            // A fresh echo may already be queued before we build the workspace.
-            // Skip only expendable layout on an otherwise quiet text pass. Keep
-            // all post-pass work, including focus and the normal late echo check.
-            let discard_layout = submitted_key
-                && !terminal_input_blocked
+            // Both checks use the same foreground budget. Background output
+            // rules out a speculative pass, but a known fresh reply would
+            // discard the first layout anyway. Keep the focus/IME safeguards.
+            let check_echo = submitted_key
                 && !has_cursor_move_input
                 && !has_mouse_input
-                && !output_followup_needed
+                && !output_followup_needed;
+            let discard_layout = check_echo
+                && !terminal_input_blocked
                 && !shell_exit_observed
-                && processed_bytes == 0
-                && !background_has_more
                 && !has_more_data
                 && self
                     .session_manager
@@ -10564,7 +10563,7 @@ impl eframe::App for TerminalApp {
             let live = session.purpose != crate::session::SessionPurpose::RetainedCommand;
             let has_pending_data = live && session.shell.has_pending_output();
             if live
-                && submitted_key
+                && check_echo
                 && app::output_redraw::can_collect_echo(
                     has_more_data,
                     background_has_more,
@@ -10572,9 +10571,6 @@ impl eframe::App for TerminalApp {
                     has_pending_data,
                 )
                 && session.metadata.session_id == active_session_id
-                && !output_followup_needed
-                && !has_cursor_move_input
-                && !has_mouse_input
             {
                 app::output_redraw::request_echo_pass(
                     ctx,

@@ -295,6 +295,53 @@ fn rich_snapshot_lease_is_shared_and_frame_budget_fails_closed() {
 }
 
 #[test]
+fn native_span_scan_matches_point_lookups_across_scrollback_and_reflow() {
+    let mut t = terminal();
+    assert!(t.enable_native_grapheme_model());
+    t.process_input(
+        "row e\u{301} 中 👩‍💻 abcdefghijklmnopqrstuvwxyz\r\n"
+            .repeat(512)
+            .as_bytes(),
+    );
+    t.process_input("last e\u{301} 👩‍💻".as_bytes());
+    assert!(t.scrollback_len() >= 512);
+    for (width, offset) in [(32, 0), (32, 12), (48, 12), (15, 6), (15, 0)] {
+        t.on_resize(width, 4);
+        t.scroll_offset = offset;
+        let view = t.projected_viewport(HistoryProjection::identity(), false);
+        assert!(view.native_rich_ready());
+        let source = view.native_rich_source().unwrap();
+        let mut mapped = 0;
+        for (span, cells) in view.native_cluster_spans(source) {
+            for offset in 0..cells.len() {
+                let row = span.display_start.row;
+                let col = span.display_start.column + offset;
+                let anchor = view.raw_anchor_at(DisplayPoint::new(row, col)).unwrap();
+                assert_eq!(anchor.row_id, span.raw_start.row_id);
+                assert_eq!(anchor.column, span.raw_start.column + offset);
+                mapped += 1;
+            }
+        }
+        let mut expected_mapped = 0;
+        for (row, cells) in view.cells().iter().enumerate() {
+            for (col, cell) in cells.iter().enumerate() {
+                let anchor = view.raw_anchor_at(DisplayPoint::new(row, col));
+                expected_mapped += usize::from(anchor.is_some());
+                let expected = anchor
+                    .filter(|_| !cell.flags.wide_continuation())
+                    .and_then(|a| {
+                        let absolute = (0..t.scrollback_len() + 4)
+                            .find(|&i| t.raw_row_id_at_absolute(i) == Some(a.row_id))?;
+                        t.native_cluster_at(absolute, a.column)
+                    });
+                assert_eq!(view.native_rich_cluster(row, col), expected);
+            }
+        }
+        assert_eq!(mapped, expected_mapped);
+    }
+}
+
+#[test]
 fn native_scalar_repaints_reuse_only_the_exact_projection() {
     for canvas in [false, true] {
         let mut t = terminal();

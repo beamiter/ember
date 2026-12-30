@@ -5742,29 +5742,66 @@ impl super::TerminalState {
         if frame.native_rich_source() == Some(source) && frame.native_rich_ready() {
             return frame;
         }
+        let Some(snapshot) = self.collect_native_rich_snapshot(&frame, source) else {
+            return frame.native_rich_unavailable();
+        };
+        // Media repaints can reuse the same text viewport for many frames.
+        // Cache only completed scalar scans. Revision zero denotes overflow.
+        if snapshot.heads.is_empty() && source.1 != 0 && frame.is_available() {
+            if let Some(cached) = &mut self.projected_viewport_cache {
+                cached.remember_scalar_source(&frame, source);
+            }
+            if let Some((_, cached)) = &mut self.transformed_viewport_cache {
+                cached.remember_scalar_source(&frame, source);
+            }
+        }
+        frame.with_native_rich_snapshot(source, snapshot)
+    }
+
+    fn collect_native_rich_snapshot(
+        &self,
+        frame: &ProjectedViewport,
+        source: (u64, u64),
+    ) -> Option<super::projection::NativeRichSnapshot> {
         let mut pending = Vec::new();
         let mut bytes = 128usize;
-        let mut rows = HashMap::new();
-        for (row, cells) in frame.native_cluster_candidates(source).iter().enumerate() {
-            for (column, cell) in cells.iter().enumerate() {
+        let mut secondary_rows = HashMap::new();
+        for (span, cells) in frame.native_cluster_spans(source) {
+            let row = span.display_start.row;
+            let id = span.raw_start.row_id;
+            // A live row already names its physical position. Verify it
+            // before use, resolving secondary reflow origins by identity.
+            // Do this once per span instead of searching history per row
+            // and looking up a point and hash key for every column.
+            let absolute = frame
+                .view_row_absolute(row)
+                .filter(|&absolute| {
+                    id.is_tracked() && self.raw_row_id_at_absolute(absolute) == Some(id)
+                })
+                .or_else(|| {
+                    *secondary_rows
+                        .entry(id)
+                        .or_insert_with(|| self.retained_absolute_for_raw(id))
+                });
+            let Some(absolute) = absolute else {
+                // A continuation-only fragment never contributed a head.
+                if cells.iter().all(|cell| cell.flags.wide_continuation()) {
+                    continue;
+                }
+                return None;
+            };
+            for (offset, cell) in cells.iter().enumerate() {
                 if cell.flags.wide_continuation() {
                     continue;
                 }
-                let Some(anchor) = frame.raw_anchor_at(DisplayPoint::new(row, column)) else {
-                    continue;
-                };
-                let absolute = *rows
-                    .entry(anchor.row_id)
-                    .or_insert_with(|| self.retained_absolute_for_raw(anchor.row_id));
-                let Some(absolute) = absolute else {
-                    return frame.native_rich_unavailable();
-                };
-                if let Some(text) = self.native_cluster_at(absolute, anchor.column) {
+                if let Some(text) =
+                    self.native_cluster_at(absolute, span.raw_start.column.saturating_add(offset))
+                {
                     bytes = bytes.saturating_add(640 + text.len());
                     if bytes > 512 * 1024 {
-                        return frame.native_rich_unavailable();
+                        return None;
                     }
-                    pending.push(((row, column), text));
+                    pending.push(((row, span.display_start.column + offset), text));
                 }
             }
         }
@@ -5776,30 +5813,15 @@ impl super::TerminalState {
                 32 * 1024 * 1024,
             ))
         });
-        let Some(lease) = budget.reserve(bytes) else {
-            return frame.native_rich_unavailable();
-        };
+        let lease = budget.reserve(bytes)?;
         let heads = pending
             .into_iter()
             .map(|(point, text)| (point, Arc::from(text)))
             .collect::<std::collections::BTreeMap<_, _>>();
-        // Media repaints can reuse the same text viewport for many frames.
-        // Cache only completed scalar scans. Revision zero denotes overflow.
-        if heads.is_empty() && source.1 != 0 && frame.is_available() {
-            if let Some(cached) = &mut self.projected_viewport_cache {
-                cached.remember_scalar_source(&frame, source);
-            }
-            if let Some((_, cached)) = &mut self.transformed_viewport_cache {
-                cached.remember_scalar_source(&frame, source);
-            }
-        }
-        frame.with_native_rich_snapshot(
-            source,
-            super::projection::NativeRichSnapshot {
-                heads,
-                _lease: lease,
-            },
-        )
+        Some(super::projection::NativeRichSnapshot {
+            heads,
+            _lease: lease,
+        })
     }
 
     fn projected_viewport_with_rows_unstamped(

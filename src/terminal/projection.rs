@@ -1991,6 +1991,33 @@ impl ProjectedViewport {
         }
     }
 
+    /// Walk the same mapped columns as raw_anchor_at, in display order.
+    /// Structural padding and columns covered by a later span have no claim
+    /// on the earlier span's text.
+    pub(super) fn native_cluster_spans(
+        &self,
+        source: (u64, u64),
+    ) -> impl Iterator<Item = (OriginSpan, &[TerminalCell])> {
+        let cells = self.native_cluster_candidates(source);
+        let spans = if cells.is_empty() {
+            &[][..]
+        } else {
+            self.origins_by_display.as_slice()
+        };
+        spans.iter().enumerate().filter_map(move |(index, span)| {
+            let start = span.display_start;
+            let row = cells.get(start.row)?;
+            let mut end = span.display_end().min(row.len());
+            if let Some(next) = spans
+                .get(index + 1)
+                .filter(|next| next.display_start.row == start.row)
+            {
+                end = end.min(next.display_start.column);
+            }
+            (start.column < end).then(|| (*span, &row[start.column..end]))
+        })
+    }
+
     pub(super) fn with_native_rich_snapshot(
         mut self,
         source: (u64, u64),
