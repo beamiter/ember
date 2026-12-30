@@ -147,6 +147,12 @@ impl Request {
     }
 }
 
+// The longer wait is allowed only for files handled by our own read-only
+// panel. Use the same predicate during path verification and final dispatch.
+fn native_viewer_path(path: &std::path::Path) -> bool {
+    !crate::codex_document::is_html(path)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Gesture {
     Key(Action),
@@ -519,13 +525,18 @@ pub(crate) fn route(
     let (text, frame) = screen(&mut terminal)?;
     drop(terminal);
     let foreground = session.shell.foreground_pgid()?;
-    let mut preview = Preview::begin(&text, session.get_shell_pid(), action)?;
+    let native_open = crate::codex_document::native_open(action);
+    let pid = session.get_shell_pid();
+    let mut preview = if native_open {
+        Preview::begin_with_viewer(&text, pid, action, native_viewer_path)
+    } else {
+        Preview::begin(&text, pid, action)
+    }?;
     if !preview.matches_foreground(foreground)
         || !preview.capture(|row, col| cell_style(&frame, row, col))
     {
         return None;
     }
-    let native_open = crate::codex_document::native_open(action);
     let request = if let Some(feedback) = session.codex_collection.local(&preview) {
         Request::Local(feedback)
     } else {
@@ -588,6 +599,16 @@ impl TerminalApp {
         ctx.request_repaint_after(Duration::from_millis(32));
     }
 
+    fn report_preview_timeout(&mut self, ctx: &egui::Context, pending: &Pending, owner: Resume) {
+        if let Some(message) = pending
+            .request
+            .timeout_notice(pending.native_open_since.is_some(), owner)
+        {
+            self.set_status_for(message, Duration::from_secs(6));
+            ctx.request_repaint();
+        }
+    }
+
     // Poll after PTY output and focus transitions. Keep the attachment
     // until the second p has actually restored the focused source panel.
     pub(crate) fn poll_codex_file(&mut self, ctx: &egui::Context) {
@@ -638,14 +659,7 @@ impl TerminalApp {
             // Never resume a request or toggle Codex after its deadline.
             if pending.preview.expired() {
                 drop(terminal);
-                if let Some(message) = pending
-                    .request
-                    .timeout_notice(pending.native_open_since.is_some(), owner)
-                {
-                    self.set_status_for(message, Duration::from_secs(6));
-                    ctx.request_repaint();
-                }
-                return;
+                return self.report_preview_timeout(ctx, &pending, owner);
             }
             if owner == Resume::Waiting
                 || session
@@ -673,6 +687,11 @@ impl TerminalApp {
             let result = pending
                 .preview
                 .poll(&text, pid, |row, col| cell_style(&frame, row, col));
+            // Resolving an HTML path can shorten the deadline inside poll().
+            // Do not send a late toggle, even to restore the reader.
+            if pending.preview.expired() {
+                return self.report_preview_timeout(ctx, &pending, owner);
+            }
             match result {
                 Poll::Waiting => return self.wait_for_preview(ctx, pending, owner),
                 Poll::Cancel => return,
@@ -738,8 +757,7 @@ impl TerminalApp {
                 // targets. Only explicit open gestures use the inspector. Keep
                 // editing, gutter jumps, folder actions and HTML unchanged.
                 Some(Target::Vim(path, _) | Target::System(path))
-                    if pending.native_open_since.is_some()
-                        && !crate::codex_document::is_html(&path) =>
+                    if pending.native_open_since.is_some() && native_viewer_path(&path) =>
                 {
                     self.local_preview_panel
                         .open_codex_file(session.metadata.session_id.clone(), path);
@@ -879,6 +897,17 @@ mod tests {
                 Request::after_toggle(true, native),
                 Some(Request::Path)
             ));
+        }
+    }
+
+    #[test]
+    fn native_wait_excludes_external_html_for_both_editor_and_desktop_targets() {
+        use std::path::Path;
+        for path in ["index.html", "page.HtM", "report.XHTML"] {
+            assert!(!native_viewer_path(Path::new(path)));
+        }
+        for path in ["main.rs", "book.cbz", "photo.png", "report.html.txt"] {
+            assert!(native_viewer_path(Path::new(path)));
         }
     }
 
