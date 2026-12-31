@@ -63,7 +63,7 @@ fn plain_strokes(mut events: &[eframe::egui::Event]) -> bool {
     true
 }
 
-fn plain_input(ctx: &eframe::egui::Context) -> bool {
+pub(crate) fn plain_input(ctx: &eframe::egui::Context) -> bool {
     !ctx.text_edit_focused()
         && ctx.input(|input| {
             input.focused
@@ -250,6 +250,7 @@ mod tests {
             let ctx = Context::default();
             ctx.options_mut(|o| o.max_passes = passes.try_into().unwrap());
             let mut events = vec![key.clone(), Event::Text("x".into())];
+            let plain = extra.is_none();
             events.extend(extra);
             let mut discarded = vec![];
             let mut texts = 0;
@@ -259,6 +260,9 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
+                    if ui.ctx().current_pass_index() == 0 {
+                        assert_eq!(plain_input(ui.ctx()), plain);
+                    }
                     texts += ui.ctx().input(|i| {
                         i.events
                             .iter()

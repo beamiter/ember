@@ -8433,6 +8433,7 @@ impl eframe::App for TerminalApp {
             }
 
             let has_keyboard_input = !self.keyboard_input_buffer.is_empty();
+            let retrying_input = !session.pending_input.is_empty();
 
             // The retry buffer is per-session and sent as one FIFO message. Do not
             // split arbitrary bytes into frame-sized chunks: terminal replies could
@@ -8647,15 +8648,27 @@ impl eframe::App for TerminalApp {
                 primary && uninterrupted,
                 accepted_terminal_input,
             );
-            let prior = self.backlogged_frame.take();
-            let active_output_budget = app::rendering::burst_frame_budget(
-                self.adaptive_frame_budget,
-                prior
-                    .filter(|_| uninterrupted && session.shell.has_pending_output())
-                    .map(|start| poll_at.saturating_duration_since(start)),
-            )
-            .saturating_sub(background_processed_bytes)
-            .max(1);
+            // This affects only the single poll after input submission. A key
+            // never enables the output wake delay or the full idle burst.
+            let primary_batch = primary
+                && active_terminal_focus_allowed
+                && !terminal_input_blocked
+                && !has_preedit
+                && !has_cursor_move_input
+                && !retrying_input
+                && self.terminal_mouse_capture.is_none()
+                && ctx.current_pass_index() == 0
+                && (uninterrupted || (submitted_key && app::output_redraw::plain_input(ctx)));
+            let nominal = self.adaptive_frame_budget;
+            let active_output_budget = self
+                .backlogged_frame
+                .take()
+                .filter(|_| (uninterrupted || primary_batch) && session.shell.has_pending_output())
+                .map_or(nominal, |prior| {
+                    prior.budget(nominal, poll_at, uninterrupted, primary_batch)
+                })
+                .saturating_sub(background_processed_bytes)
+                .max(1);
             let progress = if session.purpose == crate::session::SessionPurpose::RetainedCommand {
                 OutputProgress::default()
             } else {
@@ -8730,14 +8743,14 @@ impl eframe::App for TerminalApp {
             };
             let mut has_more_data = progress.has_more;
             let active_processed_bytes = progress.bytes_applied;
-            if uninterrupted
-                && has_more_data
-                && active_processed_bytes == active_output_budget
-                && !progress.parked
-                && progress.notice.is_none()
-            {
-                self.backlogged_frame = Some(poll_at);
-            }
+            self.backlogged_frame = app::rendering::BackloggedFrame::after_poll(
+                poll_at,
+                &progress,
+                active_output_budget,
+                terminal_parse_time,
+                uninterrupted,
+                primary_batch,
+            );
             let trace_terminal_output = active_processed_bytes != 0
                 && log::log_enabled!(target: "eva_terminal_latency", log::Level::Trace);
             if trace_terminal_output {

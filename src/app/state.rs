@@ -548,8 +548,8 @@ pub struct TerminalApp {
 
     // 自适应帧预算：根据帧时间动态调整每帧处理的字节数
     pub adaptive_frame_budget: usize,
-    /// Start of the last pass that actually filled the foreground PTY budget.
-    pub backlogged_frame: Option<std::time::Instant>,
+    /// One poll's scheduling hint, retired on every foreground change.
+    pub(crate) backlogged_frame: Option<super::rendering::BackloggedFrame>,
     pub(crate) output_redraw: Option<super::output_redraw::OutputRedraw>,
 
     // Config hot-reload

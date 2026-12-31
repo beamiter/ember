@@ -3992,8 +3992,59 @@ fn block_search_row_widget_identity<'a>(
     }
 }
 
-/// Only consecutive, full, input-free polls can borrow time from a slow
-/// display. Keep the 4 ms parser estimate separate so the extra bytes never
+pub(crate) struct BackloggedFrame {
+    started: std::time::Instant,
+    uninterrupted: bool,
+    fast_primary: bool,
+}
+
+impl BackloggedFrame {
+    pub(crate) fn after_poll(
+        started: std::time::Instant,
+        progress: &crate::shell::OutputProgress,
+        budget: usize,
+        parse_time: std::time::Duration,
+        uninterrupted: bool,
+        primary_batch: bool,
+    ) -> Option<Self> {
+        let fast_primary = primary_batch
+            && budget >= MIN_ADAPTIVE_SAMPLE_BYTES
+            && !parse_time.is_zero()
+            && parse_time <= TARGET_PARSE_TIME;
+        (progress.has_more
+            && progress.bytes_applied == budget
+            && !progress.parked
+            && progress.notice.is_none()
+            && (uninterrupted || fast_primary))
+            .then_some(Self {
+                started,
+                uninterrupted,
+                fast_primary,
+            })
+    }
+
+    pub(crate) fn budget(
+        self,
+        nominal: usize,
+        now: std::time::Instant,
+        uninterrupted: bool,
+        primary_batch: bool,
+    ) -> usize {
+        let interval = now.saturating_duration_since(self.started);
+        let burst = burst_frame_budget(nominal, Some(interval));
+        if uninterrupted && self.uninterrupted {
+            burst
+        } else if !uninterrupted && primary_batch && self.fast_primary {
+            // The key is already on its way. At most one extra slice can
+            // share its paint, and only after a cheap full primary poll.
+            burst.min(nominal.saturating_mul(2))
+        } else {
+            nominal
+        }
+    }
+}
+
+/// Keep the 4 ms parser estimate separate so the extra bytes never
 /// compound into later frames or follow an idle terminal into its next command.
 /// This changes one poll's byte allowance, never the reader or reply queues.
 pub(crate) fn burst_frame_budget(
@@ -12894,6 +12945,86 @@ mod tests {
             render_activated.get(),
             "a targeted AccessKit Click remains a render-owned activation"
         );
+    }
+
+    #[test]
+    fn plain_key_backlog_combines_slices_without_losing_the_tail() {
+        use std::time::{Duration, Instant};
+
+        let base = 64 * 1024;
+        let mut remaining = 5 * base + 13;
+        let mut prior: Option<BackloggedFrame> = None;
+        let mut now = Instant::now();
+        let mut painted = Vec::new();
+        while remaining != 0 {
+            let budget = prior
+                .take()
+                .map_or(base, |last| last.budget(base, now, false, true));
+            let bytes = remaining.min(budget);
+            remaining -= bytes;
+            painted.push(bytes);
+            let poll = crate::shell::OutputProgress {
+                bytes_applied: bytes,
+                has_more: remaining != 0,
+                ..Default::default()
+            };
+            prior = BackloggedFrame::after_poll(now, &poll, budget, TARGET_PARSE_TIME, false, true);
+            now += Duration::from_millis(25);
+        }
+        assert_eq!(painted, [base, 2 * base, 2 * base, 13]);
+        assert!(prior.is_none());
+    }
+
+    #[test]
+    fn plain_key_backlog_requires_a_fast_full_primary_poll() {
+        use crate::shell::{OutputNotice, OutputProgress};
+        use std::time::{Duration, Instant};
+
+        let base = 64 * 1024;
+        let start = Instant::now();
+        let full = || OutputProgress {
+            bytes_applied: base,
+            has_more: true,
+            ..Default::default()
+        };
+        let next = |poll: &OutputProgress, elapsed, quiet, primary| {
+            BackloggedFrame::after_poll(start, poll, base, elapsed, quiet, primary)
+        };
+        let fast = TARGET_PARSE_TIME;
+        let slow = fast + Duration::from_nanos(1);
+        let key = || next(&full(), fast, false, true).unwrap();
+        let later = start + Duration::from_millis(32);
+        assert_eq!(key().budget(base, later, false, true), 2 * base);
+        assert_eq!(key().budget(base, later, true, true), base);
+        assert_eq!(key().budget(base, later, false, false), base);
+        let stale = start + Duration::from_millis(251);
+        assert_eq!(key().budget(base, stale, false, true), base);
+        assert_eq!(
+            key().budget(MAX_FRAME_BUDGET, later, false, true),
+            MAX_FRAME_BUDGET
+        );
+        let active = || next(&full(), fast, true, true).unwrap();
+        assert_eq!(active().budget(base, later, false, true), 2 * base);
+        assert_eq!(active().budget(base, later, true, true), 3 * base);
+        let quiet = next(&full(), slow, true, true).unwrap();
+        assert_eq!(quiet.budget(base, later, false, true), base);
+        let alternate = next(&full(), fast, true, false).unwrap();
+        assert_eq!(alternate.budget(base, later, false, true), base);
+        assert!(next(&full(), fast, false, false).is_none());
+        assert!(next(&full(), slow, false, true).is_none());
+        assert!(next(&full(), Duration::ZERO, false, true).is_none());
+        let mut poll = full();
+        poll.parked = true;
+        assert!(next(&poll, fast, false, true).is_none());
+        poll = full();
+        poll.has_more = false;
+        assert!(next(&poll, fast, false, true).is_none());
+        poll = full();
+        poll.bytes_applied -= 1;
+        assert!(next(&poll, fast, false, true).is_none());
+        poll = full();
+        poll.notice = Some(OutputNotice::Error("closed".into()));
+        assert!(next(&poll, fast, false, true).is_none());
     }
 
     #[test]
