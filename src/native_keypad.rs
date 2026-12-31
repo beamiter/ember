@@ -107,6 +107,48 @@ enum EventIdentity {
 }
 
 impl FrameKeyboard {
+    // With an image-only clipboard winit may annotate Ctrl+V as a native
+    // press with zero GUI events. Give it a single, consumable event at its
+    // original position. Otherwise a Kitty gap report can outlive the host
+    // paste and the orphan-release fallback can synthesize another press.
+    #[cfg(target_os = "linux")]
+    pub fn restore_codex_paste(
+        events: &mut Vec<Event>,
+        keyboard: &mut NativeKeyboardAnnotations,
+        codex_active: impl FnOnce() -> bool,
+    ) {
+        let missing = |key: &NativeKeyEvent| {
+            key.event_count == 0
+                && key.phase != NativeKeyPhase::Release
+                && key.modifiers.ctrl
+                && !key.modifiers.alt
+                && !key.modifiers.shift
+                && !key.super_key
+                && matches!(&key.kind, NativeKeyKind::Text(text) if text.base.eq_ignore_ascii_case(&'v'))
+        };
+        if !keyboard.events.iter().any(missing) || !codex_active() {
+            return;
+        }
+        let mut inserted = 0;
+        for key in &mut keyboard.events {
+            key.first_event += inserted;
+            if missing(key) && key.first_event <= events.len() {
+                events.insert(
+                    key.first_event,
+                    Event::Key {
+                        key: egui::Key::V,
+                        physical_key: Some(egui::Key::V),
+                        pressed: true,
+                        repeat: key.phase == NativeKeyPhase::Repeat,
+                        modifiers: key.modifiers,
+                    },
+                );
+                key.event_count = 1;
+                inserted += 1;
+            }
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.presses.is_empty() && self.host_pastes.is_empty()
     }
@@ -909,6 +951,40 @@ mod tests {
             caps_lock: false,
             num_lock: false,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn codex_image_paste_replaces_the_native_kitty_gap_once() {
+        let mut events = vec![key(Key::Enter)];
+        let paste = NativeKeyEvent {
+            kind: NativeKeyKind::Text(eframe::NativeTextKeyEvent {
+                base: 'v',
+                shifted: None,
+                direct: Some('v'),
+                physical_key: Some(Key::V),
+            }),
+            modifiers: Modifiers::CTRL,
+            ..named_press(NamedKey::Space, KeyCode::KeyV, 0)
+        };
+        let enter = named_press(NamedKey::Enter, KeyCode::Enter, 1);
+        let mut keyboard = NativeKeyboardAnnotations {
+            events: smallvec::smallvec![paste, enter],
+        };
+        FrameKeyboard::restore_codex_paste(&mut events, &mut keyboard, || false);
+        assert_eq!(events.len(), 1);
+        FrameKeyboard::restore_codex_paste(&mut events, &mut keyboard, || true);
+        assert_eq!(events.len(), 2);
+        assert_eq!(keyboard.events[1].first_event, 1);
+        let raw = egui::RawInput {
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let frame = FrameKeyboard::capture(&raw, keyboard, false);
+        // Host EditPaste consumed V, leaving only the following Enter.
+        let remaining = frame.route(&raw.events[1..], false, KITTY_REPORT_EVENT_TYPES);
+        assert!(remaining.iter().all(|press| !press.before_event));
     }
 
     fn encode_batch(flags: u16, events: Vec<Event>, annotations: Vec<NativeKeyEvent>) -> Vec<u8> {

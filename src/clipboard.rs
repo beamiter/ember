@@ -451,6 +451,13 @@ mod unix_clipboard {
             self.paste_contents_until(deadline)
         }
 
+        #[cfg(target_os = "linux")]
+        pub fn image_only(&self) -> bool {
+            image_only(
+                &self.available_mime_types_until(Instant::now() + CLIPBOARD_OPERATION_TIMEOUT),
+            )
+        }
+
         /// A host paste can delegate a pure image offer to the application.
         /// Never snapshot binary data into the pending keyboard queue.
         pub fn terminal_paste(&self, image_shortcut: bool) -> Result<super::TerminalPaste> {

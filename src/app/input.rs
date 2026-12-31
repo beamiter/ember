@@ -3053,6 +3053,10 @@ impl TerminalApp {
             self.config.paste_confirm,
             direct_input_blocked,
             &mut self.pending_paste_confirm,
+            #[cfg(target_os = "linux")]
+            &mut self.ssh_image,
+            #[cfg(target_os = "linux")]
+            &self.osc_paste_input_barriers,
         ) {
             // 粘贴也是用户字节:与键盘输入一样丢弃 block 选中。
             Ok(true) if self.pending_paste_confirm.is_none() => {
@@ -5192,8 +5196,37 @@ impl TerminalApp {
                         editor.diagnostic_shortcuts_visible(&self.config.vim9),
                     )
                 });
-            if let Some(command) = ide_command.or_else(|| press.command.clone()) {
+            let command = ide_command.or_else(|| press.command.clone());
+            #[cfg(target_os = "linux")]
+            let command = command.or_else(|| {
+                if !focused
+                    || terminal_input_blocked
+                    || ui_input_blocked
+                    || press.key != egui::Key::V
+                    || !press.modifiers.ctrl
+                    || press.modifiers.alt
+                    || press.modifiers.shift
+                    || press.modifiers.mac_cmd
+                    || self.terminal_ime.has_composition()
+                {
+                    return None;
+                }
+                let session = self.session_manager.get_active_session_mut();
+                session.terminal.lock().codex_image_paste_flags()?;
+                jterm_core::ssh_image::Target::observe(session.get_shell_pid())?;
+                self.clipboard
+                    .as_ref()?
+                    .image_only()
+                    .then_some(keybindings::Command::EditPaste)
+            });
+            if let Some(command) = command {
                 if command == keybindings::Command::EditPaste {
+                    #[cfg(target_os = "linux")]
+                    if press.command.is_none()
+                        && matches!(press.event, egui::Event::Key { repeat: true, .. })
+                    {
+                        return OrderedPressOutcome::Consumed;
+                    }
                     log::debug!(target: "ember::clipboard_route",
                         "paste_dispatch ui_blocked={} older_terminal_input={}",
                         ui_input_blocked, terminal_input_seen);

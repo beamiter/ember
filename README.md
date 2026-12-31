@@ -760,7 +760,7 @@ offers an explicit continuation through the ordinary terminal CLI fallback.
 ## Build and run
 
 Cargo resolves the engine, protocol, media and session core from
-`jterm_core` revision `6c1f7928df133afc2b342ca418326286ade2d6d0`.
+`jterm_core` revision `d509e59b7ce65097f976fb7180fffb2fb7045609`.
 The Python sender and test commands above assume a checkout of that revision
 in `../jterm_core`. Ember uses the shared session
 actor for terminal input and PTY output. Its native PTY adapter handles launch,
@@ -2927,6 +2927,12 @@ Agent and Tasks surfaces remain available.
 打开或复制的图片保留 Codex 发给终端的像素，分辨率可能低于原文件。
 图片粘贴已在 Codex CLI 0.179.0 上验证。使用旧版时可直接按 `Ctrl+V` 让 Codex 读取截图。
 图片剪贴板功能在 X11 下使用 `xclip`，在 Wayland 下使用 `wl-clipboard`。
+
+通过 SSH 连接后，在远端全屏 Codex CLI 中按 **`Ctrl+V`** 可添加本机截图。看到 `[Image #1]` 后再发送。
+终端会复用已有 SSH 连接，或对已信任的主机使用免交互认证，无需转发 X11。
+仅上传纯图片剪贴板中的 PNG、JPEG、WebP 或 GIF，单张上限 8 MiB。
+图片保存在远端私有目录 `/tmp/jterm-codex-<随机值>/`，供稍后提交时读取，直至用户或系统清理。
+此流程已用 Codex CLI 0.180.0 验证。
 
 在 Codex CLI 的全屏备用屏幕中，单击回复里由 Codex 标出的图片链接即可在其右侧栏预览。
 在本地全屏 Codex CLI 0.180.0 中，按 `Ctrl+X` 再按 `t` 打开 **Open in sidebar**。

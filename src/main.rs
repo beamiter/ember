@@ -100,6 +100,8 @@ mod session_recovery;
 mod shell;
 mod sidebar;
 mod ssh_files_follow;
+#[cfg(target_os = "linux")]
+mod ssh_image;
 mod tab_manager;
 mod tab_picker;
 mod terminal;
@@ -1244,6 +1246,8 @@ fn paste_clipboard_into_session(
     paste_confirm: bool,
     direct_input_blocked: bool,
     pending: &mut Option<crate::app::state::PendingPasteConfirm>,
+    #[cfg(target_os = "linux")] remote: &mut Option<ssh_image::Pending>,
+    #[cfg(target_os = "linux")] barriers: &crate::session_manager::SessionInputBarriers,
 ) -> Result<bool, PasteRequestError> {
     if let TerminalPaste::Text(text) = paste {
         return paste_text_into_session(
@@ -1265,6 +1269,14 @@ fn paste_clipboard_into_session(
         .lock()
         .codex_image_paste_flags()
         .ok_or(PasteRequestError::ImageTargetChanged)?;
+    #[cfg(target_os = "linux")]
+    if let Some(target) = jterm_core::ssh_image::Target::observe(session.get_shell_pid()) {
+        if remote.is_some() {
+            return Err(PasteRequestError::Write(PasteWriteError::Busy));
+        }
+        *remote = Some(ssh_image::Pending::start(session, target, barriers)?);
+        return Ok(true);
+    }
     let key = jterm_engine::input::codex_image_paste(flags);
     session
         .shell
@@ -3968,6 +3980,8 @@ impl TerminalApp {
             clipboard,
             clipboard_request_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             osc52_read_allowed: Arc::new(AtomicBool::new(cfg.osc52_clipboard_read)),
+            #[cfg(target_os = "linux")]
+            ssh_image: None,
             osc_paste_input_barriers: crate::session_manager::SessionInputBarriers::default(),
             osc52_clipboard_write_tx,
             osc52_write_window_started: std::time::Instant::now(),
@@ -7269,6 +7283,26 @@ impl eframe::App for TerminalApp {
             }
             self.frame_keyboard =
                 if !keyboard.events.is_empty() && !self.block_chrome_owns_keyboard(ctx) {
+                    #[cfg(target_os = "linux")]
+                    let keyboard = {
+                        let mut keyboard = keyboard;
+                        native_keypad::FrameKeyboard::restore_codex_paste(
+                            &mut raw_input.events,
+                            &mut keyboard,
+                            || {
+                                if !raw_input.focused || self.terminal_input_blocked(ctx) {
+                                    return false;
+                                }
+                                self.session_manager
+                                    .get_active_session_mut()
+                                    .terminal
+                                    .lock()
+                                    .codex_image_paste_flags()
+                                    .is_some()
+                            },
+                        );
+                        keyboard
+                    };
                     native_keypad::FrameKeyboard::capture(
                         raw_input,
                         keyboard,
@@ -7634,6 +7668,8 @@ impl eframe::App for TerminalApp {
             let background_parse_started = std::time::Instant::now();
             let window_focused = ctx.input(|input| input.viewport().focused.unwrap_or(true));
             self.sync_terminal_focus(ctx, window_focused);
+            #[cfg(target_os = "linux")]
+            self.poll_ssh_image(ctx, window_focused && !initially_blocked);
             let mut background_pump = self.session_manager.pump_session_events(
                 background_budget,
                 mouse_input_barrier_session_id.as_deref(),
@@ -8467,6 +8503,10 @@ impl eframe::App for TerminalApp {
                     &active_protocol_responses,
                 )
                 .is_some();
+                #[cfg(target_os = "linux")]
+                if self.ssh_image.is_some() {
+                    ctx.request_repaint_after(Duration::from_millis(30));
+                }
                 if !user_input_flush_blocked && !session.pending_input.is_empty() {
                     session.scroll_after_input();
                     match session.shell.write(&session.pending_input) {
@@ -8499,6 +8539,10 @@ impl eframe::App for TerminalApp {
                         self.config.paste_confirm,
                         user_input_flush_blocked,
                         &mut self.pending_paste_confirm,
+                        #[cfg(target_os = "linux")]
+                        &mut self.ssh_image,
+                        #[cfg(target_os = "linux")]
+                        &self.osc_paste_input_barriers,
                     )
                     .map_err(|error| format!("Paste failed: {error}"))
                 });

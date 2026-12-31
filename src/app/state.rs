@@ -240,6 +240,8 @@ pub struct TerminalApp {
     /// 5522 paste notification has entered that session's protocol-response
     /// FIFO. Stable IDs keep tab switches and background pumping correctly
     /// routed; mouse-edge barriers remain independent.
+    #[cfg(target_os = "linux")]
+    pub(crate) ssh_image: Option<crate::ssh_image::Pending>,
     pub(crate) osc_paste_input_barriers: crate::session_manager::SessionInputBarriers,
     /// Bounded background writer for OSC 52. PTY output is untrusted and must
     /// never synchronously wait for external clipboard-owner processes on the
