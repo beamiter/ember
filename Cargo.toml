@@ -25,15 +25,15 @@ jterm_protocol = { version = "0.1.0", git = "https://github.com/beamiter/jterm_c
 log = "0.4"
 env_logger = "0.11"
 crossbeam-channel = "0.5"
-parking_lot = "0.12"
+parking_lot = "0.13"
 anyhow = "1.0"
-egui = "0.36.1"
+egui = "0.37.0"
 winit = { version = "=0.30.13", default-features = false }
 eframe = { version = "0.36.1", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "glow", "wayland", "x11"] }
 egui-wgpu = "0.36.1"
 # Keep this aligned with egui-wgpu/eframe 0.36. A second wgpu major version
 # makes callback trait types incompatible even when their names are identical.
-wgpu = "=30.0.1"
+wgpu = "=30.0.2"
 bytemuck = { version = "1", features = ["derive"] }
 ab_glyph = "0.2"
 fontdue = "0.9.4"
@@ -47,15 +47,15 @@ regex-automata = { version = "0.4", default-features = false, features = ["std",
 regex-syntax = "0.8"
 serde_json = { version = "1.0", features = ["raw_value"] }
 # Bind replacement previews to the selection without retaining the source text.
-sha2 = "0.10"
+sha2 = "0.11"
 fuzzy-matcher = "0.3"
 base64 = "0.23"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 toml = "1.1.3"
 # YAML loading lives in the pinned jterm_core; ember has no separate YAML parser.
 dirs = "7.0.0"
-lru = "0.18"
-smallvec = "1.15"
+lru = "0.19"
+smallvec = "2.0"
 once_cell = "1.21"
 # Read-only, event-driven desktop accessibility preference subscription.
 mundy = { version = "=0.2.3", default-features = false, features = ["async-io", "callback", "reduced-motion"] }
@@ -68,7 +68,7 @@ harfrust = "0.14.0"
 # Run the optional native GPU texture test without starting a desktop app.
 pollster = "1"
 # Test-only lossless original-production oracle transport.
-flate2 = "=1.1.9"
+flate2 = "=1.2.0"
 jterm_core = { version = "0.2.0", features = ["session-parity-tests", "terminal-session-actor-test-hooks"], git = "https://github.com/beamiter/jterm_core.git", rev = "d509e59b7ce65097f976fb7180fffb2fb7045609" }
 criterion = { version = "0.8", features = ["html_reports"] }
 
