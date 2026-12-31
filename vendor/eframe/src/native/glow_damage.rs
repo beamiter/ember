@@ -1,6 +1,9 @@
 //! Retain one bounded egui frame for software GL. Always present a complete
 //! back buffer, including on expose and on identical follow-up passes.
-use egui::{ClippedPrimitive, Rect, TexturesDelta, epaint::Primitive};
+use egui::{
+    ClippedPrimitive, Rect, TexturesDelta,
+    epaint::{Mesh, Primitive},
+};
 use egui_glow::{
     Painter,
     glow::{self, HasContext as _},
@@ -56,40 +59,53 @@ fn changes(old: &[ClippedPrimitive], new: &[ClippedPrimitive]) -> Rect {
                 dirty = dirty.union(after.clip_rect);
                 continue;
             }
-            if !a.indices.len().is_multiple_of(3)
-                || !b.indices.len().is_multiple_of(3)
-                || !a.is_valid()
-                || !b.is_valid()
-            {
+            let Some(bounds) = changed_triangles(a, b) else {
                 return Rect::EVERYTHING;
-            }
-            // Appending a glyph changes the index count but the earlier
-            // text can stay intact. Compare actual triangles in draw order.
-            let mut bounds = Rect::NOTHING;
-            for (left, right) in a.triangles().zip(b.triangles()) {
-                let old = left.map(|i| a.vertices[i as usize]);
-                let new = right.map(|i| b.vertices[i as usize]);
-                if old != new {
-                    for vertex in old.into_iter().chain(new) {
-                        bounds.extend_with(vertex.pos);
-                    }
-                }
-            }
-            let common = a.indices.len().min(b.indices.len());
-            let longer = if a.indices.len() > b.indices.len() {
-                a
-            } else {
-                b
             };
-            for &index in &longer.indices[common..] {
-                bounds.extend_with(longer.vertices[index as usize].pos);
-            }
             // Intersect only when applying the expanded scissor. A rounded
             // clip can admit a pixel right on the shape's floating edge.
             dirty = dirty.union(bounds);
         }
     }
     dirty
+}
+
+// Check indices as we use them instead of scanning both meshes up front.
+// A dense text mesh has two triangles per glyph. Borrow the vertices so
+// comparison can stop at the first difference without copying either triangle.
+fn changed_triangles(old: &Mesh, new: &Mesh) -> Option<Rect> {
+    // Keep Mesh::is_valid's vertex count bound even for unreferenced vertices.
+    u32::try_from(old.vertices.len()).ok()?;
+    u32::try_from(new.vertices.len()).ok()?;
+    let (left, left_tail) = old.indices.as_chunks::<3>();
+    let (right, right_tail) = new.indices.as_chunks::<3>();
+    if !left_tail.is_empty() || !right_tail.is_empty() {
+        return None;
+    }
+    let mut bounds = Rect::NOTHING;
+    for (&[i, j, k], &[x, y, z]) in left.iter().zip(right) {
+        let old_a = old.vertices.get(i as usize)?;
+        let old_b = old.vertices.get(j as usize)?;
+        let old_c = old.vertices.get(k as usize)?;
+        let new_a = new.vertices.get(x as usize)?;
+        let new_b = new.vertices.get(y as usize)?;
+        let new_c = new.vertices.get(z as usize)?;
+        if old_a != new_a || old_b != new_b || old_c != new_c {
+            bounds.extend_with(old_a.pos);
+            bounds.extend_with(old_b.pos);
+            bounds.extend_with(old_c.pos);
+            bounds.extend_with(new_a.pos);
+            bounds.extend_with(new_b.pos);
+            bounds.extend_with(new_c.pos);
+        }
+    }
+    // An appended or removed glyph does not invalidate the preceding text.
+    let common = old.indices.len().min(new.indices.len());
+    let longer = if old.indices.len() > common { old } else { new };
+    for &index in &longer.indices[common..] {
+        bounds.extend_with(longer.vertices.get(index as usize)?.pos);
+    }
+    Some(bounds)
 }
 
 // Use egui_glow's round-to-nearest scissor convention. The extra pixel covers
@@ -325,7 +341,7 @@ fn paint_cached(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Color32, TextureId, epaint::Mesh, pos2};
+    use egui::{Color32, TextureId, pos2};
 
     fn frame(density: f32) -> Frame {
         Frame {
@@ -413,6 +429,50 @@ mod tests {
         let long = std::slice::from_ref(&longer);
         assert_eq!(changes(short, long), extra);
         assert_eq!(changes(long, short), extra);
+    }
+
+    #[test]
+    fn dense_text_and_cursor_edits_keep_exact_triangle_bounds() {
+        let glyph = |i: usize| {
+            Rect::from_min_size(
+                pos2((i % 100) as f32 * 8., (i / 100) as f32 * 16.),
+                egui::vec2(8., 16.),
+            )
+        };
+        let mut text = Mesh::default();
+        for i in 0..3200 {
+            text.add_colored_rect(glyph(i), Color32::WHITE);
+        }
+        let mut edited = text.clone();
+        // Only the last vertex of the second triangle in this glyph changes.
+        edited.vertices[4 * 1742 + 3].color = Color32::BLACK;
+        assert_eq!(changed_triangles(&text, &edited), Some(glyph(1742)));
+        for vertex in &mut edited.vertices {
+            vertex.uv.y = 0.75;
+        }
+        let all = glyph(0).union(glyph(3199));
+        assert_eq!(changed_triangles(&text, &edited), Some(all));
+        assert_eq!(changed_triangles(&edited, &text), Some(all));
+    }
+
+    #[test]
+    fn invalid_triangles_in_the_common_part_or_suffix_force_a_full_redraw() {
+        let valid = quad(1.);
+        for suffix in [None, Some(&[0][..]), Some(&[0, 1, u32::MAX][..])] {
+            let mut invalid = valid.clone();
+            let Primitive::Mesh(ref mut mesh) = invalid.primitive else {
+                unreachable!()
+            };
+            if let Some(indices) = suffix {
+                mesh.indices.extend_from_slice(indices);
+            } else {
+                mesh.indices[5] = u32::MAX;
+            }
+            let a = std::slice::from_ref(&valid);
+            let b = std::slice::from_ref(&invalid);
+            assert_eq!(changes(a, b), Rect::EVERYTHING);
+            assert_eq!(changes(b, a), Rect::EVERYTHING);
+        }
     }
 
     #[test]

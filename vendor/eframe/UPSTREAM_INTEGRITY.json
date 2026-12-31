@@ -66,7 +66,7 @@
     },
     "src/native/glow_damage.rs": {
       "upstream_sha256": null,
-      "local_sha256": "6b95d6f41e3c2c68471aa8ff4aa8db3503db458faaedd39b2c6c0db95a6084a8"
+      "local_sha256": "99a5203b629cbabb5ee95236a32c267eeed4fa0fa023e1bc2930631052ef47ac"
     },
     "src/native/glow_integration.rs": {
       "upstream_sha256": "779dd92da38cf0e7702765348b4eacd3d42d6664c9280dfdb58190984371bc28",
