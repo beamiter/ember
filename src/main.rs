@@ -8648,9 +8648,14 @@ impl eframe::App for TerminalApp {
                 primary && uninterrupted,
                 accepted_terminal_input,
             );
-            // This affects only the single poll after input submission. A key
-            // never enables the output wake delay or the full idle burst.
-            let primary_batch = primary
+            // The plain-key burst is experimental. Leave the normal parser
+            // budget intact on interactive frames unless explicitly enabled.
+            static KEY_BURST: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+                std::env::var_os("EMBER_EXPERIMENTAL_KEY_BURST").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+            });
+            let primary_batch = *KEY_BURST
+                && primary
                 && active_terminal_focus_allowed
                 && !terminal_input_blocked
                 && !has_preedit
@@ -8754,6 +8759,13 @@ impl eframe::App for TerminalApp {
             let trace_terminal_output = active_processed_bytes != 0
                 && log::log_enabled!(target: "eva_terminal_latency", log::Level::Trace);
             if trace_terminal_output {
+                log::trace!(
+                    target: "eva_terminal_latency",
+                    "poll pass={} key_burst={} uninterrupted={uninterrupted} primary_batch={primary_batch} key={submitted_key} nominal={nominal} grant={active_output_budget} background={background_processed_bytes} applied={active_processed_bytes} more={has_more_data} parse_ns={}",
+                    ctx.cumulative_pass_nr(),
+                    *KEY_BURST,
+                    terminal_parse_time.as_nanos(),
+                );
                 eva_native_trace::trace_terminal_stage(
                     ctx.cumulative_pass_nr(),
                     "pty_output_applied",
