@@ -3393,6 +3393,7 @@ impl TerminalApp {
             .filter(|capture| capture.reported_to_app && !capture.pending_controls.is_empty())
             .map(|capture| capture.session_id.as_str());
         let history = job.history_cursor();
+        let codex = job.wants_codex();
         let Some(responses) = self.session_manager.protocol_response_sender(index) else {
             job.reject(Reply::Gone);
             return;
@@ -3416,7 +3417,12 @@ impl TerminalApp {
                 return Reply::Busy;
             }
             let Some(write) = input else {
-                let reply = Reply::native(&terminal.vt, &terminal.scrollback, history.as_deref());
+                let reply = Reply::native(&terminal.vt, &terminal.scrollback, history.as_deref())
+                    .for_native_codex(&terminal.vt, || {
+                        codex
+                            && crate::codex_preview::foreground_codex(session.get_shell_pid())
+                                .is_some()
+                    });
                 if matches!(reply, Reply::Frame { .. }) {
                     session.phone_read =
                         terminal_remote::connection().map(|epoch| (epoch, generation));
