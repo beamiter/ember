@@ -165,6 +165,14 @@ impl ShellSession {
         self.actor.poll_output(budget, admit, apply)
     }
 
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code, reason = "The desktop binary owns the phone event pump")]
+    pub(crate) fn capture_output_extent(
+        &self,
+    ) -> Option<jterm_core::session_actor::CapturedOutputExtent> {
+        self.actor.capture_output_extent()
+    }
+
     pub fn has_pending_output(&self) -> bool {
         self.actor.has_pending_output()
     }

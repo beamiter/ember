@@ -575,6 +575,9 @@ impl BackgroundPumpResult {
 #[derive(Clone, Copy)]
 pub(crate) enum SessionPumpScope<'a> {
     All,
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code, reason = "The desktop binary owns the phone event pump")]
+    PhoneOutput(u64),
     Inactive {
         visible_session_indices: &'a [usize],
         window_focused: bool,
@@ -872,6 +875,8 @@ impl SessionManager {
     ) -> BackgroundPumpResult {
         let (active_index, visible_session_indices, window_focused) = match scope {
             SessionPumpScope::All => (usize::MAX, &[][..], false),
+            #[cfg(target_os = "linux")]
+            SessionPumpScope::PhoneOutput(_) => (usize::MAX, &[][..], false),
             SessionPumpScope::Inactive {
                 visible_session_indices,
                 window_focused,
@@ -887,7 +892,14 @@ impl SessionManager {
         // the busy panes that run before them. Visit every live PTY below.
         let order: Vec<_> = order
             .into_iter()
-            .filter(|&index| self.sessions[index].purpose != SessionPurpose::RetainedCommand)
+            .filter(|&index| {
+                let session = &self.sessions[index];
+                #[cfg(target_os = "linux")]
+                if let SessionPumpScope::PhoneOutput(connection) = scope {
+                    return session.phone_output_ready(connection);
+                }
+                session.purpose != SessionPurpose::RetainedCommand
+            })
             .map(|index| (index, self.sessions[index].shell.has_pending_output()))
             .collect();
         if self.sessions.len() > 1 {
@@ -967,6 +979,7 @@ impl SessionManager {
                 remaining_budget = remaining_budget.saturating_sub(progress.bytes_applied);
                 // Visible split panes already display their output.
                 if !visible_session_indices.contains(&session_idx) {
+                    coalesce_unpainted_rows(&mut terminal);
                     session.metadata.unseen_output = true;
                 }
             }
@@ -1611,6 +1624,16 @@ impl Drop for SessionManager {
     }
 }
 
+/// The renderer normally clears dirty spans after a live paint. A hidden
+/// window can consume an unbounded stream before its next paint. Keep sparse
+/// damage, but once spans outnumber rows, invalidate the whole grid instead.
+fn coalesce_unpainted_rows(terminal: &mut TerminalState) {
+    let rows = terminal.vt.screen.grid.rows();
+    if terminal.dirty_region.rows.len() > rows {
+        terminal.dirty_region.mark_all(rows);
+    }
+}
+
 fn background_pump_order(
     active_index: usize,
     session_count: usize,
@@ -2019,7 +2042,7 @@ mod tests {
                 (SessionPumpScope::Inactive { .. }, true) => {
                     manager.pump_inactive_sessions(4096, &visible, None, &barriers, true)
                 }
-                (_, false) => manager.pump_session_events(4096, None, &barriers, scope),
+                _ => manager.pump_session_events(4096, None, &barriers, scope),
             };
             let [(inferred_index, inferred), (reported_index, reported)] =
                 result.completed_command_events.as_slice()
@@ -2119,6 +2142,103 @@ mod tests {
             wait_for_exit(&mut manager, &running.session_id).exit_code,
             Some(0)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn phone_output_only_advances_a_view_read_on_this_connection() {
+        let repaint = egui::Context::default();
+        let argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "printf '%0256d' 0; read line".into(),
+        ];
+        let shell = ShellSession::new_with_cwd(
+            80,
+            24,
+            Some("/tmp"),
+            None,
+            None,
+            Some(&argv),
+            crate::runtime_wake::egui_wake(repaint.clone()),
+        )
+        .unwrap();
+        let first = Session::new(
+            "Read fixture".into(),
+            Vec::new(),
+            Arc::new(ParkingMutex::new(TerminalState::new(80, 24))),
+            shell,
+        );
+        let mut manager = SessionManager::new(first, repaint, None);
+        let second = manager
+            .new_command_session_in_cwd(
+                "Other fixture".into(),
+                argv,
+                Path::new("/tmp"),
+                80,
+                24,
+                100,
+            )
+            .unwrap()
+            .session_index;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let remaining = |s: &Session| s.shell.capture_output_extent().unwrap().remaining();
+        while !manager.sessions().iter().all(|s| remaining(s) == Some(256)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fixture PTYs not ready"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let pump = |m: &mut SessionManager| {
+            m.pump_session_events(
+                64,
+                None,
+                &SessionInputBarriers::default(),
+                SessionPumpScope::PhoneOutput(5),
+            )
+            .bytes_processed
+        };
+        assert_eq!(pump(&mut manager), 0);
+        let first = manager.sessions()[0].shell.view_ticket();
+        let other = manager.sessions()[second].shell.view_ticket();
+        manager.sessions_mut()[0].phone_read = Some((3, first.generation));
+        manager.sessions_mut()[second].phone_read = Some((5, other.generation + 1));
+        assert_eq!(pump(&mut manager), 0);
+        manager.sessions_mut()[0].phone_read = Some((5, first.generation));
+        assert_eq!(pump(&mut manager), 64);
+        assert_eq!(remaining(&manager.sessions()[0]), Some(192));
+        assert_eq!(remaining(&manager.sessions()[second]), Some(256));
+        assert!(manager.sessions()[0].shell.change_view(&first, false));
+        assert_eq!(pump(&mut manager), 0);
+        manager.sessions_mut()[second].phone_read = Some((5, other.generation));
+        assert_eq!(pump(&mut manager), 64);
+        assert_eq!(remaining(&manager.sessions()[0]), Some(192));
+        assert_eq!(remaining(&manager.sessions()[second]), Some(192));
+    }
+
+    #[test]
+    fn unpainted_stream_bounds_damage_and_keeps_the_next_live_frame() {
+        let mut hidden = TerminalState::new(80, 24);
+        let mut visible = TerminalState::new(80, 24);
+        let held = hidden.get_visible_cells();
+        for i in 0..256 {
+            let line = format!("\x1b[31m{i:04} 中文 e\u{301}👩‍💻\x1b[0m\r\n");
+            hidden.process_input(line.as_bytes());
+            super::coalesce_unpainted_rows(&mut hidden);
+            assert!(hidden.dirty_region.rows.len() <= 24);
+            visible.process_input(line.as_bytes());
+            let _ = visible.get_visible_cells();
+            visible.dirty_region.clear();
+        }
+        assert!(hidden.dirty_region.rows.contains(&(0, 23)));
+        assert_ne!(hidden.get_visible_cells(), held);
+        assert_eq!(hidden.get_visible_cells(), visible.get_visible_cells());
+        assert_eq!(hidden.row_versions, visible.row_versions);
+        hidden.dirty_region.clear();
+        hidden.process_input(b"\x1b[5;1HX");
+        super::coalesce_unpainted_rows(&mut hidden);
+        assert_eq!(hidden.dirty_region.rows, [(4, 4)]);
     }
 
     #[cfg(unix)]

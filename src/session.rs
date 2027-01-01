@@ -259,6 +259,9 @@ pub struct Session {
     #[cfg(target_os = "linux")]
     #[allow(dead_code, reason = "The desktop binary owns the phone event pump")]
     pub(crate) phone: std::sync::OnceLock<crate::terminal_remote::Portal>,
+    /// Only a live frame binds background output to this broker and view.
+    #[cfg(target_os = "linux")]
+    pub(crate) phone_read: Option<(u64, u32)>,
     pub purpose: SessionPurpose,
     /// Pane-local empty state. Renderers can be reused by another session.
     pub(crate) entry: EntryPhase,
@@ -304,6 +307,16 @@ pub(crate) enum EntryPhase {
 }
 
 impl Session {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn phone_output_ready(&self, connection: u64) -> bool {
+        self.phone_read.is_some_and(|(epoch, generation)| {
+            epoch == connection
+                && self.purpose != SessionPurpose::RetainedCommand
+                && self.shell.has_pending_output()
+                && self.shell.view_ticket().generation == generation
+        })
+    }
+
     #[allow(dead_code)] // Tab chrome is compiled into the binary.
     pub(crate) fn tab_process_cwd(&self) -> Option<String> {
         const REFRESH_INTERVAL: Duration = Duration::from_millis(250);
@@ -566,6 +579,8 @@ impl Session {
             purpose: SessionPurpose::Interactive,
             #[cfg(target_os = "linux")]
             phone: Default::default(),
+            #[cfg(target_os = "linux")]
+            phone_read: None,
             entry: EntryPhase::Dismissed,
             tab_process_cwd: ParkingMutex::default(),
             block_foreground: ParkingMutex::default(),

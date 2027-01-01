@@ -3238,16 +3238,29 @@ fn focus_files_name_field(ui: &egui::Ui, id: egui::Id, pending: &mut bool, name:
     }
 }
 
+// A covered Wayland surface can have no more paint opportunities. Keep
+// at most one owner-bound request while the parser catches up to the bytes
+// already observed at dispatch and one bounded reader refill.
+#[cfg(target_os = "linux")]
+struct CoveredPhoneJob {
+    job: terminal_remote::Job,
+    owner: Arc<ParkingMutex<TerminalState>>,
+    output: Option<jterm_core::session_actor::CapturedOutputExtent>,
+    refill: bool,
+    started: Instant,
+}
+
 impl TerminalApp {
     #[cfg(target_os = "linux")]
-    fn service_phone(&mut self, ctx: &egui::Context) -> bool {
-        use terminal_remote::{App, Portal, Reply};
-        let mut handled = false;
-        let mouse = self
-            .terminal_mouse_capture
-            .as_ref()
-            .filter(|capture| capture.reported_to_app && !capture.pending_controls.is_empty())
-            .map(|capture| capture.session_id.as_str());
+    fn service_phone(&mut self, ctx: &egui::Context) {
+        use terminal_remote::{App, Portal};
+        // The first real paint after a gap also runs logic before parsing.
+        // Finish a covered request on its original owner across that handoff.
+        let mut catching_up = self.covered_phone.is_some()
+            || self.last_wayland_frame.is_some_and(|last| {
+                last.elapsed() >= Duration::from_millis(100)
+                    && terminal_remote::connection().is_some()
+            });
         for index in 0..self.session_manager.sessions().len() {
             let session = &self.session_manager.sessions()[index];
             let portal = session.phone.get_or_init(|| {
@@ -3256,57 +3269,189 @@ impl TerminalApp {
                     ctx.request_repaint_of(egui::ViewportId::ROOT)
                 })
             });
-            let Some(job) = portal.take() else { continue };
-            handled = true;
-            let Some(responses) = self.session_manager.protocol_response_sender(index) else {
-                job.reject(Reply::Gone);
+            if catching_up {
+                continue;
+            }
+            let Some(job) = portal.take() else {
                 continue;
             };
-            let session = &mut self.session_manager.sessions_mut()[index];
-            let writable = session.shell.view_attached()
-                && !session.shell.output_finished()
-                && session.purpose != session::SessionPurpose::RetainedCommand;
-            job.answer(session.shell.view_ticket().generation, writable, |input| {
-                let Some(terminal) = session.terminal.try_lock() else {
-                    return Reply::Busy;
-                };
-                if session
-                    .terminal_presentation
-                    .holding_frame(&terminal, std::time::Instant::now())
-                {
-                    return Reply::Busy;
+            if job.is_write() {
+                // Logic runs before this frame's parser. A queued screen or
+                // keyboard mode change must precede the key. Only wait for
+                // output already observed, even on a continuous stream.
+                let output = session.shell.capture_output_extent();
+                if matches!(output.as_ref().and_then(|o| o.remaining()), Some(1..)) {
+                    self.covered_phone = Some(CoveredPhoneJob {
+                        job,
+                        owner: Arc::clone(&session.terminal),
+                        output,
+                        refill: false,
+                        started: Instant::now(),
+                    });
+                    catching_up = true;
+                    continue;
                 }
-                let Some(input) = input else {
-                    return Reply::native(&terminal.vt, &terminal.scrollback);
-                };
-                if !session.pending_input.is_empty() || !terminal.preedit_text.is_empty() {
-                    return Reply::Busy;
-                }
-                let Some(bytes) = input.native_bytes(
-                    terminal.is_application_cursor_keys(),
-                    terminal.backarrow_mode(),
-                    terminal.keyboard_enhancement_flags(),
-                ) else {
-                    return Reply::Invalid;
-                };
-                drop(terminal);
-                // Preserve both asynchronous reply ordering and the pane's
-                // normal input FIFO, even when a different tab is focused.
-                let id = session.metadata.session_id.clone();
-                Reply::admitted(self.osc_paste_input_barriers.try_admit_control(
-                    &id,
-                    mouse,
-                    &responses,
-                    || session.queue_input(&bytes),
-                ))
-            });
+            }
+            self.answer_phone(index, job);
         }
-        handled
+        if catching_up {
+            self.service_covered_phone(ctx, None);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn service_covered_phone(&mut self, ctx: &egui::Context, hidden: Option<&mut eframe::Frame>) {
+        use terminal_remote::Reply;
+        let Some(mut pending) = self.covered_phone.take().or_else(|| {
+            self.session_manager.sessions().iter().find_map(|s| {
+                Some(CoveredPhoneJob {
+                    job: s.phone.get()?.take()?,
+                    owner: Arc::clone(&s.terminal),
+                    output: s.shell.capture_output_extent(),
+                    refill: s.shell.has_pending_output(),
+                    started: Instant::now(),
+                })
+            })
+        }) else {
+            // While the phone is reading history, the PTY writer must not
+            // depend on another frame poll to free the bounded output queue.
+            if let (Some(frame), Some(epoch)) = (hidden, terminal_remote::connection()) {
+                if self
+                    .session_manager
+                    .sessions()
+                    .iter()
+                    .any(|s| s.phone_output_ready(epoch))
+                {
+                    let (more, advanced) =
+                        self.pump_unpainted_output(ctx, SessionPumpScope::PhoneOutput(epoch));
+                    if more && advanced {
+                        frame.request_logic_after(Duration::from_millis(12));
+                    }
+                }
+            }
+            return;
+        };
+        // One normal parse budget per turn, including ordered protocol
+        // replies, synchronized-output publication and process exit.
+        if hidden.is_some() {
+            self.pump_unpainted_sessions(ctx);
+        }
+        let Some(index) = self
+            .session_manager
+            .sessions()
+            .iter()
+            .position(|s| Arc::ptr_eq(&s.terminal, &pending.owner))
+        else {
+            pending.job.reject(Reply::Gone);
+            return;
+        };
+        if pending.started.elapsed() >= Duration::from_millis(450) {
+            pending.job.reject(Reply::Busy);
+            return;
+        }
+        if pending.output.is_none() {
+            pending.output = self.session_manager.sessions()[index]
+                .shell
+                .capture_output_extent();
+        }
+        let delay = match pending.output.as_ref().and_then(|o| o.remaining()) {
+            Some(0) if pending.refill => {
+                // Four queued events can block the reader while bytes still
+                // wait in the PTY. Give it one turn to publish that backlog,
+                // then take a final fixed extent, even on continuous output.
+                pending.refill = false;
+                pending.output = None;
+                Some(5)
+            }
+            Some(1..) => Some(2),
+            _ => None,
+        };
+        if let Some(delay) = delay {
+            self.covered_phone = Some(pending);
+            if let Some(frame) = hidden {
+                frame.request_logic_after(Duration::from_millis(delay));
+            } else {
+                // A visible window parses in the normal UI pass.
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            return;
+        }
+        self.answer_phone(index, pending.job);
+        if hidden.is_some() {
+            // Flush admitted input even if no future compositor frame arrives.
+            self.pump_unpainted_sessions(ctx);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn answer_phone(&mut self, index: usize, job: terminal_remote::Job) {
+        use terminal_remote::Reply;
+        let mouse = self
+            .terminal_mouse_capture
+            .as_ref()
+            .filter(|capture| capture.reported_to_app && !capture.pending_controls.is_empty())
+            .map(|capture| capture.session_id.as_str());
+        let history = job.history_cursor();
+        let Some(responses) = self.session_manager.protocol_response_sender(index) else {
+            job.reject(Reply::Gone);
+            return;
+        };
+        let session = &mut self.session_manager.sessions_mut()[index];
+        let writable = session.shell.view_attached()
+            && !session.shell.output_finished()
+            // A retired writer cannot issue an extent. This check is atomic
+            // and does not contend with queued input on the writer's mutex.
+            && session.shell.capture_output_extent().is_some()
+            && session.purpose != session::SessionPurpose::RetainedCommand;
+        let generation = session.shell.view_ticket().generation;
+        job.answer(generation, writable, |input| {
+            let Some(terminal) = session.terminal.try_lock() else {
+                return Reply::Busy;
+            };
+            if session
+                .terminal_presentation
+                .holding_frame(&terminal, std::time::Instant::now())
+            {
+                return Reply::Busy;
+            }
+            let Some(write) = input else {
+                let reply = Reply::native(&terminal.vt, &terminal.scrollback, history.as_deref());
+                if matches!(reply, Reply::Frame { .. }) {
+                    session.phone_read =
+                        terminal_remote::connection().map(|epoch| (epoch, generation));
+                }
+                return reply;
+            };
+            if terminal.vt.screen.use_alt_buffer != write.alternate {
+                return Reply::Gone;
+            }
+            if !session.pending_input.is_empty() || !terminal.preedit_text.is_empty() {
+                return Reply::Busy;
+            }
+            let Some(bytes) = write.input.native_bytes(&terminal.vt, || {
+                (terminal.is_bracketed_paste_enabled()
+                    && crate::codex_preview::foreground_codex(session.get_shell_pid()).is_some())
+                .then_some(jterm_engine::terminal::BracketedPasteFraming::SevenBit)
+            }) else {
+                return Reply::Invalid;
+            };
+            drop(terminal);
+            // Preserve both asynchronous reply ordering and the pane's
+            // normal input FIFO, even when a different tab is focused.
+            let id = session.metadata.session_id.clone();
+            Reply::admitted(self.osc_paste_input_barriers.try_admit_control(
+                &id,
+                mouse,
+                &responses,
+                || session.queue_input(&bytes),
+            ))
+        });
     }
 
     // Wayland may withhold frame callbacks indefinitely from a covered surface.
     // Keep a native logic deadline even if sharing starts after the last paint.
-    // Only an actual phone request advances the PTYs on this fallback path.
+    // A previous connection cannot keep a newly shared PTY running.
     #[cfg(target_os = "linux")]
     fn schedule_wayland_phone(&self, frame: &mut eframe::Frame) {
         let delay = if terminal_remote::connection().is_some() {
@@ -3341,6 +3486,14 @@ impl TerminalApp {
             self.terminal_mouse_capture = None;
             self.last_terminal_mouse_motion = None;
         }
+        self.pump_unpainted_output(ctx, SessionPumpScope::All).0
+    }
+
+    fn pump_unpainted_output(
+        &mut self,
+        ctx: &egui::Context,
+        scope: SessionPumpScope<'_>,
+    ) -> (bool, bool) {
         let barrier = self
             .terminal_mouse_capture
             .as_ref()
@@ -3350,10 +3503,10 @@ impl TerminalApp {
             self.adaptive_frame_budget,
             barrier.as_deref(),
             &self.osc_paste_input_barriers,
-            SessionPumpScope::All,
+            scope,
         );
         self.dispatch_runtime_effects(ctx, &mut pump, &[], false, true);
-        pump.has_more
+        (pump.has_more, pump.had_output)
     }
 
     fn request_idle_repaint(&self, ctx: &egui::Context) {
@@ -3963,6 +4116,8 @@ impl TerminalApp {
             session_manager,
             #[cfg(target_os = "linux")]
             last_wayland_frame: None,
+            #[cfg(target_os = "linux")]
+            covered_phone: None,
             observers: Vec::new(),
             observer_serial: 0,
             vim9_editors,
@@ -7504,11 +7659,9 @@ impl eframe::App for TerminalApp {
         #[cfg(target_os = "linux")]
         if let Some(last) = self.last_wayland_frame {
             if last.elapsed() >= Duration::from_millis(100)
-                && terminal_remote::connection().is_some()
-                && self.service_phone(ctx)
+                && (self.covered_phone.is_some() || terminal_remote::connection().is_some())
             {
-                self.pump_unpainted_sessions(ctx);
-                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                self.service_covered_phone(ctx, Some(frame));
             }
             self.schedule_wayland_phone(frame);
         }
