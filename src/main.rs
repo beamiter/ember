@@ -3252,8 +3252,99 @@ struct CoveredPhoneJob {
 
 impl TerminalApp {
     #[cfg(target_os = "linux")]
+    fn phone_portal<'a>(
+        session: &'a session::Session,
+        ctx: &egui::Context,
+    ) -> &'a terminal_remote::Portal {
+        session.phone.get_or_init(|| {
+            let ctx = ctx.clone();
+            terminal_remote::Portal::new(terminal_remote::App::Ember, move || {
+                ctx.request_repaint_of(egui::ViewportId::ROOT)
+            })
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_phone_tab(
+        &mut self,
+        ctx: &egui::Context,
+        index: usize,
+        source: &str,
+        start: terminal_remote::wire::Start,
+    ) -> Result<String, terminal_remote::Reply> {
+        use terminal_remote::{wire::Start, Reply};
+        let mode = match start {
+            Start::Shell | Start::Codex | Start::Agy => config::TerminalMode::Shell,
+            Start::Block => config::TerminalMode::Block,
+            Start::Unified => config::TerminalMode::Unified,
+            Start::Chat => config::TerminalMode::Chat,
+        };
+        let session = self
+            .session_manager
+            .sessions()
+            .get(index)
+            .filter(|s| s.phone.get().and_then(terminal_remote::Portal::id) == Some(source))
+            .ok_or(Reply::Gone)?;
+        let tab = self.tabs.tab_of_session(index).ok_or(Reply::Gone)?;
+        if self.tabs.flags(tab).private_title
+            || session.purpose == session::SessionPurpose::RetainedCommand
+            || !session.shell.view_attached()
+            || session.shell.output_finished()
+            || session.shell.capture_output_extent().is_none()
+        {
+            return Err(Reply::ReadOnly);
+        }
+        let pid = session.get_shell_pid();
+        let (cols, rows) = clamp_terminal_dimensions(self.cols, self.rows);
+        let lines = self.config.scrollback_lines;
+        let created = match start {
+            Start::Shell | Start::Block | Start::Unified | Start::Chat => {
+                let cwd = jterm_core::process::process_cwd(pid).ok_or(Reply::Gone)?;
+                self.session_manager.new_session_in_cwd(
+                    None,
+                    None,
+                    std::path::Path::new(&cwd),
+                    cols,
+                    rows,
+                    lines,
+                )
+            }
+            Start::Codex | Start::Agy => {
+                let cli = if start == Start::Codex {
+                    cli_tab::Cli::Codex
+                } else {
+                    cli_tab::Cli::Agy
+                };
+                let launch = cli.prepare(Some(pid)).map_err(|_| Reply::Unavailable)?;
+                self.session_manager.new_command_session_in_cwd(
+                    launch.label.into(),
+                    launch.argv,
+                    std::path::Path::new(&launch.cwd),
+                    cols,
+                    rows,
+                    lines,
+                )
+            }
+        }
+        .map_err(|_| Reply::Unavailable)?;
+        let index = created.session_index;
+        self.tabs.on_session_inserted(index);
+        self.insert_tab_and_suspend_canvas(index);
+        self.tabs.set_active_presentation(mode);
+        self.activate_session(index);
+        self.sync_tab_presentation();
+        self.force_resize_session = true;
+        self.schedule_session_save();
+        // Install the new portal now, even when this window is covered and
+        // another paint is not guaranteed. Never infer it from the active tab.
+        Self::phone_portal(&self.session_manager.sessions()[index], ctx)
+            .id()
+            .map(str::to_owned)
+            .ok_or(Reply::Unconfirmed)
+    }
+
+    #[cfg(target_os = "linux")]
     fn service_phone(&mut self, ctx: &egui::Context) {
-        use terminal_remote::{App, Portal};
         // The first real paint after a gap also runs logic before parsing.
         // Finish a covered request on its original owner across that handoff.
         let mut catching_up = self.covered_phone.is_some()
@@ -3263,12 +3354,7 @@ impl TerminalApp {
             });
         for index in 0..self.session_manager.sessions().len() {
             let session = &self.session_manager.sessions()[index];
-            let portal = session.phone.get_or_init(|| {
-                let ctx = ctx.clone();
-                Portal::new(App::Ember, move || {
-                    ctx.request_repaint_of(egui::ViewportId::ROOT)
-                })
-            });
+            let portal = Self::phone_portal(session, ctx);
             if catching_up {
                 continue;
             }
@@ -3292,7 +3378,10 @@ impl TerminalApp {
                     continue;
                 }
             }
-            self.answer_phone(index, job);
+            self.answer_phone(ctx, index, job);
+            // Creating a tab may have inserted a new session before index.
+            // There is at most one broker request in flight per process.
+            break;
         }
         if catching_up {
             self.service_covered_phone(ctx, None);
@@ -3376,7 +3465,7 @@ impl TerminalApp {
             }
             return;
         }
-        self.answer_phone(index, pending.job);
+        self.answer_phone(ctx, index, pending.job);
         if hidden.is_some() {
             // Flush admitted input even if no future compositor frame arrives.
             self.pump_unpainted_sessions(ctx);
@@ -3385,8 +3474,12 @@ impl TerminalApp {
     }
 
     #[cfg(target_os = "linux")]
-    fn answer_phone(&mut self, index: usize, job: terminal_remote::Job) {
+    fn answer_phone(&mut self, ctx: &egui::Context, index: usize, job: terminal_remote::Job) {
         use terminal_remote::Reply;
+        if job.tab().is_some() {
+            job.open_tab(|source, start| self.open_phone_tab(ctx, index, source, start));
+            return;
+        }
         let mouse = self
             .terminal_mouse_capture
             .as_ref()
