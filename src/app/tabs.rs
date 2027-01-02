@@ -1456,10 +1456,10 @@ impl TerminalApp {
             ui.separator();
             item(
                 ui,
-                "Share / Manage Session…",
+                "Share to Pool / Manage…",
                 SidebarTabAction::ManageSession(index),
             );
-            item(ui, "Mirror Shared Session", SidebarTabAction::MirrorSession);
+            item(ui, "Probe Session Pool…", SidebarTabAction::MirrorSession);
         }
 
         ui.separator();
