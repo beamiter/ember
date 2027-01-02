@@ -1522,6 +1522,80 @@ fn codex_scope_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
     button.response
 }
 
+fn workspace_conversation_button(
+    ui: &mut egui::Ui,
+    width: f32,
+    kind: ConversationKind,
+    selected: bool,
+    title: &str,
+    status: &str,
+) -> egui::Response {
+    use egui::AtomExt as _;
+
+    // A single multiline button centers the whole block and can expand the
+    // scroll area. Give each line its own ellipsis inside the same hit target.
+    let title = crate::review_text::visible_bounded(title, 70);
+    let line = |text: &str| {
+        text.atom_max_width(width)
+            .atom_align(egui::Align2::LEFT_CENTER)
+    };
+    let content = egui::AtomLayout::new((line(&title), line(status)))
+        .id(ui.next_auto_id().with("text"))
+        .direction(egui::Direction::TopDown)
+        .align2(egui::Align2::LEFT_CENTER)
+        .gap(0.0)
+        .atom_grow(true);
+    let button = if kind == ConversationKind::Cli {
+        egui::Button::new(content).selected(selected)
+    } else {
+        egui::Button::selectable(selected, content)
+    };
+    let response = ui.add_sized([width, 42.0], button);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            selected,
+            format!("{title}\n{status}"),
+        )
+    });
+    response
+}
+
+fn workspace_cli_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    status: &str,
+    selected: bool,
+    pinned: bool,
+    can_delete: bool,
+) -> (egui::Response, egui::Response, egui::Response) {
+    ui.horizontal(|ui| {
+        let pin = ui
+            .small_button(if pinned { "★" } else { "☆" })
+            .on_hover_text("Pin conversation");
+        let label = egui::WidgetText::from(egui::RichText::new("Delete…").small()).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Button,
+        );
+        let delete_width = label.size().x + 2.0 * ui.spacing().button_padding.x;
+        let width = (ui.available_width() - delete_width - ui.spacing().item_spacing.x).max(0.0);
+        let conversation = workspace_conversation_button(
+            ui,
+            width,
+            ConversationKind::Cli,
+            selected,
+            title,
+            status,
+        );
+        let delete = ui.add_enabled(can_delete, egui::Button::new(label));
+        (pin, conversation, delete)
+    })
+    .inner
+}
+
 fn session_row_button(
     ui: &mut egui::Ui,
     selected: bool,
@@ -2817,56 +2891,39 @@ impl TerminalApp {
             // launch a replacement while an unchanged row keeps focus.
             let id = egui::Id::new(("workspace-cli", key));
             ui.push_id(id, |ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .small_button(if pinned { "★" } else { "☆" })
-                        .on_hover_text("Pin conversation")
-                        .clicked()
-                    {
-                        pin = Some((session.clone(), !pinned));
-                    }
-                    let response = ui
-                        .add_sized(
-                            [(ui.available_width() - 58.0).max(0.0), 42.0],
-                            egui::Button::new(format!(
-                                "{}\n{} · {}",
-                                crate::review_text::visible_bounded(title, 70),
-                                session.provider.label(),
-                                status_label
-                            ))
-                            .selected(selected),
-                        )
-                        .on_hover_ui(|ui| {
-                            ui.label(format!(
-                                "{}\n{}\n{}",
-                                session.cwd.display(),
-                                session.source.display(),
-                                session.preview
-                            ));
-                        });
-                    if selected
-                        && reveal_active_terminal
-                        && !ui.clip_rect().contains_rect(response.rect)
-                    {
-                        response.scroll_to_me(Some(egui::Align::Center));
-                    }
-                    if response.clicked() {
-                        chosen = Some(WorkspaceSessionRef {
-                            epoch,
-                            session: session.clone(),
-                        });
-                    }
-                    let delete = ui.add_enabled(
-                        deletion_id.is_some(),
-                        egui::Button::new(egui::RichText::new("Delete…").small()),
-                    );
-                    if let Some(id) = deletion_id.filter(|_| delete.clicked()) {
-                        self.agent_sessions.delete_confirmation = Some(WorkspaceCliDeletion {
-                            id: id.clone(),
-                            session: session.clone(),
-                        });
-                    }
+                let status = format!("{} · {status_label}", session.provider.label());
+                let (pin_button, response, delete) =
+                    workspace_cli_row(ui, title, &status, selected, pinned, deletion_id.is_some());
+                if pin_button.clicked() {
+                    pin = Some((session.clone(), !pinned));
+                }
+                let response = response.on_hover_ui(|ui| {
+                    ui.label(format!(
+                        "{}\n{status}\n{}\n{}\n{}",
+                        crate::review_text::visible_bounded(title, 180),
+                        session.cwd.display(),
+                        session.source.display(),
+                        session.preview
+                    ));
                 });
+                if selected
+                    && reveal_active_terminal
+                    && !ui.clip_rect().contains_rect(response.rect)
+                {
+                    response.scroll_to_me(Some(egui::Align::Center));
+                }
+                if response.clicked() {
+                    chosen = Some(WorkspaceSessionRef {
+                        epoch,
+                        session: session.clone(),
+                    });
+                }
+                if let Some(id) = deletion_id.filter(|_| delete.clicked()) {
+                    self.agent_sessions.delete_confirmation = Some(WorkspaceCliDeletion {
+                        id: id.clone(),
+                        session: session.clone(),
+                    });
+                }
             });
         }
         if let Some((session, pinned)) = pin {
@@ -2900,16 +2957,21 @@ impl TerminalApp {
                     {
                         api_pin = Some((chat.id.clone(), !chat.pinned));
                     }
-                    if ui
-                        .selectable_label(
-                            selected,
-                            format!(
-                                "{}\n{}",
-                                crate::review_text::visible_bounded(&chat.title, 70),
-                                status
-                            ),
-                        )
-                        .clicked()
+                    if workspace_conversation_button(
+                        ui,
+                        ui.available_width(),
+                        ConversationKind::Api,
+                        selected,
+                        &chat.title,
+                        status,
+                    )
+                    .on_hover_ui(|ui| {
+                        ui.label(format!(
+                            "{}\n{status}",
+                            crate::review_text::visible_bounded(&chat.title, 180)
+                        ));
+                    })
+                    .clicked()
                     {
                         api_choice = Some(chat.id.clone());
                     }
@@ -2942,16 +3004,23 @@ impl TerminalApp {
                 let presentation = row.presentation();
                 let response = ui
                     .push_id(("workspace-task", &row.id.0), |ui| {
-                        ui.selectable_label(
+                        workspace_conversation_button(
+                            ui,
+                            ui.available_width(),
+                            ConversationKind::Task,
                             self.agent_sessions.workspace_task == Some(task_id),
-                            format!(
-                                "{}\n{} · {}",
-                                crate::review_text::visible_bounded(&row.title, 70),
-                                row.provider,
-                                presentation.status_label
-                            ),
+                            &row.title,
+                            &format!("{} · {}", row.provider, presentation.status_label),
                         )
-                        .on_hover_text(presentation.primary_action.label())
+                        .on_hover_ui(|ui| {
+                            ui.label(format!(
+                                "{}\n{} · {}\n{}",
+                                crate::review_text::visible_bounded(&row.title, 180),
+                                row.provider,
+                                presentation.status_label,
+                                presentation.primary_action.label()
+                            ));
+                        })
                     })
                     .inner;
                 if response.clicked() {
@@ -3865,6 +3934,64 @@ mod tests {
             };
             assert!(!frame(active, pointer(true)).clicked());
             assert!(frame(active, pointer(false)).clicked());
+        }
+    }
+
+    #[test]
+    fn workspace_cli_rows_keep_both_lines_left_aligned_and_delete_visible() {
+        let long = "W".repeat(70);
+        let titles = [
+            "Hi",
+            "很长的中文会话标题需要在侧栏内显示省略号",
+            &long,
+            "Short",
+        ];
+        let status = "Codex · Ready to resume";
+        for (width, scale) in [(220.0, 1.0), (340.0, 1.0), (220.0, 1.3)] {
+            let ctx = egui::Context::default();
+            let mut rows = Vec::new();
+            let mut left = 0.0;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                crate::reference_workspace::chrome_style(ui, scale);
+                for font in ui.style_mut().text_styles.values_mut() {
+                    font.size = 12.0 * scale;
+                }
+                ui.set_width(width);
+                let right = ui.max_rect().right();
+                rows.clear();
+                for (i, title) in titles.iter().enumerate() {
+                    let (pin, row, delete) =
+                        workspace_cli_row(ui, title, status, i == 1, i == 0, i != 1);
+                    if i == 0 {
+                        left = row.rect.left() + ui.spacing().button_padding.x;
+                    }
+                    assert!(pin.rect.right() <= row.rect.left());
+                    assert!(row.rect.right() <= delete.rect.left());
+                    assert!(
+                        delete.rect.right() <= right + 0.5,
+                        "{:?} > {right}",
+                        delete.rect
+                    );
+                    rows.push(row.rect);
+                }
+            });
+            output.textures_delta.clear();
+            let text = rendered_text(&output);
+            for (row, title) in rows.iter().zip(titles) {
+                let rect = |label: &str| {
+                    text.iter()
+                        .find(|(t, r)| t == label && row.contains(r.center()))
+                        .unwrap()
+                        .1
+                };
+                let heading = rect(title);
+                let detail = rect(status);
+                assert!(row.contains_rect(heading) && row.contains_rect(detail));
+                assert!(heading.bottom() <= detail.top() + 0.5);
+                for line in [heading, detail] {
+                    assert!((line.left() - left).abs() <= 0.5);
+                }
+            }
         }
     }
 
