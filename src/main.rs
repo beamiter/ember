@@ -3257,6 +3257,11 @@ impl TerminalApp {
         ctx: &egui::Context,
     ) -> &'a terminal_remote::Portal {
         session.phone.get_or_init(|| {
+            // Avoid publishing a mirror or a sharing confirmation prompt
+            // as another shareable terminal.
+            if session.shared_session_helper {
+                return terminal_remote::Portal::default();
+            }
             let ctx = ctx.clone();
             terminal_remote::Portal::new(terminal_remote::App::Ember, move || {
                 ctx.request_repaint_of(egui::ViewportId::ROOT)

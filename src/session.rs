@@ -262,6 +262,10 @@ pub struct Session {
     /// Only a live frame binds background output to this broker and view.
     #[cfg(target_os = "linux")]
     pub(crate) phone_read: Option<(u64, u32)>,
+    /// A locally launched mirror or manager must not become its own source.
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)] // Used by the desktop tab menu.
+    pub(crate) shared_session_helper: bool,
     pub purpose: SessionPurpose,
     /// Pane-local empty state. Renderers can be reused by another session.
     pub(crate) entry: EntryPhase,
@@ -581,6 +585,8 @@ impl Session {
             phone: Default::default(),
             #[cfg(target_os = "linux")]
             phone_read: None,
+            #[cfg(target_os = "linux")]
+            shared_session_helper: false,
             entry: EntryPhase::Dismissed,
             tab_process_cwd: ParkingMutex::default(),
             block_foreground: ParkingMutex::default(),

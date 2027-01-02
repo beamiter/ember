@@ -3401,6 +3401,14 @@ impl TerminalApp {
                 return;
             }
         };
+        self.spawn_cli_tab(ctx, launch);
+    }
+
+    pub(super) fn spawn_cli_tab(
+        &mut self,
+        ctx: &egui::Context,
+        launch: crate::cli_tab::Launch,
+    ) -> Option<usize> {
         let (cols, rows) = crate::terminal::clamp_terminal_dimensions(self.cols, self.rows);
         match self.session_manager.new_command_session_in_cwd(
             launch.label.into(),
@@ -3420,8 +3428,12 @@ impl TerminalApp {
                 self.claim_enter_for_prompt_recall();
                 self.return_focus_to_terminal(ctx);
                 self.set_status(format!("Opened {} in a new tab", launch.label));
+                Some(created.session_index)
             }
-            Err(error) => self.set_status(format!("Could not start {}: {error}", launch.label)),
+            Err(error) => {
+                self.set_status(format!("Could not start {}: {error}", launch.label));
+                None
+            }
         }
     }
 

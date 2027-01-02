@@ -9995,7 +9995,7 @@ impl TerminalRenderer {
                         input.extend(s.as_bytes());
                     }
 
-                    // Handle Ctrl+letter combinations (send control characters)
+                    // Handle Ctrl combinations (send control characters)
                     if modifiers.ctrl && !modifiers.shift && !modifiers.alt && !report_all_keys {
                         match key {
                             egui::Key::A => input.push(0x01), // Ctrl+A
@@ -10024,6 +10024,7 @@ impl TerminalRenderer {
                             egui::Key::X => input.push(0x18), // Ctrl+X
                             egui::Key::Y => input.push(0x19), // Ctrl+Y
                             egui::Key::Z => input.push(0x1a), // Ctrl+Z (suspend)
+                            egui::Key::CloseBracket => input.push(0x1d), // Ctrl+] (detach)
                             _ => {}
                         }
                     }
@@ -12657,6 +12658,41 @@ mod tests {
         for key in [egui::Key::Enter, egui::Key::ArrowLeft, egui::Key::A] {
             assert!(!is_modifier_only_key(key));
         }
+    }
+
+    #[test]
+    fn ctrl_close_bracket_detaches_a_legacy_terminal_session() {
+        let renderer = TerminalRenderer::new(
+            14.0,
+            8.0,
+            1.0,
+            crate::config::ScrollbarVisibility::Auto,
+            crate::theme::Theme::default(),
+        );
+        let mut encoded = Vec::new();
+        renderer.handle_keyboard_input(
+            &egui::Context::default(),
+            &mut encoded,
+            &std::collections::HashSet::new(),
+            false,
+            0,
+            false,
+            0,
+            0,
+            false,
+            false,
+            false,
+            true,
+            false,
+            &[egui::Event::Key {
+                key: egui::Key::CloseBracket,
+                physical_key: Some(egui::Key::CloseBracket),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+        );
+        assert_eq!(encoded, [0x1d]);
     }
 
     #[test]

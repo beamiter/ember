@@ -95,6 +95,10 @@ struct SidebarTabInfo {
 enum SidebarTabAction {
     NewTab,
     Duplicate(usize),
+    #[cfg(target_os = "linux")]
+    ManageSession(usize),
+    #[cfg(target_os = "linux")]
+    MirrorSession,
     Rename(usize),
     ToggleMarked(usize),
     TogglePinned(usize),
@@ -239,6 +243,13 @@ fn revalidate_tab_menu_action(
         before.get(index)?;
     }
     match action {
+        #[cfg(target_os = "linux")]
+        SidebarTabAction::ManageSession(index) => {
+            let members = before.get(index)?.0.as_deref()?;
+            Some(SidebarTabAction::ManageSession(resolve_tab_members(
+                members, after,
+            )?))
+        }
         SidebarTabAction::Close(index)
         | SidebarTabAction::Duplicate(index)
         | SidebarTabAction::Rename(index)
@@ -551,6 +562,12 @@ impl TerminalApp {
     /// 选中窗格走,而不是跟着某个固定的"第一个"会话。
     pub fn tab_display_session(&self, tab_idx: usize) -> Option<usize> {
         self.tabs.focused_session_of(tab_idx)
+    }
+
+    fn tab_menu_target(&self, tab_idx: usize) -> Option<&crate::session::Session> {
+        self.session_manager
+            .sessions()
+            .get(self.tab_display_session(tab_idx)?)
     }
 
     pub(crate) fn tab_switch_choices(&self) -> Vec<crate::tab_picker::TabChoice> {
@@ -1166,6 +1183,10 @@ impl TerminalApp {
                                 )
                                 .filter(|_| !is_actually_dragging)
                                 {
+                                    // A split focus change must not retarget an open menu.
+                                    let popup_id = popup_id.with(
+                                        self.tab_menu_target(*i).map(|s| &s.metadata.session_id),
+                                    );
                                     egui::Popup::context_menu(&resp)
                                         .id(popup_id)
                                         .style(crate::theme::configure_popup_style)
@@ -1430,6 +1451,17 @@ impl TerminalApp {
             SidebarTabAction::TogglePinned(index),
         );
 
+        #[cfg(target_os = "linux")]
+        {
+            ui.separator();
+            item(
+                ui,
+                "Share / Manage Session…",
+                SidebarTabAction::ManageSession(index),
+            );
+            item(ui, "Mirror Shared Session", SidebarTabAction::MirrorSession);
+        }
+
         ui.separator();
         // 最后一个标签页关不掉(窗口至少留一个),所以这些条目在单标签时不出现。
         if tab_count > 1 {
@@ -1473,6 +1505,12 @@ impl TerminalApp {
                 self.new_tab();
             }
             SidebarTabAction::Duplicate(index) => self.duplicate_tab(index),
+            #[cfg(target_os = "linux")]
+            SidebarTabAction::ManageSession(index) => {
+                self.open_shared_session_tab(ctx, Some(index))
+            }
+            #[cfg(target_os = "linux")]
+            SidebarTabAction::MirrorSession => self.open_shared_session_tab(ctx, None),
             // 由调用方转成行内重命名。
             SidebarTabAction::Rename(_) => {}
             SidebarTabAction::ToggleMarked(index) => self.toggle_tab_marked(index),
@@ -1500,6 +1538,50 @@ impl TerminalApp {
                 }
                 self.connect_remote_host(index);
             }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_shared_session_tab(&mut self, ctx: &egui::Context, tab: Option<usize>) {
+        use crate::cli_tab::SharedSession;
+
+        let action = if let Some(tab) = tab {
+            let Some(source) = self.tab_menu_target(tab).filter(|s| {
+                s.purpose != crate::session::SessionPurpose::RetainedCommand
+                    && s.shell.view_attached()
+                    && !s.shell.output_finished()
+                    && s.shell.capture_output_extent().is_some()
+            }) else {
+                self.set_status("Select a live terminal to share.");
+                return;
+            };
+            if source.shared_session_helper {
+                self.set_status("Manage sharing from the original terminal tab.");
+                return;
+            }
+            let Some(id) = Self::phone_portal(source, ctx).id() else {
+                self.set_status("Terminal remote access is disabled.");
+                return;
+            };
+            SharedSession::Manage(id)
+        } else {
+            SharedSession::Mirror
+        };
+        let launch = match action.prepare(std::env::var_os("PATH").as_deref()) {
+            Ok(launch) => launch,
+            Err(message) => {
+                self.set_status(message);
+                return;
+            }
+        };
+        if let Some(index) = self.spawn_cli_tab(ctx, launch) {
+            let session = &mut self.session_manager.sessions_mut()[index];
+            session.shared_session_helper = true;
+            session.metadata.custom_name = Some(session.metadata.name.clone());
+            self.tabs
+                .set_active_presentation(crate::config::TerminalMode::Shell);
+            self.sync_tab_presentation();
+            self.force_resize_session = true;
         }
     }
 
@@ -2578,6 +2660,8 @@ impl TerminalApp {
                 if let Some(popup_id) =
                     tab_menu_popup_id("top_tab_context_menu", &menu_snapshot[i].0)
                 {
+                    let popup_id =
+                        popup_id.with(self.tab_menu_target(i).map(|s| &s.metadata.session_id));
                     egui::Popup::context_menu(&response)
                         .id(popup_id)
                         .style(crate::theme::configure_popup_style)
@@ -3367,6 +3451,11 @@ mod tests {
                 SidebarTabAction::Duplicate(0),
                 SidebarTabAction::Duplicate(1),
             ),
+            #[cfg(target_os = "linux")]
+            (
+                SidebarTabAction::ManageSession(0),
+                SidebarTabAction::ManageSession(1),
+            ),
             (SidebarTabAction::Rename(0), SidebarTabAction::Rename(1)),
             (
                 SidebarTabAction::ToggleMarked(0),
@@ -3393,7 +3482,12 @@ mod tests {
                     .is_none()
             );
         }
-        for action in [SidebarTabAction::NewTab, SidebarTabAction::ConnectRemote(9)] {
+        for action in [
+            SidebarTabAction::NewTab,
+            SidebarTabAction::ConnectRemote(9),
+            #[cfg(target_os = "linux")]
+            SidebarTabAction::MirrorSession,
+        ] {
             assert_eq!(
                 revalidate_tab_menu_action(action, &before, &after),
                 Some(action)
